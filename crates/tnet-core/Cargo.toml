@@ -2,6 +2,12 @@
 name = "tnet-core"
 version = "0.1.0"
 edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/vidichain/vidi-node"
+homepage = "https://vidichain.org"
+description = "VIDI consensus library: blocks, canonical serialization, cheap validation, staking and difficulty retargeting"
+keywords = ["blockchain", "consensus", "post-quantum", "ml-dsa-65"]
+categories = ["cryptography", "network-programming"]
 
 # 测试网 v0 共享骨架（块/序列化/便宜层校验/coinbase/retarget）— charter 测试网 §1
 [dependencies]

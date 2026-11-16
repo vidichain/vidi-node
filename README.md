@@ -31,3 +31,7 @@ Cross-workspace note: `tnet-core` depends on `pow2-pcg64` from the sibling
 `vidi-kernels` workspace via a relative path (valid within this monorepo).
 
 Testnet tokens have no value.
+
+## License
+
+Apache-2.0 — see [`LICENSE`](LICENSE).

@@ -2,6 +2,12 @@
 name = "tnet-node"
 version = "0.1.0"
 edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/vidichain/vidi-node"
+homepage = "https://vidichain.org"
+description = "vidid-test - the VIDI testnet node: gossip, block submission and ledger settlement"
+keywords = ["blockchain", "node", "testnet", "p2p"]
+categories = ["network-programming", "command-line-utilities"]
 
 # vidid-test — 测试网 v0 节点（charter 测试网 W1 第一片）
 [[bin]]
