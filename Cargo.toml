@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = ["crates/tnet-core", "crates/tnet-node"]
+
+[profile.release]
+opt-level = 3
+
+# vidi：节点/共识/钱包仓（vidid 节点 + 共识规则 + 钱包 CLI）— 七仓蓝图第 1 仓
+# 2026-11-16 自 vidi-kernels workspace 拆出（tnet-core + tnet-node 两个 crate）。
+# 依赖说明：pow2-pcg64 仍属 vidi-kernels（kernel 层资产），本仓以跨兄弟 path 依赖引用
+# （monorepo 内有效；将来拆独立仓时 subtree 或发布 crates.io 收口）。
+# vectors/tnet-core KAT（check_target_v2_kat.txt，编译期 include_str! 依赖）随本仓入库。

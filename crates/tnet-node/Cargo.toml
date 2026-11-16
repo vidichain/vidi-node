@@ -1,0 +1,20 @@
+[package]
+name = "tnet-node"
+version = "0.1.0"
+edition = "2021"
+
+# vidid-test — 测试网 v0 节点（charter 测试网 W1 第一片）
+[[bin]]
+name = "vidid-test"
+path = "src/main.rs"
+
+[[bin]]
+name = "vidi-wallet"
+path = "src/bin/vidi_wallet.rs"
+
+[dependencies]
+tnet-core = { path = "../tnet-core" }
+pow2-pcg64 = { path = "../../../vidi-kernels/crates/pow2-pcg64" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"

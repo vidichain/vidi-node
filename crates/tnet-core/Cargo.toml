@@ -1,0 +1,12 @@
+[package]
+name = "tnet-core"
+version = "0.1.0"
+edition = "2021"
+
+# 测试网 v0 共享骨架（块/序列化/便宜层校验/coinbase/retarget）— charter 测试网 §1
+[dependencies]
+pow2-pcg64 = { path = "../../../vidi-kernels/crates/pow2-pcg64" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+fips204 = "0.5"
