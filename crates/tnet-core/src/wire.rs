@@ -14,6 +14,11 @@
 //! （3309B 随机签名恰为纯 hex 的概率 ≈ (16/64)^4412，统计零）。
 //! base64 = RFC 4648 标准字母表 + padding，本模块手搓零依赖。
 
+// Copyright 2026 The VIDI Project Authors
+// SPDX-License-Identifier: Apache-2.0
+// Licensed under the Apache License, Version 2.0 — see the LICENSE file
+// shipped alongside this crate. You may not use this file except in
+// compliance with the License.
 const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 pub fn b64_encode(b: &[u8]) -> String {

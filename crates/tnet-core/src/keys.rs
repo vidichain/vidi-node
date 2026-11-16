@@ -3,6 +3,11 @@
 //! 密钥文件 = 私钥 SerDes 字节（4032B），本地落盘，永不进对话。
 //! 地址 = "vidi1" + hex(sha256(pk)[..20])。
 
+// Copyright 2026 The VIDI Project Authors
+// SPDX-License-Identifier: Apache-2.0
+// Licensed under the Apache License, Version 2.0 — see the LICENSE file
+// shipped alongside this crate. You may not use this file except in
+// compliance with the License.
 use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
 use sha2::{Digest, Sha256};

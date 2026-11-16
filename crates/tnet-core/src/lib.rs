@@ -3,6 +3,11 @@
 //! 域串与判定语义 = pow2-pcg64::prims（mine_8b.rs 移植段）；本 crate 只做链编排，
 //! 零密码学新语义。预注册 charter §1（随内部运营档）。
 
+// Copyright 2026 The VIDI Project Authors
+// SPDX-License-Identifier: Apache-2.0
+// Licensed under the Apache License, Version 2.0 — see the LICENSE file
+// shipped alongside this crate. You may not use this file except in
+// compliance with the License.
 pub mod keys;
 pub mod tx;
 pub mod stake;

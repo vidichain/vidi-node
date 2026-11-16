@@ -6,6 +6,11 @@
 //! CLI: vidid-test --data <dir> [--listen 0.0.0.0:9101] [--peer host:port]...
 //!                [--rpc 127.0.0.1:9111] [--miner-rpc 127.0.0.1:9121] | --selftest
 
+// Copyright 2026 The VIDI Project Authors
+// SPDX-License-Identifier: Apache-2.0
+// Licensed under the Apache License, Version 2.0 — see the LICENSE file
+// shipped alongside this crate. You may not use this file except in
+// compliance with the License.
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
