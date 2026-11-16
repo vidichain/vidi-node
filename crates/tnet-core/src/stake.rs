@@ -101,6 +101,20 @@ impl StakeState {
                     *self.locked.get_mut(&addr).unwrap() -= tx.amount;
                     self.unlocking.push((addr.clone(), tx.amount, h + MATURITY));
                 }
+                crate::tx::TxKind::Send => {
+                    // v0.2：liquid 余额转账。fail-closed：缺 to / 格式不符 / 余额不足均拒。
+                    // 记账无条件执行（to==addr 时 −X+X 净零）——守恒不因自转破例。
+                    if tx.to.is_empty() {
+                        return Err("send 缺收款地址".into());
+                    }
+                    crate::tx::addr_valid(&tx.to)?;
+                    let bal = self.balances.get(&addr).copied().unwrap_or(0);
+                    if bal < tx.amount {
+                        return Err(format!("余额不足: {} < {}", bal, tx.amount));
+                    }
+                    *self.balances.get_mut(&addr).unwrap() -= tx.amount;
+                    *self.balances.entry(tx.to.clone()).or_insert(0) += tx.amount;
+                }
             }
             self.nonces.insert(addr, tx.nonce + 1);
         }
@@ -167,10 +181,75 @@ mod tests {
         amount: u64,
         nonce: u64,
     ) -> Tx {
-        let mut tx = Tx { kind, from: crate::tx::hex(pk), amount, nonce, sig: String::new() };
+        let mut tx = Tx {
+            kind,
+            from: crate::tx::hex(pk),
+            to: String::new(),
+            amount,
+            nonce,
+            sig: String::new(),
+        };
         let sig = keys::sign(sk, canonical_preimage(&tx).as_bytes()).unwrap();
         tx.sig = crate::tx::hex(&sig);
         tx
+    }
+
+    fn mk_send(
+        seed: &[u8; 32],
+        pk: &[u8],
+        sk: &[u8],
+        to: &str,
+        amount: u64,
+        nonce: u64,
+    ) -> Tx {
+        let mut tx = Tx {
+            kind: TxKind::Send,
+            from: crate::tx::hex(pk),
+            to: to.to_string(),
+            amount,
+            nonce,
+            sig: String::new(),
+        };
+        let sig = keys::sign(sk, canonical_preimage(&tx).as_bytes()).unwrap();
+        tx.sig = crate::tx::hex(&sig);
+        tx
+    }
+
+    #[test]
+    fn send_transfers_and_conserves() {
+        let s1: [u8; 32] = [6u8; 32];
+        let s2: [u8; 32] = [7u8; 32];
+        let (sk_a, pk_a) = keys::keypair_from_seed(&s1);
+        let (sk_b, pk_b) = keys::keypair_from_seed(&s2);
+        let a = keys::addr_of_pk(&pk_a);
+        let b = keys::addr_of_pk(&pk_b);
+        let mut st = StakeState::default();
+        st.advance(1, &a, 350 * E9, 150 * E9, &[]).unwrap();
+        // a → b 转 100（nonce 0）；h2 自身 coinbase 350 也归 a（无质押 → 分成入 pool）
+        let t = mk_send(&s1, &pk_a, &sk_a, &b, 100 * E9, 0);
+        st.advance(2, &a, 350 * E9, 150 * E9, &[t]).unwrap();
+        assert_eq!(st.balances[&a], (350 + 350 - 100) * E9);
+        assert_eq!(st.balances[&b], 100 * E9);
+        // 自转：净额不变
+        let t = mk_send(&s1, &pk_a, &sk_a, &a, 50 * E9, 1);
+        st.advance(3, &a, 350 * E9, 150 * E9, &[t]).unwrap();
+        assert_eq!(st.balances[&a], (350 + 350 - 100 + 350) * E9);
+        // 守恒
+        let total = st.balances.values().sum::<u64>()
+            + st.locked.values().sum::<u64>()
+            + st.pool
+            + st.burned;
+        assert_eq!(total, 3 * 500 * E9);
+        // 拒绝：缺 to / 坏地址 / 余额不足
+        let mut t = mk_send(&s1, &pk_a, &sk_a, &b, 1, 2);
+        t.to = String::new();
+        let sig = keys::sign(&sk_a, canonical_preimage(&t).as_bytes()).unwrap();
+        t.sig = crate::tx::hex(&sig);
+        assert!(st.advance(4, &a, 350 * E9, 150 * E9, &[t]).is_err());
+        let t = mk_send(&s1, &pk_a, &sk_a, "vidi1short", 1, 2);
+        assert!(st.advance(4, &a, 350 * E9, 150 * E9, &[t]).is_err());
+        let t = mk_send(&s2, &pk_b, &sk_b, &a, 9999 * E9, 0);
+        assert!(st.advance(4, &a, 350 * E9, 150 * E9, &[t]).is_err());
     }
 
     #[test]

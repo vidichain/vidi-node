@@ -446,6 +446,9 @@ pub enum NodeRpcReq {
     Pool,
     #[serde(rename = "tx")]
     Tx { t: crate::tx::Tx },
+    /// v0.2：地址账目查询（余额/锁定/链上 nonce/mempool 待决数）——钱包与水龙头用。
+    #[serde(rename = "acct")]
+    Acct { a: String },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -464,6 +467,14 @@ pub enum NodeRpcResp {
     PoolR { txs: Vec<crate::tx::Tx> },
     #[serde(rename = "txr")]
     TxR { ok: bool, err: Option<String> },
+    #[serde(rename = "accr")]
+    AcctR {
+        addr: String,
+        balance: u64,
+        locked: u64,
+        nonce: u64,
+        pending: u64,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

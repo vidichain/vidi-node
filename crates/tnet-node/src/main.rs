@@ -398,6 +398,27 @@ fn run_node_rpc(
                             }
                         }
                     }
+                    NodeRpcReq::Acct { a } => {
+                        // v0.2：地址账目（余额/锁定/链上 nonce/mempool 待决数）。
+                        let c = lock_ok(&chain);
+                        let m = lock_ok(&mempool);
+                        let nonce = c.state.nonces.get(&a).copied().unwrap_or(0);
+                        let pending = m
+                            .iter()
+                            .filter(|t| {
+                                tnet_core::tx::addr_of_tx(&t.from)
+                                    .map(|x| x == a)
+                                    .unwrap_or(false)
+                            })
+                            .count() as u64;
+                        NodeRpcResp::AcctR {
+                            balance: c.state.balances.get(&a).copied().unwrap_or(0),
+                            locked: c.state.locked.get(&a).copied().unwrap_or(0),
+                            nonce,
+                            pending,
+                            addr: a,
+                        }
+                    }
                 }))
                 .unwrap_or_else(|p| {
                     let why = panic_why(&*p);
