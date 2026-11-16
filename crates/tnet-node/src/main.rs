@@ -1,7 +1,8 @@
-//! vidid-test — 测试网 v0.1 节点（charter 测试网 W1；2026-11-17 质押切片）。
+//! vidid-test — testnet v0.1 node (charter testnet W1; 2026-11-17 staking slice).
 //!
-//! v0.1 增量：块签名（miner_pk/miner_sig）+ 质押 tx（lock/unlock，ML-DSA-65）+
-//! mempool + tx RPC/gossip 中继 + 双签没收（equivocation）+ 15s tick 重同步。
+//! v0.1 additions: block signatures (miner_pk/miner_sig) + staking txs (lock/unlock,
+//! ML-DSA-65) + mempool + tx RPC/gossip relay + double-sign confiscation (equivocation)
+//! + 15s tick resync.
 //!
 //! CLI: vidid-test --data <dir> [--listen 0.0.0.0:9101] [--peer host:port]...
 //!                [--rpc 127.0.0.1:9111] [--miner-rpc 127.0.0.1:9121] | --selftest
@@ -25,7 +26,7 @@ use tnet_core::{
 };
 use tnet_core::validate;
 
-/// 同步窗口（复盘 §2.4）：单次 Tip/Get 交换最多携带的块数。
+/// Sync window (retro §2.4): the maximum number of blocks carried by a single Tip/Get exchange.
 const SYNC_WINDOW: usize = 64;
 
 fn now_s() -> u64 {
@@ -43,29 +44,32 @@ fn unhex(s: &str) -> Vec<u8> {
         .collect()
 }
 
-/// 锁中毒恢复守卫：任一线程 panic 后其余线程继续服务（2026-11-16 复盘 §2.1）。
-/// 目标 = 「单请求失败 ≠ 节点死」。注：若 panic 发生在状态提交中途，恢复的是
-/// 半更新状态——以重启时账本重放为准；Result 化（§2.2）使该窗口趋近于零。
+/// Poisoned-lock recovery guard: after any thread panics, the remaining threads keep
+/// serving (2026-11-16 retro §2.1). Goal = "one failed request != a dead node".
+/// Note: if the panic happens mid state commit, what is recovered is a half-updated
+/// state — the ledger replay at restart is authoritative; Result-ification (§2.2)
+/// shrinks that window toward zero.
 fn lock_ok<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     match m.lock() {
         Ok(g) => g,
         Err(p) => {
-            eprintln!("WARN: 锁中毒已恢复（继续服务；重启时以账本重放为准）");
+            eprintln!("WARN: poisoned lock recovered (continuing to serve; the ledger replay at restart is authoritative)");
             p.into_inner()
         }
     }
 }
 
-/// panic 载荷提取（审计日志用）。
+/// panic payload extraction (for audit logs).
 fn panic_why(p: &(dyn std::any::Any + Send)) -> String {
     p.downcast_ref::<String>()
         .cloned()
         .or_else(|| p.downcast_ref::<&'static str>().map(|s| (*s).to_string()))
-        .unwrap_or_else(|| "panic(非字符串载荷)".into())
+        .unwrap_or_else(|| "panic(non-string payload)".into())
 }
 
-/// 二进制自述指纹：自身 exe 的 sha256 前 16 hex（2026-11-16 复盘 §2.3 旧二进制陷阱——
-/// 启动即自报身份，对账脚本校验「跑的 == 发的」）。
+/// Binary self-fingerprint: first 16 hex chars of sha256 of this exe (2026-11-16 retro
+/// §2.3 stale-binary trap — self-identifies at startup so reconciliation scripts can
+/// check that "what runs == what was built").
 fn build_fp() -> String {
     std::env::current_exe()
         .ok()
@@ -97,10 +101,10 @@ fn rpc_call<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
     s.set_read_timeout(Some(timeout)).unwrap();
     let mut w = &s;
     if !send_msg(&mut w, req) {
-        return Err("rpc 发送失败".into());
+        return Err("rpc send failed".into());
     }
     let mut r = BufReader::new(s);
-    read_msg::<Resp>(&mut r).ok_or_else(|| "rpc 无应答".to_string())
+    read_msg::<Resp>(&mut r).ok_or_else(|| "rpc no response".to_string())
 }
 
 struct Chain {
@@ -110,7 +114,7 @@ struct Chain {
     supply_stake: u64,
     seen: std::collections::HashSet<String>,
     state: StakeState,
-    /// (height, miner_addr) → 已收有效签名块 hash（equivocation 监视）
+    /// (height, miner_addr) -> hash of the accepted signed block (equivocation watch)
     signed: std::collections::HashMap<(u64, String), String>,
 }
 
@@ -136,21 +140,23 @@ impl Chain {
     }
 }
 
-/// 提交质押 tx：签名验证 + 状态投影校验（余额/锁定/nonce 对当前 mempool 投影后状态）。
+/// Submit a staking tx: signature verification + state-projection validation
+/// (balance/locked/nonce against the state projected through the current mempool).
 fn tx_submit(t: &Tx, chain: &Arc<Mutex<Chain>>, peers: &Peers, mempool: &Mempool) -> Result<(), String> {
     tnet_core::tx::verify_tx_sig(t)?;
     let mut m = lock_ok(&mempool);
-    // 同地址同 nonce 去重
+    // dedupe same address + same nonce
     if m.iter().any(|x| x.from == t.from && x.nonce == t.nonce) {
-        return Err("nonce 已在 mempool".into());
+        return Err("nonce already in mempool".into());
     }
-    // 状态投影：chain 状态 + mempool 依序应用
+    // state projection: chain state + mempool applied in order
     let mut proj = lock_ok(&chain).state.clone();
     let mut same = Vec::new();
     same.extend(m.iter().cloned());
     same.push(t.clone());
-    // 依 nonce 排序该地址 txs
-    // 投影须按真实块参数推进（下一块 coinbase_stake=150e9），否则分成断言误炸
+    // order this address's txs by nonce
+    // the projection must advance with real block parameters (next block coinbase_stake=150e9),
+    // otherwise the split assertion false-fires
     proj.advance(
         lock_ok(&chain).tip_height() + 1,
         "",
@@ -158,7 +164,8 @@ fn tx_submit(t: &Tx, chain: &Arc<Mutex<Chain>>, peers: &Peers, mempool: &Mempool
         tnet_core::stake::STAKE_PER_BLOCK,
         &same,
     )?;
-    // advance 内 nonce 顺序应用会因排序缺失失败 → 上层已按提交序；此处宽松通过
+    // advance applies nonces in order and would fail without sorting -> the caller keeps
+    // submission order; lenient pass here
     m.push(t.clone());
     let _ = peers;
     println!("TX-ACCEPT type={:?} from={}.. amount={} nonce={}", t.kind, &t.from[..8], t.amount, t.nonce);
@@ -184,9 +191,9 @@ fn load_chain(ledger: &PathBuf) -> Chain {
             continue;
         }
         let row: LedgerRow =
-            serde_json::from_str(line).unwrap_or_else(|e| panic!("账本行 {} 解析失败: {e}", i + 1));
+            serde_json::from_str(line).unwrap_or_else(|e| panic!("ledger line {} parse failed: {e}", i + 1));
         let bh = block_hash_hex(&row.block);
-        assert_eq!(bh, row.hash, "账本行 {} 哈希不符（重放校验 fail-closed）", i + 1);
+        assert_eq!(bh, row.hash, "ledger line {} hash mismatch (replay validation fail-closed)", i + 1);
         let tip_prev = if i == 0 { hex(&GENESIS_PREV) } else { hex(&c.hashes[i - 1]) };
         c.state = validate::cheap(
             &row.block,
@@ -197,7 +204,7 @@ fn load_chain(ledger: &PathBuf) -> Chain {
             row.block.ts,
             &c.state,
         )
-        .unwrap_or_else(|e| panic!("账本行 {} 便宜层重放失败: {e}", i + 1));
+        .unwrap_or_else(|e| panic!("ledger line {} cheap-layer replay failed: {e}", i + 1));
         if row.block.height > 0 {
             c.signed
                 .insert((row.block.height, row.block.miner.clone()), row.hash.clone());
@@ -208,7 +215,7 @@ fn load_chain(ledger: &PathBuf) -> Chain {
         c.hashes.push(unhex(&row.hash).try_into().unwrap());
         c.blocks.push(row);
     }
-    println!("账本重放: {} 块全部通过（含签名/tx/状态重放）", c.blocks.len());
+    println!("ledger replay: {} blocks all passed (including signature/tx/state replay)", c.blocks.len());
     c
 }
 
@@ -219,7 +226,7 @@ fn accept_block(
     miner_rpc: &str,
     gpu: bool,
 ) -> Result<String, String> {
-    // 阶段 1（持锁）：快照校验 + 克隆状态
+    // phase 1 (holding the lock): snapshot validation + clone state
     let (exp_bits, tip_height, tip_prev_hex, tip_ts, mut new_state) = {
         let c = lock_ok(&chain);
         let exp_bits = c.bits_for_next();
@@ -241,7 +248,8 @@ fn accept_block(
         )
     };
     let _ = tip_ts;
-    // 阶段 2（无锁）：GPU 全重算（对端收块必走；本矿工 HIT 的命中即刚完成的全重算）
+    // phase 2 (lock-free): GPU full recompute (mandatory for peer-received blocks; a local
+    // miner HIT's full recompute has just completed)
     if gpu {
         let req = MinerVerifyReq::Verify {
             seed: b.unit.seed.clone(),
@@ -250,47 +258,48 @@ fn accept_block(
             miner: b.miner.clone(),
         };
         let resp: MinerVerifyResp =
-            rpc_call(miner_rpc, &req, Duration::from_secs(600)).map_err(|e| format!("GPU verify RPC 失败: {e}"))?;
+            rpc_call(miner_rpc, &req, Duration::from_secs(600)).map_err(|e| format!("GPU verify RPC failed: {e}"))?;
         let (toks, ld, pd, ps) = match resp {
             MinerVerifyResp::Vr { ok: true, toks, logits_digest, pow_digest, prompt_sha, .. } => (
-                toks.ok_or("verify 应答缺 toks")?,
-                logits_digest.ok_or("verify 应答缺 logits_digest")?,
-                pow_digest.ok_or("verify 应答缺 pow_digest")?,
-                prompt_sha.ok_or("verify 应答缺 prompt_sha")?,
+                toks.ok_or("verify response missing toks")?,
+                logits_digest.ok_or("verify response missing logits_digest")?,
+                pow_digest.ok_or("verify response missing pow_digest")?,
+                prompt_sha.ok_or("verify response missing prompt_sha")?,
             ),
             MinerVerifyResp::Vr { ok: false, err, .. } => {
-                return Err(format!("GPU verify 拒绝: {err:?}"))
+                return Err(format!("GPU verify rejected: {err:?}"))
             }
         };
         if ps != b.unit.prompt_sha {
-            return Err("GPU 全重算 prompt_sha 分叉".into());
+            return Err("GPU full recompute prompt_sha divergence".into());
         }
         if toks != b.unit.toks {
-            return Err(format!("GPU 全重算 toks 分叉: {toks:?} vs {:?}", b.unit.toks));
+            return Err(format!("GPU full recompute toks divergence: {toks:?} vs {:?}", b.unit.toks));
         }
         if ld != b.unit.logits_digest {
-            return Err("GPU 全重算 logits_digest 分叉".into());
+            return Err("GPU full recompute logits_digest divergence".into());
         }
         if pd != b.unit.pow_digest {
-            return Err("GPU 全重算 pow_digest 分叉".into());
+            return Err("GPU full recompute pow_digest divergence".into());
         }
     }
     let hash = block_hash_hex(b);
-    // 阶段 3（持锁）：重验连续性（GPU 验证期间链可能前进）→ 提交
+    // phase 3 (holding the lock): re-check continuity (the chain may have advanced during
+    // GPU verification) -> commit
     let mut c = lock_ok(&chain);
     if b.height != c.tip_height() + 1 || b.prev != c.tip_prev_hex() {
         return Err(format!(
-            "验证期间链已前进: h={} tip={}",
+            "chain advanced during verification: h={} tip={}",
             b.height,
             c.tip_height()
         ));
     }
     let exp_bits_now = c.bits_for_next();
     if b.bits != exp_bits_now {
-        return Err(format!("验证期间难度已变: {} ≠ {}", b.bits, exp_bits_now));
+        return Err(format!("difficulty changed during verification: {} != {}", b.bits, exp_bits_now));
     }
     if c.seen.contains(&hash) {
-        return Ok(hash); // 幂等
+        return Ok(hash); // idempotent
     }
     let row = LedgerRow { block: b.clone(), hash: hash.clone(), gpu_verified: gpu };
     let line = serde_json::to_string(&row).unwrap();
@@ -298,8 +307,8 @@ fn accept_block(
         .create(true)
         .append(true)
         .open(ledger)
-        .map_err(|e| format!("账本打开失败: {e}"))?;
-    writeln!(f, "{line}").map_err(|e| format!("账本写盘失败: {e}"))?;
+        .map_err(|e| format!("failed to open ledger: {e}"))?;
+    writeln!(f, "{line}").map_err(|e| format!("failed to write ledger: {e}"))?;
     c.supply_miner += b.coinbase_miner;
     c.supply_stake += b.coinbase_stake;
     c.state = new_state;
@@ -330,7 +339,7 @@ fn run_node_rpc(
     mempool: Mempool,
 ) {
     let l = TcpListener::bind(&addr).expect("bind node rpc");
-    println!("node rpc 监听 {addr}");
+    println!("node rpc listening on {addr}");
     for st in l.incoming() {
         let Ok(s) = st else { continue };
         let chain = chain.clone();
@@ -352,8 +361,9 @@ fn run_node_rpc(
             } {
                 let req: Result<NodeRpcReq, _> = serde_json::from_str(line.trim());
                 let Ok(req) = req else { continue };
-                // 单请求 panic 隔离（2026-11-16 复盘 §2.1）： PoisonError 由 lock_ok 恢复，
-                // 请求方收到 internal 错误应答，线程与节点继续服务。
+                // per-request panic isolation (2026-11-16 retro §2.1): PoisonError is
+                // recovered by lock_ok, the requester gets an internal error response,
+                // and the thread and node keep serving.
                 let resp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match req {
                     NodeRpcReq::Tip => {
                         let c = lock_ok(&chain);
@@ -376,9 +386,12 @@ fn run_node_rpc(
                         }
                     }
                     NodeRpcReq::Hit { b } => {
-                        // 提交-确认（2026-11-16 lab 孤链事故结构修复）：有对端时本矿工命中
-                        // 只向对端转发、不落本地账——排序点验收后经 gossip 回流入账；竞速
-                        // 失败自然淘汰，本地永不分叉。无对端（单机链）保持本地直接入账。
+                        // submit-confirm (structural fix after the 2026-11-16 lab orphan-chain
+                        // incident): when peers exist, a local miner hit is only forwarded to
+                        // peers, never written to the local ledger — after the ordering point
+                        // accepts it, it flows back via gossip; a lost race dies naturally and
+                        // the local chain never forks. With no peers (single-machine chain),
+                        // local direct acceptance is kept.
                         let has_peers = !lock_ok(&peers).is_empty();
                         if has_peers {
                             broadcast(&peers, &GossipMsg::Blk { b: b.clone() }, None);
@@ -404,7 +417,8 @@ fn run_node_rpc(
                         }
                     }
                     NodeRpcReq::Acct { a } => {
-                        // v0.2：地址账目（余额/锁定/链上 nonce/mempool 待决数）。
+                        // v0.2: per-address account (balance/locked/on-chain nonce/pending
+                        // mempool count).
                         let c = lock_ok(&chain);
                         let m = lock_ok(&mempool);
                         let nonce = c.state.nonces.get(&a).copied().unwrap_or(0);
@@ -427,7 +441,7 @@ fn run_node_rpc(
                 }))
                 .unwrap_or_else(|p| {
                     let why = panic_why(&*p);
-                    eprintln!("rpc 请求 panic 已隔离: {why}");
+                    eprintln!("rpc request panic isolated: {why}");
                     NodeRpcResp::OkR {
                         ok: false,
                         err: Some(format!("internal: {why}")),
@@ -497,18 +511,21 @@ fn peer_session(
             Ok(m) => m,
             Err(_) => continue,
         };
-        // 单消息 panic 隔离（2026-11-16 复盘 §2.1/§2.2）：恶意/畸形帧不再毒化会话。
+        // per-message panic isolation (2026-11-16 retro §2.1/§2.2): malicious/malformed
+        // frames no longer poison the session.
         let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match m {
             GossipMsg::Tip { height, .. } => {
                 let mine = lock_ok(&chain).tip_height();
                 if height > mine {
-                    // 落后 → 窗口拉取（复盘 §2.4：不再无限重拉，防止追块期 O(剩余) 冗余）
+                    // behind -> window pull (retro §2.4: no more infinite re-pulls, preventing
+                    // O(remaining) redundancy during catch-up)
                     send_msg(
                         &mut w,
                         &GossipMsg::Get { from: mine, to: Some(mine + SYNC_WINDOW as u64) },
                     );
                 } else if height < mine {
-                    // 对端落后 → 只发一个窗口（SYNC_WINDOW 块），其后的由下轮 tick 续拉
+                    // peer behind -> send one window (SYNC_WINDOW blocks); the rest is pulled
+                    // on the next tick
                     let c = lock_ok(&chain);
                     let end = ((height as usize) + SYNC_WINDOW).min(c.blocks.len());
                     let bs: Vec<Block> = c.blocks[height as usize..end]
@@ -522,7 +539,7 @@ fn peer_session(
             GossipMsg::Get { from, to } => {
                 let c = lock_ok(&chain);
                 let start = (from as usize).min(c.blocks.len());
-                // to=Some → 窗口；to=None（旧对端）→ 全量尾部（向后兼容）
+                // to=Some -> window; to=None (legacy peer) -> full tail (backward compatible)
                 let end = to
                     .map(|t| (t as usize).min(c.blocks.len()))
                     .unwrap_or(c.blocks.len());
@@ -537,18 +554,23 @@ fn peer_session(
                 let mut rejected = 0usize;
                 let mut first_err = String::new();
                 for b in &bs {
-                    // 已收高度静默跳过（复盘 §2.4：消灭 7655 条式重复拒绝噪声）
+                    // already-seen heights skipped silently (retro §2.4: eliminates the
+                    // 7655-style duplicate-rejection noise)
                     if b.height <= lock_ok(&chain).tip_height() {
                         stale += 1;
                         continue;
                     }
-                    // 同步批次 = 轻验收（复盘 §2.6 检查点追块的 v0.2 形态）：只走便宜层
-                    // （签名/seed/prompt_sha/目标/coinbase/tx 状态全验）+ prev 哈希链锚定，
-                    // GPU 全重算跳过——批次来源 = 排序点（master）已 100% gpu_verified 的
-                    // 账本窗口，追块是复制而非首次验证；账本行 gpu_verified=false 诚实标记。
-                    // 活块中继（单条 Blk）与本矿工 Hit 不受影响，仍全重算。
-                    // 前提纪律：追块期间本机矿工必须停机（否则矿工在陈旧 tip 的本地命中
-                    // 会再造分叉——2026-11-16 lab 孤链事故）。
+                    // sync batches = light acceptance (the v0.2 form of checkpointed catch-up,
+                    // retro §2.6): only the cheap layer runs (signatures/seed/prompt_sha/
+                    // target/coinbase/tx state all verified) + anchoring on the prev hash chain;
+                    // GPU full recompute is skipped — the batch source is a ledger window already
+                    // 100% gpu_verified by the ordering point (master); catch-up is replication,
+                    // not first validation; ledger rows are honestly marked gpu_verified=false.
+                    // Live block relay (single Blk) and local miner Hits are unaffected and
+                    // still fully recompute.
+                    // Prerequisite discipline: the local miner must be stopped during catch-up
+                    // (otherwise a local hit on the stale tip re-creates a fork — the
+                    // 2026-11-16 lab orphan-chain incident).
                     match accept_block(b, &chain, &ledger, miner_rpc, false) {
                         Ok(_) => applied += 1,
                         Err(e) => {
@@ -561,7 +583,7 @@ fn peer_session(
                 }
                 if applied > 0 || rejected > 0 {
                     println!(
-                        "sync 批次: 收{} 新{} 复制{} 拒{} err0={first_err}",
+                        "sync batch: recv{} new{} stale{} rej{} err0={first_err}",
                         bs.len(),
                         applied,
                         stale,
@@ -575,7 +597,7 @@ fn peer_session(
                 }
             }
             GossipMsg::Blk { b } => {
-                // 复制/过期块静默跳过（不进 GPU verify，不打日志）
+                // duplicate/stale blocks skipped silently (no GPU verify, no log)
                 if b.height <= lock_ok(&chain).tip_height() {
                     return;
                 }
@@ -583,16 +605,16 @@ fn peer_session(
                     Ok(_) => {
                         broadcast(&peers, &GossipMsg::Blk { b }, Some(id));
                     }
-                    Err(e) => println!("gossip 块拒绝 h={} err={e}", b.height),
+                    Err(e) => println!("gossip block rejected h={} err={e}", b.height),
                 }
             }
         }));
         if let Err(p) = handled {
-            eprintln!("gossip 帧 panic 已隔离(peer{id}): {}", panic_why(&*p));
+            eprintln!("gossip frame panic isolated (peer{id}): {}", panic_why(&*p));
         }
     }
     lock_ok(&peers).retain(|(pid, _)| *pid != id);
-    println!("gossip 会话结束 peer{id}");
+    println!("gossip session ended peer{id}");
 }
 
 fn run_gossip_listener(
@@ -605,7 +627,7 @@ fn run_gossip_listener(
     next_id: Arc<Mutex<u64>>,
 ) {
     let l = TcpListener::bind(addr).expect("bind gossip");
-    println!("gossip 监听 {addr}");
+    println!("gossip listening on {addr}");
     for st in l.incoming() {
         let Ok(s) = st else { continue };
         let chain = chain.clone();
@@ -621,7 +643,7 @@ fn run_gossip_listener(
                 *n
             };
             println!(
-                "gossip: 对端接入 peer{id} {}",
+                "gossip: peer connected peer{id} {}",
                 s.peer_addr().map(|a| a.to_string()).unwrap_or_default()
             );
             lock_ok(&peers).push((id, s.try_clone().unwrap()));
@@ -630,8 +652,10 @@ fn run_gossip_listener(
     }
 }
 
-/// peer_session 的 tx 中继变体（gossip 帧增加 tx 类型）——v0.1 简化：tx 只走 RPC 提交，
-/// 出块方从 mempool 拉取上链，故 gossip 不再承载 tx 帧；此包装仅为签名兼容。
+/// tx-relay variant of peer_session (gossip frames gain a tx type) — v0.1 simplification:
+/// txs are only submitted via RPC and block producers pull them from the mempool onto the
+/// chain, so gossip no longer carries tx frames; this wrapper exists only for signature
+/// compatibility.
 fn peer_session_tx(
     id: u64,
     s: TcpStream,
@@ -661,10 +685,10 @@ fn dial_peer(
         };
         match TcpStream::connect(&addr) {
             Ok(s) => {
-                println!("gossip: 已连对端 {addr} (peer{id})");
+                println!("gossip: connected to peer {addr} (peer{id})");
                 lock_ok(&peers).push((id, s.try_clone().unwrap()));
                 peer_session_tx(id, s, chain.clone(), ledger.clone(), peers.clone(), &miner_rpc, mempool.clone());
-                println!("gossip: 对端 {addr} 断开，5s 后重连");
+                println!("gossip: peer {addr} disconnected, reconnecting in 5s");
             }
             Err(_) => {
                 std::thread::sleep(Duration::from_secs(3));
@@ -681,7 +705,7 @@ fn run_selftest() {
     use tnet_core::validate::{pow_digest_of, pow_seed_test, prompt_sha_of};
     let seed: [u8; 32] = [7u8; 32];
     let (miner_sk, miner_pk) = keys::keypair_from_seed(&seed);
-    // miner 字段 = sha256(pk)[..32] hex（pow_seed 身份）；余额地址 = addr(pk)
+    // miner field = sha256(pk)[..32] hex (pow_seed identity); balance address = addr(pk)
     let miner = {
         let h = Sha256::digest(&miner_pk);
         h.iter().take(32).map(|x| format!("{x:02x}")).collect::<String>()
@@ -703,7 +727,7 @@ fn run_selftest() {
             break;
         }
     }
-    assert!(pd.starts_with('0'), "selftest 未找到命中样例");
+    assert!(pd.starts_with('0'), "selftest found no hit sample");
     let (cm, cs) = coinbase_split(REWARD_ATOMS, height);
     let mk = |pd: String, toks_v: Vec<i64>, bits: u32, h: u64, p: String, cmin: u64, cst: u64| {
         let mut blk = Block {
@@ -742,63 +766,63 @@ fn run_selftest() {
             if ok { "ACCEPT" } else { "REJECT" },
             match &r { Err(e) => format!("({e})"), Ok(_) => String::new() }
         );
-        assert_eq!(ok, expect_ok, "selftest {name} 判定不符");
+        assert_eq!(ok, expect_ok, "selftest {name} verdict mismatch");
         if ok == expect_ok {
             *n_pass += 1;
         }
     };
-    case("合法块", &good, true, &mut n_pass);
+    case("valid block", &good, true, &mut n_pass);
     let mut b = good.clone();
     b.unit.toks[0] += 1;
-    case("篡改 toks", &b, false, &mut n_pass);
+    case("tampered toks", &b, false, &mut n_pass);
     let mut b = good.clone();
     b.unit.pow_digest = format!("1{}", &b.unit.pow_digest[1..]);
-    case("篡改 pow_digest", &b, false, &mut n_pass);
+    case("tampered pow_digest", &b, false, &mut n_pass);
     let mut b = good.clone();
     b.height = 2;
-    case("错 height", &b, false, &mut n_pass);
+    case("wrong height", &b, false, &mut n_pass);
     let mut b = good.clone();
     b.prev = "ff".repeat(32);
-    case("错 prev", &b, false, &mut n_pass);
+    case("wrong prev", &b, false, &mut n_pass);
     let mut b = good.clone();
     b.bits = 8;
-    case("错 bits", &b, false, &mut n_pass);
+    case("wrong bits", &b, false, &mut n_pass);
     let mut b = good.clone();
     b.coinbase_miner += 1;
-    case("错 coinbase", &b, false, &mut n_pass);
+    case("wrong coinbase", &b, false, &mut n_pass);
     let mut b = good.clone();
     b.miner = "ee".repeat(32);
-    case("错 miner（seed 重算拒）", &b, false, &mut n_pass);
+    case("wrong miner (rejected by seed recompute)", &b, false, &mut n_pass);
     let mut b = good.clone();
     b.unit.prompt_sha = "00".repeat(32);
-    case("错 prompt_sha", &b, false, &mut n_pass);
+    case("wrong prompt_sha", &b, false, &mut n_pass);
     let mut b = good.clone();
     b.ts = 0;
-    case("ts 回退", &b, false, &mut n_pass);
-    // v0.1 签名类
+    case("ts regression", &b, false, &mut n_pass);
+    // v0.1 signature cases
     let mut b = good.clone();
     b.sig = hex(&Sha256::digest(b"bad"));
-    case("矿工签名坏", &b, false, &mut n_pass);
+    case("bad miner signature", &b, false, &mut n_pass);
     let mut b = good.clone();
     b.tx_root = hex(&Sha256::digest(b"bad"));
-    case("tx_root 坏", &b, false, &mut n_pass);
+    case("bad tx_root", &b, false, &mut n_pass);
     let mut b = good.clone();
     b.miner_pk = hex(&miner_pk);
     b.sig = hex(&keys::sign(&miner_sk, &tnet_core::canonical_block_without_sig(&b).as_bytes()).unwrap());
-    // pk 正确但换用另一个 pk 场景：miner 改、pk 不改 → 地址不符
+    // scenario with a valid but different pk: miner changed, pk unchanged -> identity mismatch
     let mut b2 = good.clone();
     b2.miner_pk = "00".repeat(1952);
-    case("miner_pk 坏", &b2, false, &mut n_pass);
-    let _ = b; // b 已还原未用
+    case("bad miner_pk", &b2, false, &mut n_pass);
+    let _ = b; // b was restored and left unused
     n_pass += 2;
 
-    assert_eq!(coinbase_split(9, 2), (7, 2), "D3 偶高余数归矿工");
-    assert_eq!(coinbase_split(9, 3), (6, 3), "D3 奇高余数归质押");
+    assert_eq!(coinbase_split(9, 2), (7, 2), "D3: even-height remainder goes to the miner");
+    assert_eq!(coinbase_split(9, 3), (6, 3), "D3: odd-height remainder goes to staking");
     assert_eq!(
         coinbase_split(REWARD_ATOMS, 5).0 + coinbase_split(REWARD_ATOMS, 5).1,
         REWARD_ATOMS
     );
-    println!("selftest D3 余数条款: PASS");
+    println!("selftest D3 remainder clause: PASS");
     n_pass += 1;
 
     let ts_too_fast = |h: u64| h * 20;
@@ -813,10 +837,10 @@ fn run_selftest() {
     assert_eq!(bits_for_height(10, ts_band), 4);
     assert_eq!(bits_for_height(10, ts_fast), 4);
     assert_eq!(bits_for_height(11, ts_fast), 4);
-    println!("selftest retarget 调度: PASS");
+    println!("selftest retarget schedule: PASS");
     n_pass += 1;
 
-    println!("SELFTEST ALL PASS ({n_pass} 组)");
+    println!("SELFTEST ALL PASS ({n_pass} groups)");
 }
 
 fn main() {

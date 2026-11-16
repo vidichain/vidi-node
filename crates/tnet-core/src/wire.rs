@@ -1,18 +1,23 @@
-//! wire — 传输编码层（v0.2.1）。内部表示恒为小写 hex；JSON 线格式上，
-//! ML-DSA 尺寸字段（Tx.from/sig、Block.miner_pk/sig）以 base64 传输：
-//! 3309B 签名 = 6618 hex 字符 → 4412 base64 字符（-33% 线宽）；
-//! 1952B 公钥 = 3904 → 2604。64 字符哈希字段（seed/prev/tx_root/…）不上此层。
+//! wire — transport encoding layer (v0.2.1). The internal representation is always
+//! lowercase hex; on the JSON wire format, the ML-DSA-sized fields (Tx.from/sig,
+//! Block.miner_pk/sig) travel as base64:
+//! a 3309B signature = 6618 hex chars -> 4412 base64 chars (-33% line width);
+//! a 1952B public key = 3904 -> 2604. 64-char hash fields (seed/prev/tx_root/...)
+//! do not use this layer.
 //!
-//! 与共识字节面完全解耦——哈希与签名全部消费内部 hex 表示：
-//! - 块哈希 = sha256(canonical KV-LF)（lib.rs）
-//! - tx_id = sha256(canonical_with_sig)（tx.rs）
-//! - 签名 = canonical_preimage 字节（tx.rs；lock/unlock 自 v0.1 冻结）
-//! 因此改线编码不改任何哈希/签名/链连续性。
+//! Fully decoupled from the consensus byte surface — hashing and signing all consume
+//! the internal hex form:
+//! - block hash = sha256(canonical KV-LF) (lib.rs)
+//! - tx_id = sha256(canonical_with_sig) (tx.rs)
+//! - signatures = canonical_preimage bytes (tx.rs; lock/unlock frozen since v0.1)
+//! so changing the wire encoding changes no hash, signature, or chain continuity.
 //!
-//! 双读迁移：反序列化接受 hex（存量账本、旧节点）或 base64（新线格式），
-//! 一律归一为 hex 存内部。判别：偶长且全 [0-9a-f] → hex，否则按 base64
-//! （3309B 随机签名恰为纯 hex 的概率 ≈ (16/64)^4412，统计零）。
-//! base64 = RFC 4648 标准字母表 + padding，本模块手搓零依赖。
+//! Dual-read migration: deserialization accepts hex (legacy ledgers, old nodes) or
+//! base64 (new wire format), always normalized to hex internally. Discriminator:
+//! even length and all [0-9a-f] -> hex, otherwise base64 (the probability that a
+//! random 3309B signature happens to be pure hex is about (16/64)^4412 — statistically zero).
+//! base64 = RFC 4648 standard alphabet + padding, hand-rolled in this module with
+//! zero dependencies.
 
 // Copyright 2026 The VIDI Project Authors
 // SPDX-License-Identifier: Apache-2.0
@@ -44,10 +49,10 @@ pub fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
     if !pad.is_empty()
         && (pad.len() > 2 || !pad.chars().all(|c| c == '=') || (body.len() + pad.len()) % 4 != 0)
     {
-        return Err("base64 padding 非法".into());
+        return Err("invalid base64 padding".into());
     }
     if body.len() % 4 == 1 {
-        return Err("base64 长度非法（模 4 余 1）".into());
+        return Err("invalid base64 length (remainder 1 mod 4)".into());
     }
     let mut acc: u32 = 0;
     let mut bits: u32 = 0;
@@ -59,7 +64,7 @@ pub fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
             '0'..='9' => c as u32 - '0' as u32 + 52,
             '+' => 62,
             '/' => 63,
-            _ => return Err(format!("base64 非法字符: {c}")),
+            _ => return Err(format!("invalid base64 char: {c}")),
         };
         acc = (acc << 6) | v;
         bits += 6;
@@ -68,9 +73,9 @@ pub fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
             out.push((acc >> bits) as u8);
         }
     }
-    // fail-closed：规范编码的尾部残留位必须为 0
+    // fail-closed: the trailing leftover bits of a canonical encoding must be 0
     if bits > 0 && (acc & ((1u32 << bits) - 1)) != 0 {
-        return Err("base64 尾部残留位非零".into());
+        return Err("nonzero trailing leftover base64 bits".into());
     }
     Ok(out)
 }
@@ -79,7 +84,7 @@ fn is_lower_hex(s: &str) -> bool {
     s.len() % 2 == 0 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// 线上文本 → 内部 hex（双读迁移入口）。
+/// Wire text -> internal hex (dual-read migration entry point).
 pub fn wire_from_text(s: &str) -> Result<String, String> {
     if is_lower_hex(s) {
         return Ok(s.to_string());
@@ -87,8 +92,10 @@ pub fn wire_from_text(s: &str) -> Result<String, String> {
     Ok(crate::tx::hex(&b64_decode(s)?))
 }
 
-/// serde 字段属性：序列化 = base64；反序列化 = hex|base64 双读，归一 hex。
-/// 内部值必须始终是合法 hex（不变量；违约即序列化期 fail-closed 报错）。
+/// serde field attribute: serialize = base64; deserialize = hex|base64 dual-read,
+/// normalized to hex.
+/// Internal values must always be valid hex (invariant; violations fail closed with a
+/// serialization-time error).
 pub mod hex_or_b64 {
     use serde::{Deserialize, Deserializer, Serializer};
 
@@ -136,27 +143,28 @@ mod tests {
 
     #[test]
     fn b64_fail_closed() {
-        assert!(b64_decode("ab!c").is_err()); // 非法字符
-        assert!(b64_decode("Z=Z=").is_err()); // padding 不在尾部
-        assert!(b64_decode("Zm9vYg=").is_err()); // padding 长度非法
-        assert!(b64_decode("Zg=b").is_err()); // padding 后仍有正文
-        assert!(b64_decode("abcde").is_err()); // 模 4 余 1（长度非法）
-        assert!(b64_decode("Zg9").is_err()); // 尾部残留位非零（g=32: 011001 已被吃，001 残留非零）
+        assert!(b64_decode("ab!c").is_err()); // invalid char
+        assert!(b64_decode("Z=Z=").is_err()); // padding not at the end
+        assert!(b64_decode("Zm9vYg=").is_err()); // invalid padding length
+        assert!(b64_decode("Zg=b").is_err()); // body after padding
+        assert!(b64_decode("abcde").is_err()); // remainder 1 mod 4 (invalid length)
+        assert!(b64_decode("Zg9").is_err()); // nonzero trailing leftover bits (g=32: 011001 already consumed, leftover 001 nonzero)
     }
 
     #[test]
     fn wire_from_text_dual_read() {
-        // 存量 hex 原样通过
+        // legacy hex passes through as-is
         assert_eq!(wire_from_text("aabb").unwrap(), "aabb");
-        // base64 → hex
+        // base64 -> hex
         assert_eq!(wire_from_text("q80=").unwrap(), crate::tx::hex(b"\xab\xcd"));
-        // 空串（未签名字段）两路皆通
+        // empty string (unsigned field) works on both paths
         assert_eq!(wire_from_text("").unwrap(), "");
-        // 乱码 fail-closed
+        // garbage fails closed
         assert!(wire_from_text("no!").is_err());
     }
 
-    /// 新线格式（base64）与存量格式（hex）双向 KAT：serde 往返 + 哈希不变。
+    /// Bidirectional KAT for the new wire format (base64) and the legacy format (hex):
+    /// serde roundtrip + hash preservation.
     #[test]
     fn tx_serde_b64_wire_and_legacy_hex() {
         let seed: [u8; 32] = std::array::from_fn(|i| i as u8);
@@ -170,20 +178,20 @@ mod tests {
             sig: String::new(),
         };
         tx.sig = crate::tx::hex(&crate::keys::sign(&sk, crate::tx::canonical_preimage(&tx).as_bytes()).unwrap());
-        // 新线格式：pk hex 不上线，base64 上线；往返无损
+        // new wire format: pk hex never hits the wire, base64 does; lossless roundtrip
         let j = serde_json::to_string(&tx).unwrap();
         assert!(!j.contains(&tx.from));
         assert!(j.contains(&b64_encode(&pk)));
         let back: crate::tx::Tx = serde_json::from_str(&j).unwrap();
         assert_eq!(back, tx);
-        // 存量格式（旧节点/旧账本）：hex 照收，归一相等
+        // legacy format (old nodes/old ledgers): hex accepted as-is, equal after normalization
         let j_hex = format!(
             r#"{{"type":"lock","from":"{}","amount":5,"nonce":1,"sig":"{}"}}"#,
             tx.from, tx.sig
         );
         let back2: crate::tx::Tx = serde_json::from_str(&j_hex).unwrap();
         assert_eq!(back2, tx);
-        // preimage 不受线编码影响（签名可重放）
+        // preimage unaffected by the wire encoding (signature stays replayable)
         assert_eq!(crate::tx::canonical_preimage(&back), crate::tx::canonical_preimage(&tx));
     }
 
@@ -211,14 +219,14 @@ mod tests {
             sig: "cd".repeat(1654),
         };
         let h = crate::block_hash(&blk);
-        // 新线格式：miner_pk/sig 以 base64 上线
+        // new wire format: miner_pk/sig travel as base64
         let j = serde_json::to_string(&blk).unwrap();
         assert!(!j.contains(&blk.miner_pk));
         assert!(j.contains(&b64_encode(&crate::tx::hex_to_bytes(&blk.miner_pk).unwrap())));
         let back: crate::Block = serde_json::from_str(&j).unwrap();
         assert_eq!(back, blk);
-        assert_eq!(crate::block_hash(&back), h); // 编码不碰共识字节面
-        // 存量格式（旧节点写出的 hex 账本行）照收；miner_pk/sig 缺省亦收
+        assert_eq!(crate::block_hash(&back), h); // encoding never touches the consensus byte surface
+        // legacy format (hex ledger rows written by old nodes) accepted as-is; missing miner_pk/sig also accepted
         let legacy = serde_json::json!({
             "height": blk.height, "prev": blk.prev, "ts": blk.ts, "bits": blk.bits,
             "unit": {"seed": blk.unit.seed, "nonce": blk.unit.nonce,

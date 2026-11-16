@@ -1,7 +1,7 @@
-//! keys — ML-DSA-65（FIPS 204）密钥与地址（v0.1）。
-//! 签名库 = fips204 0.5（纯 Rust；keygen_from_seed 确定性 + SerDes + pk 验签）。
-//! 密钥文件 = 私钥 SerDes 字节（4032B），本地落盘，永不进对话。
-//! 地址 = "vidi1" + hex(sha256(pk)[..20])。
+//! keys — ML-DSA-65 (FIPS 204) keys and addresses (v0.1).
+//! Signing library = fips204 0.5 (pure Rust; deterministic keygen_from_seed + SerDes + pk verification).
+//! Key file = the private key's SerDes bytes (4032B), stored locally, never enters a conversation.
+//! Address = "vidi1" + hex(sha256(pk)[..20]).
 
 // Copyright 2026 The VIDI Project Authors
 // SPDX-License-Identifier: Apache-2.0
@@ -27,7 +27,7 @@ pub fn addr_of_pk(pk: &[u8]) -> String {
     s
 }
 
-/// 种子（32B）→ 确定性 (sk_bytes, pk_bytes)。种子文件 + 地址派生同源。
+/// Seed (32B) -> deterministic (sk_bytes, pk_bytes). Seed file and address derivation share one origin.
 pub fn keypair_from_seed(seed: &[u8; 32]) -> (Vec<u8>, Vec<u8>) {
     let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(seed);
     (sk.into_bytes().to_vec(), pk.into_bytes().to_vec())
@@ -60,14 +60,14 @@ pub fn seed_random() -> Vec<u8> {
 }
 
 pub fn addr_of_sk(sk: &[u8]) -> Result<(String, Vec<u8>), String> {
-    let arr: [u8; SK_LEN] = sk.try_into().map_err(|_| "sk 字节长度非 4032B")?;
+    let arr: [u8; SK_LEN] = sk.try_into().map_err(|_| "sk byte length is not 4032B")?;
     let sk = ml_dsa_65::PrivateKey::try_from_bytes(arr).map_err(|e| e.to_string())?;
     let pk = sk.get_public_key().into_bytes().to_vec();
     Ok((addr_of_pk(&pk), pk))
 }
 
 pub fn sign(sk: &[u8], msg: &[u8]) -> Result<Vec<u8>, String> {
-    let arr: [u8; SK_LEN] = sk.try_into().map_err(|_| "sk 字节长度非 4032B")?;
+    let arr: [u8; SK_LEN] = sk.try_into().map_err(|_| "sk byte length is not 4032B")?;
     let sk = ml_dsa_65::PrivateKey::try_from_bytes(arr).map_err(|e| e.to_string())?;
     let sig = sk.try_sign(msg, CTX).map_err(|e| e.to_string())?;
     Ok(sig.to_vec())
@@ -105,7 +105,7 @@ mod tests {
         let mut bad = msg.to_vec();
         bad[0] ^= 0x80;
         assert!(!verify(&pk, &bad, &sig));
-        // 确定性：同种子 → 同地址
+        // deterministic: same seed -> same address
         let (sk2, pk2) = keypair_from_seed(&seed);
         assert_eq!(sk, sk2);
         assert_eq!(pk, pk2);
