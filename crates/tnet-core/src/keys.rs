@@ -42,17 +42,17 @@ pub fn scheme_lens(scheme: &str) -> Result<(usize, usize), String> {
     }
 }
 
-/// Extract the `scheme` line from a canonical preimage (second line, `scheme XX`).
+/// Extract the `scheme` line from a canonical preimage. Position-independent: tx
+/// preimages are flush-left while the block canonical string indents its field
+/// lines, so the parser matches the first line whose trimmed form starts with
+/// `scheme ` (fail-closed when absent).
 pub fn scheme_of(preimage: &str) -> Result<String, String> {
-    let line = preimage
-        .lines()
-        .nth(1)
-        .ok_or_else(|| "preimage has no scheme line".to_string())?;
-    let v = line
-        .strip_prefix("scheme ")
-        .ok_or_else(|| format!("missing scheme line: {line}"))?
-        .trim();
-    Ok(v.to_string())
+    for line in preimage.lines() {
+        if let Some(v) = line.trim_start().strip_prefix("scheme ") {
+            return Ok(v.trim().to_string());
+        }
+    }
+    Err("missing scheme line in preimage".to_string())
 }
 
 pub fn addr_of_pk(pk: &[u8]) -> String {
@@ -199,6 +199,9 @@ mod tests {
         assert!(scheme_lens("58").is_err());
         let pre = format!("vidi/test/v0.1/tx/v1\nscheme {SCHEME_HEX}\ntype lock\n");
         assert_eq!(scheme_of(&pre).unwrap(), SCHEME_HEX);
+        // block-canonical style: indented field lines, scheme not at a fixed position
+        let blockish = format!("VIDI-TESTNET\n         version 2\n         scheme {SCHEME_HEX}\n         height 1\n");
+        assert_eq!(scheme_of(&blockish).unwrap(), SCHEME_HEX);
         assert!(scheme_of("domain\nno-scheme-line\n").is_err());
         assert!(scheme_of("single-line").is_err());
     }
