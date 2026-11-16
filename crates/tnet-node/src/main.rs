@@ -1,7 +1,7 @@
 //! vidid-test — testnet v0.1 node (charter testnet W1; 2026-11-17 staking slice).
 //!
 //! v0.1 additions: block signatures (miner_pk/miner_sig) + staking txs (lock/unlock,
-//! ML-DSA-65) + mempool + tx RPC/gossip relay + double-sign confiscation (equivocation)
+//! ML-DSA-87) + mempool + tx RPC/gossip relay + double-sign confiscation (equivocation)
 //! + 15s tick resync.
 //!
 //! CLI: vidid-test --data <dir> [--listen 0.0.0.0:9101] [--peer host:port]...
@@ -811,7 +811,7 @@ fn run_selftest() {
     b.sig = hex(&keys::sign(&miner_sk, &tnet_core::canonical_block_without_sig(&b).as_bytes()).unwrap());
     // scenario with a valid but different pk: miner changed, pk unchanged -> identity mismatch
     let mut b2 = good.clone();
-    b2.miner_pk = "00".repeat(1952);
+    b2.miner_pk = "00".repeat(2592);
     case("bad miner_pk", &b2, false, &mut n_pass);
     let _ = b; // b was restored and left unused
     n_pass += 2;

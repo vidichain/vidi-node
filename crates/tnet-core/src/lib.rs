@@ -57,9 +57,9 @@ pub struct Block {
     #[serde(default)]
     pub tx_root: String, // hex64
     #[serde(default, with = "crate::wire::hex_or_b64")]
-    pub miner_pk: String, // internal hex, 1952B miner public key (base64 on the wire, see wire)
+    pub miner_pk: String, // internal hex, 2592B miner public key (base64 on the wire, see wire)
     #[serde(default, with = "crate::wire::hex_or_b64")]
-    pub sig: String, // internal hex, 3309B miner signature (base64 on the wire, see wire)
+    pub sig: String, // internal hex, 4627B miner signature (base64 on the wire, see wire)
 }
 
 /// Result-based hex decoding (2026-11-16 retro §2.2: invalid hex on peer input is
@@ -96,6 +96,7 @@ pub fn canonical_block_string_inner(b: &Block, include_sig: bool) -> String {
     let mut s = format!(
         "{MAGIC}
          version {VERSION}
+         scheme {}
          height {}
          prev {}
          ts {}
@@ -113,6 +114,7 @@ pub fn canonical_block_string_inner(b: &Block, include_sig: bool) -> String {
          tx_root {}
          txs {}
 ",
+        crate::keys::SCHEME_HEX,
         b.height,
         b.prev,
         b.ts,
@@ -393,14 +395,28 @@ pub mod validate {
                 b.coinbase_miner, b.coinbase_stake
             ));
         }
-        // 6. miner signature (v0.1): miner_pk -> identity binding + verify over the
-        //    canonical no-sig string; miner field = sha256(pk)[..32] hex (pow_seed identity),
-        //    balance accounting uses addr(pk) (vidi1 address)
+        // 6. miner signature (v0.2, ML-DSA-87): miner_pk -> identity binding + verify
+        //    over the canonical no-sig string (which carries the `scheme` binding line);
+        //    miner field = sha256(pk)[..32] hex (pow_seed identity),
+        //    balance accounting uses addr(pk) (vidi1 address v2).
+        //    P1.3: expected pk/sig lengths derive from the preimage's scheme line —
+        //    fail-closed on unknown scheme before the crypto layer.
         let pk_bytes = unhex_res(&b.miner_pk)?;
-        if pk_bytes.len() != 1952 {
-            return Err("miner_pk is not 1952B".into());
+        let scheme = crate::keys::scheme_of(&canonical_block_without_sig(b))?;
+        let (want_pk, want_sig) = crate::keys::scheme_lens(&scheme)?;
+        if pk_bytes.len() != want_pk {
+            return Err(format!(
+                "miner_pk length {} != scheme-derived {want_pk}B",
+                pk_bytes.len()
+            ));
         }
         let sig_bytes = unhex_res(&b.sig)?;
+        if sig_bytes.len() != want_sig {
+            return Err(format!(
+                "miner sig length {} != scheme-derived {want_sig}B",
+                sig_bytes.len()
+            ));
+        }
         let pk_sha32: String = {
             let h = Sha256::digest(&pk_bytes);
             h.iter().take(32).map(|x| format!("{x:02x}")).collect()

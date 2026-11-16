@@ -1,21 +1,21 @@
 //! wire — transport encoding layer (v0.2.1). The internal representation is always
 //! lowercase hex; on the JSON wire format, the ML-DSA-sized fields (Tx.from/sig,
 //! Block.miner_pk/sig) travel as base64:
-//! a 3309B signature = 6618 hex chars -> 4412 base64 chars (-33% line width);
-//! a 1952B public key = 3904 -> 2604. 64-char hash fields (seed/prev/tx_root/...)
+//! a 4627B signature = 9254 hex chars -> 6172 base64 chars (-33% line width);
+//! a 2592B public key = 5184 -> 3456. 64-char hash fields (seed/prev/tx_root/...)
 //! do not use this layer.
 //!
 //! Fully decoupled from the consensus byte surface — hashing and signing all consume
 //! the internal hex form:
 //! - block hash = sha256(canonical KV-LF) (lib.rs)
 //! - tx_id = sha256(canonical_with_sig) (tx.rs)
-//! - signatures = canonical_preimage bytes (tx.rs; lock/unlock frozen since v0.1)
+//! - signatures = canonical_preimage bytes (tx.rs, scheme-bound; see keys::scheme_lens)
 //! so changing the wire encoding changes no hash, signature, or chain continuity.
 //!
 //! Dual-read migration: deserialization accepts hex (legacy ledgers, old nodes) or
 //! base64 (new wire format), always normalized to hex internally. Discriminator:
 //! even length and all [0-9a-f] -> hex, otherwise base64 (the probability that a
-//! random 3309B signature happens to be pure hex is about (16/64)^4412 — statistically zero).
+//! random 4627B signature happens to be pure hex is about (16/64)^6172 — statistically zero).
 //! base64 = RFC 4648 standard alphabet + padding, hand-rolled in this module with
 //! zero dependencies.
 
@@ -133,7 +133,7 @@ mod tests {
 
     #[test]
     fn b64_roundtrip_ml_dsa_sizes() {
-        for n in [1usize, 2, 3, 1952, 3309] {
+        for n in [1usize, 2, 3, 2592, 4627] {
             let v: Vec<u8> = (0..n).map(|i: usize| (i * 7 + 13) as u8).collect();
             let enc = b64_encode(&v);
             assert_eq!(enc.len(), n.div_ceil(3) * 4);
@@ -215,8 +215,8 @@ mod tests {
             coinbase_stake: 150,
             txs: vec![],
             tx_root: String::new(),
-            miner_pk: "ab".repeat(976),
-            sig: "cd".repeat(1654),
+            miner_pk: "ab".repeat(1296),
+            sig: "cd".repeat(2313), // wire layer is size-agnostic; near-real sizes for realism
         };
         let h = crate::block_hash(&blk);
         // new wire format: miner_pk/sig travel as base64

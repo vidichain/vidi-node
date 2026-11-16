@@ -6,7 +6,7 @@ license = "Apache-2.0"
 repository = "https://github.com/vidichain/vidi-node"
 homepage = "https://vidichain.org"
 description = "VIDI consensus library: blocks, canonical serialization, cheap validation, staking and difficulty retargeting"
-keywords = ["blockchain", "consensus", "post-quantum", "ml-dsa-65"]
+keywords = ["blockchain", "consensus", "post-quantum", "ml-dsa-87"]
 categories = ["cryptography", "network-programming"]
 
 # testnet v0 shared skeleton (blocks / serialization / cheap-layer validation / coinbase / retarget) — charter testnet §1
@@ -16,3 +16,5 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 fips204 = "0.5"
+rand_chacha = "0.3"
+rand_core = "0.6"
