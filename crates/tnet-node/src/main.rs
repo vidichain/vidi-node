@@ -13,8 +13,40 @@
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
 use sha2::{Digest, Sha256};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+// DoS hardening (consensus-irrelevant, 2026-11-17): every line read is bounded,
+// every connection has a read timeout, and each listener caps concurrent
+// connections. Rationale for the cap: the largest legitimate line is a gossip
+// block batch (~64 blocks x ~10.5KB ~ 672KB); 8 MiB leaves >10x headroom.
+const MAX_LINE_BYTES: u64 = 8 * 1024 * 1024;
+const CONN_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_CONNECTIONS: usize = 16;
+
+/// Bounded line read: never allocates more than MAX_LINE_BYTES per message.
+/// Oversized lines are dropped fail-closed (connection closes via caller).
+fn read_line_bounded(r: &mut BufReader<TcpStream>) -> Option<String> {
+    let mut line = String::new();
+    let n = r.by_ref().take(MAX_LINE_BYTES).read_line(&mut line).ok()?;
+    if n == 0 {
+        return None;
+    }
+    if line.len() as u64 >= MAX_LINE_BYTES && !line.ends_with('\n') {
+        eprintln!("conn: oversized line (>{}B) dropped, fail-closed", MAX_LINE_BYTES);
+        return None;
+    }
+    Some(line)
+}
+
+/// Decrements the listener connection counter when the thread ends.
+struct ConnGuard<'a>(&'a AtomicUsize);
+impl Drop for ConnGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -85,11 +117,7 @@ fn send_msg<T: serde::Serialize>(w: &mut dyn Write, m: &T) -> bool {
 }
 
 fn read_msg<T: serde::de::DeserializeOwned>(r: &mut BufReader<TcpStream>) -> Option<T> {
-    let mut line = String::new();
-    if r.read_line(&mut line).ok()? == 0 {
-        return None;
-    }
-    serde_json::from_str(line.trim()).ok()
+    serde_json::from_str(read_line_bounded(r)?.trim()).ok()
 }
 
 fn rpc_call<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
@@ -340,25 +368,29 @@ fn run_node_rpc(
 ) {
     let l = TcpListener::bind(&addr).expect("bind node rpc");
     println!("node rpc listening on {addr}");
+    let conns = std::sync::Arc::new(AtomicUsize::new(0));
     for st in l.incoming() {
         let Ok(s) = st else { continue };
+        if conns.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+            eprintln!("rpc: connection refused, at cap ({MAX_CONNECTIONS})");
+            drop(s);
+            continue;
+        }
+        conns.fetch_add(1, Ordering::SeqCst);
+        let conns = conns.clone();
         let chain = chain.clone();
         let ledger = ledger.clone();
         let peers = peers.clone();
         let mempool = mempool.clone();
         std::thread::spawn(move || {
+            let _guard = ConnGuard(&conns);
+            let _ = s.set_read_timeout(Some(CONN_READ_TIMEOUT));
             let mut w = match s.try_clone() {
                 Ok(w) => w,
                 Err(_) => return,
             };
             let mut r = BufReader::new(s);
-            while let Some(line) = {
-                let mut line = String::new();
-                match r.read_line(&mut line) {
-                    Ok(0) | Err(_) => None,
-                    Ok(_) => Some(line),
-                }
-            } {
+            while let Some(line) = read_line_bounded(&mut r) {
                 let req: Result<NodeRpcReq, _> = serde_json::from_str(line.trim());
                 let Ok(req) = req else { continue };
                 // per-request panic isolation (2026-11-16 retro §2.1): PoisonError is
@@ -493,20 +525,27 @@ fn peer_session(
         send_msg(&mut w, &GossipMsg::Tip { height: c.tip_height(), hash: c.tip_prev_hex() });
     }
     loop {
-        let mut line = String::new();
-        match r.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                let mine = lock_ok(&chain).tip_height();
-                send_msg(&mut w, &GossipMsg::Tip { height: mine, hash: String::new() });
-                continue;
+        let line = match read_line_bounded(&mut r) {
+            Some(l) => l,
+            None => {
+                // bounded read returned nothing: either peer closed, oversize
+                // line, or the 15s read timeout fired. Distinguish via peek:
+                // a timed-out peer still has bytes/open stream -> keep serving;
+                // a closed or oversize peer ends the session.
+                let mut probe = [0u8; 1];
+                match r.get_ref().peek(&mut probe) {
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::TimedOut =>
+                    {
+                        let mine = lock_ok(&chain).tip_height();
+                        send_msg(&mut w, &GossipMsg::Tip { height: mine, hash: String::new() });
+                        continue;
+                    }
+                    _ => break,
+                }
             }
-            Err(_) => break,
-        }
+        };
         let m: GossipMsg = match serde_json::from_str(line.trim()) {
             Ok(m) => m,
             Err(_) => continue,
@@ -628,8 +667,17 @@ fn run_gossip_listener(
 ) {
     let l = TcpListener::bind(addr).expect("bind gossip");
     println!("gossip listening on {addr}");
+    let conns = std::sync::Arc::new(AtomicUsize::new(0));
     for st in l.incoming() {
         let Ok(s) = st else { continue };
+        if conns.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+            eprintln!("gossip: connection refused, at cap ({MAX_CONNECTIONS})");
+            drop(s);
+            continue;
+        }
+        conns.fetch_add(1, Ordering::SeqCst);
+        let conns = conns.clone();
+        let _ = s.set_read_timeout(Some(CONN_READ_TIMEOUT));
         let chain = chain.clone();
         let ledger = ledger.clone();
         let peers = peers.clone();
@@ -637,6 +685,7 @@ fn run_gossip_listener(
         let next_id = next_id.clone();
         let mempool = mempool.clone();
         std::thread::spawn(move || {
+            let _guard = ConnGuard(&conns);
             let id = {
                 let mut n = lock_ok(&next_id);
                 *n += 1;

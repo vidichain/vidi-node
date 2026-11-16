@@ -80,6 +80,55 @@ pub fn sk_load(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     std::fs::read(path)
 }
 
+/// Startup key-permission check (security hardening, consensus-irrelevant).
+/// Returns Err(reason) when the key file is readable beyond its owner:
+/// - Linux/macOS: any group/other rwx bit set
+/// - Windows: the ACL grants access to a group wider than the owner
+///   (Everyone / BUILTIN Users / Authenticated Users)
+/// A world-readable ML-DSA secret key must refuse to load - fail-closed.
+pub fn sk_permissions_ok(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)
+            .map_err(|e| format!("stat {}: {e}", path.display()))?
+            .permissions()
+            .mode();
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "key file {} is readable beyond its owner (mode {:o}); chmod 600 required",
+                path.display(),
+                mode & 0o777
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("icacls")
+            .arg(path)
+            .output()
+            .map_err(|e| format!("icacls: {e}"))?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let l = line.to_lowercase();
+            if l.contains("everyone") || l.contains("builtin\\users") || l.contains("authenticated users") {
+                return Err(format!(
+                    "key file {} ACL grants {} - restrict to the current user + SYSTEM (icacls /inheritance:r /grant:r)",
+                    path.display(),
+                    line.trim()
+                ));
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
 pub fn seed_random() -> Vec<u8> {
     let mut h = Sha256::new();
     h.update(std::time::SystemTime::now()
