@@ -14,8 +14,8 @@
 // compliance with the License.
 use fips204::ml_dsa_87;
 use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
-use rand_core::SeedableRng;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 pub const CTX: &[u8] = b"vidi/test/v0.1/sig/v1";
 
@@ -99,31 +99,67 @@ pub fn seed_random() -> Vec<u8> {
 }
 
 pub fn addr_of_sk(sk: &[u8]) -> Result<(String, Vec<u8>), String> {
-    let arr: [u8; SK_LEN] = sk
-        .try_into()
-        .map_err(|_| format!("sk byte length is not {SK_LEN}B"))?;
-    let sk = ml_dsa_87::PrivateKey::try_from_bytes(arr).map_err(|e| e.to_string())?;
+    let arr = Zeroizing::new(<[u8; SK_LEN]>::try_from(sk).map_err(|_| SignError::BadSecretKey("byte length is not SK_LEN"))?);
+    let sk = ml_dsa_87::PrivateKey::try_from_bytes(*arr).map_err(|e| SignError::Library(e).to_string())?;
     let pk = sk.get_public_key().into_bytes().to_vec();
     Ok((addr_of_pk(&pk), pk))
 }
 
+/// Signing failure taxonomy. [`SignError::SelfVerifyFailed`] is deliberately its
+/// own variant: a key whose signature does not verify must never emit signatures,
+/// and callers MUST treat it as fatal (stop signing / exit non-zero) instead of
+/// conflating it with ordinary input errors. Error payloads never contain
+/// signature or key bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignError {
+    BadSecretKey(&'static str),
+    Library(&'static str),
+    SelfVerifyFailed,
+}
+
+impl std::fmt::Display for SignError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", String::from(self.clone()))
+    }
+}
+
+impl From<SignError> for String {
+    fn from(e: SignError) -> String {
+        match e {
+            SignError::BadSecretKey(m) => format!("sk error: {m}"),
+            SignError::Library(m) => format!("signing library: {m}"),
+            SignError::SelfVerifyFailed => "self-verify failed: this key must not sign".into(),
+        }
+    }
+}
+
+/// Deterministic ML-DSA signing (FIPS 204 Algorithm 2 with rnd = 0^32): the
+/// same secret key and message always produce the same signature bytes, so
+/// block hashes are cross-machine reproducible. No RNG, no randomness reuse.
 pub fn sign(sk: &[u8], msg: &[u8]) -> Result<Vec<u8>, String> {
-    let arr: [u8; SK_LEN] = sk
-        .try_into()
-        .map_err(|_| format!("sk byte length is not {SK_LEN}B"))?;
-    let sk = ml_dsa_87::PrivateKey::try_from_bytes(arr).map_err(|e| e.to_string())?;
-    // Deterministic ML-DSA (FIPS 204 Algorithm 2): the signing RNG is seeded from
-    // sha256(sk || msg), so the same key and preimage always produce the same
-    // signature bytes (cross-machine bitwise gate M5) while randomness is never
-    // reused across distinct messages.
-    let mut h = Sha256::new();
-    h.update(&arr);
-    h.update(msg);
-    let mut rng = rand_chacha::ChaCha8Rng::from_seed(h.finalize().into());
+    let arr = Zeroizing::new(<[u8; SK_LEN]>::try_from(sk).map_err(|_| SignError::BadSecretKey("byte length is not SK_LEN"))?);
+    let sk = ml_dsa_87::PrivateKey::try_from_bytes(*arr).map_err(|e| SignError::Library(e).to_string())?;
     let sig = sk
-        .try_sign_with_rng(&mut rng, msg, CTX)
-        .map_err(|e| e.to_string())?;
+        .try_sign_with_seed(&[0u8; 32], msg, CTX)
+        .map_err(|e| SignError::Library(e).to_string())?;
     Ok(sig.to_vec())
+}
+
+/// sign + immediate self-verification against the caller-provided public key.
+/// [`SignError::SelfVerifyFailed`] is fatal by contract: the miner stops
+/// producing blocks, the wallet exits non-zero. `pk` is passed in (the caller
+/// already holds it) — never re-derived here.
+pub fn sign_checked(sk: &[u8], pk: &[u8], msg: &[u8]) -> Result<Vec<u8>, SignError> {
+    let arr = Zeroizing::new(<[u8; SK_LEN]>::try_from(sk).map_err(|_| SignError::BadSecretKey("byte length is not SK_LEN"))?);
+    let sk = ml_dsa_87::PrivateKey::try_from_bytes(*arr).map_err(SignError::Library)?;
+    let sig = sk
+        .try_sign_with_seed(&[0u8; 32], msg, CTX)
+        .map_err(SignError::Library)?;
+    let sig = sig.to_vec();
+    if !verify(pk, msg, &sig) {
+        return Err(SignError::SelfVerifyFailed);
+    }
+    Ok(sig)
 }
 
 pub fn verify(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
@@ -149,6 +185,91 @@ mod tests {
 
     /// M1 gate: deterministic keygen, exact -87 sizes, sign/verify roundtrip,
     /// SerDes roundtrip, negative cases (tampered / truncated sig, wrong-length pk).
+    /// Frozen deterministic-signing KAT (v0.2, rnd=0). If any fips204 upgrade
+    /// changes signature output, this test explodes BEFORE anything ships.
+    /// These values are cross-checked against the M5 cross-machine probe
+    /// (same seed formula -> identical pk fingerprint on win-221).
+    #[test]
+    fn kat_frozen_deterministic_signing() {
+        const KAT_SIG_SHA256: &str = "0038855571549c78a630d82ecd2dd04a0d23e2ffb3d230e872f9ffe577062a07";
+        const KAT_PK_SHA256: &str = "0a5c7ad16b1638378c4f77a87e0537741752ecf4021a2b6faef6ebc6f98342e5";
+        let seed: [u8; 32] = std::array::from_fn(|i| (i as u64 * 31 + 5) as u8);
+        let (sk, pk) = keypair_from_seed(&seed);
+        assert_eq!(crate::tx::hex(&Sha256::digest(&pk)), KAT_PK_SHA256);
+        let msg = b"vidi/test/v0.1/sig/v1 KAT probe";
+        let sig = sign_checked(&sk, &pk, msg).unwrap();
+        assert_eq!(crate::tx::hex(&Sha256::digest(&sig)), KAT_SIG_SHA256);
+        // same (sk, preimage) -> bitwise-identical signature, twice
+        let sig2 = sign_checked(&sk, &pk, msg).unwrap();
+        assert_eq!(sig, sig2);
+    }
+
+    /// The pinned fips204 version is 0.5.0 — a dependency bump changes ML-DSA
+    /// wire bytes and must be a conscious protocol event, never an accident.
+    #[test]
+    fn fips204_version_pinned() {
+        let lock = std::fs::read_to_string(format!(
+            "{}/../../Cargo.lock",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let block = lock
+            .split("[[package]]")
+            .find(|b| b.contains("name = \"fips204\""))
+            .expect("fips204 in Cargo.lock");
+        assert!(block.contains("version = \"0.5.0\""), "fips204 version changed: re-baseline the signing KAT first");
+    }
+
+    /// Cross-context replay defense: a signature made under the VIDI test
+    /// context never verifies under any other context string.
+    #[test]
+    fn cross_context_signature_rejected() {
+        let seed: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let (sk, pk) = keypair_from_seed(&seed);
+        let msg = b"vidi/test/msg/ctx-test";
+        let sig = sign(&sk, msg).unwrap();
+        let pk_arr: [u8; PK_LEN] = pk.try_into().unwrap();
+        let pk = ml_dsa_87::PublicKey::try_from_bytes(pk_arr).unwrap();
+        let sig_arr: [u8; SIG_LEN] = sig.try_into().unwrap();
+        assert!(!pk.verify(msg, &sig_arr, b"vidi/mainnet/sig/v1"));
+        assert!(!pk.verify(msg, &sig_arr, b"other chain"));
+        assert!(pk.verify(msg, &sig_arr, CTX));
+    }
+
+    /// Deterministic signing makes the block hash cross-machine reproducible:
+    /// the same canonical block signed twice yields the same hash bytes.
+    #[test]
+    fn block_hash_deterministic_under_rnd0() {
+        let seed: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let (sk, pk) = keypair_from_seed(&seed);
+        let mk_block = |sig: String| crate::Block {
+            height: 1,
+            prev: "11".repeat(32),
+            ts: 1_700_000_000,
+            bits: 4,
+            unit: crate::Unit {
+                seed: "22".repeat(32),
+                nonce: 9,
+                prompt_sha: "33".repeat(32),
+                toks: vec![1, 2, 3, 4],
+                logits_digest: "44".repeat(32),
+                pow_digest: "55".repeat(32),
+            },
+            miner: crate::tx::hex(&Sha256::digest(&pk)),
+            coinbase_miner: 350_000_000_000,
+            coinbase_stake: 150_000_000_000,
+            txs: vec![],
+            tx_root: String::new(),
+            miner_pk: crate::tx::hex(&pk),
+            sig,
+        };
+        let canon = crate::canonical_block_without_sig(&mk_block(String::new()));
+        let s1 = crate::tx::hex(&sign(&sk, canon.as_bytes()).unwrap());
+        let s2 = crate::tx::hex(&sign(&sk, canon.as_bytes()).unwrap());
+        assert_eq!(s1, s2);
+        assert_eq!(crate::block_hash_hex(&mk_block(s1)), crate::block_hash_hex(&mk_block(s2)));
+    }
+
     #[test]
     fn m1_kat_87_roundtrip_and_negatives() {
         let s = seed(0);
