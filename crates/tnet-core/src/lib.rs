@@ -14,6 +14,7 @@ pub mod keys;
 pub mod tx;
 pub mod stake;
 pub mod wire;
+pub mod wire_bin;
 
 pub const GENESIS_PREV: [u8; 32] = [0u8; 32];
 pub const MAGIC: &str = "VIDI-TESTNET-v0.1";
