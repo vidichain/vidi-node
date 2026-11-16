@@ -22,14 +22,16 @@ use sha2::{Digest, Sha256};
 pub struct Tx {
     #[serde(rename = "type")]
     pub kind: TxKind,
-    pub from: String, // 签名者公钥 hex（1952B）
+    #[serde(with = "crate::wire::hex_or_b64")]
+    pub from: String, // 内部 hex 签名者公钥（1952B）；线上 base64（见 wire）
     /// Send：收款地址（vidi1…）。lock/unlock 恒为空；serde default 保证 v0.1
     /// 存量 JSON（无 to 字段）继续可解析——重放旧账本不受影响。
     #[serde(default)]
     pub to: String,
     pub amount: u64,
     pub nonce: u64,
-    pub sig: String, // hex（3309B）
+    #[serde(with = "crate::wire::hex_or_b64")]
+    pub sig: String, // 内部 hex 签名（3309B）；线上 base64（见 wire）
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]

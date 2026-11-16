@@ -6,6 +6,7 @@
 pub mod keys;
 pub mod tx;
 pub mod stake;
+pub mod wire;
 
 pub const GENESIS_PREV: [u8; 32] = [0u8; 32];
 pub const MAGIC: &str = "VIDI-TESTNET-v0.1";
@@ -48,10 +49,10 @@ pub struct Block {
     pub txs: Vec<crate::tx::Tx>, // 块内交易（依序应用）
     #[serde(default)]
     pub tx_root: String, // hex64
-    #[serde(default)]
-    pub miner_pk: String, // hex 1952B 矿工公钥
-    #[serde(default)]
-    pub sig: String, // hex 3309B 矿工签名
+    #[serde(default, with = "crate::wire::hex_or_b64")]
+    pub miner_pk: String, // 内部 hex 1952B 矿工公钥（线上 base64，见 wire）
+    #[serde(default, with = "crate::wire::hex_or_b64")]
+    pub sig: String, // 内部 hex 3309B 矿工签名（线上 base64，见 wire）
 }
 
 /// hex 解码 Result 版（2026-11-16 复盘 §2.2：对等输入非法 hex 一律 fail-closed，
