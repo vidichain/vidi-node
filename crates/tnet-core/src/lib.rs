@@ -1,7 +1,7 @@
 //! tnet-core — 测试网 v0 共享骨架（块定义 / canonical KV-LF 序列化 / 便宜层校验 /
 //! coinbase 70/30 D3 余数条款 / D4-lite retarget / 账本行）。
 //! 域串与判定语义 = pow2-pcg64::prims（mine_8b.rs 移植段）；本 crate 只做链编排，
-//! 零密码学新语义。charter = 运营/测试网双机拉通-charter-2026-11-16.md §1。
+//! 零密码学新语义。预注册 charter §1（随内部运营档）。
 
 pub mod keys;
 pub mod tx;
@@ -260,7 +260,7 @@ pub mod validate {
 
     /// 位粒度目标（v2，h ≥ RETARGET2_HEIGHT）：digest 前导零**位**数 ≥ target_bits。
     /// 每位 = ×2 难度（hex 规则 = ×16/4bit → 16× 跳变与 bits<4 必中地板，复盘 §1.1）。
-    /// KAT: vectors/tnet-core/check_target_v2_kat.txt（生成器 技术验证/verify_check_target_v2_gen.py）。
+    /// KAT: vectors/tnet-core/check_target_v2_kat.txt（生成器 verify_check_target_v2_gen.py（随内部工程档））。
     pub fn check_target_v2(digest_hex: &str, target_bits: usize) -> bool {
         let mut remaining = target_bits as i32;
         for c in digest_hex.chars() {
@@ -494,7 +494,7 @@ pub enum MinerVerifyResp {
 mod tests {
     use super::validate::check_target_v2;
 
-    /// 位粒度目标 KAT（990 行，生成器 技术验证/verify_check_target_v2_gen.py，
+    /// 位粒度目标 KAT（990 行，生成器 verify_check_target_v2_gen.py（随内部工程档），
     /// 指纹 sha16=d7ca03ea8492c3ad 随生成器钉死；改动即对账失败）。
     #[test]
     fn check_target_v2_kat() {

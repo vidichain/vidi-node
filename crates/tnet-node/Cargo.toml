@@ -8,10 +8,6 @@ edition = "2021"
 name = "vidid-test"
 path = "src/main.rs"
 
-[[bin]]
-name = "vidi-wallet"
-path = "src/bin/vidi_wallet.rs"
-
 [dependencies]
 tnet-core = { path = "../tnet-core" }
 pow2-pcg64 = { path = "../../../vidi-kernels/crates/pow2-pcg64" }
