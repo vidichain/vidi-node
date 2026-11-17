@@ -291,6 +291,22 @@ impl StateV03 {
                 r.last,
                 r.block_root,
             ));
+            // C3 (2026-11-18, scheduler-approved): first-seal registration.
+            // The registry's admission paths widen from "tx first-spend" to
+            // "tx first-spend + first seal" — cryptographically equivalent,
+            // the seal's ML-DSA signature IS possession of the pk. Fail-closed
+            // in both directions: a pk whose derived address is not the
+            // release's miner is never inserted (validate_seal already
+            // rejects the addr mismatch for inline pk; this is defense in
+            // depth), and an unregistered miner without carries_pk keeps
+            // being rejected at validate_seal.
+            if let Some(pk) = &r.registered_pk {
+                if !self.pubkeys.contains_key(&r.miner_addr)
+                    && crate::v03::addr_bytes_of_pk(pk) == r.miner_addr
+                {
+                    self.pubkeys.insert(r.miner_addr, pk.clone());
+                }
+            }
         }
         // 4) txs: single nonce, registry-before-ops, atomic batch, fee wiring
         let mut tip_to_miner: u64 = 0;
@@ -1050,6 +1066,176 @@ mod tests {
             st.balances.get(&miner).copied(),
             Some(first_release),
             "slash zeroed, release re-credited"
+        );
+    }
+
+    /// C3 first-seal registration (2026-11-18, scheduler-approved with five
+    /// conditions). Registry admission paths widen from "tx first-spend" to
+    /// "tx first-spend + first seal": a release's registered_pk enters
+    /// st.pubkeys (the seal's ML-DSA signature IS possession of the pk), so a
+    /// later seal may drop carries_pk and resolve through the registry.
+    #[test]
+    fn c3_first_seal_registers_pk_and_later_seal_resolves() {
+        let (sk, pk) = keys::keypair_from_seed(&[0xc3u8; 32]);
+        let miner = addr_bytes_of_pk(&pk);
+        let mut st = StateV03::default();
+        for h in 1..=3u64 {
+            st.advance_block_v03(h, miner, &[], 0, &[]).unwrap();
+        }
+        assert!(
+            st.pubkeys.is_empty(),
+            "nothing is registered before the first seal"
+        );
+        // first seal: carries_pk -> validate returns the pk for registration;
+        // the release applies it into the registry
+        let leaves: Vec<[u8; 32]> = (1..=3u64).map(|h| seal_leaf(h, &fake_hash(h))).collect();
+        let root = merkle_root(&leaves);
+        let mut s1 = SealV03 {
+            carries_pk: true,
+            miner,
+            first_height: 1,
+            last_height: 3,
+            count: 3,
+            block_root: root,
+            pk: Some(pk.clone()),
+            sig: Vec::new(),
+        };
+        sign_seal(&sk, &pk, &mut s1).unwrap();
+        let hash_of = |hh: u64| {
+            if (1..=40).contains(&hh) {
+                Some(fake_hash(hh))
+            } else {
+                None
+            }
+        };
+        let mined_by = |hh: u64, m: &[u8; 33]| {
+            if *m == miner && (1..=40).contains(&hh) {
+                Some(fake_hash(hh))
+            } else {
+                None
+            }
+        };
+        let sealed_of = |_a: &[u8; 33]| Vec::new();
+        let pk_of_empty = |_a: &[u8; 33]| -> Option<Vec<u8>> { None };
+        let rel = match validate_seal(
+            &s1,
+            &SealCtx {
+                current_height: 4,
+                hash_of: &hash_of,
+                mined_by: &mined_by,
+                pk_of: &pk_of_empty,
+                sealed_of: &sealed_of,
+            },
+        ) {
+            crate::v03::SealVerdict::Valid(rel) => {
+                assert_eq!(rel.registered_pk.as_deref(), Some(pk.as_slice()));
+                rel
+            }
+            other => panic!("first seal must validate, got {other:?}"),
+        };
+        st.advance_block_v03(4, miner, &[], 0, &[rel]).unwrap();
+        assert_eq!(
+            st.pubkeys.get(&miner),
+            Some(&pk),
+            "the first seal must register its pk"
+        );
+        // condition 1, clause 1 (defense in depth): a registered_pk whose
+        // derived address is NOT the release miner must never be inserted
+        let (_sk2, pk2) = keys::keypair_from_seed(&[0xc4u8; 32]);
+        let wrong = crate::v03::SealRelease {
+            miner_addr: miner,
+            first: 1,
+            last: 3,
+            block_root: root,
+            registered_pk: Some(pk2.clone()),
+        };
+        // miner already registered here, so clear and retry to hit the guard
+        let mut st2 = StateV03::default();
+        for h in 1..=3u64 {
+            st2.advance_block_v03(h, miner, &[], 0, &[]).unwrap();
+        }
+        st2.advance_block_v03(4, miner, &[], 0, &[wrong]).unwrap();
+        assert!(
+            !st2.pubkeys.contains_key(&miner),
+            "a mismatching registered_pk must not be inserted"
+        );
+        // condition 2: the SECOND seal (carries_pk=false) resolves through the
+        // registry the state now carries and validates; unregistered (empty
+        // registry) stays rejected (condition 3)
+        let mut s2 = SealV03 {
+            carries_pk: false,
+            miner,
+            first_height: 1,
+            last_height: 3,
+            count: 3,
+            block_root: root,
+            pk: None,
+            sig: Vec::new(),
+        };
+        sign_seal(&sk, &pk, &mut s2).unwrap();
+        let reg: std::collections::BTreeMap<[u8; 33], Vec<u8>> = st.pubkeys.clone();
+        let pk_of_reg = move |a: &[u8; 33]| reg.get(a).cloned();
+        match validate_seal(
+            &s2,
+            &SealCtx {
+                current_height: 5,
+                hash_of: &hash_of,
+                mined_by: &mined_by,
+                pk_of: &pk_of_reg,
+                sealed_of: &sealed_of,
+            },
+        ) {
+            crate::v03::SealVerdict::Valid(rel2) => {
+                assert!(
+                    rel2.registered_pk.is_none(),
+                    "a registry-resolved seal carries nothing to re-register"
+                );
+            }
+            other => panic!("second seal must resolve via the registry, got {other:?}"),
+        }
+        assert!(
+            matches!(
+                validate_seal(
+                    &s2,
+                    &SealCtx {
+                        current_height: 5,
+                        hash_of: &hash_of,
+                        mined_by: &mined_by,
+                        pk_of: &pk_of_empty,
+                        sealed_of: &sealed_of,
+                    },
+                ),
+                crate::v03::SealVerdict::Reject(_)
+            ),
+            "unregistered miner without carries_pk stays rejected"
+        );
+        // validate-side addr-mismatch guard: an inline pk of a DIFFERENT key
+        // carrying our miner field is rejected before signature checks
+        let forged = SealV03 {
+            carries_pk: true,
+            miner,
+            first_height: 1,
+            last_height: 3,
+            count: 3,
+            block_root: root,
+            pk: Some(pk2),
+            sig: Vec::new(),
+        };
+        assert!(
+            matches!(
+                validate_seal(
+                    &forged,
+                    &SealCtx {
+                        current_height: 5,
+                        hash_of: &hash_of,
+                        mined_by: &mined_by,
+                        pk_of: &pk_of_empty,
+                        sealed_of: &sealed_of,
+                    },
+                ),
+                crate::v03::SealVerdict::Reject(_)
+            ),
+            "inline pk mismatching the miner address must be rejected"
         );
     }
 }
