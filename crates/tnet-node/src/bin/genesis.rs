@@ -2224,6 +2224,65 @@ fn run_node_rpc(addr: String, ctx: GossipCtx) {
                             .collect();
                         serde_json::json!({"pool": {"size": c.mempool.len(), "ids": ids, "txs": txs}})
                     }
+                    Some(k) if k == "block" => {
+                        // C4/P3-4: face of the block at height h — the chain-
+                        // authoritative query surface (catch-up sync feeds on
+                        // the same verb). Read-only, fail-closed bounds.
+                        let h = req["block"]["h"].as_u64().unwrap_or(0);
+                        let c = lock_ok(&ctx.chain);
+                        if h == 0 || h > c.tip_height() {
+                            serde_json::json!({
+                                "err": format!("no block at h={h} (tip={})", c.tip_height())
+                            })
+                        } else {
+                            match tnet_core::v03::encode_block_v03(&c.rows[(h - 1) as usize].block)
+                            {
+                                Ok(face) => {
+                                    serde_json::json!({"block": {"h": h, "face": hexs(&face)}})
+                                }
+                                Err(e) => serde_json::json!({"err": format!("encode: {e}")}),
+                            }
+                        }
+                    }
+                    Some(k) if k == "mine" => {
+                        // C4: (height, hash) pairs of blocks in [from..=to]
+                        // mined by `miner` — the seal-candidate rebuild surface
+                        // ("chain authoritative, jsonl is a cache"). The range
+                        // is clamped to the chain and capped at 256 heights;
+                        // callers page from 1.
+                        let a_hex = req["mine"]["miner"].as_str().unwrap_or("");
+                        let from = req["mine"]["from"].as_u64().unwrap_or(1).max(1);
+                        let to_req = req["mine"]["to"].as_u64().unwrap_or(u64::MAX);
+                        match unhex(a_hex).and_then(|b| {
+                            <[u8; 33]>::try_from(b).map_err(|_| "not 33B".to_string())
+                        }) {
+                            Err(e) => serde_json::json!({"err": e}),
+                            Ok(addr) => {
+                                let c = lock_ok(&ctx.chain);
+                                let tip = c.tip_height();
+                                let to = to_req.min(tip);
+                                let from = from.min(to.saturating_add(1));
+                                if to + 1 - from > 256 {
+                                    serde_json::json!({
+                                        "err": "range cap 256 heights per query — page it"
+                                    })
+                                } else {
+                                    let pairs: Vec<serde_json::Value> = c.rows
+                                        [(from - 1) as usize..to as usize]
+                                        .iter()
+                                        .filter(|r| r.block.header.miner == addr)
+                                        .map(|r| {
+                                            serde_json::json!([
+                                                r.block.header.height,
+                                                hexs(&r.hash)
+                                            ])
+                                        })
+                                        .collect();
+                                    serde_json::json!({"mine": {"pairs": pairs, "tip": tip}})
+                                }
+                            }
+                        }
+                    }
                     _ => serde_json::json!({"err": "unknown rpc"}),
                 };
                 if writeln!(&mut w, "{resp}").is_err() {
