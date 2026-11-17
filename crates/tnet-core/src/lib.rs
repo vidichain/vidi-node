@@ -15,9 +15,15 @@ pub mod tx;
 pub mod stake;
 pub mod wire;
 pub mod wire_bin;
+/// Block v0.3 genesis face (Step 1 DRAFT — byte face NOT frozen; awaiting the
+/// revised spec table. The state machine (escrow/seal logic) is the durable part.)
+pub mod v03;
 
 pub const GENESIS_PREV: [u8; 32] = [0u8; 32];
 pub const MAGIC: &str = "VIDI-TESTNET-v0.1";
+/// v0.3 chain MAGIC (protocol/tooling level; frozen v0.1 MAGIC above must stay for
+/// live-chain replay).
+pub const MAGIC_V03: &str = "VIDI-TESTNET-v0.3";
 pub const VERSION: u64 = 2;
 pub const START_BITS: u32 = 4;
 pub const BITS_MIN: u32 = 2;

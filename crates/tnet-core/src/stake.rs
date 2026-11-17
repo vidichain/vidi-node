@@ -35,6 +35,36 @@ pub struct StakeState {
     pub nonces: BTreeMap<String, u64>,
     /// equivocation slash records (miner_addr, height) -> total burned (idempotency key)
     pub slashed: BTreeMap<String, (u64, u64)>,
+    // ---- v0.3 genesis (Step 1): miner coinbase escrow. All fields are
+    // #[serde(default)] so the live v0.2 ledger replays unchanged. ----
+    /// miner addr -> outstanding escrow entries (credited_height, amount)
+    #[serde(default)]
+    pub escrow: BTreeMap<String, Vec<(u64, u64)>>,
+    /// cumulative escrow released to balances ("claimed")
+    #[serde(default)]
+    pub escrow_claimed: u64,
+    /// cumulative escrow expired unclaimed and burned (distinct from slashing `burned`)
+    #[serde(default)]
+    pub escrow_burned: u64,
+    /// cumulative coinbase_miner credited (conservation anchor)
+    #[serde(default)]
+    pub coinbase_miner_total: u64,
+    /// cumulative coinbase_stake credited
+    #[serde(default)]
+    pub coinbase_stake_total: u64,
+    /// double-seal confiscation records (slash_double_seal; own idempotency key)
+    #[serde(default)]
+    pub slashed_double_seal: BTreeMap<String, (u64, u64)>,
+    // ---- v0.3 genesis (spec §2.5 state_root coverage; Step 2 consumes) ----
+    /// pk registry: addr -> pk bytes (first-spend registration)
+    #[serde(default)]
+    pub pubkeys: BTreeMap<String, Vec<u8>>,
+    /// sealed ranges: addr -> [(first_height, last_height, block_root hex)]
+    #[serde(default)]
+    pub sealed_ranges: BTreeMap<String, Vec<(u64, u64, String)>>,
+    /// fee pool (spec §6.2: constant-zero placeholder until fees activate)
+    #[serde(default)]
+    pub fee_pool: u64,
 }
 
 impl StakeState {
@@ -149,6 +179,106 @@ impl StakeState {
         self.locked.insert(addr.to_string(), 0);
         self.burned += total;
         self.slashed.insert(addr.to_string(), (total, height));
+        total
+    }
+
+    /// v0.3 block advance (genesis Step 1, revised face): the block carries NO
+    /// coinbase fields — the 70/30 split + D3 remainder are derived from the height
+    /// here (single derivation authority). The miner share goes to escrow; seals
+    /// release covered entries; entries older than the burn window burn.
+    /// `seal_releases` are PRE-VALIDATED verdicts (v03::validate_seal) — this state
+    /// layer trusts the caller's canonical-chain, pk-identity and signature checks.
+    ///
+    /// Release matching is height-RANGE based (every entry of that miner credited in
+    /// `[first, last]`), so it already handles non-contiguous miner activity if the
+    /// seal semantics move from strict runs to window aggregation.
+    pub fn advance_v03(
+        &mut self,
+        h: u64,
+        miner_addr: &str,
+        txs: &[crate::tx::Tx],
+        seal_releases: &[crate::v03::SealRelease],
+    ) -> Result<(), String> {
+        let (coinbase_miner, coinbase_stake) = crate::coinbase_split(crate::REWARD_ATOMS, h);
+        // 1) expire escrow older than the burn window (lazy sweep: only live entries
+        //    sit in the map; age = h - credited_height, burn when age > W)
+        let mut burned_now: u64 = 0;
+        for entries in self.escrow.values_mut() {
+            entries.retain(|(eh, amt)| {
+                if h.saturating_sub(*eh) > crate::v03::ESCROW_WINDOW {
+                    burned_now += *amt;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        self.escrow.retain(|_, v| !v.is_empty());
+        self.escrow_burned += burned_now;
+        // 2) releases carried by this block's seals (state keys are the v0.2 addr
+        //    strings; the verdict carries 33B binary — one conversion point)
+        for r in seal_releases {
+            let key = crate::v03::addr_str(&r.miner_addr);
+            let mut released: u64 = 0;
+            let mut now_empty = false;
+            if let Some(entries) = self.escrow.get_mut(&key) {
+                entries.retain(|(eh, amt)| {
+                    if *eh >= r.first && *eh <= r.last {
+                        released += *amt;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                now_empty = entries.is_empty();
+            }
+            if now_empty {
+                self.escrow.remove(&key);
+            }
+            *self.balances.entry(key).or_insert(0) += released;
+            self.escrow_claimed += released;
+        }
+        // 3) base advance with miner share = 0 (credited to escrow below; note this
+        //    leaves a zero-balance entry for the block miner — cosmetic, no consensus
+        //    effect)
+        self.advance(h, miner_addr, 0, coinbase_stake, txs)?;
+        // 4) escrow credit + credited counters (conservation anchor)
+        if coinbase_miner > 0 {
+            self.escrow.entry(miner_addr.to_string()).or_default().push((h, coinbase_miner));
+        }
+        self.coinbase_miner_total += coinbase_miner;
+        self.coinbase_stake_total += coinbase_stake;
+        Ok(())
+    }
+
+    /// SPEC-2 conservation identity: every credited miner atom is claimed, still
+    /// outstanding, or burned. The spec formula Σ(claimed+stake+burned)=500e9×h
+    /// implicitly assumes no outstanding escrow; the implemented identity includes
+    /// the outstanding term so it holds at EVERY height (deviation noted in the
+    /// Step 1 report).
+    pub fn escrow_conservation_v03(&self) -> Result<(), String> {
+        let outstanding: u64 =
+            self.escrow.values().flat_map(|v| v.iter()).map(|(_, a)| a).sum();
+        let lhs = self
+            .escrow_claimed
+            .saturating_add(outstanding)
+            .saturating_add(self.escrow_burned);
+        if lhs != self.coinbase_miner_total {
+            return Err(format!(
+                "escrow conservation broken: claimed={} outstanding={} burned={} credited={}",
+                self.escrow_claimed, outstanding, self.escrow_burned, self.coinbase_miner_total
+            ));
+        }
+        Ok(())
+    }
+
+    /// double-seal confiscation (§4.3): burns the miner's entire balance + locked
+    /// amount via the equivocation path and records it under its own reason key.
+    pub fn slash_double_seal(&mut self, addr: &str, height: u64) -> u64 {
+        let total = self.slash_equivocation(addr, height);
+        if total > 0 {
+            self.slashed_double_seal.insert(addr.to_string(), (total, height));
+        }
         total
     }
 }
