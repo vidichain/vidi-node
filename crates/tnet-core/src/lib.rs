@@ -18,6 +18,8 @@ pub mod wire_bin;
 /// Block v0.3 genesis face (Step 1 DRAFT — byte face NOT frozen; awaiting the
 /// revised spec table. The state machine (escrow/seal logic) is the durable part.)
 pub mod v03;
+/// v0.3 native consensus state (A2): bytes-native state machine + native state root.
+pub mod state_v03;
 
 pub const GENESIS_PREV: [u8; 32] = [0u8; 32];
 pub const MAGIC: &str = "VIDI-TESTNET-v0.1";

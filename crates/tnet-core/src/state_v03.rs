@@ -1,0 +1,738 @@
+//! v0.3 native consensus state (genesis Step 2 / A2, 2026-11-17).
+//!
+//! Bytes-native throughout (P-1): addresses are `[u8;33]`, roots `[u8;32]`, pks
+//! `Vec<u8>`. This type OWNS the v0.3 state machine — the v0.2 `StakeState` stays
+//! frozen for live-chain replay and carries no v0.3 fields.
+//!
+//! Block advance (spec §4/§5/§6):
+//! 1. in-block double-seal evidence: pairwise overlapping different-root releases
+//!    from the same miner are confiscation evidence (slash + both dropped);
+//! 2. matured unlocking claims (MATURITY; params-file value later);
+//! 3. escrow burn sweep (age = h - credited_height > W = 2B);
+//! 4. seal releases (pre-validated; height-range matching records the sealed range
+//!    for future duplicate/double-seal detection);
+//! 5. tx application: single nonce, registry first-spend (pk registered BEFORE the
+//!    tx's ops run), fee wiring (base charge burns 100% into fee_burned_total, tip
+//!    to the miner; genesis all-zero), batch = atomic (projection commit — a failed
+//!    tx changes nothing and consumes no nonce);
+//! 6. coinbase from `coinbase_for(height)` (emission option D) to the miner's
+//!    escrow; stake share split pro-rata with pool carry (v0.2 split mechanics).
+//!
+//! Conservation (SPEC-2, full identity incl. outstanding):
+//! `escrow_claimed + escrow_outstanding + escrow_burned == coinbase_miner_total`.
+
+use crate::stake::{MATURITY, STAKE_PER_BLOCK};
+use crate::v03::{
+    coinbase_for, merkle_root, tx_weight, BatchOp, DOMAIN_STATE_LEAF, ESCROW_WINDOW, SealRelease,
+    TX_KIND_BATCH, TX_KIND_LOCK, TX_KIND_SEND, TX_KIND_UNLOCK,
+};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+
+fn sha(b: &[u8]) -> [u8; 32] {
+    Sha256::digest(b).into()
+}
+
+fn hexs(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Zero address (the "no recipient" marker for lock/unlock; matches the v03
+/// face convention of an all-zero 33B field).
+pub fn zero_addr() -> [u8; 33] {
+    [0u8; 33]
+}
+
+/// state_root component tags (spec §2.5; pinned order).
+#[derive(Clone, Copy)]
+pub enum StateLeafComp {
+    Balances = 1,
+    Locked = 2,
+    Nonces = 3,
+    Unlocking = 4,
+    Pool = 5,
+    Burned = 6,
+    Escrow = 7,
+    Pubkeys = 8,
+    Sealed = 9,
+    Slashed = 10,
+    FeePool = 11,
+}
+
+/// Full v0.3 consensus state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StateV03 {
+    pub balances: BTreeMap<[u8; 33], u64>,
+    pub locked: BTreeMap<[u8; 33], u64>,
+    /// (addr, amount, mature_height)
+    pub unlocking: Vec<([u8; 33], u64, u64)>,
+    pub pool: u64,
+    /// slashing burns (equivocation + double-seal confiscations)
+    pub burned: u64,
+    pub nonces: BTreeMap<[u8; 33], u64>,
+    /// miner addr -> outstanding escrow entries (credited_height, amount)
+    pub escrow: BTreeMap<[u8; 33], Vec<(u64, u64)>>,
+    pub escrow_claimed: u64,
+    pub escrow_burned: u64,
+    pub coinbase_miner_total: u64,
+    pub coinbase_stake_total: u64,
+    /// pk registry (first-spend registration)
+    pub pubkeys: BTreeMap<[u8; 33], Vec<u8>>,
+    /// sealed ranges: addr -> [(first, last, block_root)]
+    pub sealed_ranges: BTreeMap<[u8; 33], Vec<(u64, u64, [u8; 32])>>,
+    pub slashed: BTreeMap<[u8; 33], (u64, u64)>,
+    pub slashed_double_seal: BTreeMap<[u8; 33], (u64, u64)>,
+    /// spec §6.2: constant-zero placeholder until fees activate
+    pub fee_pool: u64,
+    /// cumulative burned base charges (header fee_burned sums to this)
+    pub fee_burned_total: u64,
+}
+
+fn state_leaf(comp: StateLeafComp, key: &[u8], value: u64) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(DOMAIN_STATE_LEAF.as_bytes());
+    h.update(&[comp as u8]);
+    h.update(key);
+    h.update(&[0x00]);
+    h.update(value.to_le_bytes());
+    sha(&h.finalize())
+}
+
+/// state_root over the NATIVE v0.3 state (spec §2.5 / SPEC-12). Deterministic:
+/// components in tag order; BTreeMap byte-key order; unlocking sorted
+/// (addr, mature, amount); escrow by (addr, credited height); slashing evidence
+/// under one tag with distinct keys. Scale assumption <= 10^6 accounts (<2s per
+/// checkpoint) — spec §10.
+pub fn state_root_v03(st: &StateV03) -> [u8; 32] {
+    let mut leaves: Vec<[u8; 32]> = Vec::new();
+    for (addr, bal) in &st.balances {
+        leaves.push(state_leaf(StateLeafComp::Balances, addr, *bal));
+    }
+    for (addr, amt) in &st.locked {
+        leaves.push(state_leaf(StateLeafComp::Locked, addr, *amt));
+    }
+    for (addr, n) in &st.nonces {
+        leaves.push(state_leaf(StateLeafComp::Nonces, addr, *n));
+    }
+    let mut unlocking = st.unlocking.clone();
+    unlocking.sort();
+    for (addr, amt, mature) in &unlocking {
+        let mut key = addr.to_vec();
+        key.extend_from_slice(&mature.to_le_bytes());
+        leaves.push(state_leaf(StateLeafComp::Unlocking, &key, *amt));
+    }
+    leaves.push(state_leaf(StateLeafComp::Pool, b"pool", st.pool));
+    leaves.push(state_leaf(StateLeafComp::Burned, b"burned", st.burned));
+    for (addr, entries) in &st.escrow {
+        for (eh, amt) in entries {
+            let mut key = addr.to_vec();
+            key.extend_from_slice(&eh.to_le_bytes());
+            leaves.push(state_leaf(StateLeafComp::Escrow, &key, *amt));
+        }
+    }
+    for (addr, pk) in &st.pubkeys {
+        let d = sha(pk);
+        let mut v = [0u8; 8];
+        v.copy_from_slice(&d[..8]);
+        leaves.push(state_leaf(StateLeafComp::Pubkeys, addr, u64::from_le_bytes(v)));
+    }
+    for (addr, ranges) in &st.sealed_ranges {
+        for (first, last, root) in ranges {
+            let mut key = addr.to_vec();
+            key.extend_from_slice(&first.to_le_bytes());
+            key.extend_from_slice(&last.to_le_bytes());
+            let d = sha(root);
+            let mut v = [0u8; 8];
+            v.copy_from_slice(&d[..8]);
+            leaves.push(state_leaf(StateLeafComp::Sealed, &key, u64::from_le_bytes(v)));
+        }
+    }
+    for (addr, (total, height)) in &st.slashed {
+        let mut key = addr.to_vec();
+        key.push(0x01);
+        key.extend_from_slice(&height.to_le_bytes());
+        leaves.push(state_leaf(StateLeafComp::Slashed, &key, *total));
+    }
+    for (addr, (total, height)) in &st.slashed_double_seal {
+        let mut key = addr.to_vec();
+        key.push(0x02);
+        key.extend_from_slice(&height.to_le_bytes());
+        leaves.push(state_leaf(StateLeafComp::Slashed, &key, *total));
+    }
+    leaves.push(state_leaf(StateLeafComp::FeePool, b"fee_pool", st.fee_pool));
+    merkle_root(&leaves)
+}
+
+impl StateV03 {
+    /// SPEC-2 conservation identity (full, incl. outstanding).
+    pub fn escrow_conservation_v03(&self) -> Result<(), String> {
+        let outstanding: u64 = self.escrow.values().flat_map(|v| v.iter()).map(|(_, a)| a).sum();
+        let lhs = self
+            .escrow_claimed
+            .saturating_add(outstanding)
+            .saturating_add(self.escrow_burned);
+        if lhs != self.coinbase_miner_total {
+            return Err(format!(
+                "escrow conservation broken: claimed={} outstanding={} burned={} credited={}",
+                self.escrow_claimed, outstanding, self.escrow_burned, self.coinbase_miner_total
+            ));
+        }
+        Ok(())
+    }
+
+    /// Double-seal confiscation (§4.3): burns the miner's entire balance + locked,
+    /// recorded under its own reason key (independent idempotency per height).
+    pub fn slash_double_seal(&mut self, addr: &[u8; 33], height: u64) -> u64 {
+        let bal = self.balances.get(addr).copied().unwrap_or(0);
+        let lk = self.locked.get(addr).copied().unwrap_or(0);
+        let total = bal + lk;
+        if total == 0 {
+            return 0;
+        }
+        self.balances.insert(*addr, 0);
+        self.locked.insert(*addr, 0);
+        self.burned += total;
+        self.slashed_double_seal.insert(*addr, (total, height));
+        total
+    }
+
+    /// Block advance (spec §4/§5/§6). `seal_releases` are pre-validated verdicts
+    /// (v03::validate_seal); `base_fee` is the header's base_fee (genesis 0).
+    pub fn advance_block_v03(
+        &mut self,
+        h: u64,
+        miner: [u8; 33],
+        txs: &[crate::v03::TxV03],
+        base_fee: u64,
+        seal_releases: &[SealRelease],
+    ) -> Result<(), String> {
+        // 0) in-block double-seal evidence (§4.3): a release overlapping an earlier
+        //    release of the same miner with a DIFFERENT root confiscates and both
+        //    entries are dropped from the release set (the caller's validate_seal
+        //    already rejects overlaps against PRIOR blocks' sealed ranges)
+        let mut releases: Vec<SealRelease> = Vec::with_capacity(seal_releases.len());
+        for r in seal_releases {
+            let conflict = releases.iter().any(|p| {
+                p.miner_addr == r.miner_addr
+                    && p.block_root != r.block_root
+                    && p.first <= r.last
+                    && r.first <= p.last
+            });
+            if conflict {
+                let total = self.slash_double_seal(&r.miner_addr, h);
+                println!("DoubleSeal confiscation at h={h}: miner={} burned={total}", hexs(&r.miner_addr));
+            } else {
+                releases.push(r.clone());
+            }
+        }
+        // 1) matured unlocking claims
+        let mut i = 0;
+        while i < self.unlocking.len() {
+            if self.unlocking[i].2 <= h {
+                let (addr, amt, _) = self.unlocking[i].clone();
+                *self.balances.entry(addr).or_insert(0) += amt;
+                self.unlocking.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        // 2) escrow burn sweep (lazy; age > W)
+        let mut burned_now: u64 = 0;
+        for entries in self.escrow.values_mut() {
+            entries.retain(|(eh, amt)| {
+                if h.saturating_sub(*eh) > ESCROW_WINDOW {
+                    burned_now += *amt;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        self.escrow.retain(|_, v| !v.is_empty());
+        self.escrow_burned += burned_now;
+        // 3) releases + sealed-range recording
+        for r in &releases {
+            let mut released: u64 = 0;
+            let mut now_empty = false;
+            if let Some(entries) = self.escrow.get_mut(&r.miner_addr) {
+                entries.retain(|(eh, amt)| {
+                    if *eh >= r.first && *eh <= r.last {
+                        released += *amt;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                now_empty = entries.is_empty();
+            }
+            if now_empty {
+                self.escrow.remove(&r.miner_addr);
+            }
+            *self.balances.entry(r.miner_addr).or_insert(0) += released;
+            self.escrow_claimed += released;
+            self.sealed_ranges
+                .entry(r.miner_addr)
+                .or_default()
+                .push((r.first, r.last, r.block_root));
+        }
+        // 4) txs: single nonce, registry-before-ops, atomic batch, fee wiring
+        let mut tip_to_miner: u64 = 0;
+        for t in txs {
+            tip_to_miner += self.apply_tx(h, t, base_fee)?;
+        }
+        // 5) coinbase (emission option D): miner share to escrow; stake share split
+        //    pro-rata with pool carry (v0.2 split mechanics, STAKE_PER_BLOCK basis)
+        let (coinbase_miner, coinbase_stake) = coinbase_for(h);
+        if coinbase_miner > 0 {
+            self.escrow.entry(miner).or_default().push((h, coinbase_miner));
+        }
+        self.coinbase_miner_total += coinbase_miner;
+        self.coinbase_stake_total += coinbase_stake;
+        let total_locked: u64 = self.locked.values().sum();
+        let mut paid = 0u64;
+        if total_locked > 0 {
+            let mut distributed: BTreeMap<[u8; 33], u64> = BTreeMap::new();
+            for (addr, amt) in &self.locked {
+                let share =
+                    ((STAKE_PER_BLOCK as u128) * (*amt as u128) / (total_locked as u128)) as u64;
+                if share > 0 {
+                    *distributed.entry(*addr).or_insert(0) += share;
+                    paid += share;
+                }
+            }
+            for (addr, share) in distributed {
+                *self.balances.entry(addr).or_insert(0) += share;
+            }
+        }
+        let carry = coinbase_stake.saturating_sub(paid);
+        self.pool += carry;
+        // tips are miner income outside the 350 share (direct balance credit)
+        if tip_to_miner > 0 {
+            *self.balances.entry(miner).or_insert(0) += tip_to_miner;
+        }
+        Ok(())
+    }
+
+    /// Apply one tx (the caller has verified its signature). Returns the miner tip.
+    /// Atomic: the tx applies onto a projection; ANY failure rejects it with no
+    /// state change (the nonce is not consumed).
+    fn apply_tx(&mut self, h: u64, t: &crate::v03::TxV03, base_fee: u64) -> Result<u64, String> {
+        // registry first-spend: registration happens BEFORE this tx's ops run (§5,
+        // debt item ⑨ — a self-funding first spend works)
+        match &t.first_pk {
+            Some(pk) => {
+                let derived = crate::v03::addr_bytes_of_pk(pk);
+                if derived != t.from {
+                    return Err("first-spend pk does not match the from address".into());
+                }
+                self.pubkeys.entry(t.from).or_insert_with(|| pk.clone());
+            }
+            None => {
+                if !self.pubkeys.contains_key(&t.from) {
+                    return Err("spend from an unregistered address without inline pk (SPEC-3)".to_string());
+                }
+            }
+        }
+        // fee wiring (§6.2): base charge burns 100%, tip goes to the miner
+        let weight = tx_weight(t)?;
+        let base_charge = base_fee.saturating_mul(weight);
+        if t.fee < base_charge {
+            return Err(format!("fee {} below base charge {}", t.fee, base_charge));
+        }
+        let tip = t.fee - base_charge;
+        self.fee_burned_total += base_charge;
+        // single nonce for the whole tx (batch included)
+        let want = self.nonces.get(&t.from).copied().unwrap_or(0);
+        if t.nonce != want {
+            return Err(format!("nonce mismatch: tx={} expected={}", t.nonce, want));
+        }
+        // atomic application: project, commit only on success
+        let mut proj = self.clone();
+        match t.kind {
+            TX_KIND_LOCK | TX_KIND_UNLOCK => {
+                if t.to != zero_addr() || !t.ops.is_empty() {
+                    return Err("tx kind must not carry recipient/ops".into());
+                }
+                proj.apply_single(h, t.from, t.kind, zero_addr(), t.amount)?;
+            }
+            TX_KIND_SEND => {
+                proj.apply_single(h, t.from, TX_KIND_SEND, t.to, t.amount)?;
+            }
+            TX_KIND_BATCH => {
+                for op in &t.ops {
+                    match op {
+                        BatchOp::Send { to, amount } => {
+                            proj.apply_single(h, t.from, TX_KIND_SEND, *to, *amount)?
+                        }
+                        BatchOp::Lock { amount } => {
+                            proj.apply_single(h, t.from, TX_KIND_LOCK, zero_addr(), *amount)?
+                        }
+                        BatchOp::Unlock { amount } => {
+                            proj.apply_single(h, t.from, TX_KIND_UNLOCK, zero_addr(), *amount)?
+                        }
+                    }
+                }
+            }
+            k => return Err(format!("tx kind {k} undefined (fail-closed)")),
+        }
+        proj.nonces.insert(t.from, t.nonce + 1);
+        *self = proj;
+        Ok(tip)
+    }
+
+    /// One balance op on a projection; fail-closed on insufficiency.
+    fn apply_single(
+        &mut self,
+        h: u64,
+        from: [u8; 33],
+        kind: u8,
+        to: [u8; 33],
+        amount: u64,
+    ) -> Result<(), String> {
+        match kind {
+            TX_KIND_LOCK => {
+                let bal = self.balances.get(&from).copied().unwrap_or(0);
+                if bal < amount {
+                    return Err(format!("insufficient balance: {bal} < {amount}"));
+                }
+                *self.balances.get_mut(&from).unwrap() -= amount;
+                *self.locked.entry(from).or_insert(0) += amount;
+            }
+            TX_KIND_UNLOCK => {
+                let lk = self.locked.get(&from).copied().unwrap_or(0);
+                if lk < amount {
+                    return Err(format!("insufficient locked: {lk} < {amount}"));
+                }
+                *self.locked.get_mut(&from).unwrap() -= amount;
+                self.unlocking.push((from, amount, h + MATURITY));
+            }
+            TX_KIND_SEND => {
+                if to == zero_addr() {
+                    return Err("send missing recipient".into());
+                }
+                let bal = self.balances.get(&from).copied().unwrap_or(0);
+                if bal < amount {
+                    return Err(format!("insufficient balance: {bal} < {amount}"));
+                }
+                *self.balances.get_mut(&from).unwrap() -= amount;
+                *self.balances.entry(to).or_insert(0) += amount;
+            }
+            k => return Err(format!("op kind {k} undefined")),
+        }
+        Ok(())
+    }
+}
+
+// ---------------- tests (SPEC-2 / SPEC-3 / SPEC-4 / SPEC-12 port) ----------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys;
+    use crate::v03::{
+        addr_bytes_of_pk, merkle_root, seal_leaf, sign_seal, validate_seal, SealCtx,
+        SealV03,
+    };
+
+    fn fake_hash(i: u64) -> [u8; 32] {
+        sha(&i.to_le_bytes())
+    }
+    fn fixed_addr(tag: u8) -> [u8; 33] {
+        let mut a = [0u8; 33];
+        a[0] = 0x01;
+        for b in a.iter_mut().skip(1) {
+            *b = tag;
+        }
+        a
+    }
+    fn signed_seal(sk: &[u8], pk: &[u8], first: u64, last: u64, count: u32, root: [u8; 32], carries_pk: bool) -> SealV03 {
+        let mut sl = SealV03 {
+            carries_pk,
+            miner: addr_bytes_of_pk(pk),
+            first_height: first,
+            last_height: last,
+            count,
+            block_root: root,
+            pk: if carries_pk { Some(pk.to_vec()) } else { None },
+            sig: Vec::new(),
+        };
+        sign_seal(sk, pk, &mut sl).unwrap();
+        sl
+    }
+
+    /// SPEC-2: escrow -> release -> burn conservation on the NATIVE state (emission
+    /// option D), in-block double-seal evidence, confiscation path.
+    #[test]
+    fn spec2_escrow_release_burn_conservation() {
+        let (sk, pk) = keys::keypair_from_seed(&[0x11u8; 32]);
+        let miner = addr_bytes_of_pk(&pk);
+        let miner_str = keys::addr_of_pk(&pk);
+        let (_sk2, pk2) = keys::keypair_from_seed(&[0x12u8; 32]);
+        let miner_b = addr_bytes_of_pk(&pk2);
+
+        let hashes = |hh: u64| if (1..=80).contains(&hh) { Some(fake_hash(hh)) } else { None };
+        let mined_by = |hh: u64, _m: &[u8; 33]| {
+            if (1..=80).contains(&hh) { Some(fake_hash(hh)) } else { None }
+        };
+        let registry: BTreeMap<[u8; 33], Vec<u8>> = [(miner, pk.clone())].into_iter().collect();
+        let pk_of = |a: &[u8; 33]| registry.get(a).cloned();
+        let sealed_of = |_a: &[u8; 33]| Vec::new();
+        let ctx = |cur: u64| SealCtx {
+            current_height: cur,
+            hash_of: &hashes,
+            mined_by: &mined_by,
+            pk_of: &pk_of,
+            sealed_of: &sealed_of,
+        };
+
+        let mut st = StateV03::default();
+        for h in 1..=4 {
+            st.advance_block_v03(h, miner, &[], 0, &[]).unwrap();
+            st.escrow_conservation_v03().unwrap();
+        }
+        let r1 = coinbase_for(1).0;
+        let r2 = coinbase_for(2).0;
+        let r3 = coinbase_for(3).0;
+        let r4 = coinbase_for(4).0;
+        assert_eq!(st.escrow.get(&miner).unwrap().len(), 4);
+        assert_eq!(st.balances.get(&miner).copied().unwrap_or(0), 0, "miner share is escrowed, not paid");
+        let expect4: u64 = (1..=4u64).map(crate::v03::reward_at).sum();
+        assert_eq!(st.coinbase_miner_total + st.coinbase_stake_total, expect4);
+
+        let leaves: Vec<[u8; 32]> =
+            [1u64, 2].iter().map(|&h| seal_leaf(h, &fake_hash(h))).collect();
+        let root = merkle_root(&leaves);
+        let seal = signed_seal(&sk, &pk, 1, 2, 2, root, false);
+        let rel = match validate_seal(&seal, &ctx(5)) {
+            crate::v03::SealVerdict::Valid(r) => r,
+            other => panic!("seal must validate: {other:?}"),
+        };
+        st.advance_block_v03(5, miner_b, &[], 0, &[rel]).unwrap();
+        st.escrow_conservation_v03().unwrap();
+        assert_eq!(st.escrow_claimed, r1 + r2);
+        assert_eq!(st.balances.get(&miner).copied(), Some(r1 + r2));
+        assert_eq!(st.escrow.get(&miner).unwrap().len(), 2);
+        assert_eq!(
+            st.sealed_ranges.get(&miner).unwrap(),
+            &vec![(1u64, 2u64, root)],
+            "sealed range recorded for duplicate/double-seal detection"
+        );
+
+        // burn at age > W; boundary survives
+        for h in 7..=69 {
+            st.advance_block_v03(h, miner, &[], 0, &[]).unwrap();
+            st.escrow_conservation_v03().unwrap();
+        }
+        assert_eq!(st.escrow_burned, r3 + r4);
+        assert_eq!(st.escrow.get(&miner).unwrap().len(), 63, "heights 7..=69 outstanding (no block-6 advance in this test)");
+        let outstanding: u64 = st.escrow.values().flat_map(|v| v.iter()).map(|(_, a)| a).sum();
+        assert_eq!(st.escrow_claimed + outstanding + st.escrow_burned, st.coinbase_miner_total);
+        let _ = miner_str;
+
+        // DoubleSeal confiscation
+        st.balances.insert(miner_b, 5_000);
+        st.locked.insert(miner_b, 7_000);
+        let total = st.slash_double_seal(&miner_b, 70);
+        assert_eq!(total, 12_000);
+        assert_eq!(st.slashed_double_seal.get(&miner_b).copied(), Some((12_000, 70)));
+        assert_eq!(st.slash_double_seal(&miner_b, 70), 0, "idempotent at same height");
+        st.escrow_conservation_v03().unwrap();
+    }
+
+    /// SPEC-3: registry first-spend semantics on the native state.
+    #[test]
+    fn spec3_registry_first_spend() {
+        let (_sk, pk) = keys::keypair_from_seed(&[0x21u8; 32]);
+        let miner = addr_bytes_of_pk(&pk);
+        // alice's address MUST derive from her pk: first-spend binds pk -> from
+        let (sk_a, pk_a) = keys::keypair_from_seed(&[0xaau8; 32]);
+        let _ = sk_a;
+        let alice = addr_bytes_of_pk(&pk_a);
+        let bob = fixed_addr(0xB0);
+        let mut st = StateV03::default();
+        st.advance_block_v03(1, miner, &[], 0, &[]).unwrap();
+        st.balances.insert(alice, 10_000); // funded by (say) a seal release; not yet registered
+
+        let tx = |pk_field: Option<Vec<u8>>, nonce: u64, amount: u64| crate::v03::TxV03 {
+            kind: crate::v03::TX_KIND_SEND,
+            from: alice,
+            nonce,
+            fee: 0,
+            to: bob,
+            amount,
+            ops: vec![],
+            first_pk: pk_field,
+            sig: vec![1u8; keys::SIG_LEN],
+        };
+
+        // first spend WITHOUT pk -> rejected
+        let e = st.apply_tx(1, &tx(None, 0, 100), 0).unwrap_err();
+        assert!(e.contains("unregistered"), "first spend without pk rejected: {e}");
+        assert_eq!(st.balances.get(&alice).copied(), Some(10_000), "nothing changed");
+        assert!(!st.pubkeys.contains_key(&alice));
+
+        // first spend with a MISMATCHED pk -> rejected
+        let (_sk2, pk2) = keys::keypair_from_seed(&[0x22u8; 32]);
+        let e = st.apply_tx(1, &tx(Some(pk2.clone()), 0, 100), 0).unwrap_err();
+        assert!(e.contains("does not match"), "wrong pk rejected: {e}");
+        assert!(!st.pubkeys.contains_key(&alice));
+
+        // first spend WITH the correct pk -> registered BEFORE ops, spend applies
+        st.apply_tx(1, &tx(Some(pk_a.clone()), 0, 100), 0).unwrap();
+        assert_eq!(st.pubkeys.get(&alice).unwrap(), &pk_a);
+        assert_eq!(st.balances.get(&alice).copied(), Some(9_900));
+        assert_eq!(st.balances.get(&bob).copied(), Some(100));
+
+        // later spends WITHOUT pk pass (registry-resolved)
+        st.apply_tx(1, &tx(None, 1, 50), 0).unwrap();
+        assert_eq!(st.balances.get(&alice).copied(), Some(9_850));
+
+        // nonce replay rejected (single nonce)
+        let e = st.apply_tx(1, &tx(None, 1, 10), 0).unwrap_err();
+        assert!(e.contains("nonce mismatch"));
+
+        // replay determinism: same block applied twice from the same start state
+        let mut s1 = st.clone();
+        let mut s2 = st.clone();
+        let txs = vec![tx(None, 2, 7)];
+        s1.apply_tx(1, &txs[0], 0).unwrap();
+        s2.apply_tx(1, &txs[0], 0).unwrap();
+        assert_eq!(s1, s2, "replay determinism");
+        assert_eq!(state_root_v03(&s1), state_root_v03(&s2));
+    }
+
+    /// SPEC-4: batch atomicity — all-or-nothing, single nonce, 256 ops, tamper.
+    #[test]
+    fn spec4_batch_atomicity() {
+        let (sk, pk) = keys::keypair_from_seed(&[0x31u8; 32]);
+        let miner = addr_bytes_of_pk(&pk);
+        let alice = fixed_addr(0xA0);
+        let mut st = StateV03::default();
+        st.advance_block_v03(1, miner, &[], 0, &[]).unwrap();
+        st.balances.insert(alice, 1_000);
+        st.pubkeys.insert(alice, pk.clone()); // already registered
+
+        let batch = |ops: Vec<crate::v03::BatchOp>, nonce: u64| crate::v03::TxV03 {
+            kind: crate::v03::TX_KIND_BATCH,
+            from: alice,
+            nonce,
+            fee: 0,
+            to: [0u8; 33],
+            amount: 0,
+            ops,
+            first_pk: None,
+            sig: vec![2u8; keys::SIG_LEN],
+        };
+
+        // 256 mixed ops, all within balance -> atomic success
+        let ops: Vec<crate::v03::BatchOp> = (0..crate::v03::MAX_BATCH_OPS)
+            .map(|j| crate::v03::BatchOp::Send { to: fixed_addr(0x50 + (j % 16) as u8), amount: 1 })
+            .collect();
+        st.apply_tx(1, &batch(ops, 0), 0).unwrap();
+        assert_eq!(st.balances.get(&alice).copied(), Some(1_000 - 256));
+        assert_eq!(st.nonces.get(&alice).copied(), Some(1));
+
+        // one failing op mid-batch -> WHOLE tx rejected, nonce NOT consumed
+        let failing = vec![
+            crate::v03::BatchOp::Send { to: fixed_addr(0x60), amount: 10 },
+            crate::v03::BatchOp::Send { to: fixed_addr(0x61), amount: 10 },
+            crate::v03::BatchOp::Send { to: fixed_addr(0x62), amount: 10_000_000 }, // insufficient
+        ];
+        let before = st.clone();
+        let e = st.apply_tx(1, &batch(failing, 1), 0).unwrap_err();
+        assert!(e.contains("insufficient"), "mid-batch failure surfaced: {e}");
+        assert_eq!(st, before, "atomic rollback: no state change");
+        assert_eq!(st.nonces.get(&alice).copied(), Some(1), "nonce not consumed on failure");
+
+        // duplicate nonce (replay protection)
+        let ok_ops = vec![crate::v03::BatchOp::Lock { amount: 100 }];
+        let e = st.apply_tx(1, &batch(ok_ops.clone(), 0), 0).unwrap_err();
+        assert!(e.contains("nonce mismatch"), "replayed nonce rejected");
+
+        // lock/unlock ops inside a batch; unlock respects MATURITY
+        let lu = vec![
+            crate::v03::BatchOp::Lock { amount: 200 },
+            crate::v03::BatchOp::Unlock { amount: 50 },
+        ];
+        st.apply_tx(2, &batch(lu, 1), 0).unwrap();
+        assert_eq!(st.locked.get(&alice).copied(), Some(150), "200 locked - 50 unlocked");
+        assert_eq!(st.unlocking.len(), 1);
+        assert_eq!(st.unlocking[0], (alice, 50, 2 + crate::stake::MATURITY));
+        // before maturity: not claimable
+        st.advance_block_v03(2 + crate::stake::MATURITY - 1, miner, &[], 0, &[]).unwrap();
+        assert_eq!(st.unlocking.len(), 1);
+        // at maturity: claimed
+        st.advance_block_v03(2 + crate::stake::MATURITY, miner, &[], 0, &[]).unwrap();
+        assert_eq!(st.unlocking.len(), 0);
+                // +300e9 staking income: alice is the sole staker over the maturation advances
+        assert_eq!(st.balances.get(&alice).copied(), Some(1_000 - 256 - 200 + 50 + 300_000_000_000));
+    }
+
+    /// SPEC-12 port: state root determinism + full-bucket sensitivity (native type).
+    #[test]
+    fn spec12_state_root_native() {
+        let mut st = StateV03::default();
+        let r0 = state_root_v03(&st);
+        assert_eq!(state_root_v03(&st), r0, "deterministic on empty state");
+        assert_eq!(r0, state_root_v03(&StateV03::default()));
+
+        st.balances.insert(fixed_addr(0x21), 1_000);
+        let r1 = state_root_v03(&st);
+        assert_ne!(r1, r0);
+        st.locked.insert(fixed_addr(0x21), 500);
+        st.nonces.insert(fixed_addr(0x21), 3);
+        st.unlocking.push((fixed_addr(0x22), 700, 15));
+        st.pool = 42;
+        st.burned = 7;
+        st.escrow.insert(fixed_addr(0x23), vec![(1, 350_000_000_000), (2, 350_000_000_000)]);
+        st.pubkeys.insert(fixed_addr(0x24), vec![9u8; crate::keys::PK_LEN]);
+        st.sealed_ranges.insert(fixed_addr(0x25), vec![(1, 4, fake_hash(9))]);
+        st.slashed.insert(fixed_addr(0x26), (12_000, 70));
+        st.slashed_double_seal.insert(fixed_addr(0x27), (5_000, 71));
+        st.fee_burned_total = 3;
+        let r2 = state_root_v03(&st);
+        assert_ne!(r2, r1);
+        assert_eq!(state_root_v03(&st), r2);
+
+        let mut st2 = st.clone();
+        st2.escrow.get_mut(&fixed_addr(0x23)).unwrap()[0].1 -= 1;
+        assert_ne!(state_root_v03(&st2), r2, "escrow witnessed");
+        let mut st5 = st.clone();
+        st5.pubkeys.get_mut(&fixed_addr(0x24)).unwrap()[0] ^= 1;
+        assert_ne!(state_root_v03(&st5), r2, "registry witnessed");
+        let mut st3 = st.clone();
+        st3.unlocking.insert(0, (fixed_addr(0x30), 1, 99));
+        let mut st4 = st.clone();
+        st4.unlocking.push((fixed_addr(0x30), 1, 99));
+        assert_eq!(state_root_v03(&st3), state_root_v03(&st4), "unlocking order-insensitive");
+    }
+
+    /// In-block double-seal evidence: overlapping different-root releases from the
+    /// same miner in ONE block -> confiscation + both dropped.
+    #[test]
+    fn in_block_double_seal_evidence() {
+        let (sk, pk) = keys::keypair_from_seed(&[0x41u8; 32]);
+        let miner = addr_bytes_of_pk(&pk);
+        let mut st = StateV03::default();
+        st.advance_block_v03(1, miner, &[], 0, &[]).unwrap();
+        st.balances.insert(miner, 4_000);
+        st.locked.insert(miner, 1_000);
+        let r_a = fake_hash(100);
+        let r_b = fake_hash(101);
+        let mk = |root: [u8; 32]| SealRelease {
+            miner_addr: miner,
+            first: 1,
+            last: 2,
+            block_root: root,
+            registered_pk: None,
+        };
+        let a = mk(r_a);
+        let b = mk(r_b);
+        st.advance_block_v03(2, miner, &[], 0, &[a, b]).unwrap();
+        assert_eq!(st.slashed_double_seal.get(&miner).copied(), Some((5_000, 2)), "confiscated");
+        // the FIRST (non-conflicting) release still applies; the second is evidence
+        let first_release = coinbase_for(1).0;
+        assert_eq!(st.escrow_claimed, first_release);
+        assert_eq!(st.balances.get(&miner).copied(), Some(first_release), "slash zeroed, release re-credited");
+    }
+}

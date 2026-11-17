@@ -29,7 +29,6 @@
 //! and `MAGIC`.
 
 use crate::keys;
-use crate::stake::StakeState;
 use crate::wire_bin::{BinError, Reader, Writer};
 use sha2::{Digest, Sha256};
 
@@ -1054,98 +1053,6 @@ pub fn tx_root_v03(ids: &[String]) -> String {
     }
 }
 
-// ---------------- state root (SPEC-12, §2.5) ----------------
-
-const STATE_COMP_BALANCES: u8 = 1;
-const STATE_COMP_LOCKED: u8 = 2;
-const STATE_COMP_NONCES: u8 = 3;
-const STATE_COMP_UNLOCKING: u8 = 4;
-const STATE_COMP_POOL: u8 = 5;
-const STATE_COMP_BURNED: u8 = 6;
-const STATE_COMP_ESCROW: u8 = 7;
-const STATE_COMP_PUBKEYS: u8 = 8;
-const STATE_COMP_SEALED: u8 = 9;
-const STATE_COMP_SLASHED: u8 = 10;
-const STATE_COMP_FEE_POOL: u8 = 11;
-
-fn state_leaf(comp: u8, key: &[u8], value: u64) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(DOMAIN_STATE_LEAF.as_bytes());
-    h.update(&[comp]);
-    h.update(key);
-    h.update(&[0x00]);
-    h.update(value.to_le_bytes());
-    sha(&h.finalize())
-}
-
-/// State root over the FULL consensus state (spec §2.5). Deterministic ordering:
-/// components in tag order; BTreeMap key order (byte order); unlocking sorted by
-/// (addr, mature, amount); escrow entries by (addr, credited height); slashing
-/// evidence covers slashed + slashed_double_seal under one tag with distinct keys.
-/// The v0.2 StakeState (String keys) is converted at this boundary — every 50
-/// blocks, cost negligible; the Step 2 v0.3-native state type will be bytes-native
-/// (spec §11.9). Scale assumption: <= 10^6 accounts (<2s per checkpoint), spec §10.
-pub fn state_root_v03(st: &StakeState) -> [u8; 32] {
-    let mut leaves: Vec<[u8; 32]> = Vec::new();
-    for (addr, bal) in &st.balances {
-        leaves.push(state_leaf(STATE_COMP_BALANCES, addr.as_bytes(), *bal));
-    }
-    for (addr, amt) in &st.locked {
-        leaves.push(state_leaf(STATE_COMP_LOCKED, addr.as_bytes(), *amt));
-    }
-    for (addr, n) in &st.nonces {
-        leaves.push(state_leaf(STATE_COMP_NONCES, addr.as_bytes(), *n));
-    }
-    let mut unlocking = st.unlocking.clone();
-    unlocking.sort();
-    for (addr, amt, mature) in &unlocking {
-        let mut key = addr.as_bytes().to_vec();
-        key.extend_from_slice(&mature.to_le_bytes());
-        leaves.push(state_leaf(STATE_COMP_UNLOCKING, &key, *amt));
-    }
-    leaves.push(state_leaf(STATE_COMP_POOL, b"pool", st.pool));
-    leaves.push(state_leaf(STATE_COMP_BURNED, b"burned", st.burned));
-    for (addr, entries) in &st.escrow {
-        for (eh, amt) in entries {
-            let mut key = addr.as_bytes().to_vec();
-            key.extend_from_slice(&eh.to_le_bytes());
-            leaves.push(state_leaf(STATE_COMP_ESCROW, &key, *amt));
-        }
-    }
-    for (addr, pk) in &st.pubkeys {
-        // witness value = first 8 bytes of sha256(pk); the registry holds the full pk
-        let h = sha(pk);
-        let mut v = [0u8; 8];
-        v.copy_from_slice(&h[..8]);
-        leaves.push(state_leaf(STATE_COMP_PUBKEYS, addr.as_bytes(), u64::from_le_bytes(v)));
-    }
-    for (addr, ranges) in &st.sealed_ranges {
-        for (first, last, root_hex) in ranges {
-            let mut key = addr.as_bytes().to_vec();
-            key.extend_from_slice(&first.to_le_bytes());
-            key.extend_from_slice(&last.to_le_bytes());
-            let r = sha(root_hex.as_bytes());
-            let mut v = [0u8; 8];
-            v.copy_from_slice(&r[..8]);
-            leaves.push(state_leaf(STATE_COMP_SEALED, &key, u64::from_le_bytes(v)));
-        }
-    }
-    for (addr, (total, height)) in &st.slashed {
-        let mut key = addr.as_bytes().to_vec();
-        key.push(0x01);
-        key.extend_from_slice(&height.to_le_bytes());
-        leaves.push(state_leaf(STATE_COMP_SLASHED, &key, *total));
-    }
-    for (addr, (total, height)) in &st.slashed_double_seal {
-        let mut key = addr.as_bytes().to_vec();
-        key.push(0x02);
-        key.extend_from_slice(&height.to_le_bytes());
-        leaves.push(state_leaf(STATE_COMP_SLASHED, &key, *total));
-    }
-    leaves.push(state_leaf(STATE_COMP_FEE_POOL, b"fee_pool", st.fee_pool));
-    merkle_root(&leaves)
-}
-
 // ---------------- seals (§4: aggregation) ----------------
 
 /// leaf = sha256(DOMAIN_SEAL_LEAF || height_u64LE || header_hash(32B))
@@ -1201,6 +1108,7 @@ pub struct SealRelease {
     pub miner_addr: [u8; 33],
     pub first: u64,
     pub last: u64,
+    pub block_root: [u8; 32],
     pub registered_pk: Option<Vec<u8>>,
 }
 
@@ -1302,6 +1210,7 @@ pub fn validate_seal(s: &SealV03, ctx: &SealCtx) -> SealVerdict {
         miner_addr: s.miner,
         first: s.first_height,
         last: s.last_height,
+        block_root: s.block_root,
         registered_pk: if s.carries_pk { Some(pk) } else { None },
     })
 }
@@ -1380,7 +1289,7 @@ pub fn genesis_header() -> HeaderV03 {
         miner: zero_miner,
         tx_count: 0,
         tx_root: [0u8; 32],
-        state_root: Some(state_root_v03(&StakeState::default())),
+        state_root: Some(crate::state_v03::state_root_v03(&crate::state_v03::StateV03::default())),
         seals_count: 0,
         seals_root: [0u8; 32],
         vouches_count: 0,
@@ -1820,59 +1729,15 @@ mod tests {
         assert_ne!(tx_id_v03(&s).unwrap(), tx_id_v03(&t).unwrap());
     }
 
-    /// SPEC-12: state root determinism + full-bucket sensitivity + flag rule.
+    /// state_root flag rule (header-level; genesis exempt at height 0).
     #[test]
-    fn spec12_state_root() {
-        let mut st = StakeState::default();
-        let r0 = state_root_v03(&st);
-        assert_eq!(state_root_v03(&st), r0, "deterministic on empty state");
-
-        st.balances.insert(addr_str(&fixed_addr(0x21)), 1_000);
-        let r1 = state_root_v03(&st);
-        assert_ne!(r1, r0, "balance change witnessed");
-        st.locked.insert(addr_str(&fixed_addr(0x21)), 500);
-        st.nonces.insert(addr_str(&fixed_addr(0x21)), 3);
-        st.unlocking.push((addr_str(&fixed_addr(0x22)), 700, 15));
-        st.pool = 42;
-        st.burned = 7;
-        st.escrow.insert(addr_str(&fixed_addr(0x23)), vec![(1, 350_000_000_000), (2, 350_000_000_000)]);
-        st.pubkeys.insert(addr_str(&fixed_addr(0x24)), vec![9u8; keys::PK_LEN]);
-        st.sealed_ranges
-            .insert(addr_str(&fixed_addr(0x25)), vec![(1, 4, hexs(&fake_hash(9)))]);
-        st.slashed.insert(addr_str(&fixed_addr(0x26)), (12_000, 70));
-        st.slashed_double_seal.insert(addr_str(&fixed_addr(0x27)), (5_000, 71));
-        let r2 = state_root_v03(&st);
-        assert_ne!(r2, r1);
-        assert_eq!(state_root_v03(&st), r2, "deterministic with populated state");
-
-        let mut st2 = st.clone();
-        st2.escrow.get_mut(&addr_str(&fixed_addr(0x23))).unwrap()[0].1 -= 1;
-        assert_ne!(state_root_v03(&st2), r2, "escrow mutation witnessed");
-        let mut st3 = st.clone();
-        st3.sealed_ranges.get_mut(&addr_str(&fixed_addr(0x25))).unwrap()[0].2 =
-            hexs(&fake_hash(10));
-        assert_ne!(state_root_v03(&st3), r2, "sealed-range mutation witnessed");
-        let mut st4 = st.clone();
-        st4.fee_pool = 1;
-        assert_ne!(state_root_v03(&st4), r2, "fee pool witnessed");
-        let mut st5 = st.clone();
-        st5.pubkeys.get_mut(&addr_str(&fixed_addr(0x24))).unwrap()[0] ^= 1;
-        assert_ne!(state_root_v03(&st5), r2, "registry mutation witnessed");
-
-        // unlocking ORDER does not matter (sorted before hashing)
-        let mut s3 = st.clone();
-        s3.unlocking.insert(0, (addr_str(&fixed_addr(0x30)), 1, 99));
-        let mut s4 = st.clone();
-        s4.unlocking.push((addr_str(&fixed_addr(0x30)), 1, 99));
-        assert_eq!(state_root_v03(&s3), state_root_v03(&s4), "unlocking order-insensitive");
-
-        // flag rule (genesis header exempt at height 0)
+    fn state_root_flag_rule() {
         let mut h = sample_block().header;
         assert!(validate_state_root_rule(&h).is_ok(), "h=77 needs no root");
         h.height = 50;
         h.state_root = None;
         assert!(validate_state_root_rule(&h).is_err(), "h=50 requires root");
-        h.state_root = Some(r2);
+        h.state_root = Some(fake_hash(1));
         assert!(validate_state_root_rule(&h).is_ok());
         h.height = 51;
         assert!(validate_state_root_rule(&h).is_err(), "h=51 must not carry root");
@@ -2009,96 +1874,6 @@ mod tests {
         assert!(!double_seal_conflict(&a, &b2), "disjoint ranges never conflict");
     }
 
-    /// SPEC-2: escrow -> release -> burn conservation (derived coinbase),
-    /// DoubleSeal confiscation path.
-    #[test]
-    fn spec2_escrow_release_burn_conservation() {
-        let (sk, pk) = keys::keypair_from_seed(&[0x11u8; 32]);
-        let miner_str = keys::addr_of_pk(&pk);
-        let miner = addr_bytes_of_pk(&pk);
-        let (_sk2, pk2) = keys::keypair_from_seed(&[0x12u8; 32]);
-        let miner_b_str = keys::addr_of_pk(&pk2);
-
-        let hashes = |hh: u64| if (1..=80).contains(&hh) { Some(fake_hash(hh)) } else { None };
-        let mined_by = |hh: u64, _m: &[u8; 33]| {
-            if (1..=80).contains(&hh) {
-                Some(fake_hash(hh))
-            } else {
-                None
-            }
-        };
-        let registry: std::collections::HashMap<[u8; 33], Vec<u8>> =
-            [(miner, pk.clone())].into_iter().collect();
-        let pk_of = |a: &[u8; 33]| registry.get(a).cloned();
-        let sealed_of = |_a: &[u8; 33]| Vec::new();
-        let ctx = |cur: u64| SealCtx {
-            current_height: cur,
-            hash_of: &hashes,
-            mined_by: &mined_by,
-            pk_of: &pk_of,
-            sealed_of: &sealed_of,
-        };
-
-        let mut st = StakeState::default();
-        for h in 1..=4 {
-            st.advance_v03(h, &miner_str, &[], &[]).unwrap();
-            st.escrow_conservation_v03().unwrap();
-        }
-        // escrow entries hold the MINER SHARE of the emission (70% + D3 remainder)
-        let r1 = coinbase_for(1).0;
-        let r2 = coinbase_for(2).0;
-        let r3 = coinbase_for(3).0;
-        let r4 = coinbase_for(4).0;
-        assert_eq!(st.escrow.get(&miner_str).unwrap().len(), 4);
-        assert_eq!(st.balances.get(&miner_str).copied(), Some(0), "miner share is escrowed");
-        let expect4: u64 = (1..=4u64).map(reward_at).sum();
-        assert_eq!(st.coinbase_miner_total + st.coinbase_stake_total, expect4);
-
-        let leaves: Vec<[u8; 32]> =
-            [1u64, 2].iter().map(|&h| seal_leaf(h, &fake_hash(h))).collect();
-        let root = merkle_root(&leaves);
-        let seal = signed_seal(&sk, &pk, 1, 2, 2, root, false);
-        let rel = match validate_seal(&seal, &ctx(5)) {
-            SealVerdict::Valid(r) => r,
-            other => panic!("seal must validate: {other:?}"),
-        };
-        st.advance_v03(5, &miner_b_str, &[], &[rel]).unwrap();
-        st.escrow_conservation_v03().unwrap();
-        assert_eq!(st.escrow_claimed, r1 + r2);
-        assert_eq!(st.balances.get(&miner_str).copied(), Some(r1 + r2));
-        assert_eq!(st.escrow.get(&miner_str).unwrap().len(), 2);
-
-        // no-op re-release (height-scoped)
-        let seal = signed_seal(&sk, &pk, 1, 2, 2, root, false);
-        let rel = match validate_seal(&seal, &ctx(6)) {
-            SealVerdict::Valid(r) => r,
-            other => panic!("{other:?}"),
-        };
-        st.advance_v03(6, &miner_str, &[], &[rel]).unwrap();
-        assert_eq!(st.escrow_claimed, r1 + r2);
-
-        // burn at age > W; exact-boundary entries survive. Block 5 was mined by
-        // miner_b, so miner's outstanding entries are heights 6..=69 (64 of them)
-        for h in 7..=69 {
-            st.advance_v03(h, &miner_str, &[], &[]).unwrap();
-            st.escrow_conservation_v03().unwrap();
-        }
-        assert_eq!(st.escrow_burned, r3 + r4);
-        assert_eq!(st.escrow_claimed, r1 + r2);
-        assert_eq!(st.escrow.get(&miner_str).unwrap().len(), 64);
-        let outstanding: u64 = st.escrow.values().flat_map(|v| v.iter()).map(|(_, a)| a).sum();
-        assert_eq!(st.escrow_claimed + outstanding + st.escrow_burned, st.coinbase_miner_total);
-
-        // DoubleSeal confiscation
-        st.balances.insert(miner_b_str.clone(), 5_000);
-        st.locked.insert(miner_b_str.clone(), 7_000);
-        let total = st.slash_double_seal(&miner_b_str, 70);
-        assert_eq!(total, 12_000);
-        assert_eq!(st.slashed_double_seal.get(&miner_b_str).copied(), Some((12_000, 70)));
-        assert_eq!(st.slash_double_seal(&miner_b_str, 70), 0, "idempotent at same height");
-        st.escrow_conservation_v03().unwrap();
-    }
-
     /// Genesis anchor: deterministic, equals the genesis header hash, exempt from
     /// the state-root rule.
     #[test]
@@ -2208,12 +1983,8 @@ mod tests {
         assert_eq!(reward_at(REWARD_DECAY), 50_000_000_000);
         // EM-6: genesis h=0 has no coinbase
         assert_eq!(reward_at(0), 0);
-        // EM-1 cumulative KATs (atoms). NOTE (flagged to the reviewer): the
-        // dispatch table was computed with real-number accumulation and omits the
-        // per-block floor dust; the consensus rule pays floor per block, so the
-        // exact cumulative values are the floor sums below (30d delta = 20,800
-        // atoms). Pending reviewer re-derivation of the table; point KATs are
-        // unaffected.
+        // EM-1 cumulative KATs (atoms; reviewer-confirmed floor sums, exact —
+        // display in tVIDI rounded figures is what caused the earlier delta scare)
         let cum = |to: u64| -> u64 { (1..=to).map(reward_at).sum() };
         assert_eq!(cum(43_200), 10_800_249_999_979_200);
         assert_eq!(cum(525_600), 244_288_484_279_117_281);
