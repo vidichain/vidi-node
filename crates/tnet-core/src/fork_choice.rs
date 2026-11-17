@@ -1,4 +1,4 @@
-//! Fork choice (charter `.local/运营/fork-choice-reorg-charter-2026-11-17.md`,
+//! Fork choice (charter "fork-choice-reorg-charter-2026-11-17", internal doc,
 //! A3 stage-2 implementation on the v0.3 face).
 //!
 //! Sum-of-work chain selection with deterministic tie-breaks, reorg planning
@@ -26,7 +26,7 @@ use crate::v03::BlockV03;
 /// Maximum reorg depth D (charter §3, testnet initial value; params-file later).
 pub const MAX_REORG_DEPTH: u64 = 20;
 
-/// Per-block work (spec §11.7): v0.3全域 `1 << bits`; bits > 62 is rejected
+/// Per-block work (spec §11.7): v0.3 network-wide `1 << bits`; bits > 62 is rejected
 /// fail-closed (unreachable at planned difficulty; guards future parameter drift).
 pub fn block_work(bits: u8) -> Option<u64> {
     if bits > 62 {
@@ -277,7 +277,7 @@ mod tests {
         (b, h)
     }
 
-    /// FC-2: work definition — v0.3全域 1<<bits, fail-closed above 62.
+    /// FC-2: work definition — v0.3 network-wide 1<<bits, fail-closed above 62.
     #[test]
     fn fc2_work_definition() {
         assert_eq!(block_work(2), Some(4));

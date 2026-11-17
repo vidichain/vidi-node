@@ -1,6 +1,6 @@
 //! Block v0.3 — header/body binary face (genesis Step 1, FINAL spec 2026-11-17).
 //!
-//! Spec: `.local/运营/主网创世规格-v0.3-2026-11-17.md` (v0.3 FINAL). Wire top level:
+//! Spec: mainnet genesis spec v0.3, 2026-11-17 (internal doc; v0.3 FINAL). Wire top level:
 //!
 //! ```text
 //! block_wire = header_len varint || header || body_id(32B) || body_len varint || body
@@ -1293,7 +1293,7 @@ pub fn tx_root_v03(ids: &[String]) -> String {
 
 /// v0.3 difficulty schedule: the v2 rule from GENESIS — 30-block epochs, ±1 bit,
 /// clamp [1, BITS_MAX], START_BITS initial. The v1 10-block epoch segment is
-/// retired (spec §7: v0.3 全域 v2 规则；60s is a nominal retarget assumption).
+/// retired (spec §7: v0.3 uses the v2 rule at all heights; 60s is a nominal retarget assumption).
 pub fn bits_for_height_v03<F: Fn(u64) -> u64>(h: u64, ts_of: F) -> u32 {
     let mut bits = crate::START_BITS as i32;
     let mut e = crate::EPOCH2_BLOCKS;
