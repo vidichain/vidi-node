@@ -1053,6 +1053,27 @@ pub fn tx_root_v03(ids: &[String]) -> String {
     }
 }
 
+/// v0.3 difficulty schedule: the v2 rule from GENESIS — 30-block epochs, ±1 bit,
+/// clamp [1, BITS_MAX], START_BITS initial. The v1 10-block epoch segment is
+/// retired (spec §7: v0.3 全域 v2 规则；60s is a nominal retarget assumption).
+pub fn bits_for_height_v03<F: Fn(u64) -> u64>(h: u64, ts_of: F) -> u32 {
+    let mut bits = crate::START_BITS as i32;
+    let mut e = crate::EPOCH2_BLOCKS;
+    while h > e {
+        let el = ts_of(e).saturating_sub(ts_of(e - crate::EPOCH2_BLOCKS));
+        let adj: i32 = if el < crate::EPOCH2_IDEAL_S * 3 / 4 {
+            1
+        } else if el > crate::EPOCH2_IDEAL_S * 3 / 2 {
+            -1
+        } else {
+            0
+        };
+        bits = (bits + adj).clamp(1, crate::BITS_MAX as i32);
+        e += crate::EPOCH2_BLOCKS;
+    }
+    bits as u32
+}
+
 // ---------------- seals (§4: aggregation) ----------------
 
 /// leaf = sha256(DOMAIN_SEAL_LEAF || height_u64LE || header_hash(32B))

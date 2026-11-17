@@ -69,13 +69,29 @@ impl<'a> Reader<'a> {
     pub(crate) fn varint(&mut self, what: &str) -> R<u64> {
         let mut v: u64 = 0;
         let mut shift = 0u32;
+        let mut bytes = 0usize;
         loop {
             let b = self.u8(what)?;
+            bytes += 1;
             if shift >= 64 {
                 return Err(BinError(format!("varint {what}: too long")));
             }
             v |= ((b & 0x7f) as u64) << shift;
             if b & 0x80 == 0 {
+                // canonical (genesis SPEC-14): reject non-shortest encodings, e.g.
+                // 0x80 0x00 for 0 — two encodings of one value would mean two hashes.
+                // Safe for the live v0.2 ledger: every stored line was written by the
+                // same Writer, which only emits shortest form.
+                let expected = if v == 0 {
+                    1
+                } else {
+                    ((64 - v.leading_zeros() as usize) + 6) / 7
+                };
+                if bytes != expected {
+                    return Err(BinError(format!(
+                        "varint {what}: non-canonical encoding ({bytes}B for value {v})"
+                    )));
+                }
                 return Ok(v);
             }
             shift += 7;
