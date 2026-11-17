@@ -37,12 +37,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tnet_core::fork_choice::{chain_work, plan_reorg, plan_rollback, requeue_txs, PlanError, MAX_REORG_DEPTH};
 use tnet_core::state_v03::{state_root_v03, StateV03};
 use tnet_core::v03::{
-    assemble_block, bits_for_height_v03, block_hash_v03, decode_block_v03, decode_tx_v03,
-    encode_block_v03, encode_tx_v03, genesis_anchor, merkle_root, pow_seed_v03, seal_id_v03,
-    tx_id_v03, tx_root_of_body, tx_sign_msg, validate_seal, validate_state_root_rule,
-    validate_ts_v03, vouch_id_v03, AssembleParams, BlockV03, BodyV03, CHAIN_ID_TESTNET,
-    FEES_ACTIVE, SealCtx, SealRelease, SealVerdict, TxV03, STATE_ROOT_EVERY, VOUCHES_ACTIVE,
-    MAX_TXS,
+    assemble_block, bits_for_height_v03, block_hash_v03, decode_block_v03, decode_seal_v03,
+    decode_tx_v03, encode_block_v03, encode_seal_v03, encode_tx_v03, genesis_anchor, merkle_root,
+    pow_seed_v03, seal_id_v03, tx_id_v03, tx_root_of_body, tx_sign_msg, validate_seal,
+    validate_state_root_rule, validate_ts_v03, vouch_id_v03, AssembleParams, BlockV03, BodyV03,
+    CHAIN_ID_TESTNET, FEES_ACTIVE, SealCtx, SealRelease, SealVerdict, SealV03, TxV03,
+    STATE_ROOT_EVERY, VOUCHES_ACTIVE, MAX_SEALS, MAX_TXS,
 };
 use tnet_core::wire_bin::{
     frame, hello_decode, hello_encode, unframe, MAX_FRAME, MSG_BLKS, MSG_BLOCK, MSG_GET,
@@ -773,17 +773,22 @@ fn template_placeholder_miner() -> [u8; 33] {
 }
 
 /// The acceptance transition over a DRAFT block (same assemble_block +
-/// state_transition pair the live acceptance path uses — no second state
-/// machine). Pure with respect to the chain: runs on a state clone.
-/// Some(proj) = the txs all pass; None = at least one does not.
+/// validate_body_seals + state_transition chain the live acceptance path uses
+/// — no second state machine). Pure with respect to the chain: runs on a
+/// state clone. Seal releases/slash offenders flow into the transition
+/// exactly like acceptance, so the checkpoint state root the template hands
+/// out already includes them. Err = a seal was rejected or a tx failed.
+#[allow(clippy::too_many_arguments)]
 fn template_transition(
     c: &Chain,
+    view: &ChainView,
     h: u64,
     prev: [u8; 32],
     bits: u8,
     miner: [u8; 33],
     txs: &[TxV03],
-) -> Option<StateV03> {
+    seals: &[SealV03],
+) -> Result<StateV03, String> {
     let params = AssembleParams {
         height: h,
         prev,
@@ -796,19 +801,66 @@ fn template_transition(
     };
     let draft = assemble_block(
         &params,
-        &BodyV03 { txs: txs.to_vec(), seals: vec![], vouches: vec![] },
-    )
-    .ok()?;
+        &BodyV03 { txs: txs.to_vec(), seals: seals.to_vec(), vouches: vec![] },
+    )?;
+    let (releases, offenders) = validate_body_seals(&draft, view)?;
     let mut proj = c.state.clone();
-    state_transition(&mut proj, &draft, &[], &[]).ok()?;
-    Some(proj)
+    state_transition(&mut proj, &draft, &releases, &offenders)?;
+    Ok(proj)
+}
+
+/// Seal admission gate for the template (runs ONCE, before the tx-prefix
+/// loop): every seal must validate through the SAME validate_body_seals the
+/// acceptance chain uses — a Reject anywhere rejects the whole template with
+/// the offending seal named (silent drops would let miners build blocks the
+/// node is guaranteed to reject). DoubleSeal offenders ride along exactly
+/// like acceptance: their release is dropped and the slash lands inside the
+/// transition, so the state root still accounts for them.
+fn template_seal_check(
+    c: &Chain,
+    view: &ChainView,
+    h: u64,
+    prev: [u8; 32],
+    bits: u8,
+    miner: [u8; 33],
+    seals: &[SealV03],
+) -> Result<(), String> {
+    let probe = |txs: &[TxV03]| {
+        template_transition(c, view, h, prev, bits, miner, txs, seals).map(|_| ())
+    };
+    if probe(&[]).is_ok() {
+        return Ok(());
+    }
+    // attribute the failure: seal validation is per-seal (count/root/range/
+    // sig checks run against the chain view), so the first seal that fails on
+    // its own is the first bad one in the request
+    for (i, sl) in seals.iter().enumerate() {
+        let mut single = Vec::with_capacity(1);
+        single.push(sl.clone());
+        if let Err(e) = template_transition(c, view, h, prev, bits, miner, &[], &single) {
+            let id = seal_id_v03(sl).map(|v| hexs(&v)).unwrap_or_else(|_| "unidable".into());
+            return Err(format!("seal[{i}] {id} rejected: {e}"));
+        }
+    }
+    // combined failure with every seal passing individually: report verbatim
+    Err(
+        template_transition(c, view, h, prev, bits, miner, &[], seals)
+            .expect_err("seal check failed above"),
+    )
 }
 
 /// Build the miner template for h = tip+1 (caller is the rpc session thread).
 /// Holds the chain lock throughout: the pinned tx prefix, the mempool eviction
 /// and the state root must be one consistent snapshot (amendment: the txs in
-/// the response are byte-for-byte the set the state root was computed on).
-fn build_template(ctx: &GossipCtx, miner: [u8; 33]) -> serde_json::Value {
+/// the response are byte-for-byte the set the state root was computed on —
+/// and the same holds for the seals: the sealed set in the response echo, the
+/// set inside the state-root transition and the set the miner puts into its
+/// block are one and the same).
+fn build_template(
+    ctx: &GossipCtx,
+    miner: [u8; 33],
+    seals: Vec<SealV03>,
+) -> serde_json::Value {
     let mut c = lock_ok(&ctx.chain);
     let h = c.tip_height() + 1;
     let prev = c.tip_hash();
@@ -821,16 +873,35 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33]) -> serde_json::Value {
             c.rows[(hh - 1) as usize].block.header.ts
         }
     });
+    // shared immutable view for seal validation (same shape accept_phase1 and
+    // the ledger replay build)
+    let view = ChainView {
+        anchor: c.anchor(),
+        hashes: &c.hashes,
+        rows: &c.rows,
+        pubkeys: &c.state.pubkeys,
+        sealed_ranges: &c.state.sealed_ranges,
+    };
+    // seals gate first: a rejected seal fails the whole template here, before
+    // any tx-prefix work (see template_seal_check)
+    if let Err(e) = template_seal_check(&c, &view, h, prev, bits as u8, miner, &seals) {
+        println!("template: seal rejected at h={h}: {e}");
+        return serde_json::json!({ "err": e });
+    }
     // deterministic pinned prefix: mempool head, <= MAX_TXS, truncated at the
     // FIRST tx the acceptance transition rejects. Failure is monotone in
     // prefix length (signatures are checked list-wide, apply aborts in
     // order), so the longest passing prefix ends right before the first
-    // failing tx; that one is evicted from the mempool (printed).
+    // failing tx; that one is evicted from the mempool (printed). Seals are
+    // already gate-cleared, so failures below are tx-caused.
     let mut prefix: Vec<TxV03> = c.mempool.iter().take(MAX_TXS).cloned().collect();
     let mut pinned_proj: Option<StateV03> = None;
     let mut pinned_len = 0usize;
     for i in (0..=prefix.len()).rev() {
-        pinned_proj = template_transition(&c, h, prev, bits as u8, miner, &prefix[..i]);
+        pinned_proj = template_transition(
+            &c, &view, h, prev, bits as u8, miner, &prefix[..i], &seals,
+        )
+        .ok();
         if pinned_proj.is_some() {
             pinned_len = i;
             break;
@@ -845,8 +916,9 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33]) -> serde_json::Value {
     }
     prefix.truncate(pinned_len);
     // checkpoint heights carry the post-block state root, computed through the
-    // SAME transition that validated the pinned prefix (the coinbase at h is
-    // credited to `miner` — see template_placeholder_miner)
+    // SAME transition that validated the pinned prefix — seal releases and
+    // slashes included (the coinbase at h is credited to `miner` — see
+    // template_placeholder_miner)
     let state_root_hex = if h % STATE_ROOT_EVERY == 0 {
         pinned_proj.map(|p| hexs(&state_root_v03(&p)))
     } else {
@@ -859,6 +931,15 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33]) -> serde_json::Value {
             Err(_) => String::new(),
         })
         .collect();
+    // real echo: byte-exact wire faces of the seals that participated in the
+    // state root (miner asserts these are exactly what goes into its block)
+    let seals_echo: Vec<String> = seals
+        .iter()
+        .map(|s| match encode_seal_v03(s) {
+            Ok(f) => hexs(&f),
+            Err(_) => String::new(),
+        })
+        .collect();
     serde_json::json!({"template": {
         "height": h,
         "prev": hexs(&prev),
@@ -866,9 +947,9 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33]) -> serde_json::Value {
         "prev_ts": prev_ts,
         "state_root": state_root_hex,
         "txs": txs_hex,
-        // seals that actually participated in the state root — empty until
-        // the template accepts seals (requests carrying them are rejected)
-        "seals_echo": [],
+        // seals that actually participated in the state root — empty when the
+        // request carries none (byte-exact encode_seal_v03 faces)
+        "seals_echo": seals_echo,
         // the identity the checkpoint root was computed for (echo for the
         // miner-side assertion block.header.miner == template.miner)
         "miner": hexs(&miner),
@@ -1554,36 +1635,73 @@ fn run_node_rpc(addr: String, ctx: GossipCtx) {
                         resp
                     }
                     Some(k) if k == "template" => {
-                        // Miner block template (T1-node): everything the tip
-                        // answer does not carry — node-side retargeted bits,
-                        // the prev-ts half of the ts rule, and at checkpoint
-                        // heights the post-block state root through the SAME
-                        // acceptance transition. Seals are explicitly
-                        // rejected (no standalone seal decode on the pub face
-                        // yet) — never silently ignored.
-                        let n_seals =
-                            req["template"]["seals"].as_array().map_or(0, |a| a.len());
-                        if n_seals > 0 {
-                            serde_json::json!({"err": "seals not supported in template yet"})
-                        } else {
-                            let miner = match req["template"]["miner"].as_str() {
-                                None | Some("") => Ok(template_placeholder_miner()),
-                                Some(s) => match unhex(s) {
-                                    Err(e) => Err(format!("bad miner hex: {e}")),
-                                    Ok(b) => match <[u8; 33]>::try_from(b) {
-                                        Err(_) => Err("miner not 33B".to_string()),
-                                        Ok(m) if m[0] != 0x01 => {
-                                            Err("miner ver byte != 0x01".to_string())
-                                        }
-                                        Ok(m) => Ok(m),
-                                    },
-                                },
-                            };
-                            match miner {
-                                Err(e) => serde_json::json!({"err": e}),
-                                Ok(m) => build_template(&ctx, m),
+                        // Miner block template (T1-node; C1: seals supported).
+                        // Everything the tip answer does not carry — node-side
+                        // retargeted bits, the prev-ts half of the ts rule, and
+                        // at checkpoint heights the post-block state root
+                        // through the SAME acceptance transition, seal
+                        // releases/slashes included. Seals travel as
+                        // encode_seal_v03 hex; any undecodable or rejected seal
+                        // fails the whole template with the seal named.
+                        let seals = match req["template"]["seals"].as_array() {
+                            None => {
+                                match req["template"]["seals"] {
+                                    serde_json::Value::Null => Ok(Vec::new()),
+                                    _ => Err("seals must be an array of hex strings".to_string()),
+                                }
                             }
-                        }
+                            Some(arr) => {
+                                if arr.len() > MAX_SEALS {
+                                    Err(format!("too many seals: {} > MAX_SEALS={MAX_SEALS}", arr.len()))
+                                } else {
+                                    let mut out = Vec::with_capacity(arr.len());
+                                    let mut res = Ok(());
+                                    for (i, v) in arr.iter().enumerate() {
+                                        let parsed = v
+                                            .as_str()
+                                            .ok_or_else(|| format!("seal[{i}] is not a string"))
+                                            .and_then(|s| {
+                                                unhex(s).map_err(|e| format!("seal[{i}] bad hex: {e}"))
+                                            })
+                                            .and_then(|b| {
+                                                decode_seal_v03(&b)
+                                                    .map_err(|e| format!("seal[{i}] decode: {e}"))
+                                            });
+                                        match parsed {
+                                            Ok(s) => out.push(s),
+                                            Err(e) => {
+                                                res = Err(e);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    res.map(|_| out)
+                                }
+                            }
+                        };
+                        let resp = match seals {
+                            Err(e) => serde_json::json!({"err": e}),
+                            Ok(seals) => {
+                                let miner = match req["template"]["miner"].as_str() {
+                                    None | Some("") => Ok(template_placeholder_miner()),
+                                    Some(s) => match unhex(s) {
+                                        Err(e) => Err(format!("bad miner hex: {e}")),
+                                        Ok(b) => match <[u8; 33]>::try_from(b) {
+                                            Err(_) => Err("miner not 33B".to_string()),
+                                            Ok(m) if m[0] != 0x01 => {
+                                                Err("miner ver byte != 0x01".to_string())
+                                            }
+                                            Ok(m) => Ok(m),
+                                        },
+                                    },
+                                };
+                                match miner {
+                                    Err(e) => serde_json::json!({"err": e}),
+                                    Ok(m) => build_template(&ctx, m, seals),
+                                }
+                            }
+                        };
+                        resp
                     }
                     Some(k) if k == "pool" => {
                         let c = lock_ok(&ctx.chain);
