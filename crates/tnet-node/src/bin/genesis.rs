@@ -26,7 +26,7 @@
 
 // Copyright 2026 The VIDI Project Authors
 // SPDX-License-Identifier: Apache-2.0
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -217,6 +217,218 @@ struct ChainView<'a> {
 /// index; this format replays through decode_block_v03 unchanged.
 fn ledger_path(data: &Path) -> PathBuf {
     data.join("genesis_ledger.jsonl")
+}
+
+// ---------------- mempool WAL (S2: restart-safe tx pool) ----------------
+
+/// WAL file location: inside the node data directory (never the repo root),
+/// one JSON record per line — `{"add":"<canonical tx face hex>"}` or the
+/// tombstone `{"del":"<tx_id hex>"}`.
+fn mempool_wal_path(data: &Path) -> PathBuf {
+    data.join("mempool.wal")
+}
+
+/// Append-only mempool WAL. Write discipline (x402 ledger order): the record
+/// is fsynced BEFORE the in-memory pool is touched, so a crash can only ever
+/// leave "disk has it, memory does not" — the startup replay restores that.
+/// The inverse window (memory says yes, disk says no) never opens: a failed
+/// WAL write rejects the tx outright (fail-closed) instead of acknowledging
+/// one a restart would silently lose. Every pool mutation site already holds
+/// the chain lock, so the WAL mutex is only ever taken under it (no
+/// lock-order inversion, no interleaved records).
+struct MempoolWal {
+    path: PathBuf,
+    inner: Mutex<WalInner>,
+}
+
+struct WalInner {
+    /// Lazily opened append handle; None until the first write (or until the
+    /// startup compaction installs a fresh one).
+    file: Option<std::fs::File>,
+    /// tx_id hex values whose latest WAL record is an add — skips redundant
+    /// writes and keeps tombstones targeted (never a del for an id the WAL
+    /// does not hold).
+    live: HashSet<String>,
+}
+
+impl MempoolWal {
+    fn new(path: PathBuf) -> MempoolWal {
+        MempoolWal {
+            path,
+            inner: Mutex::new(WalInner { file: None, live: HashSet::new() }),
+        }
+    }
+
+    /// Persist one add record. Idempotent for a live id (pool admission
+    /// dedupes by tx_id; this keeps the WAL side idempotent too, e.g. a reorg
+    /// requeue racing nothing — everything is under the chain lock).
+    fn append_add(&self, face_hex: &str, id_hex: &str) -> Result<(), String> {
+        let mut g = lock_ok(&self.inner);
+        if g.live.contains(id_hex) {
+            return Ok(());
+        }
+        wal_write_line(&mut g, &self.path, &format!("{{\"add\":\"{face_hex}\"}}\n"))?;
+        g.live.insert(id_hex.to_string());
+        Ok(())
+    }
+
+    /// Persist one del (tombstone) record. A del for an id the WAL does not
+    /// hold is a no-op — block txs that were never pooled write nothing.
+    fn append_del(&self, id_hex: &str) -> Result<(), String> {
+        let mut g = lock_ok(&self.inner);
+        if !g.live.contains(id_hex) {
+            return Ok(());
+        }
+        wal_write_line(&mut g, &self.path, &format!("{{\"del\":\"{id_hex}\"}}\n"))?;
+        g.live.remove(id_hex);
+        Ok(())
+    }
+}
+
+/// Write + fsync one WAL line, opening the append handle on first use.
+fn wal_write_line(g: &mut WalInner, path: &Path, line: &str) -> Result<(), String> {
+    if g.file.is_none() {
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|e| format!("wal open {}: {e}", path.display()))?;
+        g.file = Some(f);
+    }
+    let f = g.file.as_mut().unwrap();
+    f.write_all(line.as_bytes()).map_err(|e| format!("wal write: {e}"))?;
+    f.sync_all().map_err(|e| format!("wal fsync: {e}"))
+}
+
+/// Startup replay: rebuild the pool from the WAL. Every add record passes the
+/// SAME fail-closed admission surface (canonical decode + genesis fee rule);
+/// a bad line is skipped LOUDLY (line number + reason) — never silently. Live
+/// adds survive their dels in original order; the file is then compacted to
+/// the live set (tmp + fsync + rename) so restarts do not grow it without
+/// bound. Returns the restored pool plus a WAL ready for appends.
+fn replay_mempool_wal(data: &Path) -> (Vec<TxV03>, Arc<MempoolWal>) {
+    replay_mempool_wal_at(&mempool_wal_path(data), MEMPOOL_CAP)
+}
+
+fn replay_mempool_wal_at(path: &Path, cap: usize) -> (Vec<TxV03>, Arc<MempoolWal>) {
+    let existed = path.exists();
+    let mut live: Vec<(String, TxV03)> = Vec::new(); // (id_hex, tx) in pool order
+    let mut lines = 0usize;
+    let mut skipped = 0usize;
+    if existed {
+        let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
+            eprintln!("mempool WAL: read failed ({e}); starting with an empty pool");
+            String::new()
+        });
+        for (i, line) in text.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            lines += 1;
+            let lineno = i + 1;
+            let v: serde_json::Value = match serde_json::from_str(line) {
+                Ok(v) => v,
+                Err(e) => {
+                    skipped += 1;
+                    eprintln!("mempool WAL line {lineno}: skipped (parse: {e})");
+                    continue;
+                }
+            };
+            if let Some(add_hex) = v["add"].as_str() {
+                match replay_check_add(add_hex, cap, &live) {
+                    Ok((id_hex, t)) => live.push((id_hex, t)),
+                    Err(e) => {
+                        skipped += 1;
+                        eprintln!("mempool WAL line {lineno}: add skipped ({e})");
+                    }
+                }
+            } else if let Some(del_hex) = v["del"].as_str() {
+                match unhex(del_hex) {
+                    Ok(id) if id.len() == 32 => {
+                        let id_hex = hexs(&id);
+                        match live.iter().position(|(x, _)| *x == id_hex) {
+                            Some(p) => {
+                                live.remove(p);
+                            }
+                            None => {
+                                skipped += 1;
+                                eprintln!(
+                                    "mempool WAL line {lineno}: del skipped (unknown tx_id {id_hex})"
+                                );
+                            }
+                        }
+                    }
+                    _ => {
+                        skipped += 1;
+                        eprintln!("mempool WAL line {lineno}: del skipped (bad tx_id hex)");
+                    }
+                }
+            } else {
+                skipped += 1;
+                eprintln!("mempool WAL line {lineno}: skipped (neither add nor del)");
+            }
+        }
+    }
+    // compact: rewrite only the live adds (atomic tmp + fsync + rename) so the
+    // WAL cannot grow without bound across restarts. On failure the original
+    // file is kept — the restored pool above is already correct either way,
+    // and appends continue against it.
+    if existed {
+        let compact = (|| -> Result<(), String> {
+            let mut body = String::new();
+            for (_, t) in &live {
+                match encode_tx_v03(t) {
+                    Ok(f) => body.push_str(&format!("{{\"add\":\"{}\"}}\n", hexs(&f))),
+                    Err(e) => eprintln!("mempool WAL: compact re-encode failed ({e}); line dropped"),
+                }
+            }
+            let tmp = path.with_extension("wal.tmp");
+            std::fs::write(&tmp, body).map_err(|e| format!("tmp write: {e}"))?;
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&tmp)
+                .map_err(|e| format!("tmp reopen: {e}"))?;
+            f.sync_all().map_err(|e| format!("tmp fsync: {e}"))?;
+            std::fs::rename(&tmp, path).map_err(|e| format!("rename: {e}"))
+        })();
+        match compact {
+            Ok(()) => {}
+            Err(e) => eprintln!("mempool WAL: compaction failed ({e}); keeping the original file"),
+        }
+        println!(
+            "mempool WAL: {lines} line(s) replayed, {} tx(s) live, {skipped} skipped",
+            live.len()
+        );
+    }
+    let wal = Arc::new(MempoolWal::new(path.to_path_buf()));
+    {
+        let mut g = lock_ok(&wal.inner);
+        g.live = live.iter().map(|(x, _)| x.clone()).collect();
+        // pre-open the append handle on the (possibly compacted) file so the
+        // first pool mutation never pays the open cost mid-lock
+        if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            g.file = Some(f);
+        }
+    }
+    (live.into_iter().map(|(_, t)| t).collect(), wal)
+}
+
+/// Admission-surface checks for one replayed add record: canonical decode,
+/// genesis fee rule, duplicate tx_id, remaining pool capacity. Ok = (id_hex, tx).
+fn replay_check_add(add_hex: &str, cap: usize, live: &[(String, TxV03)]) -> Result<(String, TxV03), String> {
+    let face = unhex(add_hex)?;
+    let t = decode_tx_v03(&face)?;
+    if !FEES_ACTIVE && t.fee != 0 {
+        return Err("fee surfaces are fail-closed to zero until fees activate".into());
+    }
+    let id_hex = hexs(&tx_id_v03(&t)?);
+    if live.iter().any(|(x, _)| *x == id_hex) {
+        return Err(format!("duplicate add for tx_id {id_hex}"));
+    }
+    if live.len() >= cap {
+        return Err(format!("pool at cap ({cap}); add skipped"));
+    }
+    Ok((id_hex, t))
 }
 
 fn load_chain(data: &Path) -> Chain {
@@ -512,10 +724,13 @@ fn state_transition(
 
 /// Commit (caller holds the lock): re-check continuity, append the ledger
 /// BEFORE any memory mutation (a failed append must leave no ghost state),
-/// then swap the state in and update the chain.
+/// tombstone the consumed pool txs in the WAL (S2 convergence: mined-in txs
+/// must not resurrect on restart), then swap the state in and update the
+/// chain.
 fn commit_row(
     c: &mut Chain,
     data: &Path,
+    wal: &MempoolWal,
     b: &BlockV03,
     proj: StateV03,
     gpu_flag: bool,
@@ -525,6 +740,23 @@ fn commit_row(
     }
     let hash = block_hash_v03(b)?;
     append_ledger(data, &Row { block: b.clone(), hash, gpu_verified: gpu_flag })?;
+    // S2 WAL convergence: the pooled txs this block consumes (their mined
+    // copies and any same-(from,nonce) supersedes) are tombstoned before the
+    // pool mutation, right after the durable ledger append. A failed tombstone
+    // is loud but non-fatal: the block is already in the ledger, and a
+    // resurrected tx would just be evicted again by the next template (its
+    // nonce is applied) — the pool self-heals.
+    let consumed: Vec<String> = c
+        .mempool
+        .iter()
+        .filter(|m| b.body.txs.iter().any(|t| t.from == m.from && t.nonce == m.nonce))
+        .filter_map(|m| tx_id_v03(m).ok().map(|i| hexs(&i)))
+        .collect();
+    for id in &consumed {
+        if let Err(e) = wal.append_del(id) {
+            eprintln!("WAL: tombstone {id} failed ({e}); replay may resurrect a mined tx until the next template eviction");
+        }
+    }
     c.state = proj;
     c.mempool
         .retain(|m| !b.body.txs.iter().any(|t| t.from == m.from && t.nonce == m.nonce));
@@ -549,6 +781,7 @@ fn accept_block(
     b: &BlockV03,
     chain: &Arc<Mutex<Chain>>,
     data: &Path,
+    wal: &MempoolWal,
     miner_rpc: &str,
     mode: Mode,
 ) -> Result<[u8; 32], String> {
@@ -567,7 +800,7 @@ fn accept_block(
     };
     let hash = {
         let mut c = lock_ok(chain);
-        commit_row(&mut c, data, b, proj, gpu_flag)?
+        commit_row(&mut c, data, wal, b, proj, gpu_flag)?
     };
     Ok(hash)
 }
@@ -636,6 +869,9 @@ struct GossipCtx {
     data: PathBuf,
     mode: Mode,
     miner_rpc: String,
+    /// S2 mempool WAL: every pool mutation fsyncs a record before memory;
+    /// startup replay restores the pool (see MempoolWal).
+    wal: Arc<MempoolWal>,
     /// follower side: the single ordering uplink writer
     uplink: Arc<Mutex<Option<Arc<Mutex<TcpStream>>>>>,
     /// ordering side: (peer addr, writer) for every live gossip connection
@@ -729,12 +965,15 @@ fn broadcast_tx(ctx: &GossipCtx, face: &[u8]) {
 /// The single mempool-admission gate for txs (RPC submit and gossip MSG_TXS
 /// share it, contract §3/§4): canonical decode (TX_MAX_BYTES-capped,
 /// trailing/truncation fail-closed), genesis fee rule (fail-closed to zero
-/// until the Forks table activates fees), dedupe by tx_id, MEMPOOL_CAP.
+/// until the Forks table activates fees), dedupe by tx_id, MEMPOOL_CAP, then
+/// the S2 WAL add (fsynced BEFORE the pool mutation — x402 ledger order).
 /// Caller holds the chain lock.
 /// Ok(Some(id_hex)) = fresh insert (caller may relay); Ok(None) = already
 /// pooled (no news, no relay — this is the broadcast-loop breaker);
-/// Err = rejected with the reason (no panic, nothing mutated).
-fn admit_tx_locked(c: &mut Chain, face: &[u8]) -> Result<Option<String>, String> {
+/// Err = rejected with the reason (no panic, nothing mutated — a failed WAL
+/// write rejects the tx rather than acknowledging one a restart would lose;
+/// cap rejects never touch the WAL).
+fn admit_tx_locked(c: &mut Chain, wal: &MempoolWal, face: &[u8]) -> Result<Option<String>, String> {
     let t = decode_tx_v03(face)?;
     // genesis fail-closed: fees are inactive (FEES_ACTIVE=false); the Forks
     // table relaxes this gate when they activate — mirror assemble_block and
@@ -753,6 +992,12 @@ fn admit_tx_locked(c: &mut Chain, face: &[u8]) -> Result<Option<String>, String>
     if c.mempool.len() >= MEMPOOL_CAP {
         return Err(format!("mempool at cap ({MEMPOOL_CAP}); tx rejected"));
     }
+    // S2 WAL: fsync the add BEFORE the pool mutation. Crash between fsync and
+    // push leaves the tx on disk only — the startup replay restores it. The
+    // face is re-encoded from the decoded tx so the WAL always stores the
+    // canonical bytes, never a caller-controlled echo.
+    let face_hex = hexs(&encode_tx_v03(&t).map_err(|e| format!("tx re-encode: {e}"))?);
+    wal.append_add(&face_hex, &id_hex)?;
     c.mempool.push(t);
     Ok(Some(id_hex))
 }
@@ -911,6 +1156,12 @@ fn build_template(
         if let Ok(id) = tx_id_v03(&prefix[pinned_len]) {
             let id_hex = hexs(&id);
             println!("template: evicting tx {id_hex} (rejected by the acceptance transition)");
+            // S2 WAL: the eviction must survive a restart — tombstone before
+            // the pool mutation. Failure is loud and non-fatal: the replayed
+            // tx would fail the same transition and be evicted again.
+            if let Err(e) = ctx.wal.append_del(&id_hex) {
+                eprintln!("WAL: tombstone {id_hex} failed ({e}); evicted tx may reappear after restart");
+            }
             c.mempool.retain(|m| tx_id_v03(m).map(|x| x != id).unwrap_or(true));
         }
     }
@@ -1030,7 +1281,7 @@ fn ordering_conn_loop(sock: TcpStream, peer: SocketAddr, ctx: GossipCtx) {
             }
             MSG_HIT => {
                 match decode_block_v03(&payload) {
-                    Ok(b) => match accept_block(&b, &ctx.chain, &ctx.data, &ctx.miner_rpc, ctx.mode)
+                    Ok(b) => match accept_block(&b, &ctx.chain, &ctx.data, &ctx.wal, &ctx.miner_rpc, ctx.mode)
                     {
                         Ok(_) => broadcast_block(&ctx, &b),
                         Err(e) => {
@@ -1055,7 +1306,7 @@ fn ordering_conn_loop(sock: TcpStream, peer: SocketAddr, ctx: GossipCtx) {
                 // silent so a broadcast can never loop; rejects only log.
                 let outcome = {
                     let mut c = lock_ok(&ctx.chain);
-                    admit_tx_locked(&mut c, &payload)
+                    admit_tx_locked(&mut c, &ctx.wal, &payload)
                 };
                 match outcome {
                     Ok(Some(id)) => {
@@ -1164,7 +1415,7 @@ fn follower_on_blks(ctx: &GossipCtx, blocks: Vec<BlockV03>) {
     };
     if blocks[0].header.height == my_h + 1 && blocks[0].header.prev == my_hash {
         for b in &blocks {
-            if let Err(e) = accept_block(b, &ctx.chain, &ctx.data, &ctx.miner_rpc, ctx.mode) {
+            if let Err(e) = accept_block(b, &ctx.chain, &ctx.data, &ctx.wal, &ctx.miner_rpc, ctx.mode) {
                 eprintln!("gossip: BLKS apply failed at h={}: {e}", b.header.height);
                 send_tip(ctx);
                 return;
@@ -1260,7 +1511,7 @@ fn follower_on_blks(ctx: &GossipCtx, blocks: Vec<BlockV03>) {
             );
             let skip_gpu = skip_gpu_env();
             let mut c = lock_ok(&ctx.chain);
-            if execute_reorg(&mut c, &ctx.data, plan, backlog, !skip_gpu).is_err() {
+            if execute_reorg(&mut c, &ctx.data, &ctx.wal, plan, backlog, !skip_gpu).is_err() {
                 // logged inside; leave the chain as-is (fail-closed)
             }
         }
@@ -1274,6 +1525,7 @@ fn follower_on_blks(ctx: &GossipCtx, blocks: Vec<BlockV03>) {
 fn execute_reorg(
     c: &mut Chain,
     data: &Path,
+    wal: &MempoolWal,
     plan: tnet_core::fork_choice::ReorgPlan,
     backlog: Vec<TxV03>,
     target_check: bool,
@@ -1302,11 +1554,38 @@ fn execute_reorg(
         let mut proj = c.state.clone();
         state_transition(&mut proj, b, &releases, &offenders)
             .map_err(|e| format!("reorg branch h={} transition failed: {e}", b.header.height))?;
-        commit_row(c, data, b, proj, false)
+        commit_row(c, data, wal, b, proj, false)
             .map_err(|e| format!("reorg branch h={} commit failed: {e}", b.header.height))?;
     }
     let applied = c.state.nonces.clone();
+    let pool_before: HashSet<String> = c
+        .mempool
+        .iter()
+        .filter_map(|m| tx_id_v03(m).ok().map(|i| hexs(&i)))
+        .collect();
     let (queued, dropped) = requeue_txs(&backlog, &mut c.mempool, &applied, MEMPOOL_CAP);
+    // S2 WAL convergence: rolled-back txs were tombstoned when first mined;
+    // whatever re-enters the pool here is re-added to the WAL (fsync) so a
+    // restart keeps it. Txs that stay out (cap / dup / nonce-consumed) keep
+    // their tombstones — nothing to write for them.
+    for t in &backlog {
+        let Ok(id) = tx_id_v03(t) else { continue };
+        let id_hex = hexs(&id);
+        let now_pooled = c
+            .mempool
+            .iter()
+            .any(|m| tx_id_v03(m).map(|x| x == id).unwrap_or(false));
+        if now_pooled && !pool_before.contains(&id_hex) {
+            match encode_tx_v03(t) {
+                Ok(f) => {
+                    if let Err(e) = wal.append_add(&hexs(&f), &id_hex) {
+                        eprintln!("WAL: re-add {id_hex} failed ({e}); requeued tx may be lost on restart");
+                    }
+                }
+                Err(e) => eprintln!("WAL: re-add {id_hex} encode failed ({e})"),
+            }
+        }
+    }
     println!(
         "REORG apply: fork={} rolled_back={} applied={} requeued={queued} dropped={dropped} pool={}",
         plan.fork_height,
@@ -1352,9 +1631,14 @@ fn follower_conn_loop(sock: TcpStream, ctx: GossipCtx) -> String {
                             (c.tip_height(), c.tip_hash())
                         };
                         if b.header.height == my_h + 1 && b.header.prev == my_hash {
-                            if let Err(e) =
-                                accept_block(&b, &ctx.chain, &ctx.data, &ctx.miner_rpc, ctx.mode)
-                            {
+                            if let Err(e) = accept_block(
+                                &b,
+                                &ctx.chain,
+                                &ctx.data,
+                                &ctx.wal,
+                                &ctx.miner_rpc,
+                                ctx.mode,
+                            ) {
                                 eprintln!("gossip: BLOCK apply failed h={}: {e}", b.header.height);
                                 send_tip(&ctx);
                             }
@@ -1407,7 +1691,7 @@ fn follower_conn_loop(sock: TcpStream, ctx: GossipCtx) -> String {
                     // fans), so the chain of relays always ends here.
                     let outcome = {
                         let mut c = lock_ok(&ctx.chain);
-                        admit_tx_locked(&mut c, &payload)
+                        admit_tx_locked(&mut c, &ctx.wal, &payload)
                     };
                     match outcome {
                         Ok(Some(id)) => println!("gossip: tx {id} pooled from ordering"),
@@ -1459,7 +1743,7 @@ fn degraded_accept(
     face: Vec<u8>,
     ctx: &GossipCtx,
 ) -> serde_json::Value {
-    match accept_block(b, &ctx.chain, &ctx.data, &ctx.miner_rpc, ctx.mode) {
+    match accept_block(b, &ctx.chain, &ctx.data, &ctx.wal, &ctx.miner_rpc, ctx.mode) {
         Ok(h) => {
             eprintln!(
                 "DEGRADED local acceptance h={} (ordering unreachable); fork-choice will reconcile",
@@ -1544,7 +1828,14 @@ fn run_node_rpc(addr: String, ctx: GossipCtx) {
                                 Err(e) => serde_json::json!({"hitr": {"ok": false, "err": format!("decode: {e}")}}),
                                 Ok(b) => {
                                     if ctx.mode.is_ordering_family() {
-                                        match accept_block(&b, &ctx.chain, &ctx.data, &ctx.miner_rpc, ctx.mode) {
+                                        match accept_block(
+                                            &b,
+                                            &ctx.chain,
+                                            &ctx.data,
+                                            &ctx.wal,
+                                            &ctx.miner_rpc,
+                                            ctx.mode,
+                                        ) {
                                             Ok(h) => {
                                                 broadcast_block(&ctx, &b);
                                                 serde_json::json!({"hitr": {"ok": true, "hash": hexs(&h), "height": b.header.height}})
@@ -1607,7 +1898,7 @@ fn run_node_rpc(addr: String, ctx: GossipCtx) {
                                 Ok(face) => {
                                     let outcome = {
                                         let mut c = lock_ok(&ctx.chain);
-                                        admit_tx_locked(&mut c, &face)
+                                        admit_tx_locked(&mut c, &ctx.wal, &face)
                                     };
                                     match outcome {
                                         Ok(Some(id)) => {
@@ -1783,6 +2074,13 @@ fn main() {
         );
     }
     let chain = Arc::new(Mutex::new(load_chain(&data)));
+    // S2: restore the acknowledged-but-unmined txs from the WAL BEFORE any
+    // rpc/gossip thread exists — a restart no longer silently drops the pool.
+    let (restored_pool, wal) = replay_mempool_wal(&data);
+    {
+        let mut c = lock_ok(&chain);
+        c.mempool = restored_pool;
+    }
     {
         let c = lock_ok(&chain);
         println!(
@@ -1799,6 +2097,7 @@ fn main() {
         data: data.clone(),
         mode,
         miner_rpc: miner_rpc.clone(),
+        wal,
         uplink: Arc::new(Mutex::new(None)),
         fans: Arc::new(Mutex::new(Vec::new())),
     };
@@ -1841,4 +2140,302 @@ fn run_selftest() {
         "genesis anchor drifted"
     );
     println!("vidid-genesis selftest: anchor OK");
+}
+
+// ---------------- S2 mempool WAL tests ----------------
+
+#[cfg(test)]
+mod s2_wal_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use tnet_core::keys;
+    use tnet_core::state_v03::zero_addr;
+    use tnet_core::v03::{addr_bytes_of_pk, TX_KIND_LOCK};
+    use tnet_core::START_BITS;
+
+    /// Deterministic test key + a real ML-DSA-87-signed zero-amount lock tx
+    /// (passes admission, the template transition and block apply with zero
+    /// balance). Returns the decoded tx, its canonical face hex and tx_id hex.
+    fn make_signed_lock0(seed: [u8; 32], nonce: u64) -> (TxV03, String, String) {
+        let (sk, pk) = keys::keypair_from_seed(&seed);
+        let mut t = TxV03 {
+            kind: TX_KIND_LOCK,
+            from: addr_bytes_of_pk(&pk),
+            nonce,
+            fee: 0,
+            to: zero_addr(),
+            amount: 0,
+            ops: vec![],
+            first_pk: Some(pk.clone()),
+            sig: vec![],
+        };
+        let msg = tx_sign_msg(&t).expect("tx sign msg");
+        t.sig = keys::sign(&sk, &msg).expect("sign");
+        let face_hex = hexs(&encode_tx_v03(&t).expect("encode tx"));
+        let id_hex = hexs(&tx_id_v03(&t).expect("tx id"));
+        (t, face_hex, id_hex)
+    }
+
+    fn seeded(i: u64) -> [u8; 32] {
+        let mut s = [0u8; 32];
+        s[..8].copy_from_slice(&i.to_le_bytes());
+        s
+    }
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "s2-wal-{tag}-{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn s2_wal_replay_skips_bad_lines_loudly_and_compacts() {
+        let path = tmp_dir("badlines").join("mempool.wal");
+        let (_t_good, good_face, good_id) = make_signed_lock0(seeded(11), 0);
+        // structurally decodable but fee-gated (fee != 0 while FEES_ACTIVE=false)
+        let (sk, pk) = keys::keypair_from_seed(&seeded(12));
+        let mut t_fee = TxV03 {
+            kind: TX_KIND_LOCK,
+            from: addr_bytes_of_pk(&pk),
+            nonce: 0,
+            fee: 5,
+            to: zero_addr(),
+            amount: 0,
+            ops: vec![],
+            first_pk: Some(pk.clone()),
+            sig: vec![0u8; keys::SIG_LEN],
+        };
+        let msg = tx_sign_msg(&t_fee).unwrap();
+        t_fee.sig = keys::sign(&sk, &msg).unwrap();
+        let fee_face = hexs(&encode_tx_v03(&t_fee).unwrap());
+        std::fs::write(
+            &path,
+            format!(
+                "{{\"add\":\"{good_face}\"}}\n\
+                 not json at all\n\
+                 {{\"add\":\"zz-not-hex\"}}\n\
+                 {{\"del\":\"deadbeef\"}}\n\
+                 {{\"add\":\"{fee_face}\"}}\n\
+                 {{\"weird\":1}}\n\n"
+            ),
+        )
+        .unwrap();
+        let (pool, wal) = replay_mempool_wal_at(&path, MEMPOOL_CAP);
+        assert_eq!(pool.len(), 1, "only the good add survives");
+        assert_eq!(hexs(&tx_id_v03(&pool[0]).unwrap()), good_id);
+        // compaction rewrote the file down to the single live add
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 1, "compacted to one line: {text}");
+        assert!(text.contains(&good_face));
+        // the opened WAL accepts further appends and the tombstone lands
+        wal.append_del(&good_id).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 2, "tombstone appended");
+        assert!(text.contains(&format!("\"del\":\"{good_id}\"")));
+    }
+
+    #[test]
+    fn s2_wal_del_then_readd_keeps_pool_order() {
+        // A add, B add, del A (mined), A re-add (reorg backfill): live set must
+        // be [B, A] — B keeps its original slot, A rejoins at the tail.
+        let path = tmp_dir("readd").join("mempool.wal");
+        let (_, face_a, id_a) = make_signed_lock0(seeded(21), 0);
+        let (_, face_b, id_b) = make_signed_lock0(seeded(22), 0);
+        let wal = Arc::new(MempoolWal::new(path.clone()));
+        wal.append_add(&face_a, &id_a).unwrap();
+        wal.append_add(&face_b, &id_b).unwrap();
+        wal.append_del(&id_a).unwrap();
+        wal.append_add(&face_a, &id_a).unwrap();
+        // del for an id the WAL does not hold must be a clean no-op
+        wal.append_del(&hexs(&[9u8; 32])).unwrap();
+        let (pool, _) = replay_mempool_wal_at(&path, MEMPOOL_CAP);
+        let ids: Vec<String> = pool.iter().map(|t| hexs(&tx_id_v03(t).unwrap())).collect();
+        assert_eq!(ids, vec![id_b, id_a], "pool order after del+re-add");
+    }
+
+    #[test]
+    fn s2_wal_replay_truncates_at_cap() {
+        let path = tmp_dir("cap").join("mempool.wal");
+        let (_, face_a, id_a) = make_signed_lock0(seeded(31), 0);
+        let (_, face_b, id_b) = make_signed_lock0(seeded(32), 0);
+        let (_, face_c, _id_c) = make_signed_lock0(seeded(33), 0);
+        std::fs::write(
+            &path,
+            format!("{{\"add\":\"{face_a}\"}}\n{{\"add\":\"{face_b}\"}}\n{{\"add\":\"{face_c}\"}}\n"),
+        )
+        .unwrap();
+        let (pool, _) = replay_mempool_wal_at(&path, 2);
+        let ids: Vec<String> = pool.iter().map(|t| hexs(&tx_id_v03(t).unwrap())).collect();
+        assert_eq!(ids, vec![id_a, id_b], "cap=2 keeps the first two adds");
+    }
+
+    /// One line-JSON RPC round trip against a live node.
+    fn rpc_line(addr: &str, req: &str, timeout: Duration) -> Option<String> {
+        let s = TcpStream::connect(addr).ok()?;
+        s.set_read_timeout(Some(timeout)).ok()?;
+        let mut w = &s;
+        writeln!(w, "{req}").ok()?;
+        let mut r = BufReader::new(s);
+        let mut resp = String::new();
+        match r.read_line(&mut resp) {
+            Ok(0) | Err(_) => return None,
+            Ok(_) => {}
+        }
+        Some(resp)
+    }
+
+    fn wait_rpc_ready(addr: &str, deadline: std::time::Instant) -> bool {
+        while std::time::Instant::now() < deadline {
+            if TcpStream::connect(addr).is_ok() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        false
+    }
+
+    fn pool_ids(addr: &str) -> Vec<String> {
+        let resp = rpc_line(addr, "{\"pool\":null}", Duration::from_secs(15))
+            .expect("pool rpc answered");
+        let v: serde_json::Value = serde_json::from_str(resp.trim()).expect("pool json");
+        v["pool"]["ids"]
+            .as_array()
+            .expect("ids array")
+            .iter()
+            .map(|x| x.as_str().expect("id str").to_string())
+            .collect()
+    }
+
+    /// Spawn the real vidid-genesis binary (test exe sits at
+    /// <target>/deps/, the binary at <target>/).
+    fn spawn_node(bin: &Path, data: &Path, work: &Path, gen: u32) -> std::process::Child {
+        let out = std::fs::File::create(work.join(format!("gen{gen}-stdout.log"))).unwrap();
+        let err = std::fs::File::create(work.join(format!("gen{gen}-stderr.log"))).unwrap();
+        std::process::Command::new(bin)
+            .arg("--mode")
+            .arg("ordering")
+            .arg("--data")
+            .arg(data)
+            .arg("--rpc")
+            .arg("127.0.0.1:19810")
+            .arg("--gossip")
+            .arg("127.0.0.1:19811")
+            .env("TN_TEST_SKIP_GPU", "1")
+            .stdout(out)
+            .stderr(err)
+            .spawn()
+            .expect("spawn vidid-genesis")
+    }
+
+    /// A real h=1 block carrying exactly `t`: assembled with the same
+    /// assemble_block the template path uses, unit seed recomputed from the
+    /// envelope (unit excluded from the envelope hash). TN_TEST_SKIP_GPU=1 on
+    /// the node skips the target check and the GPU recompute, so pow_digest /
+    /// toks may stay zeroed.
+    fn block_face_with_tx(t: &TxV03) -> String {
+        let anchor = genesis_anchor().expect("genesis anchor");
+        let params = AssembleParams {
+            height: 1,
+            prev: anchor,
+            ts: now_s(),
+            bits: START_BITS as u8,
+            miner: template_placeholder_miner(),
+            state_root: None,
+            base_fee: 0,
+            fee_burned: 0,
+        };
+        let mut blk = assemble_block(
+            &params,
+            &BodyV03 { txs: vec![t.clone()], seals: vec![], vouches: vec![] },
+        )
+        .expect("assemble block");
+        blk.header.unit.nonce = 0;
+        blk.header.unit.toks = vec![0, 0, 0, 0];
+        blk.header.unit.seed = pow_seed_v03(&blk.header, 0).expect("pow seed");
+        hexs(&encode_block_v03(&blk).expect("encode block"))
+    }
+
+    /// THE S2 GATE (real kill-9 restart): submit 3 real signed txs -> hard-kill
+    /// the node process (TerminateProcess, no graceful exit) -> restart on the
+    /// same data dir -> the pool restores all 3 with identical tx_ids. Then one
+    /// tx is mined into a real accepted block -> restart again -> exactly the
+    /// other 2 remain (WAL convergence). Ports 19810/19811 are the dedicated
+    /// drill segment; artifacts stay on disk for postmortem.
+    #[test]
+    fn s2_gate_kill9_restart_restores_pool_and_converges() {
+        let exe = std::env::current_exe().expect("current_exe");
+        let build_dir = exe.parent().unwrap().parent().unwrap().to_path_buf();
+        let bin = build_dir.join(if cfg!(windows) { "vidid-genesis.exe" } else { "vidid-genesis" });
+        assert!(
+            bin.exists(),
+            "vidid-genesis binary not found at {} — cargo test builds it next to deps/",
+            bin.display()
+        );
+        let work = tmp_dir("gate");
+        let data = work.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        eprintln!("[s2-gate] work dir: {}", work.display());
+        let rpc = "127.0.0.1:19810";
+        let ready = std::time::Instant::now() + Duration::from_secs(30);
+
+        let (tx0, tx0_face, tx0_id) = make_signed_lock0(seeded(41), 0);
+        let (_, tx1_face, tx1_id) = make_signed_lock0(seeded(42), 0);
+        let (_, tx2_face, tx2_id) = make_signed_lock0(seeded(43), 0);
+        let want3: BTreeSet<String> =
+            [tx0_id.clone(), tx1_id.clone(), tx2_id.clone()].into_iter().collect();
+        let want2: BTreeSet<String> = [tx1_id.clone(), tx2_id.clone()].into_iter().collect();
+
+        // gen 1: three real submits, then the hard kill
+        let mut child = spawn_node(&bin, &data, &work, 1);
+        assert!(wait_rpc_ready(rpc, ready), "gen1 rpc never came up");
+        for face in [&tx0_face, &tx1_face, &tx2_face] {
+            let resp = rpc_line(
+                rpc,
+                &format!("{{\"submit\":{{\"tx\":\"{face}\"}}}}"),
+                Duration::from_secs(30),
+            )
+            .expect("submit answered");
+            assert!(resp.contains("\"ok\":true"), "submit rejected: {resp}");
+        }
+        let got: BTreeSet<String> = pool_ids(rpc).into_iter().collect();
+        assert_eq!(got, want3, "pool must hold exactly the 3 submitted tx_ids");
+        assert!(mempool_wal_path(&data).exists(), "WAL file must live in the data dir");
+        child.kill().expect("kill gen1 (TerminateProcess)");
+        child.wait().expect("reap gen1");
+
+        // gen 2: same data dir — all 3 must be restored by the WAL replay
+        let mut child = spawn_node(&bin, &data, &work, 2);
+        assert!(wait_rpc_ready(rpc, ready), "gen2 rpc never came up");
+        let got: BTreeSet<String> = pool_ids(rpc).into_iter().collect();
+        assert_eq!(got, want3, "all 3 txs must survive the kill-9 restart");
+        // replay printed its summary line
+        let log = std::fs::read_to_string(work.join("gen2-stdout.log")).unwrap();
+        assert!(log.contains("mempool WAL:"), "replay summary missing: {log}");
+
+        // convergence: tx0 mined into a real accepted block via {"hit"}
+        let face = block_face_with_tx(&tx0);
+        let resp = rpc_line(
+            rpc,
+            &format!("{{\"hit\":{{\"face\":\"{face}\"}}}}"),
+            Duration::from_secs(120),
+        )
+        .expect("hit answered");
+        assert!(resp.contains("\"ok\":true"), "hit rejected: {resp}");
+        let got: BTreeSet<String> = pool_ids(rpc).into_iter().collect();
+        assert_eq!(got, want2, "mined tx must leave the pool immediately");
+        child.kill().expect("kill gen2");
+        child.wait().expect("reap gen2");
+
+        // gen 3: the tombstone survived — the pool stays at exactly 2
+        let mut child = spawn_node(&bin, &data, &work, 3);
+        assert!(wait_rpc_ready(rpc, ready), "gen3 rpc never came up");
+        let got: BTreeSet<String> = pool_ids(rpc).into_iter().collect();
+        assert_eq!(got, want2, "tombstone must survive restart (WAL convergence)");
+        child.kill().expect("kill gen3");
+        child.wait().expect("reap gen3");
+        eprintln!("[s2-gate] PASS — artifacts kept at {}", work.display());
+    }
 }
