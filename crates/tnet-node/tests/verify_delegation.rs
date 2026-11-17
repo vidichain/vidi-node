@@ -1,0 +1,827 @@
+//! L2 verify-delegation drills: the hit-carried `verify_rpc` routing.
+//!
+//! Drives the REAL `vidid-genesis` ordering binary with the GPU acceptance
+//! path ACTIVE (no `TN_TEST_SKIP_GPU`) and FAKE miner verify servers
+//! answering the `{"verify":...}` RPC. Zero GPU is involved anywhere: the
+//! ordering's cheap layers (envelope seed binding, `check_target_v2` on the
+//! pow digest, roots) are pure CPU, and the recompute itself is delegated to
+//! a canned line-JSON responder configured with the exact (toks,
+//! logits_digest, prompt_sha) the test embedded in the block, so the
+//! semantic-comparison layers pass or fail exactly as each drill intends.
+//!
+//! The pow digest is CPU-mineable because the test chooses toks and
+//! logits_digest freely and hashes the same domain string the real miner
+//! uses (`vidi/test/v0/fx/v1|vidi/test/v0/pow/v1|<ld>|int64|(4,)|<toks>;`);
+//! unit fields do not feed the envelope hash, so the seed binding from the
+//! fc6 choreography is unaffected.
+//!
+//! Error-class routing under test (P0-1 §2-d; the two classes are the
+//! explicit `rpc_call` Result boundary — Transport — vs the body checks —
+//! Semantic; never string-matched):
+//! - T1 primary ok            -> accepted; fallback never contacted
+//! - T2 semantic reject       -> rejected; NO fallback (semantic is final)
+//! - T3 transport failure     -> exactly one fallback attempt -> accepted
+//! - T4 both unreachable      -> rejected (fail-closed)
+//! - T5 stale race            -> primary stalls, chain advances, released
+//!                               primary's Ok still loses ("chain advanced")
+//! - T6 recompute divergence  -> rejected (toks mismatch)
+
+use serde_json::Value;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tnet_core::tx::hex_to_bytes;
+use tnet_core::v03::{
+    assemble_block, block_hash_v03, encode_block_v03, pow_seed_v03, AssembleParams, BodyV03,
+};
+use tnet_core::validate::check_target_v2;
+use tnet_core::START_BITS;
+
+mod common;
+
+// ---------------------------------------------------------------------------
+// shared helpers (same shapes as fc6 — file-local by design)
+// ---------------------------------------------------------------------------
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock is after the unix epoch")
+        .as_secs()
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{:02x}", b));
+    }
+    s
+}
+
+fn short_hash(h: &str) -> String {
+    h.chars().take(8).collect()
+}
+
+static DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let n = DIR_SEQ.fetch_add(1, Ordering::SeqCst);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock is after the unix epoch")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "vdel-{}-{}-{}-{}",
+        std::process::id(),
+        nanos,
+        n,
+        label
+    ));
+    fs::create_dir_all(&dir)
+        .unwrap_or_else(|e| panic!("vdel: create temp dir {}: {e}", dir.display()));
+    dir
+}
+
+fn read_file_to_string(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_else(|e| format!("<could not read {}: {e}>", path.display()))
+}
+
+/// Spawn one vidid-genesis ordering node with the GPU acceptance path ACTIVE
+/// (no TN_TEST_SKIP_GPU anywhere in the environment). Verify work is
+/// delegated to the fake miners below — nothing GPU ever runs.
+fn spawn_ordering(exe: &str, args: &[String], data: &Path, tag: &str) -> (ChildGuard, PathBuf) {
+    let stdout_log = data.join(format!("{tag}-stdout.log"));
+    let stderr_log = data.join(format!("{tag}-stderr.log"));
+    let out_f =
+        File::create(&stdout_log).unwrap_or_else(|e| panic!("vdel: create {tag} stdout log: {e}"));
+    let err_f =
+        File::create(&stderr_log).unwrap_or_else(|e| panic!("vdel: create {tag} stderr log: {e}"));
+    let child = Command::new(exe)
+        .args(args)
+        .env_remove("TN_TEST_SKIP_GPU")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out_f))
+        .stderr(Stdio::from(err_f))
+        .spawn()
+        .unwrap_or_else(|e| panic!("vdel: spawn {tag}: {e}"));
+    (ChildGuard { child }, stdout_log)
+}
+
+struct ChildGuard {
+    child: Child,
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn wait_rpc_ready(addr: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if TcpStream::connect(addr).is_ok() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!("vdel: rpc {addr} not ready within 30s (node may have panicked at startup)");
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn wait_file_contains(path: &Path, needle: &str, cap_secs: u64) -> String {
+    let deadline = Instant::now() + Duration::from_secs(cap_secs);
+    loop {
+        if let Ok(content) = fs::read_to_string(path) {
+            if content.contains(needle) {
+                return content;
+            }
+        }
+        if Instant::now() >= deadline {
+            let content = read_file_to_string(path);
+            panic!(
+                "vdel: file {} did not contain {needle:?} within {cap_secs}s; content:\n{content}",
+                path.display()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// One JSON-line RPC round trip with an explicit read-timeout budget (the
+/// ordering answers `hitr` only after its verify delegation completes, which
+/// the stale-race drill intentionally stretches past the default).
+fn rpc_call_to(addr: &str, body: &str, read_timeout: Duration) -> Result<Value, String> {
+    let stream = TcpStream::connect(addr).map_err(|e| format!("rpc connect {addr}: {e}"))?;
+    stream
+        .set_read_timeout(Some(read_timeout))
+        .map_err(|e| format!("rpc {addr}: set read timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .map_err(|e| format!("rpc {addr}: set write timeout: {e}"))?;
+    let mut writer = stream
+        .try_clone()
+        .map_err(|e| format!("rpc {addr}: try_clone: {e}"))?;
+    writeln!(writer, "{body}").map_err(|e| format!("rpc {addr}: send: {e}"))?;
+    writer
+        .flush()
+        .map_err(|e| format!("rpc {addr}: flush: {e}"))?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .map_err(|e| format!("rpc {addr}: read: {e}"))?;
+    if n == 0 {
+        return Err(format!("rpc {addr}: connection closed without a response"));
+    }
+    serde_json::from_str(line.trim()).map_err(|e| format!("rpc {addr}: decode {line:?}: {e}"))
+}
+
+fn get_tip(addr: &str) -> Result<(u64, String), String> {
+    let resp = rpc_call_to(addr, "{\"tip\":null}", Duration::from_secs(10))?;
+    let tip = &resp["tip"];
+    if !tip.is_object() {
+        return Err(format!(
+            "rpc {addr}: tip response has no tip object: {resp}"
+        ));
+    }
+    let height = tip["height"]
+        .as_u64()
+        .ok_or_else(|| format!("rpc {addr}: tip height not u64: {resp}"))?;
+    let hash = tip["hash"]
+        .as_str()
+        .ok_or_else(|| format!("rpc {addr}: tip hash not a string: {resp}"))?
+        .to_string();
+    Ok((height, hash))
+}
+
+// ---------------------------------------------------------------------------
+// fake miner verify servers
+// ---------------------------------------------------------------------------
+
+/// What the fake miner answers for every `{"verify":...}` request.
+#[derive(Clone)]
+struct FakeCfg {
+    ok: bool,
+    err: String,
+    toks: Vec<i64>,
+    ld: String, // logits_digest hex, must match the block header for Ok paths
+    ps: String, // prompt_sha hex, must match the block header for Ok paths
+}
+
+impl FakeCfg {
+    fn honest(toks: Vec<i64>, ld: String, ps: String) -> Arc<Mutex<FakeCfg>> {
+        Arc::new(Mutex::new(FakeCfg {
+            ok: true,
+            err: String::new(),
+            toks,
+            ld,
+            ps,
+        }))
+    }
+    fn reject() -> Arc<Mutex<FakeCfg>> {
+        Arc::new(Mutex::new(FakeCfg {
+            ok: false,
+            err: "fake semantic reject".into(),
+            toks: Vec::new(),
+            ld: String::new(),
+            ps: String::new(),
+        }))
+    }
+}
+
+struct FakeMiner {
+    addr: String,
+    requests: Arc<AtomicUsize>,
+    cfg: Arc<Mutex<FakeCfg>>,
+    /// Send `()` to release a parked (stalling) response — the stale-race
+    /// drill's primary holds its answer until the chain has moved on.
+    release: Option<mpsc::Sender<()>>,
+}
+
+impl Drop for FakeMiner {
+    fn drop(&mut self) {
+        // unblock a parked responder so its thread can exit
+        if let Some(r) = &self.release {
+            let _ = r.send(());
+        }
+        // close the listener by connecting once (incoming() loop wakes and
+        // the thread sees the closed cfg channel on drop of its Arcs)
+        let _ = TcpStream::connect(&self.addr);
+    }
+}
+
+/// Bind the reserved port and serve canned verify answers until the guard
+/// drops. Takes the reservation guard itself: the held listener drops on THIS
+/// thread immediately before the bind (microsecond window, the fc6-accepted
+/// shape) — an inline `reserve_port().port()` argument would keep the guard
+/// alive to the end of the statement and the bind would hit 10048.
+fn spawn_fake_miner(
+    port_r: common::ReservedPort,
+    cfg: Arc<Mutex<FakeCfg>>,
+    park: bool,
+) -> FakeMiner {
+    let port = port_r.port();
+    drop(port_r);
+    let listener = TcpListener::bind(("127.0.0.1", port))
+        .unwrap_or_else(|e| panic!("vdel: fake miner bind {port}: {e}"));
+    let addr = format!("127.0.0.1:{port}");
+    let requests = Arc::new(AtomicUsize::new(0));
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let gate: Arc<Mutex<Option<mpsc::Receiver<()>>>> =
+        Arc::new(Mutex::new(if park { Some(release_rx) } else { None }));
+    let req_c = requests.clone();
+    let cfg_t = cfg.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { break };
+            if req_c.fetch_add(1, Ordering::SeqCst) == usize::MAX {
+                break;
+            }
+            let mut reader = BufReader::new(stream.try_clone().expect("vdel: fake try_clone"));
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() || line.is_empty() {
+                continue;
+            }
+            // Park here if configured (stale-race primary): the ordering's
+            // rpc_call waits up to 600s, the drill releases in ~seconds.
+            if let Some(rx) = gate.lock().expect("vdel: gate lock").take() {
+                let _ = rx.recv();
+            }
+            let cfg = cfg_t.lock().expect("vdel: cfg lock").clone();
+            let resp = serde_json::json!({"vr": {
+                "ok": cfg.ok,
+                "err": if cfg.ok { serde_json::Value::Null } else { Value::from(cfg.err.clone()) },
+                "toks": cfg.toks,
+                "logits_digest": if cfg.ld.is_empty() { Value::Null } else { Value::from(cfg.ld.clone()) },
+                "pow_digest": Value::Null,
+                "prompt_sha": if cfg.ps.is_empty() { Value::Null } else { Value::from(cfg.ps.clone()) },
+            }});
+            let mut w = stream;
+            let _ = w.write_all(format!("{resp}\n").as_bytes());
+            let _ = w.flush();
+        }
+    });
+    FakeMiner {
+        addr,
+        requests,
+        cfg,
+        release: if park { Some(release_tx) } else { None },
+    }
+}
+
+/// An address that (almost certainly) refuses connections: reserve an
+/// ephemeral port, then release it. The microsecond re-hand race is
+/// acceptable for a drill; a would-be listener is still caught by the
+/// request-count assertions.
+fn dead_port() -> String {
+    let r = common::reserve_port();
+    let addr = format!("127.0.0.1:{}", r.port());
+    drop(r);
+    addr
+}
+
+// ---------------------------------------------------------------------------
+// block builder: honest cheap layers, self-consistent GPU layer
+// ---------------------------------------------------------------------------
+
+/// Build one v0.3 block whose cheap layers are fully honest (seed recompute,
+/// pow target at START_BITS) and whose GPU layer (toks / logits_digest /
+/// prompt_sha) is chosen BY THE TEST — the returned values are exactly what
+/// an honest fake miner must echo for the recompute comparison to pass.
+/// Returns (face-hex, block-hash-hex, ld-hex, ps-hex, toks).
+fn build_hit_block(
+    height: u64,
+    prev_hex: &str,
+    miner: [u8; 33],
+    toks: [i64; 4],
+) -> (String, String, String, String, Vec<i64>) {
+    let prev_bytes = hex_to_bytes(prev_hex).expect("vdel: prev hex");
+    assert_eq!(prev_bytes.len(), 32, "tip hash must decode to 32 bytes");
+    let mut prev = [0u8; 32];
+    prev.copy_from_slice(&prev_bytes);
+
+    let params = AssembleParams {
+        height,
+        prev,
+        ts: now_unix() + height,
+        bits: START_BITS as u8,
+        miner,
+        state_root: None,
+        base_fee: 0,
+        fee_burned: 0,
+    };
+    let body = BodyV03 {
+        txs: Vec::new(),
+        seals: Vec::new(),
+        vouches: Vec::new(),
+    };
+    let mut block =
+        assemble_block(&params, &body).unwrap_or_else(|e| panic!("vdel: assemble h{height}: {e}"));
+    // honest envelope binding (unit fields do not feed the envelope hash)
+    block.header.unit.seed = pow_seed_v03(&block.header, block.header.unit.nonce)
+        .unwrap_or_else(|e| panic!("vdel: seed h{height}: {e}"));
+    let ps_hex = to_hex(&block.header.unit.prompt_sha);
+
+    // GPU layer, chosen by the test. logits_digest derives from a salted hash
+    // so the pow digest can be re-mined cheaply until it meets START_BITS.
+    let ld_base = format!("vdel-ld-{height}");
+    let mut toks_vec = toks.to_vec();
+    let (ld_hex, pd_hex) = {
+        let mut salt: u32 = 0;
+        loop {
+            let ld_hex = to_hex(&{
+                use sha2::{Digest, Sha256};
+                let mut h = Sha256::new();
+                h.update(ld_base.as_bytes());
+                h.update(salt.to_le_bytes());
+                h.finalize()
+            });
+            let pd_hex = to_hex(&{
+                use sha2::{Digest, Sha256};
+                let mut h = Sha256::new();
+                h.update(b"vidi/test/v0/fx/v1|");
+                h.update(format!("vidi/test/v0/pow/v1|{ld_hex}").as_bytes());
+                h.update(b"|int64|(4,)|");
+                for t in &toks_vec {
+                    h.update(&t.to_le_bytes());
+                }
+                h.update(b";");
+                h.finalize()
+            });
+            if check_target_v2(&pd_hex, START_BITS as usize) {
+                break (ld_hex, pd_hex);
+            }
+            salt = salt.wrapping_add(1);
+        }
+    };
+    block.header.unit.toks = toks_vec.clone();
+    block.header.unit.logits_digest = hex_to_bytes(&ld_hex)
+        .expect("vdel: ld hex")
+        .try_into()
+        .expect("vdel: ld 32B");
+    block.header.unit.pow_digest = hex_to_bytes(&pd_hex)
+        .expect("vdel: pd hex")
+        .try_into()
+        .expect("vdel: pd 32B");
+
+    let face = encode_block_v03(&block).unwrap_or_else(|e| panic!("vdel: encode h{height}: {e}"));
+    let hash = block_hash_v03(&block).unwrap_or_else(|e| panic!("vdel: hash h{height}: {e}"));
+    (to_hex(&face), to_hex(&hash), ld_hex, ps_hex, toks_vec)
+}
+
+/// Submit one hit with a hit-carried verify_rpc; returns the parsed hitr.
+fn submit_hit(
+    ordering_rpc: &str,
+    face_hex: &str,
+    verify_rpc: Option<&str>,
+    read_timeout: Duration,
+) -> Result<Value, String> {
+    let vr = verify_rpc
+        .map(|a| format!(r#","verify_rpc":"{a}""#))
+        .unwrap_or_default();
+    let req = format!(r#"{{"hit":{{"face":"{face_hex}"{vr}}}}}"#);
+    rpc_call_to(ordering_rpc, &req, read_timeout)
+}
+
+// ---------------------------------------------------------------------------
+// the drills
+// ---------------------------------------------------------------------------
+
+/// Fixed 33-byte miner address (fc6 convention: version byte + filler).
+fn drill_miner() -> [u8; 33] {
+    let mut miner = [0u8; 33];
+    miner[0] = 0x01;
+    for b in miner.iter_mut().skip(1) {
+        *b = 0xB2;
+    }
+    miner
+}
+
+struct Rig {
+    node: Option<ChildGuard>,
+    ordering_rpc: String,
+    stdout_log: PathBuf,
+    dir: PathBuf,
+}
+
+/// One fresh ordering node (GPU path active) + optional fallback miner.
+fn rig(exe: &str, fallback: Option<&FakeMiner>) -> Rig {
+    let dir = unique_temp_dir("ordering");
+    let rpc_r = common::reserve_port();
+    let gossip_r = common::reserve_port();
+    let rpc = format!("127.0.0.1:{}", rpc_r.port());
+    let gossip = format!("127.0.0.1:{}", gossip_r.port());
+    let mut args = vec![
+        "--mode".to_string(),
+        "ordering".to_string(),
+        "--data".to_string(),
+        dir.to_string_lossy().into_owned(),
+        "--rpc".to_string(),
+        rpc.clone(),
+        "--gossip".to_string(),
+        gossip,
+    ];
+    drop(rpc_r);
+    drop(gossip_r);
+    match fallback {
+        Some(m) => {
+            args.push("--miner-rpc".to_string());
+            args.push(m.addr.clone());
+        }
+        None => {
+            args.push("--miner-rpc".to_string());
+            args.push(dead_port());
+        }
+    }
+    let (node, stdout_log) = spawn_ordering(exe, &args, &dir, "ordering");
+    wait_rpc_ready(&rpc);
+    let log = wait_file_contains(&stdout_log, "vidid-genesis v0.3 mode=ordering", 15);
+    assert!(
+        log.contains("test_skip_gpu=false"),
+        "vdel: drill must run with the GPU acceptance path ACTIVE (banner said otherwise):\n{log}"
+    );
+    Rig {
+        node: Some(node),
+        ordering_rpc: rpc,
+        stdout_log,
+        dir,
+    }
+}
+
+fn base_toks() -> [i64; 4] {
+    [11, -22, 33, -44]
+}
+
+/// T1: primary answers ok -> accepted; fallback never contacted.
+#[test]
+fn vdel_t1_primary_ok_accepts_without_fallback() {
+    let _fleet = common::FleetLock::acquire("vdel");
+    let exe = env!("CARGO_BIN_EXE_vidid-genesis");
+    let toks = base_toks();
+
+    let primary_cfg = FakeCfg::honest(Vec::new(), String::new(), String::new()); // filled below
+    let primary = spawn_fake_miner(common::reserve_port(), primary_cfg.clone(), false);
+    let mut rig = rig(exe, None); // fallback: dead port — must never be hit
+
+    let (tip_height, tip_hash) =
+        get_tip(&rig.ordering_rpc).unwrap_or_else(|e| panic!("vdel t1: initial tip: {e}"));
+    assert_eq!(tip_height, 0, "vdel t1: chain must start empty");
+
+    let (face, hash, ld_hex, ps_hex, toks_v) =
+        build_hit_block(tip_height + 1, &tip_hash, drill_miner(), toks);
+    {
+        let mut c = primary_cfg.lock().unwrap();
+        c.toks = toks_v.clone();
+        c.ld = ld_hex.clone();
+        c.ps = ps_hex.clone();
+    }
+
+    let hitr = submit_hit(
+        &rig.ordering_rpc,
+        &face,
+        Some(&primary.addr),
+        Duration::from_secs(120),
+    )
+    .unwrap_or_else(|e| panic!("vdel t1: hit rpc: {e}"));
+    assert_eq!(
+        hitr["hitr"]["ok"].as_bool(),
+        Some(true),
+        "vdel t1: hit must be accepted: {hitr}"
+    );
+    assert_eq!(hitr["hitr"]["height"].as_u64(), Some(1), "vdel t1: height");
+    assert_eq!(
+        hitr["hitr"]["hash"].as_str(),
+        Some(hash.as_str()),
+        "vdel t1: hash mismatch"
+    );
+    assert_eq!(
+        primary.requests.load(Ordering::SeqCst),
+        1,
+        "vdel t1: primary must serve exactly the one verify"
+    );
+    let log = read_file_to_string(&rig.stdout_log);
+    assert!(
+        log.contains(&format!("verify delegate: primary {} h=1", primary.addr)),
+        "vdel t1: ordering must log the delegated primary target; log:\n{log}"
+    );
+    assert!(
+        !log.contains("falling back"),
+        "vdel t1: no fallback may fire on a healthy primary; log:\n{log}"
+    );
+    rig.node = None; // explicit stop before guard drop noise
+    std::fs::remove_dir_all(&rig.dir).ok();
+}
+
+/// T2: primary answers ok=false (semantic) -> rejected, NO fallback attempt.
+#[test]
+fn vdel_t2_semantic_reject_is_final() {
+    let _fleet = common::FleetLock::acquire("vdel");
+    let exe = env!("CARGO_BIN_EXE_vidid-genesis");
+    let primary = spawn_fake_miner(common::reserve_port(), FakeCfg::reject(), false);
+    let fallback_cfg = FakeCfg::honest(Vec::new(), String::new(), String::new());
+    let fallback = spawn_fake_miner(common::reserve_port(), fallback_cfg.clone(), false);
+    let mut rig = rig(exe, Some(&fallback));
+
+    let (tip_height, tip_hash) =
+        get_tip(&rig.ordering_rpc).unwrap_or_else(|e| panic!("vdel t2: initial tip: {e}"));
+    let (face, _hash, ld_hex, ps_hex, toks_v) =
+        build_hit_block(tip_height + 1, &tip_hash, drill_miner(), base_toks());
+    {
+        let mut c = fallback_cfg.lock().unwrap();
+        c.toks = toks_v;
+        c.ld = ld_hex;
+        c.ps = ps_hex;
+    }
+
+    let hitr = submit_hit(
+        &rig.ordering_rpc,
+        &face,
+        Some(&primary.addr),
+        Duration::from_secs(60),
+    )
+    .unwrap_or_else(|e| panic!("vdel t2: hit rpc: {e}"));
+    assert_eq!(
+        hitr["hitr"]["ok"].as_bool(),
+        Some(false),
+        "vdel t2: semantic reject must reject the block: {hitr}"
+    );
+    let err = hitr["hitr"]["err"].as_str().unwrap_or("");
+    assert!(
+        err.contains("GPU verify rejected"),
+        "vdel t2: error must surface the semantic rejection: {err:?}"
+    );
+    assert_eq!(
+        primary.requests.load(Ordering::SeqCst),
+        1,
+        "vdel t2: primary must have been asked once"
+    );
+    assert_eq!(
+        fallback.requests.load(Ordering::SeqCst),
+        0,
+        "vdel t2: SEMANTIC reject must NOT fall back (final)"
+    );
+    let log = read_file_to_string(&rig.stdout_log);
+    assert!(
+        !log.contains("falling back"),
+        "vdel t2: no fallback line may appear; log:\n{log}"
+    );
+    rig.node = None;
+    std::fs::remove_dir_all(&rig.dir).ok();
+}
+
+/// T3: primary unreachable (transport) -> exactly one fallback attempt ->
+/// accepted by the fallback.
+#[test]
+fn vdel_t3_transport_failure_falls_back() {
+    let _fleet = common::FleetLock::acquire("vdel");
+    let exe = env!("CARGO_BIN_EXE_vidid-genesis");
+    let fallback_cfg = FakeCfg::honest(Vec::new(), String::new(), String::new());
+    let fallback = spawn_fake_miner(common::reserve_port(), fallback_cfg.clone(), false);
+    let mut rig = rig(exe, Some(&fallback));
+
+    let (tip_height, tip_hash) =
+        get_tip(&rig.ordering_rpc).unwrap_or_else(|e| panic!("vdel t3: initial tip: {e}"));
+    let (face, _hash, ld_hex, ps_hex, toks_v) =
+        build_hit_block(tip_height + 1, &tip_hash, drill_miner(), base_toks());
+    {
+        let mut c = fallback_cfg.lock().unwrap();
+        c.toks = toks_v;
+        c.ld = ld_hex;
+        c.ps = ps_hex;
+    }
+
+    let hitr = submit_hit(
+        &rig.ordering_rpc,
+        &face,
+        Some(&dead_port()),
+        Duration::from_secs(60),
+    )
+    .unwrap_or_else(|e| panic!("vdel t3: hit rpc: {e}"));
+    assert_eq!(
+        hitr["hitr"]["ok"].as_bool(),
+        Some(true),
+        "vdel t3: transport failure must fall back to the configured verifier: {hitr}"
+    );
+    assert_eq!(
+        fallback.requests.load(Ordering::SeqCst),
+        1,
+        "vdel t3: fallback must serve exactly one verify"
+    );
+    let log = read_file_to_string(&rig.stdout_log);
+    assert!(
+        log.contains("transport failure") && log.contains("falling back"),
+        "vdel t3: ordering must log the transport-class fallback loudly; log:\n{log}"
+    );
+    rig.node = None;
+    std::fs::remove_dir_all(&rig.dir).ok();
+}
+
+/// T4: primary unreachable AND fallback unreachable -> rejected (fail-closed).
+#[test]
+fn vdel_t4_both_unreachable_rejects() {
+    let _fleet = common::FleetLock::acquire("vdel");
+    let exe = env!("CARGO_BIN_EXE_vidid-genesis");
+    let mut rig = rig(exe, None); // fallback: dead port
+
+    let (tip_height, tip_hash) =
+        get_tip(&rig.ordering_rpc).unwrap_or_else(|e| panic!("vdel t4: initial tip: {e}"));
+    let (face, _hash, _ld, _ps, _toks) =
+        build_hit_block(tip_height + 1, &tip_hash, drill_miner(), base_toks());
+
+    let hitr = submit_hit(
+        &rig.ordering_rpc,
+        &face,
+        Some(&dead_port()),
+        Duration::from_secs(60),
+    )
+    .unwrap_or_else(|e| panic!("vdel t4: hit rpc: {e}"));
+    assert_eq!(
+        hitr["hitr"]["ok"].as_bool(),
+        Some(false),
+        "vdel t4: both-unreachable must reject (fail-closed): {hitr}"
+    );
+    rig.node = None;
+    std::fs::remove_dir_all(&rig.dir).ok();
+}
+
+/// T5: stale race — the primary stalls mid-verify, another hit advances the
+/// chain, the released primary's Ok still loses with the stale error.
+#[test]
+fn vdel_t5_stale_race_loses_after_chain_advances() {
+    let _fleet = common::FleetLock::acquire("vdel");
+    let exe = env!("CARGO_BIN_EXE_vidid-genesis");
+    let toks = base_toks();
+
+    let primary_cfg = FakeCfg::honest(Vec::new(), String::new(), String::new());
+    let primary = spawn_fake_miner(common::reserve_port(), primary_cfg.clone(), true);
+    let mut rig = rig(exe, None); // fallback dead: race drill must not need it
+
+    let (tip_height, tip_hash) =
+        get_tip(&rig.ordering_rpc).unwrap_or_else(|e| panic!("vdel t5: initial tip: {e}"));
+
+    // Block A (slow): parked at the fake primary.
+    let (face_a, _hash_a, ld_a, ps_a, toks_a) =
+        build_hit_block(tip_height + 1, &tip_hash, drill_miner(), toks);
+    // Block B (fast): same height, same prev — its verify is served instantly.
+    let (face_b, _hash_b, ld_b, ps_b, toks_b) =
+        build_hit_block(tip_height + 1, &tip_hash, drill_miner(), toks);
+
+    {
+        let mut c = primary_cfg.lock().unwrap();
+        c.toks = toks_a;
+        c.ld = ld_a;
+        c.ps = ps_a;
+    }
+    // B needs its own fast fake: block B's verify goes to B's advertised
+    // address, so the parked primary never has to multiplex two blocks.
+    let b_cfg = FakeCfg::honest(toks_b, ld_b, ps_b);
+    let fast = spawn_fake_miner(common::reserve_port(), b_cfg, false);
+
+    // Submit A in the background; wait until the primary has parked on it.
+    let rpc_o = rig.ordering_rpc.clone();
+    let face_a_c = face_a.clone();
+    let primary_addr = primary.addr.clone();
+    let a_handle = std::thread::spawn(move || {
+        submit_hit(
+            &rpc_o,
+            &face_a_c,
+            Some(&primary_addr),
+            Duration::from_secs(180),
+        )
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while primary.requests.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "vdel t5: primary never received block A's verify"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // The gate is taken by A's connection on first serve; give the responder
+    // a beat to reach the park point before B advances the chain.
+    std::thread::sleep(Duration::from_millis(300));
+
+    // Submit B: fast Ok -> accepted -> chain advances past A's height.
+    let hitr_b = submit_hit(
+        &rig.ordering_rpc,
+        &face_b,
+        Some(&fast.addr),
+        Duration::from_secs(60),
+    )
+    .unwrap_or_else(|e| panic!("vdel t5: hit B rpc: {e}"));
+    assert_eq!(
+        hitr_b["hitr"]["ok"].as_bool(),
+        Some(true),
+        "vdel t5: block B must be accepted while A stalls: {hitr_b}"
+    );
+
+    // Release A: its verify now answers ok — but the chain moved on.
+    if let Some(r) = &primary.release {
+        let _ = r.send(());
+    }
+    let hitr_a = a_handle
+        .join()
+        .unwrap_or_else(|e| panic!("vdel t5: hit A thread panicked: {e:?}"))
+        .unwrap_or_else(|e| panic!("vdel t5: hit A rpc: {e}"));
+    assert_eq!(
+        hitr_a["hitr"]["ok"].as_bool(),
+        Some(false),
+        "vdel t5: block A must lose the stale race: {hitr_a}"
+    );
+    let err_a = hitr_a["hitr"]["err"].as_str().unwrap_or("");
+    assert!(
+        err_a.contains("chain advanced"),
+        "vdel t5: stale error must name the race (got {err_a:?})"
+    );
+    rig.node = None;
+    std::fs::remove_dir_all(&rig.dir).ok();
+}
+
+/// T6: primary answers ok with DIVERGENT toks -> rejected on the comparison.
+#[test]
+fn vdel_t6_recompute_divergence_rejects() {
+    let _fleet = common::FleetLock::acquire("vdel");
+    let exe = env!("CARGO_BIN_EXE_vidid-genesis");
+    let primary_cfg = FakeCfg::honest(Vec::new(), String::new(), String::new());
+    let primary = spawn_fake_miner(common::reserve_port(), primary_cfg.clone(), false);
+    let mut rig = rig(exe, None);
+
+    let (tip_height, tip_hash) =
+        get_tip(&rig.ordering_rpc).unwrap_or_else(|e| panic!("vdel t6: initial tip: {e}"));
+    let (face, _hash, ld_hex, ps_hex, toks_v) =
+        build_hit_block(tip_height + 1, &tip_hash, drill_miner(), base_toks());
+    {
+        let mut c = primary_cfg.lock().unwrap();
+        c.toks = toks_v.iter().map(|t| t + 1).collect(); // diverge
+        c.ld = ld_hex;
+        c.ps = ps_hex;
+    }
+
+    let hitr = submit_hit(
+        &rig.ordering_rpc,
+        &face,
+        Some(&primary.addr),
+        Duration::from_secs(60),
+    )
+    .unwrap_or_else(|e| panic!("vdel t6: hit rpc: {e}"));
+    assert_eq!(
+        hitr["hitr"]["ok"].as_bool(),
+        Some(false),
+        "vdel t6: toks divergence must reject: {hitr}"
+    );
+    let err = hitr["hitr"]["err"].as_str().unwrap_or("");
+    assert!(
+        err.contains("toks divergence"),
+        "vdel t6: error must name the divergence (got {err:?})"
+    );
+    rig.node = None;
+    std::fs::remove_dir_all(&rig.dir).ok();
+}

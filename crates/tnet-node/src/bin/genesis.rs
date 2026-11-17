@@ -838,6 +838,7 @@ fn accept_block(
     data: &Path,
     wal: &MempoolWal,
     miner_rpc: &str,
+    hit_verify_rpc: Option<&str>,
     mode: Mode,
 ) -> Result<[u8; 32], String> {
     let skip_gpu = skip_gpu_env();
@@ -848,7 +849,7 @@ fn accept_block(
     };
     state_transition(&mut proj, b, &releases, &offenders)?;
     let gpu_flag = if !skip_gpu && mode.is_ordering_family() {
-        gpu_recompute(b, miner_rpc)?;
+        gpu_recompute(b, miner_rpc, hit_verify_rpc)?;
         true
     } else {
         false
@@ -864,7 +865,22 @@ fn skip_gpu_env() -> bool {
     std::env::var(TEST_SKIP_GPU_ENV).is_ok()
 }
 
-fn gpu_recompute(b: &BlockV03, miner_rpc: &str) -> Result<(), String> {
+/// GPU recompute of a candidate block, delegated over a miner verify RPC.
+///
+/// Error classes are explicit at this boundary and are never string-matched
+/// downstream:
+/// - **Transport**: `rpc_call` returned `Err` (connect failure / read timeout /
+///   response decode). For the hit-carried primary this triggers exactly one
+///   fallback attempt on the ordering's own `--miner-rpc` verifier.
+/// - **Semantic**: `Ok(resp)` body checks below (`vr.ok` / toks / logits_digest /
+///   prompt_sha divergence). Never falls back — the hitting miner is the honest
+///   recomputer of its own block, so a semantic reject is final (recorded
+///   trust-anchor decision; the structural fix is committee verification, D1).
+fn gpu_recompute(
+    b: &BlockV03,
+    miner_rpc: &str,
+    hit_verify_rpc: Option<&str>,
+) -> Result<(), String> {
     let req = serde_json::json!({
         "verify": {
             "seed": hexs(&b.header.unit.seed),
@@ -873,7 +889,27 @@ fn gpu_recompute(b: &BlockV03, miner_rpc: &str) -> Result<(), String> {
             "miner": hexs(&b.header.miner),
         }
     });
-    let resp: serde_json::Value = rpc_call(miner_rpc, &req, Duration::from_secs(600))?;
+    let resp: serde_json::Value = match hit_verify_rpc {
+        Some(primary) => {
+            println!("verify delegate: primary {primary} h={}", b.header.height);
+            match rpc_call(primary, &req, Duration::from_secs(600)) {
+                Ok(r) => r,
+                Err(e) => {
+                    println!(
+                        "verify delegate: primary {primary} transport failure ({e}); falling back to {miner_rpc}"
+                    );
+                    rpc_call(miner_rpc, &req, Duration::from_secs(600))?
+                }
+            }
+        }
+        None => {
+            println!(
+                "verify delegate: fallback {miner_rpc} (no hit-carried verifier) h={}",
+                b.header.height
+            );
+            rpc_call(miner_rpc, &req, Duration::from_secs(600))?
+        }
+    };
     let ok = resp["vr"]["ok"].as_bool().unwrap_or(false);
     if !ok {
         return Err(format!("GPU verify rejected: {}", resp["vr"]["err"]));
@@ -1362,6 +1398,9 @@ fn ordering_conn_loop(sock: TcpStream, peer: SocketAddr, ctx: GossipCtx) {
                     &ctx.data,
                     &ctx.wal,
                     &ctx.miner_rpc,
+                    // gossip-relayed hits carry no verifier address; the frame
+                    // is face-only, so this path keeps the configured fallback
+                    None,
                     ctx.mode,
                 ) {
                     Ok(_) => broadcast_block(&ctx, &b),
@@ -1498,9 +1537,15 @@ fn follower_on_blks(ctx: &GossipCtx, blocks: Vec<BlockV03>) {
     };
     if blocks[0].header.height == my_h + 1 && blocks[0].header.prev == my_hash {
         for b in &blocks {
-            if let Err(e) =
-                accept_block(b, &ctx.chain, &ctx.data, &ctx.wal, &ctx.miner_rpc, ctx.mode)
-            {
+            if let Err(e) = accept_block(
+                b,
+                &ctx.chain,
+                &ctx.data,
+                &ctx.wal,
+                &ctx.miner_rpc,
+                None,
+                ctx.mode,
+            ) {
                 eprintln!("gossip: BLKS apply failed at h={}: {e}", b.header.height);
                 send_tip(ctx);
                 return;
@@ -1740,6 +1785,7 @@ fn follower_conn_loop(sock: TcpStream, ctx: GossipCtx) -> String {
                                 &ctx.data,
                                 &ctx.wal,
                                 &ctx.miner_rpc,
+                                None,
                                 ctx.mode,
                             ) {
                                 eprintln!("gossip: BLOCK apply failed h={}: {e}", b.header.height);
@@ -1842,7 +1888,15 @@ fn run_follower_connector(ctx: GossipCtx, peer: String) {
 /// Follower degraded local acceptance (charter §4): full acceptance chain via
 /// the shared choke point, no GPU recompute, loud stderr, honest gpu=false.
 fn degraded_accept(b: &BlockV03, face: Vec<u8>, ctx: &GossipCtx) -> serde_json::Value {
-    match accept_block(b, &ctx.chain, &ctx.data, &ctx.wal, &ctx.miner_rpc, ctx.mode) {
+    match accept_block(
+        b,
+        &ctx.chain,
+        &ctx.data,
+        &ctx.wal,
+        &ctx.miner_rpc,
+        None,
+        ctx.mode,
+    ) {
         Ok(h) => {
             eprintln!(
                 "DEGRADED local acceptance h={} (ordering unreachable); fork-choice will reconcile",
@@ -1928,6 +1982,34 @@ fn run_node_rpc(addr: String, ctx: GossipCtx) {
                                     serde_json::json!({"hitr": {"ok": false, "err": format!("decode: {e}")}})
                                 }
                                 Ok(b) => {
+                                    // L2 verify delegation: the hitting miner
+                                    // advertises its own verify RPC so the
+                                    // ordering recomputes THIS block on the
+                                    // backend that produced the hit. Malformed
+                                    // values degrade to None (configured
+                                    // fallback verifier) with a loud line —
+                                    // never a rejection; the face itself stays
+                                    // authoritative. Old miners omit the field
+                                    // -> None -> today's behavior (wire
+                                    // compatible both directions).
+                                    let hit_verify_rpc =
+                                        req["hit"]["verify_rpc"].as_str().and_then(|s| {
+                                            let well_formed = match s.split_once(':') {
+                                                Some((host, port)) => {
+                                                    !host.is_empty()
+                                                        && port.parse::<u16>().is_ok()
+                                                }
+                                                None => false,
+                                            };
+                                            if well_formed {
+                                                Some(s.to_string())
+                                            } else {
+                                                eprintln!(
+                                                    "hit: malformed verify_rpc {s:?} ignored; configured fallback verifier will be used"
+                                                );
+                                                None
+                                            }
+                                        });
                                     if ctx.mode.is_ordering_family() {
                                         match accept_block(
                                             &b,
@@ -1935,6 +2017,7 @@ fn run_node_rpc(addr: String, ctx: GossipCtx) {
                                             &ctx.data,
                                             &ctx.wal,
                                             &ctx.miner_rpc,
+                                            hit_verify_rpc.as_deref(),
                                             ctx.mode,
                                         ) {
                                             Ok(h) => {
