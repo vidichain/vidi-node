@@ -398,7 +398,10 @@ impl StateV03 {
                 if bal < amount {
                     return Err(format!("insufficient balance: {bal} < {amount}"));
                 }
-                *self.balances.get_mut(&from).unwrap() -= amount;
+                // entry-or-insert: a zero-amount op from an address with no
+                // balance entry must not panic on unwrap (fail-closed reject,
+                // never a torn rpc thread)
+                *self.balances.entry(from).or_insert(0) -= amount;
                 *self.locked.entry(from).or_insert(0) += amount;
             }
             TX_KIND_UNLOCK => {
@@ -417,7 +420,7 @@ impl StateV03 {
                 if bal < amount {
                     return Err(format!("insufficient balance: {bal} < {amount}"));
                 }
-                *self.balances.get_mut(&from).unwrap() -= amount;
+                *self.balances.entry(from).or_insert(0) -= amount;
                 *self.balances.entry(to).or_insert(0) += amount;
             }
             k => return Err(format!("op kind {k} undefined")),
@@ -461,6 +464,63 @@ mod tests {
         };
         sign_seal(sk, pk, &mut sl).unwrap();
         sl
+    }
+
+    /// Regression (FC-7 node drill): zero-amount ops from addresses with NO
+    /// balance entry must apply/reject cleanly — the old
+    /// `balances.get_mut(&from).unwrap()` panicked (torn rpc thread) on the
+    /// zero-amount first-spend send/lock path. Sig verification is the node's
+    /// job; the state layer only sees pre-verified txs.
+    #[test]
+    fn zero_amount_ops_without_balance_entry_never_panic() {
+        let (_sk, pk) = keys::keypair_from_seed(&[0x21u8; 32]);
+        let from = addr_bytes_of_pk(&pk);
+        let mut st = StateV03::default();
+        let send = crate::v03::TxV03 {
+            kind: crate::v03::TX_KIND_SEND,
+            from,
+            nonce: 0,
+            fee: 0,
+            to: fixed_addr(0x77),
+            amount: 0,
+            ops: vec![],
+            first_pk: Some(pk.clone()),
+            sig: Vec::new(),
+        };
+        st.advance_block_v03(1, fixed_addr(0x10), &[send], 0, &[]).unwrap();
+        assert_eq!(st.nonces.get(&from).copied(), Some(1));
+        assert!(st.pubkeys.contains_key(&from));
+        assert_eq!(st.balances.get(&from).copied().unwrap_or(0), 0);
+        // zero-amount LOCK from a fresh address (no entry at all)
+        let (_sk2, pk2) = keys::keypair_from_seed(&[0x22u8; 32]);
+        let from2 = addr_bytes_of_pk(&pk2);
+        let lock = crate::v03::TxV03 {
+            kind: crate::v03::TX_KIND_LOCK,
+            from: from2,
+            nonce: 0,
+            fee: 0,
+            to: [0u8; 33],
+            amount: 0,
+            ops: vec![],
+            first_pk: Some(pk2.clone()),
+            sig: Vec::new(),
+        };
+        st.advance_block_v03(2, fixed_addr(0x10), &[lock], 0, &[]).unwrap();
+        assert_eq!(st.locked.get(&from2).copied().unwrap_or(0), 0);
+        // a NON-zero amount without balance still fails closed (clean Err)
+        let send3 = crate::v03::TxV03 {
+            kind: crate::v03::TX_KIND_SEND,
+            from: from2,
+            nonce: 1,
+            fee: 0,
+            to: fixed_addr(0x78),
+            amount: 1,
+            ops: vec![],
+            first_pk: None,
+            sig: Vec::new(),
+        };
+        let err = st.advance_block_v03(3, fixed_addr(0x10), &[send3], 0, &[]).unwrap_err();
+        assert!(err.contains("insufficient balance"), "{err}");
     }
 
     /// SPEC-2: escrow -> release -> burn conservation on the NATIVE state (emission
