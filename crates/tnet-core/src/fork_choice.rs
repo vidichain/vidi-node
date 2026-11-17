@@ -158,6 +158,33 @@ pub fn plan_reorg(
     Ok(ReorgPlan { fork_height, rollback_count: depth, apply: branch.to_vec() })
 }
 
+/// Rollback-only plan for the authority-shorter (degraded) case (charter §4
+/// ruling A): the ordering point adds nothing above the fork point, so the
+/// authority override is a pure truncation back to its tip — `apply` stays
+/// empty and every rolled-back block's txs return to the mempool through the
+/// caller's backlog (which must come from the LOCAL rows, never from
+/// `apply`). `plan_reorg` cannot express this case (an empty branch has no
+/// first block to derive the fork from), which is exactly why this sibling
+/// exists.
+pub fn plan_rollback(
+    local_hashes: &[[u8; 32]],
+    fork_height: u64,
+) -> Result<ReorgPlan, PlanError> {
+    if fork_height as usize > local_hashes.len() {
+        return Err(PlanError::BadBranch("rollback fork beyond local chain"));
+    }
+    let depth = local_hashes.len() as u64 - fork_height;
+    if depth == 0 {
+        // identical chains: a no-op, never an empty reorg (the caller should
+        // have kept the local chain without touching the ledger)
+        return Err(PlanError::BadBranch("no rollback needed"));
+    }
+    if depth > MAX_REORG_DEPTH {
+        return Err(PlanError::TooDeep { depth });
+    }
+    Ok(ReorgPlan { fork_height, rollback_count: depth, apply: Vec::new() })
+}
+
 /// Charter §5: orphaned-block txs go back to the mempool in block order; a tx
 /// whose (from, nonce) already sits in the mempool or whose nonce was already
 /// applied on the surviving chain is dropped; capacity capped, overflow dropped
@@ -380,5 +407,34 @@ mod tests {
         let backlog2: Vec<_> = (0..5).map(|i| tx(b, i)).collect();
         let (q, d) = requeue_txs(&backlog2, &mut tiny, &applied0, 3);
         assert_eq!((q, d), (3, 2));
+    }
+
+    /// fc8 (authority-shorter): plan_rollback is a pure truncation — empty
+    /// apply, depth gate intact, and the identical-chain no-op is refused
+    /// rather than dressed up as an empty reorg.
+    #[test]
+    fn plan_rollback_pure_truncation() {
+        let local: Vec<[u8; 32]> = (0u8..5).map(|i| [i; 32]).collect();
+        let plan = plan_rollback(&local, 2).expect("rollback plans");
+        assert_eq!(plan.fork_height, 2);
+        assert_eq!(plan.rollback_count, 3);
+        assert!(plan.apply.is_empty(), "rollback-only plan applies nothing");
+        // identical chains (fork == tip) is a no-op
+        match plan_rollback(&local, 5) {
+            Err(PlanError::BadBranch(m)) => assert!(m.contains("no rollback")),
+            other => panic!("expected no-op rejection, got {other:?}"),
+        }
+        // fork beyond the local chain is refused
+        match plan_rollback(&local, 6) {
+            Err(PlanError::BadBranch(_)) => {}
+            other => panic!("expected BadBranch, got {other:?}"),
+        }
+        // the depth gate still applies to rollbacks
+        let deep: Vec<[u8; 32]> =
+            (0..MAX_REORG_DEPTH + 3).map(|i| [(i % 256) as u8; 32]).collect();
+        match plan_rollback(&deep, 0) {
+            Err(PlanError::TooDeep { depth }) => assert_eq!(depth, MAX_REORG_DEPTH + 3),
+            other => panic!("expected TooDeep, got {other:?}"),
+        }
     }
 }

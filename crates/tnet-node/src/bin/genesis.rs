@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tnet_core::fork_choice::{chain_work, plan_reorg, requeue_txs, PlanError, MAX_REORG_DEPTH};
+use tnet_core::fork_choice::{chain_work, plan_reorg, plan_rollback, requeue_txs, PlanError, MAX_REORG_DEPTH};
 use tnet_core::state_v03::{state_root_v03, StateV03};
 use tnet_core::v03::{
     bits_for_height_v03, block_hash_v03, decode_block_v03, encode_block_v03, genesis_anchor,
@@ -933,7 +933,6 @@ fn follower_on_blks(ctx: &GossipCtx, blocks: Vec<BlockV03>) {
     }
     let outcome = {
         let c = lock_ok(&ctx.chain);
-        let anchor = c.anchor();
         let common_top = c.tip_height().min(blocks.last().unwrap().header.height);
         let mut fork: u64 = 0;
         for k in (1..=common_top).rev() {
@@ -944,31 +943,52 @@ fn follower_on_blks(ctx: &GossipCtx, blocks: Vec<BlockV03>) {
                 break;
             }
         }
-        let branch = &blocks[(fork as usize)..];
-        let branch_hashes = &hashes[(fork as usize)..];
-        match plan_reorg(&c.hashes, anchor, branch, branch_hashes) {
-            Ok(plan) => {
-                // pure sum-of-work comparison, logged verbatim next to the
-                // override (charter §4 ruling A): tail work above the common
-                // fork prefix
-                let mut local_tail: u64 = 0;
-                for r in &c.rows[(fork as usize)..] {
-                    local_tail = local_tail.saturating_add(
-                        tnet_core::fork_choice::block_work(r.block.header.bits).unwrap_or(0),
-                    );
+        // identical-chain no-op: the authority adds nothing above a fork that
+        // is already my tip — nothing to roll back, nothing to apply
+        if fork as usize == hashes.len() && fork as u64 == c.tip_height() {
+            Outcome::Keep("no rollback needed (chains identical)".to_string())
+        } else {
+            let branch = &blocks[(fork as usize)..];
+            let branch_hashes = &hashes[(fork as usize)..];
+            // BACKLOG SOURCE NOTE: the rollback backlog below is taken from
+            // c.rows[(fork)..] — the rolled-back blocks' txs must requeue even
+            // when plan.apply is EMPTY (authority-shorter case, plan_rollback).
+            // Never switch the backlog source to plan.apply: fc8's empty
+            // blocks can never catch that mistake, and a production rollback
+            // of a tx-carrying block would silently drop every tx.
+            let planned = if branch.is_empty() {
+                // charter §4 ruling A, authority-shorter (degraded) case: the
+                // ordering point adds nothing above the fork, so the override
+                // is a pure truncation back to its tip
+                plan_rollback(&c.hashes, fork)
+            } else {
+                plan_reorg(&c.hashes, c.anchor(), branch, branch_hashes)
+            };
+            match planned {
+                Ok(plan) => {
+                    // pure sum-of-work comparison, logged verbatim next to the
+                    // override (charter §4 ruling A): tail work above the common
+                    // fork prefix. ordering_work=0 is the observable signature
+                    // of the rollback-only case (the authority is shorter).
+                    let mut local_tail: u64 = 0;
+                    for r in &c.rows[(fork as usize)..] {
+                        local_tail = local_tail.saturating_add(
+                            tnet_core::fork_choice::block_work(r.block.header.bits).unwrap_or(0),
+                        );
+                    }
+                    let ordering_tail = chain_work(&plan.apply).unwrap_or(0);
+                    let local_h = c.tip_height();
+                    let backlog: Vec<TxV03> = c.rows[(fork as usize)..]
+                        .iter()
+                        .flat_map(|r| r.block.body.txs.iter().cloned())
+                        .collect();
+                    Outcome::Plan(plan, backlog, local_tail, ordering_tail, local_h, blocks.last().unwrap().header.height)
                 }
-                let ordering_tail = chain_work(&plan.apply).unwrap_or(0);
-                let local_h = c.tip_height();
-                let backlog: Vec<TxV03> = c.rows[(fork as usize)..]
-                    .iter()
-                    .flat_map(|r| r.block.body.txs.iter().cloned())
-                    .collect();
-                Outcome::Plan(plan, backlog, local_tail, ordering_tail, local_h, blocks.last().unwrap().header.height)
+                Err(PlanError::TooDeep { depth }) => Outcome::Keep(format!(
+                    "reorg refused: depth {depth} > {MAX_REORG_DEPTH} (keeping local chain)"
+                )),
+                Err(e) => Outcome::Keep(format!("gossip: reorg plan failed: {e:?} (keeping local chain)")),
             }
-            Err(PlanError::TooDeep { depth }) => Outcome::Keep(format!(
-                "reorg refused: depth {depth} > {MAX_REORG_DEPTH} (keeping local chain)"
-            )),
-            Err(e) => Outcome::Keep(format!("gossip: reorg plan failed: {e:?} (keeping local chain)")),
         }
     };
     match outcome {

@@ -1,0 +1,583 @@
+//! FC-7 — reorg semantics after an authority-override convergence (v0.3 testnet node).
+//!
+//! One end-to-end choreography against two real `vidid-genesis` processes:
+//!
+//! 1. A follower is spawned first, pointing at an ordering peer that is NOT yet
+//!    listening, so its hit submissions degrade to local acceptance
+//!    (`{"hitr":{"ok":true,...,"degraded":true}}` + a loud stderr line).
+//! 2. The degraded branch (d1..d4) is mined by M; d4 carries M's aggregation seal
+//!    over heights 1..3, which releases M's coinbase escrow into M's spendable
+//!    balance. That balance is asserted BEFORE the split is resolved.
+//! 3. An ordering node then comes up and builds a competing branch (o1..o4) of
+//!    EQUAL sum-of-work. On reconnect the follower ALWAYS converges to the
+//!    ordering branch (authority override) by truncating its ledger, replaying,
+//!    and requeuing the orphaned txs. Assertions after convergence:
+//!    - the follower logged the pure sum-of-work comparison line
+//!      (`REORG authority-override: ... -> taking ordering branch ...`);
+//!    - the stale seal's release left NO residue: M's balance is 0;
+//!    - the mempool holds exactly M's three rolled-back txs, in original block
+//!      order; P's rolled-back tx is absent because its (from, nonce) was already
+//!      applied on the surviving branch (o2 is P's first spend).
+//! 4. o5 flushes the same three M txs through the ordering branch. Assertions:
+//!    mempool drains to 0, M's nonce is 3, Q is registered (P's first spend on
+//!    the surviving chain), R is NOT registered (P's rolled-back tx was dropped).
+//!
+//! Zero-amount SEND txs from fresh addresses carrying `first_pk` are valid
+//! first-spend registrations under the frozen v0.3 face (the registry entry is
+//! written before the tx's own ops run), so recipients can stay synthetic
+//! 33-byte arrays with no keys of their own.
+//!
+//! `TN_TEST_SKIP_GPU=1` skips the GPU recompute and target checks, so blocks can
+//! be assembled with a zeroed PoW unit and submitted over the `{"hit"}` RPC.
+
+// Copyright 2026 The VIDI Project Authors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use tnet_core::keys;
+use tnet_core::v03::{
+    addr_bytes_of_pk, assemble_block, block_hash_v03, coinbase_for, encode_block_v03,
+    genesis_anchor, merkle_root, seal_leaf, sign_seal, tx_id_v03, tx_sign_msg, AssembleParams,
+    BodyV03, SealV03, TxV03, TX_KIND_SEND,
+};
+
+// ---------------- small helpers ----------------
+
+/// Lowercase hex (wire form used by every RPC string field).
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// A syntactically valid address v2 (ver byte 0x01 + filler identity); no keys.
+fn synth_addr(tag: u8) -> [u8; 33] {
+    let mut a = [0u8; 33];
+    a[0] = 0x01;
+    for b in a.iter_mut().skip(1) {
+        *b = tag;
+    }
+    a
+}
+
+/// Grab a free port by binding :0 and dropping the listener (contract test
+/// convention: the small bind race is accepted).
+fn free_port() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
+    l.local_addr().expect("local_addr").port()
+}
+
+/// Read a u64 out of a JSON object field with a loud failure.
+fn u64_field(v: &serde_json::Value, key: &str, ctx: &str) -> u64 {
+    v[key]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{ctx}: field {key:?} missing or not u64 in {v}"))
+}
+
+/// Child process handle that is killed (and reaped) on drop, so an assertion
+/// failure never leaks listening test nodes.
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Spawn one vidid-genesis node with stdout/stderr redirected to log files.
+fn spawn_node(args: &[String], out_path: &Path, err_path: &Path) -> KillOnDrop {
+    let out = std::fs::File::create(out_path).expect("create stdout log file");
+    let err = std::fs::File::create(err_path).expect("create stderr log file");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_vidid-genesis"));
+    cmd.env("TN_TEST_SKIP_GPU", "1");
+    for a in args {
+        cmd.arg(a);
+    }
+    cmd.stdout(out).stderr(err);
+    KillOnDrop(cmd.spawn().expect("spawn vidid-genesis"))
+}
+
+/// One JSON-line RPC round trip on a fresh TCP connection.
+fn rpc_call(addr: &str, req: &serde_json::Value) -> serde_json::Value {
+    let s = TcpStream::connect(addr).unwrap_or_else(|e| panic!("rpc connect {addr} failed: {e}"));
+    s.set_read_timeout(Some(Duration::from_secs(60))).expect("read timeout");
+    s.set_write_timeout(Some(Duration::from_secs(10))).expect("write timeout");
+    let mut w = s.try_clone().expect("try_clone rpc stream");
+    writeln!(w, "{req}").expect("rpc write");
+    let mut r = BufReader::new(s);
+    let mut line = String::new();
+    r.read_line(&mut line).expect("rpc read");
+    serde_json::from_str(line.trim())
+        .unwrap_or_else(|e| panic!("rpc decode from {addr} failed: {e}; raw line: {line:?}"))
+}
+
+/// Poll TCP connectability of the node RPC (ready = the listener accepts).
+fn wait_rpc_ready(addr: &str, err_path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if TcpStream::connect(addr).is_ok() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            let text = std::fs::read_to_string(err_path).unwrap_or_default();
+            let start = text.len().saturating_sub(1500);
+            let tail = text.get(start..).unwrap_or(text.as_str());
+            panic!("node rpc never came up at {addr} within 30s; stderr tail: {tail}");
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Poll a log file until it contains `needle`; returns the full text.
+fn wait_file_contains(path: &Path, needle: &str, secs: u64) -> String {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if text.contains(needle) {
+                return text;
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "log file {} never contained {needle:?} within {secs}s",
+                path.display()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// `{"tip":null}` -> (height, hash hex).
+fn tip_of(addr: &str) -> (u64, String) {
+    let resp = rpc_call(addr, &serde_json::json!({"tip": null}));
+    let tip = &resp["tip"];
+    (
+        u64_field(tip, "height", "tip response"),
+        tip["hash"]
+            .as_str()
+            .unwrap_or_else(|| panic!("tip response missing hash: {resp}"))
+            .to_string(),
+    )
+}
+
+/// `{"acct":{"a":hex}}` -> the inner acct object.
+fn acct_of(addr: &str, a: &[u8; 33]) -> serde_json::Value {
+    let resp = rpc_call(addr, &serde_json::json!({"acct": {"a": to_hex(&a[..])}}));
+    resp["acct"].clone()
+}
+
+/// `{"pool":null}` -> the inner pool object ({size, ids}).
+fn pool_of(addr: &str) -> serde_json::Value {
+    let resp = rpc_call(addr, &serde_json::json!({"pool": null}));
+    resp["pool"].clone()
+}
+
+/// Submit a block face via `{"hit"}` and assert the verdict shape. When
+/// `want_degraded` is set the response must carry `degraded:true` (degraded
+/// local acceptance on the follower); otherwise it must NOT.
+fn submit_hit(rpc: &str, face: &[u8], want_height: u64, want_degraded: bool, label: &str) {
+    let resp = rpc_call(rpc, &serde_json::json!({"hit": {"face": to_hex(face)}}));
+    let hitr = &resp["hitr"];
+    assert!(
+        hitr["ok"] == serde_json::Value::Bool(true),
+        "{label}: hit must be accepted, got {resp}"
+    );
+    if want_degraded {
+        assert!(
+            hitr["degraded"] == serde_json::Value::Bool(true),
+            "{label}: hit must be a DEGRADED local acceptance, got {resp}"
+        );
+    } else {
+        assert_ne!(
+            hitr.get("degraded"),
+            Some(&serde_json::Value::Bool(true)),
+            "{label}: hit must NOT be degraded, got {resp}"
+        );
+    }
+    assert_eq!(
+        u64_field(hitr, "height", label),
+        want_height,
+        "{label}: accepted height mismatch"
+    );
+}
+
+/// Poll both nodes until their tips agree at exactly `want_height`.
+fn wait_tips_match(a: &str, b: &str, want_height: u64, secs: u64) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let ta = tip_of(a);
+        let tb = tip_of(b);
+        if ta.0 == want_height && tb.0 == want_height && ta.1 == tb.1 {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "chains did not converge at height {want_height} within {secs}s: a={ta:?} b={tb:?}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Signed zero-amount SEND tx (first-spend registration carries `first_pk`).
+fn make_send(sk: &[u8], pk: &[u8], from: [u8; 33], nonce: u64, to: [u8; 33], first: bool) -> TxV03 {
+    let mut t = TxV03 {
+        kind: TX_KIND_SEND,
+        from,
+        nonce,
+        fee: 0,
+        to,
+        amount: 0,
+        ops: Vec::new(),
+        first_pk: if first { Some(pk.to_vec()) } else { None },
+        sig: Vec::new(),
+    };
+    let msg = tx_sign_msg(&t).expect("tx sign message builds");
+    t.sig = keys::sign(sk, &msg).expect("tx signature");
+    t
+}
+
+/// Assemble + encode a v0.3 block with a zeroed PoW unit (valid under
+/// TN_TEST_SKIP_GPU=1). Returns (wire face, header hash). Heights stay <= 30,
+/// so bits is constant START_BITS; state_root stays None below the checkpoint
+/// interval.
+fn build_block(
+    height: u64,
+    prev: [u8; 32],
+    ts: u64,
+    miner: [u8; 33],
+    txs: Vec<TxV03>,
+    seals: Vec<SealV03>,
+) -> (Vec<u8>, [u8; 32]) {
+    let params = AssembleParams {
+        height,
+        prev,
+        ts,
+        bits: tnet_core::START_BITS as u8,
+        miner,
+        state_root: None,
+        base_fee: 0,
+        fee_burned: 0,
+    };
+    let body = BodyV03 {
+        txs,
+        seals,
+        vouches: Vec::new(),
+    };
+    let mut block = assemble_block(&params, &body).expect("block assembles");
+    // honest envelope->seed binding (the node recomputes it from the header)
+    block.header.unit.seed =
+        tnet_core::v03::pow_seed_v03(&block.header, block.header.unit.nonce)
+            .expect("seed recomputes");
+    let hash = block_hash_v03(&block).expect("block hash computes");
+    let face = encode_block_v03(&block).expect("block encodes");
+    (face, hash)
+}
+
+// ---------------- the test ----------------
+
+#[test]
+fn fc7_reorg_semantics() {
+    // ---- phase 0: identities, ports, dirs, spawn the follower first ----
+    // M: the degraded-branch miner (escrow + seal); P: a second spender whose
+    // nonce-0 tx exists on BOTH branches in different forms.
+    let (m_sk, m_pk) = keys::keypair_from_seed(&[1u8; 32]);
+    let m_addr = addr_bytes_of_pk(&m_pk);
+    let (p_sk, p_pk) = keys::keypair_from_seed(&[2u8; 32]);
+    let p_addr = addr_bytes_of_pk(&p_pk);
+    // Recipients are synthetic addresses (ver byte + filler); they receive 0.
+    let addr_a = synth_addr(0xA1);
+    let addr_b = synth_addr(0xB2);
+    let addr_c = synth_addr(0xC3);
+    let addr_r = synth_addr(0x52);
+    let addr_q = synth_addr(0x51);
+    // M2: the ordering-branch miner, a fixed identity distinct from M.
+    let mut m2 = [0u8; 33];
+    m2[0] = 0x01;
+    for b in m2.iter_mut().skip(1) {
+        *b = 0xB2;
+    }
+
+    let follower_rpc_port = free_port();
+    let ordering_rpc_port = free_port();
+    let ordering_gossip_port = free_port();
+    let follower_rpc = format!("127.0.0.1:{follower_rpc_port}");
+    let ordering_rpc = format!("127.0.0.1:{ordering_rpc_port}");
+    let ordering_gossip = format!("127.0.0.1:{ordering_gossip_port}");
+
+    let uniq = format!(
+        "fc7_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    );
+    let base = std::env::temp_dir().join(uniq);
+    std::fs::create_dir_all(&base).expect("temp base dir");
+    let follower_data = base.join("follower");
+    let ordering_data = base.join("ordering");
+    std::fs::create_dir_all(&follower_data).expect("follower data dir");
+    std::fs::create_dir_all(&ordering_data).expect("ordering data dir");
+    let follower_out = base.join("follower.out.log");
+    let follower_err = base.join("follower.err.log");
+    let ordering_out = base.join("ordering.out.log");
+    let ordering_err = base.join("ordering.err.log");
+    println!("fc7: temp base dir = {}", base.display());
+
+    // One strictly increasing clock shared by both chains; every ts stays
+    // strictly above the chain's previous ts and within the future-skew bound.
+    let mut ts_clock = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let anchor = genesis_anchor().expect("genesis anchor");
+
+    // The follower points at the ordering gossip address before it exists; the
+    // follower retries forever — that is exactly the setup for degraded mode.
+    println!("phase 0: spawn follower (peer {ordering_gossip} not yet listening)");
+    let follower_args = vec![
+        "--mode".to_string(),
+        "follower".to_string(),
+        "--data".to_string(),
+        follower_data.display().to_string(),
+        "--rpc".to_string(),
+        follower_rpc.clone(),
+        "--peer".to_string(),
+        ordering_gossip.clone(),
+    ];
+    let follower = spawn_node(&follower_args, &follower_out, &follower_err);
+    wait_rpc_ready(&follower_rpc, &follower_err);
+    wait_file_contains(&follower_err, "TEST MODE", 10);
+    wait_file_contains(&follower_err, "NEVER deploy", 10);
+
+    // ---- phase 1: degraded branch d1..d4 on the follower rpc ----
+    println!("phase 1: degraded branch d1..d4 (miner = M)");
+    // d1: M's first spend (nonce 0, zero amount, registers M via first_pk).
+    let m_tx_a = make_send(&m_sk, &m_pk, m_addr, 0, addr_a, true);
+    ts_clock += 5;
+    let (face_d1, hash_d1) = build_block(1, anchor, ts_clock, m_addr, vec![m_tx_a.clone()], vec![]);
+    submit_hit(&follower_rpc, &face_d1, 1, true, "d1");
+    wait_file_contains(&follower_err, "DEGRADED local acceptance", 15);
+
+    // d2: M's nonce 1 -> B, plus P's first spend (nonce 0) -> R.
+    // Every M tx carries its pk witness: after the authority override the
+    // surviving chain has NEVER seen the degraded registration, so the flush
+    // block must be able to (re-)register M from its own body.
+    let m_tx_b = make_send(&m_sk, &m_pk, m_addr, 1, addr_b, true);
+    let p_tx_r = make_send(&p_sk, &p_pk, p_addr, 0, addr_r, true);
+    ts_clock += 5;
+    let (face_d2, hash_d2) = build_block(
+        2,
+        hash_d1,
+        ts_clock,
+        m_addr,
+        vec![m_tx_b.clone(), p_tx_r.clone()],
+        vec![],
+    );
+    submit_hit(&follower_rpc, &face_d2, 2, true, "d2");
+    wait_file_contains(&follower_err, "DEGRADED local acceptance", 15);
+
+    // d3: M's nonce 2 -> C.
+    let m_tx_c = make_send(&m_sk, &m_pk, m_addr, 2, addr_c, true);
+    ts_clock += 5;
+    let (face_d3, hash_d3) = build_block(3, hash_d2, ts_clock, m_addr, vec![m_tx_c.clone()], vec![]);
+    submit_hit(&follower_rpc, &face_d3, 3, true, "d3");
+    wait_file_contains(&follower_err, "DEGRADED local acceptance", 15);
+
+    // d4: the seal block. The seal covers heights 1..3, all mined by M on this
+    // branch; count = 3, last_height < carrying block height (strict), signed
+    // by M with the inline pk (carries_pk).
+    let leaves = vec![
+        seal_leaf(1, &hash_d1),
+        seal_leaf(2, &hash_d2),
+        seal_leaf(3, &hash_d3),
+    ];
+    let seal_root = merkle_root(&leaves);
+    let mut seal = SealV03 {
+        carries_pk: true,
+        miner: m_addr,
+        first_height: 1,
+        last_height: 3,
+        count: 3,
+        block_root: seal_root,
+        pk: Some(m_pk.clone()),
+        sig: Vec::new(),
+    };
+    sign_seal(&m_sk, &m_pk, &mut seal).expect("seal signs");
+    ts_clock += 5;
+    let (face_d4, hash_d4) = build_block(4, hash_d3, ts_clock, m_addr, vec![], vec![seal]);
+    submit_hit(&follower_rpc, &face_d4, 4, true, "d4");
+    wait_file_contains(&follower_err, "DEGRADED local acceptance", 15);
+
+    {
+        let (fh, fhash) = tip_of(&follower_rpc);
+        assert_eq!(fh, 4, "follower tip height after d4");
+        assert_eq!(fhash, to_hex(&hash_d4[..]), "follower tip hash after d4");
+    }
+
+    // ---- phase 2: the seal released M's escrow on the degraded branch ----
+    // Miner coinbase goes to escrow, not spendable balance; the seal covering
+    // 1..3 releases exactly the miner shares of coinbase_for(1..3).
+    println!("phase 2: assert M's escrow release on the degraded branch");
+    let expected_released = coinbase_for(1).0 + coinbase_for(2).0 + coinbase_for(3).0;
+    let acct_m = acct_of(&follower_rpc, &m_addr);
+    assert_eq!(
+        u64_field(&acct_m, "balance", "acct M (degraded branch)"),
+        expected_released,
+        "seal over 1..3 must release the miner shares of coinbase_for(1)+coinbase_for(2)+coinbase_for(3)"
+    );
+
+    // ---- phase 3: spawn the ordering node; build the competing branch ----
+    println!("phase 3: spawn ordering node (rpc {ordering_rpc}, gossip {ordering_gossip})");
+    let ordering_args = vec![
+        "--mode".to_string(),
+        "ordering".to_string(),
+        "--data".to_string(),
+        ordering_data.display().to_string(),
+        "--rpc".to_string(),
+        ordering_rpc.clone(),
+        "--gossip".to_string(),
+        ordering_gossip.clone(),
+    ];
+    let ordering = spawn_node(&ordering_args, &ordering_out, &ordering_err);
+    wait_rpc_ready(&ordering_rpc, &ordering_err);
+    wait_file_contains(&ordering_err, "TEST MODE", 10);
+
+    println!("phase 4: ordering branch o1..o4 (miner = M2; equal sum-of-work)");
+    ts_clock += 5;
+    let (face_o1, hash_o1) = build_block(1, anchor, ts_clock, m2, vec![], vec![]);
+    submit_hit(&ordering_rpc, &face_o1, 1, false, "o1");
+
+    // o2: P's first spend on the SURVIVING chain (nonce 0 -> Q). This is what
+    // later makes P's rolled-back degraded tx un-requeueable.
+    let p_tx_q = make_send(&p_sk, &p_pk, p_addr, 0, addr_q, true);
+    ts_clock += 5;
+    let (face_o2, hash_o2) = build_block(2, hash_o1, ts_clock, m2, vec![p_tx_q.clone()], vec![]);
+    submit_hit(&ordering_rpc, &face_o2, 2, false, "o2");
+
+    ts_clock += 5;
+    let (face_o3, hash_o3) = build_block(3, hash_o2, ts_clock, m2, vec![], vec![]);
+    submit_hit(&ordering_rpc, &face_o3, 3, false, "o3");
+
+    ts_clock += 5;
+    let (face_o4, hash_o4) = build_block(4, hash_o3, ts_clock, m2, vec![], vec![]);
+    submit_hit(&ordering_rpc, &face_o4, 4, false, "o4");
+
+    {
+        let (oh, ohash) = tip_of(&ordering_rpc);
+        assert_eq!(oh, 4, "ordering tip height after o4");
+        assert_eq!(ohash, to_hex(&hash_o4[..]), "ordering tip hash after o4");
+    }
+
+    // ---- phase 5: authority-override convergence + post-reorg assertions ----
+    println!("phase 5: wait for the follower to converge to the ordering branch");
+    wait_tips_match(&follower_rpc, &ordering_rpc, 4, 90);
+
+    // The follower must have logged the pure sum-of-work comparison and the
+    // authority-override decision.
+    let ftxt = wait_file_contains(&follower_out, "REORG authority-override", 15);
+    assert!(
+        ftxt.contains("taking ordering branch"),
+        "override log must declare the ordering branch decision"
+    );
+    for line in ftxt.lines().filter(|l| l.contains("REORG authority-override")) {
+        println!("  follower log: {line}");
+    }
+
+    // (a) no residue: the stale seal's release must NOT survive the reorg.
+    //     The surviving branch has no M-mined blocks and no seal, so M's
+    //     spendable balance must be exactly 0.
+    let acct_m = acct_of(&follower_rpc, &m_addr);
+    assert_eq!(
+        u64_field(&acct_m, "balance", "acct M (after reorg)"),
+        0,
+        "stale seal release must leave no residue after the override"
+    );
+
+    // (b)+(c) mempool requeue: M's three txs in original block order; P's
+    // nonce-0 tx is dropped because o2 already applied (P, nonce 0) on the
+    // surviving chain.
+    let pool = pool_of(&follower_rpc);
+    assert_eq!(
+        u64_field(&pool, "size", "pool (after reorg)"),
+        3,
+        "exactly M's three rolled-back txs must be requeued"
+    );
+    let ids: Vec<String> = pool["ids"]
+        .as_array()
+        .unwrap_or_else(|| panic!("pool ids must be an array, got {pool}"))
+        .iter()
+        .map(|v| v.as_str().expect("pool id is a string").to_string())
+        .collect();
+    let id_a = tx_id_v03(&m_tx_a).expect("tx id (M n0)");
+    let id_b = tx_id_v03(&m_tx_b).expect("tx id (M n1)");
+    let id_c = tx_id_v03(&m_tx_c).expect("tx id (M n2)");
+    let want_ids = vec![to_hex(&id_a[..]), to_hex(&id_b[..]), to_hex(&id_c[..])];
+    assert_eq!(
+        ids, want_ids,
+        "requeue must preserve original block order: M n0 (d1), M n1 (d2), M n2 (d3)"
+    );
+    let id_p = tx_id_v03(&p_tx_r).expect("tx id (P n0 degraded)");
+    assert!(
+        !ids.contains(&to_hex(&id_p[..])),
+        "P's nonce-0 tx must NOT be requeued: (from, nonce) already applied on the surviving chain"
+    );
+
+    // ---- phase 6: flush o5 with the requeued txs; drain + registry checks ----
+    println!("phase 6: flush o5 carrying the three requeued M txs");
+    ts_clock += 5;
+    let (face_o5, hash_o5) = build_block(
+        5,
+        hash_o4,
+        ts_clock,
+        m2,
+        vec![m_tx_a.clone(), m_tx_b.clone(), m_tx_c.clone()],
+        vec![],
+    );
+    submit_hit(&ordering_rpc, &face_o5, 5, false, "o5");
+    {
+        let (oh, ohash) = tip_of(&ordering_rpc);
+        assert_eq!(oh, 5, "ordering tip height after o5");
+        assert_eq!(ohash, to_hex(&hash_o5[..]), "ordering tip hash after o5");
+    }
+    wait_tips_match(&follower_rpc, &ordering_rpc, 5, 90);
+
+    let pool = pool_of(&follower_rpc);
+    assert_eq!(
+        u64_field(&pool, "size", "pool (after o5)"),
+        0,
+        "the mempool must drain once o5 applies the requeued txs"
+    );
+    let acct_m = acct_of(&follower_rpc, &m_addr);
+    assert_eq!(
+        u64_field(&acct_m, "nonce", "acct M (after o5)"),
+        3,
+        "M's three txs must have applied in array order inside o5"
+    );
+    // registration is a SENDER concept (first-spend pk registry): P spent on
+    // the surviving chain via o2, so P — not the recipient Q — must be
+    // registered; Q only carries a zero-value balance entry
+    let acct_p = acct_of(&follower_rpc, &p_addr);
+    assert_eq!(
+        acct_p["registered"],
+        serde_json::Value::Bool(true),
+        "P must be registered via its first spend on the surviving chain (o2)"
+    );
+    let acct_r = acct_of(&follower_rpc, &addr_r);
+    assert_eq!(
+        acct_r["registered"],
+        serde_json::Value::Bool(false),
+        "R must NOT be registered: P's degraded tx was dropped from the requeue"
+    );
+
+    // ---- phase 7: tear down ----
+    println!("phase 7: killing both nodes");
+    drop(ordering);
+    drop(follower);
+    println!("fc7_reorg_semantics: PASS");
+}
