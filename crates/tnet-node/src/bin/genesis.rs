@@ -37,11 +37,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tnet_core::fork_choice::{chain_work, plan_reorg, plan_rollback, requeue_txs, PlanError, MAX_REORG_DEPTH};
 use tnet_core::state_v03::{state_root_v03, StateV03};
 use tnet_core::v03::{
-    bits_for_height_v03, block_hash_v03, decode_block_v03, decode_tx_v03, encode_block_v03,
-    encode_tx_v03, genesis_anchor, merkle_root, pow_seed_v03, seal_id_v03, tx_id_v03,
-    tx_root_of_body, tx_sign_msg, validate_seal, validate_state_root_rule, validate_ts_v03,
-    vouch_id_v03, BlockV03, CHAIN_ID_TESTNET, FEES_ACTIVE, SealCtx, SealRelease, SealVerdict,
-    TxV03, VOUCHES_ACTIVE, MAX_TXS,
+    assemble_block, bits_for_height_v03, block_hash_v03, decode_block_v03, decode_tx_v03,
+    encode_block_v03, encode_tx_v03, genesis_anchor, merkle_root, pow_seed_v03, seal_id_v03,
+    tx_id_v03, tx_root_of_body, tx_sign_msg, validate_seal, validate_state_root_rule,
+    validate_ts_v03, vouch_id_v03, AssembleParams, BlockV03, BodyV03, CHAIN_ID_TESTNET,
+    FEES_ACTIVE, SealCtx, SealRelease, SealVerdict, TxV03, STATE_ROOT_EVERY, VOUCHES_ACTIVE,
+    MAX_TXS,
 };
 use tnet_core::wire_bin::{
     frame, hello_decode, hello_encode, unframe, MAX_FRAME, MSG_BLKS, MSG_BLOCK, MSG_GET,
@@ -756,6 +757,124 @@ fn admit_tx_locked(c: &mut Chain, face: &[u8]) -> Result<Option<String>, String>
     Ok(Some(id_hex))
 }
 
+// ---------------- miner block template (T1-node template verb) ----------------
+
+/// Placeholder miner identity for template drafts (zero identity, ver byte
+/// set). Fine for every height below the first checkpoint (no state root is
+/// required there); a real miner MUST pass its own identity via the request's
+/// optional "miner" field when it mines a checkpoint height, because the
+/// coinbase lands in escrow keyed by the miner and the escrow leaves are part
+/// of the state root — a placeholder-root block mined by anyone else can
+/// never pass acceptance.
+fn template_placeholder_miner() -> [u8; 33] {
+    let mut m = [0u8; 33];
+    m[0] = 0x01;
+    m
+}
+
+/// The acceptance transition over a DRAFT block (same assemble_block +
+/// state_transition pair the live acceptance path uses — no second state
+/// machine). Pure with respect to the chain: runs on a state clone.
+/// Some(proj) = the txs all pass; None = at least one does not.
+fn template_transition(
+    c: &Chain,
+    h: u64,
+    prev: [u8; 32],
+    bits: u8,
+    miner: [u8; 33],
+    txs: &[TxV03],
+) -> Option<StateV03> {
+    let params = AssembleParams {
+        height: h,
+        prev,
+        ts: now_s(),
+        bits,
+        miner,
+        state_root: None,
+        base_fee: 0,
+        fee_burned: 0,
+    };
+    let draft = assemble_block(
+        &params,
+        &BodyV03 { txs: txs.to_vec(), seals: vec![], vouches: vec![] },
+    )
+    .ok()?;
+    let mut proj = c.state.clone();
+    state_transition(&mut proj, &draft, &[], &[]).ok()?;
+    Some(proj)
+}
+
+/// Build the miner template for h = tip+1 (caller is the rpc session thread).
+/// Holds the chain lock throughout: the pinned tx prefix, the mempool eviction
+/// and the state root must be one consistent snapshot (amendment: the txs in
+/// the response are byte-for-byte the set the state root was computed on).
+fn build_template(ctx: &GossipCtx, miner: [u8; 33]) -> serde_json::Value {
+    let mut c = lock_ok(&ctx.chain);
+    let h = c.tip_height() + 1;
+    let prev = c.tip_hash();
+    let prev_ts = c.rows.last().map(|r| r.block.header.ts).unwrap_or(0);
+    // node-side retarget: the exact closure shape accept_phase1 enforces
+    let bits = bits_for_height_v03(h, |hh| {
+        if hh == 0 || hh > c.tip_height() {
+            0
+        } else {
+            c.rows[(hh - 1) as usize].block.header.ts
+        }
+    });
+    // deterministic pinned prefix: mempool head, <= MAX_TXS, truncated at the
+    // FIRST tx the acceptance transition rejects. Failure is monotone in
+    // prefix length (signatures are checked list-wide, apply aborts in
+    // order), so the longest passing prefix ends right before the first
+    // failing tx; that one is evicted from the mempool (printed).
+    let mut prefix: Vec<TxV03> = c.mempool.iter().take(MAX_TXS).cloned().collect();
+    let mut pinned_proj: Option<StateV03> = None;
+    let mut pinned_len = 0usize;
+    for i in (0..=prefix.len()).rev() {
+        pinned_proj = template_transition(&c, h, prev, bits as u8, miner, &prefix[..i]);
+        if pinned_proj.is_some() {
+            pinned_len = i;
+            break;
+        }
+    }
+    if pinned_len < prefix.len() {
+        if let Ok(id) = tx_id_v03(&prefix[pinned_len]) {
+            let id_hex = hexs(&id);
+            println!("template: evicting tx {id_hex} (rejected by the acceptance transition)");
+            c.mempool.retain(|m| tx_id_v03(m).map(|x| x != id).unwrap_or(true));
+        }
+    }
+    prefix.truncate(pinned_len);
+    // checkpoint heights carry the post-block state root, computed through the
+    // SAME transition that validated the pinned prefix (the coinbase at h is
+    // credited to `miner` — see template_placeholder_miner)
+    let state_root_hex = if h % STATE_ROOT_EVERY == 0 {
+        pinned_proj.map(|p| hexs(&state_root_v03(&p)))
+    } else {
+        None
+    };
+    let txs_hex: Vec<String> = prefix
+        .iter()
+        .map(|t| match encode_tx_v03(t) {
+            Ok(f) => hexs(&f),
+            Err(_) => String::new(),
+        })
+        .collect();
+    serde_json::json!({"template": {
+        "height": h,
+        "prev": hexs(&prev),
+        "bits": bits,
+        "prev_ts": prev_ts,
+        "state_root": state_root_hex,
+        "txs": txs_hex,
+        // seals that actually participated in the state root — empty until
+        // the template accepts seals (requests carrying them are rejected)
+        "seals_echo": [],
+        // the identity the checkpoint root was computed for (echo for the
+        // miner-side assertion block.header.miner == template.miner)
+        "miner": hexs(&miner),
+    }})
+}
+
 /// Ordering-side gossip accept loop: TIP -> answer TIP; GET -> BLKS/NAK;
 /// HIT -> full acceptance (then Blk broadcast on success, NAK on failure);
 /// everything else ignored loudly. Followers never process Hits and never
@@ -1272,10 +1391,11 @@ fn degraded_accept(
 }
 
 /// Node RPC (contract §3): {"tip"} | {"hit"} | {"acct"} | {"pool"} |
-/// {"submit":{"tx":"<hex>"}} (T1-node tx entry). Hit handling: ordering-family
-/// accepts through the choke point (then broadcasts); a follower forwards to
-/// its ordering peer when connected, and only degrades to a local acceptance
-/// when the uplink is dead.
+/// {"submit":{"tx":"<hex>"}} (T1-node tx entry) | {"template":{"seals":[...],
+/// "miner":"<hex66>"}} (T1-node miner template; seals/miner optional). Hit
+/// handling: ordering-family accepts through the choke point (then
+/// broadcasts); a follower forwards to its ordering peer when connected, and
+/// only degrades to a local acceptance when the uplink is dead.
 fn run_node_rpc(addr: String, ctx: GossipCtx) {
     let listener = TcpListener::bind(&addr).expect("bind node rpc");
     println!("node rpc listening on {addr}");
@@ -1432,6 +1552,38 @@ fn run_node_rpc(addr: String, ctx: GossipCtx) {
                             }
                         };
                         resp
+                    }
+                    Some(k) if k == "template" => {
+                        // Miner block template (T1-node): everything the tip
+                        // answer does not carry — node-side retargeted bits,
+                        // the prev-ts half of the ts rule, and at checkpoint
+                        // heights the post-block state root through the SAME
+                        // acceptance transition. Seals are explicitly
+                        // rejected (no standalone seal decode on the pub face
+                        // yet) — never silently ignored.
+                        let n_seals =
+                            req["template"]["seals"].as_array().map_or(0, |a| a.len());
+                        if n_seals > 0 {
+                            serde_json::json!({"err": "seals not supported in template yet"})
+                        } else {
+                            let miner = match req["template"]["miner"].as_str() {
+                                None | Some("") => Ok(template_placeholder_miner()),
+                                Some(s) => match unhex(s) {
+                                    Err(e) => Err(format!("bad miner hex: {e}")),
+                                    Ok(b) => match <[u8; 33]>::try_from(b) {
+                                        Err(_) => Err("miner not 33B".to_string()),
+                                        Ok(m) if m[0] != 0x01 => {
+                                            Err("miner ver byte != 0x01".to_string())
+                                        }
+                                        Ok(m) => Ok(m),
+                                    },
+                                },
+                            };
+                            match miner {
+                                Err(e) => serde_json::json!({"err": e}),
+                                Ok(m) => build_template(&ctx, m),
+                            }
+                        }
                     }
                     Some(k) if k == "pool" => {
                         let c = lock_ok(&ctx.chain);
