@@ -2068,6 +2068,23 @@ fn run_node_rpc(addr: String, ctx: GossipCtx) {
                                 "locked": c.state.locked.get(&a).copied().unwrap_or(0),
                                 "nonce": c.state.nonces.get(&a).copied().unwrap_or(0),
                                 "registered": c.state.pubkeys.contains_key(&a),
+                                // display-face gap fix (2026-11-18): `locked` is
+                                // the STAKING lock map; mining escrow outstanding
+                                // lives in state.escrow and was never projected —
+                                // a fleet miner with unclaimed escrow showed
+                                // locked=0. Additive fields; old readers ignore.
+                                "escrow": c
+                                    .state
+                                    .escrow
+                                    .get(&a)
+                                    .map(|v| v.iter().map(|(_, amt)| *amt).sum::<u64>())
+                                    .unwrap_or(0),
+                                "escrow_entries": c
+                                    .state
+                                    .escrow
+                                    .get(&a)
+                                    .map(|v| v.len())
+                                    .unwrap_or(0),
                             }}),
                             Err(e) => serde_json::json!({"err": e}),
                         }
