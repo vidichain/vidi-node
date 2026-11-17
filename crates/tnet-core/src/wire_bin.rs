@@ -348,6 +348,42 @@ pub const MSG_HELLO: u8 = 1;
 pub const MSG_TIP: u8 = 2;
 pub const MSG_BLOCK: u8 = 3;
 pub const MSG_TXS: u8 = 4;
+/// v0.3 genesis gossip message types (A3b): a miner hit relayed by a follower,
+/// a negative-acknowledgement with a utf8 reason, a branch pull request, and a
+/// contiguous block window answer. TXS (4) is reserved in A3b — txs travel in
+/// block bodies only.
+pub const MSG_HIT: u8 = 5;
+pub const MSG_NAK: u8 = 6;
+pub const MSG_GET: u8 = 7;
+pub const MSG_BLKS: u8 = 8;
+
+/// Gossip Hello role byte (one per node mode; explicit modes, no inference).
+pub const ROLE_ORDERING: u8 = 0;
+pub const ROLE_FOLLOWER: u8 = 1;
+pub const ROLE_SOLO: u8 = 2;
+pub const ROLE_ARCHIVE: u8 = 3;
+pub const ROLE_PRUNED: u8 = 4;
+
+/// Gossip Hello payload: `varint(chain_id) || u8(wire version) || u8(role)`.
+/// The FIRST frame on every gossip connection; a chain_id or wire-version
+/// mismatch fails closed (disconnect, never silent downgrade).
+pub fn hello_encode(chain_id: u64, wire_version: u8, role: u8) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.varint(chain_id);
+    w.out.push(wire_version);
+    w.out.push(role);
+    w.out
+}
+
+/// Parse a Hello payload; trailing bytes fail closed.
+pub fn hello_decode(payload: &[u8]) -> R<(u64, u8, u8)> {
+    let mut r = Reader::new(payload);
+    let chain_id = r.varint("hello chain_id")?;
+    let wire_version = r.u8("hello wire version")?;
+    let role = r.u8("hello role")?;
+    r.done()?;
+    Ok((chain_id, wire_version, role))
+}
 
 #[cfg(test)]
 mod tests {
@@ -505,5 +541,43 @@ mod tests {
         let mut enc2 = encode_tx(&base_tx(TxKind::Lock)).unwrap();
         enc2[0] = 9;
         assert!(decode_tx(&enc2).is_err());
+    }
+
+    /// BIN-6: the v0.3 gossip constants and the Hello codec — round-trip KAT for
+    /// every role, canonical-varint chain_id, trailing-byte and empty-payload
+    /// rejection, and the new message-type numbering (5..=8 after 1..=4).
+    #[test]
+    fn bin6_hello_and_v03_msg_consts() {
+        assert_eq!(MSG_HIT, 5);
+        assert_eq!(MSG_NAK, 6);
+        assert_eq!(MSG_GET, 7);
+        assert_eq!(MSG_BLKS, 8);
+        // v0.2 numbering untouched
+        assert_eq!(MSG_HELLO, 1);
+        assert_eq!(MSG_TIP, 2);
+        assert_eq!(MSG_BLOCK, 3);
+        assert_eq!(MSG_TXS, 4);
+
+        for role in [
+            ROLE_ORDERING, ROLE_FOLLOWER, ROLE_SOLO, ROLE_ARCHIVE, ROLE_PRUNED,
+        ] {
+            let p = hello_encode(1, PROTOCOL_VERSION, role);
+            assert_eq!(hello_decode(&p).unwrap(), (1, PROTOCOL_VERSION, role));
+        }
+        // large chain_id still round-trips through the canonical varint
+        let big = hello_encode(u64::MAX, 1, ROLE_ARCHIVE);
+        assert_eq!(hello_decode(&big).unwrap(), (u64::MAX, 1, ROLE_ARCHIVE));
+        // shortest form only: chain_id 1 must be one varint byte
+        assert_eq!(hello_encode(1, 1, 0).len(), 3);
+        // trailing byte rejected, empty payload rejected
+        let mut p = hello_encode(1, 1, 0);
+        p.push(0);
+        assert!(hello_decode(&p).is_err());
+        assert!(hello_decode(&[]).is_err());
+        // hello travels as a normal frame
+        let f = frame(MSG_HELLO, &hello_encode(1, PROTOCOL_VERSION, ROLE_FOLLOWER));
+        let (_ver, mtype, payload) = unframe(&f).unwrap();
+        assert_eq!(mtype, MSG_HELLO);
+        assert_eq!(hello_decode(payload).unwrap(), (1, PROTOCOL_VERSION, ROLE_FOLLOWER));
     }
 }
