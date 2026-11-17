@@ -199,7 +199,7 @@ impl StakeState {
         txs: &[crate::tx::Tx],
         seal_releases: &[crate::v03::SealRelease],
     ) -> Result<(), String> {
-        let (coinbase_miner, coinbase_stake) = crate::coinbase_split(crate::REWARD_ATOMS, h);
+        let (coinbase_miner, coinbase_stake) = crate::v03::coinbase_for(h);
         // 1) expire escrow older than the burn window (lazy sweep: only live entries
         //    sit in the map; age = h - credited_height, burn when age > W)
         let mut burned_now: u64 = 0;

@@ -1324,9 +1324,37 @@ pub fn double_seal_conflict(a: &SealV03, b: &SealV03) -> bool {
 
 // ---------------- coinbase derivation ----------------
 
-/// (miner_share, stake_share) — the single authority for 70/30 + D3 remainder.
+// ---------------- emission (user option D, 2026-11-17; spec §6.1) ----------------
+
+pub const REWARD_R0: u64 = 500_000_000_000;
+pub const REWARD_TAIL: u64 = 50_000_000_000;
+pub const REWARD_RAMP: u64 = 43_200; // 30 days @ 60s nominal (schedule, not a clock)
+pub const REWARD_DECAY: u64 = 6_832_800; // 13 years @ 60s nominal
+
+/// Emission option D: linear ramp 0->R0 over RAMP blocks, linear decay
+/// R0->R_TAIL over (DECAY-RAMP), R_TAIL forever. Pure integers, floor direction
+/// pinned. Height 0 (genesis) has no coinbase; reward_at is consulted for h >= 1.
+/// Milestones are BLOCK HEIGHTS, never dates (red line 6; 60s is a nominal
+/// retarget assumption only).
+pub fn reward_at(h: u64) -> u64 {
+    if h < REWARD_RAMP {
+        REWARD_R0 * h / REWARD_RAMP // floor; < 2^64 (5e11 * 4.32e4)
+    } else if h < REWARD_DECAY {
+        let drop = (REWARD_R0 - REWARD_TAIL) * (h - REWARD_RAMP) / (REWARD_DECAY - REWARD_RAMP);
+        if REWARD_R0 - drop > REWARD_TAIL {
+            REWARD_R0 - drop
+        } else {
+            REWARD_TAIL
+        }
+    } else {
+        REWARD_TAIL
+    }
+}
+
+/// (miner_share, stake_share) — the single authority for emission + 70/30 + D3
+/// remainder (even-height remainder to the miner).
 pub fn coinbase_for(height: u64) -> (u64, u64) {
-    crate::coinbase_split(crate::REWARD_ATOMS, height)
+    crate::coinbase_split(reward_at(height), height)
 }
 
 // ---------------- genesis anchor (§7.3) ----------------
@@ -2016,10 +2044,15 @@ mod tests {
             st.advance_v03(h, &miner_str, &[], &[]).unwrap();
             st.escrow_conservation_v03().unwrap();
         }
-        let per_block: u64 = st.coinbase_miner_total / 4;
+        // escrow entries hold the MINER SHARE of the emission (70% + D3 remainder)
+        let r1 = coinbase_for(1).0;
+        let r2 = coinbase_for(2).0;
+        let r3 = coinbase_for(3).0;
+        let r4 = coinbase_for(4).0;
         assert_eq!(st.escrow.get(&miner_str).unwrap().len(), 4);
         assert_eq!(st.balances.get(&miner_str).copied(), Some(0), "miner share is escrowed");
-        assert_eq!(st.coinbase_miner_total + st.coinbase_stake_total, 4 * crate::REWARD_ATOMS);
+        let expect4: u64 = (1..=4u64).map(reward_at).sum();
+        assert_eq!(st.coinbase_miner_total + st.coinbase_stake_total, expect4);
 
         let leaves: Vec<[u8; 32]> =
             [1u64, 2].iter().map(|&h| seal_leaf(h, &fake_hash(h))).collect();
@@ -2031,8 +2064,8 @@ mod tests {
         };
         st.advance_v03(5, &miner_b_str, &[], &[rel]).unwrap();
         st.escrow_conservation_v03().unwrap();
-        assert_eq!(st.escrow_claimed, 2 * per_block);
-        assert_eq!(st.balances.get(&miner_str).copied(), Some(2 * per_block));
+        assert_eq!(st.escrow_claimed, r1 + r2);
+        assert_eq!(st.balances.get(&miner_str).copied(), Some(r1 + r2));
         assert_eq!(st.escrow.get(&miner_str).unwrap().len(), 2);
 
         // no-op re-release (height-scoped)
@@ -2042,7 +2075,7 @@ mod tests {
             other => panic!("{other:?}"),
         };
         st.advance_v03(6, &miner_str, &[], &[rel]).unwrap();
-        assert_eq!(st.escrow_claimed, 2 * per_block);
+        assert_eq!(st.escrow_claimed, r1 + r2);
 
         // burn at age > W; exact-boundary entries survive. Block 5 was mined by
         // miner_b, so miner's outstanding entries are heights 6..=69 (64 of them)
@@ -2050,8 +2083,8 @@ mod tests {
             st.advance_v03(h, &miner_str, &[], &[]).unwrap();
             st.escrow_conservation_v03().unwrap();
         }
-        assert_eq!(st.escrow_burned, 2 * per_block);
-        assert_eq!(st.escrow_claimed, 2 * per_block);
+        assert_eq!(st.escrow_burned, r3 + r4);
+        assert_eq!(st.escrow_claimed, r1 + r2);
         assert_eq!(st.escrow.get(&miner_str).unwrap().len(), 64);
         let outstanding: u64 = st.escrow.values().flat_map(|v| v.iter()).map(|(_, a)| a).sum();
         assert_eq!(st.escrow_claimed + outstanding + st.escrow_burned, st.coinbase_miner_total);
@@ -2154,14 +2187,56 @@ mod tests {
         assert_eq!(fixed_addr(0x10)[0], 0x01);
     }
 
-    /// Coinbase derivation matches the frozen split at several heights.
+    /// Coinbase derivation matches the frozen split over the emission schedule.
     #[test]
     fn coinbase_derivation_matches_frozen_split() {
-        for h in [1u64, 2, 3, 4, 49, 50, 99, 100] {
+        for h in [1u64, 2, 3, 4, 49, 50, 99, 100, REWARD_RAMP, REWARD_DECAY] {
             let (m, s) = coinbase_for(h);
-            assert_eq!(m + s, crate::REWARD_ATOMS);
-            assert_eq!((m, s), crate::coinbase_split(crate::REWARD_ATOMS, h));
+            assert_eq!(m + s, reward_at(h));
+            assert_eq!((m, s), crate::coinbase_split(reward_at(h), h));
         }
+    }
+
+    /// EM-1..EM-6: emission KATs (values precomputed by the dispatch, bit-exact).
+    #[test]
+    fn emission_kat() {
+        // EM-1 point KATs
+        assert_eq!(reward_at(1), 11_574_074);
+        assert_eq!(reward_at(REWARD_RAMP), 500_000_000_000);
+        assert_eq!(reward_at(REWARD_RAMP + 1), 499_999_933_723);
+        assert_eq!(reward_at(REWARD_DECAY - 1), 50_000_066_278);
+        assert_eq!(reward_at(REWARD_DECAY), 50_000_000_000);
+        // EM-6: genesis h=0 has no coinbase
+        assert_eq!(reward_at(0), 0);
+        // EM-1 cumulative KATs (atoms). NOTE (flagged to the reviewer): the
+        // dispatch table was computed with real-number accumulation and omits the
+        // per-block floor dust; the consensus rule pays floor per block, so the
+        // exact cumulative values are the floor sums below (30d delta = 20,800
+        // atoms). Pending reviewer re-derivation of the table; point KATs are
+        // unaffected.
+        let cum = |to: u64| -> u64 { (1..=to).map(reward_at).sum() };
+        assert_eq!(cum(43_200), 10_800_249_999_979_200);
+        assert_eq!(cum(525_600), 244_288_484_279_117_281);
+        assert_eq!(cum(5_256_000), 1_716_706_842_897_598_744);
+        assert_eq!(cum(REWARD_DECAY), 1_877_940_025_003_370_400);
+        assert_eq!(cum(52_560_000), 4_164_300_025_003_370_400);
+        // EM-2 boundary monotonicity / continuity
+        assert!(reward_at(REWARD_RAMP) >= reward_at(REWARD_RAMP + 1));
+        assert!(reward_at(REWARD_DECAY - 1) >= reward_at(REWARD_DECAY));
+        assert_eq!(reward_at(REWARD_DECAY + 1), REWARD_TAIL);
+        // EM-3 split conserves R(h)
+        for h in
+            [1u64, 2, 3, REWARD_RAMP - 1, REWARD_RAMP, REWARD_RAMP + 1, REWARD_DECAY, REWARD_DECAY + 1]
+        {
+            let (m, s) = coinbase_for(h);
+            assert_eq!(m + s, reward_at(h), "split conserves R(h) at {h}");
+        }
+        // EM-4 u64 headroom (100y total + single-block max)
+        let total_100y: u64 = (1..=52_560_000).map(reward_at).sum();
+        assert!(total_100y < u64::MAX);
+        assert!(reward_at(REWARD_RAMP) < u64::MAX);
+        // EM-5: pure-integer floor is structural (no floats in reward_at) and
+        // pinned by the point KATs above.
     }
 
     /// tx_root_v03 tooling parity: empty = zeros; non-empty = frozen stake::tx_root.
