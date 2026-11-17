@@ -63,6 +63,24 @@ pub const CHAIN_ID_TESTNET: u64 = 1;
 pub const FEES_ACTIVE: bool = false;
 pub const VOUCHES_ACTIVE: bool = false;
 
+/// Standalone tx wire cap (RPC submit / gossip MSG_TXS transport boundary) —
+/// computed from the worst-case canonical encoding, not guessed. Worst tx is a
+/// 256-op batch of Send ops with u64::MAX nonce/fee/amounts, ML-DSA-87 witness
+/// (PK_LEN = 2592, SIG_LEN = 4627):
+///
+/// ```text
+/// body    = kind(1) + from(33) + nonce(<=10) + fee(<=10) + op_count(2)
+///           + 256 * (op kind(1) + to(33) + amount(<=10)) = 11,320B
+/// witness = pk_flag(1) + first_pk(2592) + sig(4627)             =  7,220B
+/// wire    = body_len varint(2) + body + witness_len varint(2) + witness
+///         = 18,544B
+/// ```
+///
+/// 32 KiB leaves ~1.7x headroom over that ceiling and sits far below both the
+/// RPC line limit and MAX_FRAME; anything larger is rejected before any
+/// parsing (no allocation driven by attacker-declared lengths).
+pub const TX_MAX_BYTES: usize = 32 * 1024;
+
 pub const DOMAIN_ENV: &str = "vidi/test/v0.3/env/v2";
 pub const DOMAIN_SEAL: &str = "vidi/test/v0.3/seal/v1";
 pub const DOMAIN_SEAL_LEAF: &str = "vidi/test/v0.3/seal/leaf/v1";
@@ -520,6 +538,32 @@ fn decode_tx(r: &mut Reader) -> Result<TxV03, String> {
     };
     t.sig = wr.take(keys::SIG_LEN, "tx sig").map_err(b2s)?.to_vec();
     wr.done().map_err(b2s)?;
+    Ok(t)
+}
+
+/// Standalone tx wire face (RPC submit / gossip MSG_TXS): exactly the in-block
+/// encoding, re-exposed without the block wrapper. Consensus bytes are identical
+/// to the block-body form, so a tx_id computed here equals the tx_id once the tx
+/// is mined into a block.
+pub fn encode_tx_v03(t: &TxV03) -> Result<Vec<u8>, String> {
+    let mut w = Writer::new();
+    encode_tx(&mut w, t)?;
+    if w.out.len() > TX_MAX_BYTES {
+        return Err(format!("tx wire {}B exceeds TX_MAX_BYTES={TX_MAX_BYTES}", w.out.len()));
+    }
+    Ok(w.out)
+}
+
+/// Standalone tx decode. Length-capped at TX_MAX_BYTES before any parsing,
+/// truncation fails closed inside the shared Reader, trailing bytes after the
+/// witness segment are rejected (`r.done()`).
+pub fn decode_tx_v03(buf: &[u8]) -> Result<TxV03, String> {
+    if buf.len() > TX_MAX_BYTES {
+        return Err(format!("tx wire {}B exceeds TX_MAX_BYTES={TX_MAX_BYTES}", buf.len()));
+    }
+    let mut r = Reader::new(buf);
+    let t = decode_tx(&mut r)?;
+    r.done().map_err(b2s)?;
     Ok(t)
 }
 
@@ -1748,6 +1792,123 @@ mod tests {
             sig: Vec::new(),
         };
         assert_ne!(tx_id_v03(&s).unwrap(), tx_id_v03(&t).unwrap());
+    }
+
+    /// Standalone tx wire face (T1-node): round-trip is bit-exact and tx_id-stable
+    /// for all payload shapes (lock, send, full 256-op batch, witness-carrying).
+    #[test]
+    fn tx_standalone_roundtrip() {
+        let batch = TxV03 {
+            kind: TX_KIND_BATCH,
+            from: fixed_addr(0x10),
+            nonce: 7,
+            fee: 0,
+            to: [0u8; 33],
+            amount: 0,
+            ops: (0..MAX_BATCH_OPS)
+                .map(|j| BatchOp::Send { to: fixed_addr(0x30 + (j % 32) as u8), amount: j as u64 })
+                .collect(),
+            first_pk: Some(vec![7u8; keys::PK_LEN]),
+            sig: vec![0xaau8; keys::SIG_LEN],
+        };
+        let lock = TxV03 {
+            kind: TX_KIND_LOCK,
+            from: fixed_addr(0x11),
+            nonce: u64::MAX,
+            fee: 0,
+            to: [0u8; 33],
+            amount: u64::MAX,
+            ops: vec![],
+            first_pk: None,
+            sig: vec![0xbbu8; keys::SIG_LEN],
+        };
+        let send = TxV03 {
+            kind: TX_KIND_SEND,
+            from: fixed_addr(0x12),
+            nonce: 1,
+            fee: 0,
+            to: fixed_addr(0x22),
+            amount: 500,
+            ops: vec![],
+            first_pk: None,
+            sig: vec![0xccu8; keys::SIG_LEN],
+        };
+        for t in [batch, lock, send] {
+            let enc = encode_tx_v03(&t).unwrap();
+            assert!(enc.len() <= TX_MAX_BYTES, "encoded tx must sit under the cap");
+            let dec = decode_tx_v03(&enc).unwrap();
+            assert_eq!(dec, t, "standalone roundtrip must be bit-exact");
+            assert_eq!(encode_tx_v03(&dec).unwrap(), enc, "re-encode must be canonical");
+            assert_eq!(
+                tx_id_v03(&dec).unwrap(),
+                tx_id_v03(&t).unwrap(),
+                "tx_id must be identical in and out of the wire face"
+            );
+        }
+    }
+
+    /// Standalone tx decode rejects trailing bytes after the witness segment.
+    #[test]
+    fn tx_standalone_rejects_trailing() {
+        let t = TxV03 {
+            kind: TX_KIND_LOCK,
+            from: fixed_addr(0x10),
+            nonce: 3,
+            fee: 0,
+            to: [0u8; 33],
+            amount: 9,
+            ops: vec![],
+            first_pk: None,
+            sig: vec![1u8; keys::SIG_LEN],
+        };
+        let mut enc = encode_tx_v03(&t).unwrap();
+        enc.push(0x00);
+        assert!(decode_tx_v03(&enc).is_err(), "trailing byte must be rejected");
+        let mut enc2 = encode_tx_v03(&t).unwrap();
+        enc2.extend_from_slice(&encode_tx_v03(&t).unwrap()); // a whole second tx
+        assert!(decode_tx_v03(&enc2).is_err(), "concatenated txs must be rejected");
+    }
+
+    /// Standalone tx decode fails closed on truncation at every cut point.
+    #[test]
+    fn tx_standalone_rejects_truncation() {
+        let t = TxV03 {
+            kind: TX_KIND_BATCH,
+            from: fixed_addr(0x10),
+            nonce: 5,
+            fee: 0,
+            to: [0u8; 33],
+            amount: 0,
+            ops: vec![
+                BatchOp::Send { to: fixed_addr(0x21), amount: 1 },
+                BatchOp::Lock { amount: 2 },
+            ],
+            first_pk: Some(vec![9u8; keys::PK_LEN]),
+            sig: vec![2u8; keys::SIG_LEN],
+        };
+        let enc = encode_tx_v03(&t).unwrap();
+        for cut in [0, 1, enc.len() / 2, enc.len() - 2, enc.len() - 1] {
+            assert!(
+                decode_tx_v03(&enc[..cut]).is_err(),
+                "truncation at {cut} must be rejected"
+            );
+        }
+        assert!(decode_tx_v03(&[]).is_err(), "empty buffer rejected");
+    }
+
+    /// Standalone tx decode enforces TX_MAX_BYTES before parsing (fail-closed,
+    /// no allocation driven by attacker-declared lengths).
+    #[test]
+    fn tx_standalone_rejects_oversized() {
+        let big = vec![0u8; TX_MAX_BYTES + 1];
+        assert!(decode_tx_v03(&big).is_err(), "over-cap buffer rejected outright");
+        let at_cap = vec![0u8; TX_MAX_BYTES];
+        // exactly at the cap parses (and fails as garbage — but must not trip the cap)
+        let err = decode_tx_v03(&at_cap).unwrap_err();
+        assert!(
+            !err.contains("TX_MAX_BYTES"),
+            "at-cap buffer must not be rejected by the cap itself: {err}"
+        );
     }
 
     /// state_root flag rule (header-level; genesis exempt at height 0).

@@ -37,15 +37,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tnet_core::fork_choice::{chain_work, plan_reorg, plan_rollback, requeue_txs, PlanError, MAX_REORG_DEPTH};
 use tnet_core::state_v03::{state_root_v03, StateV03};
 use tnet_core::v03::{
-    bits_for_height_v03, block_hash_v03, decode_block_v03, encode_block_v03, genesis_anchor,
-    merkle_root, pow_seed_v03, seal_id_v03, tx_id_v03, tx_root_of_body, tx_sign_msg,
-    validate_seal, validate_state_root_rule, validate_ts_v03, vouch_id_v03, BlockV03,
-    CHAIN_ID_TESTNET, FEES_ACTIVE, SealCtx, SealRelease, SealVerdict, TxV03, VOUCHES_ACTIVE,
-    MAX_TXS,
+    bits_for_height_v03, block_hash_v03, decode_block_v03, decode_tx_v03, encode_block_v03,
+    encode_tx_v03, genesis_anchor, merkle_root, pow_seed_v03, seal_id_v03, tx_id_v03,
+    tx_root_of_body, tx_sign_msg, validate_seal, validate_state_root_rule, validate_ts_v03,
+    vouch_id_v03, BlockV03, CHAIN_ID_TESTNET, FEES_ACTIVE, SealCtx, SealRelease, SealVerdict,
+    TxV03, VOUCHES_ACTIVE, MAX_TXS,
 };
 use tnet_core::wire_bin::{
     frame, hello_decode, hello_encode, unframe, MAX_FRAME, MSG_BLKS, MSG_BLOCK, MSG_GET,
-    MSG_HELLO, MSG_HIT, MSG_NAK, MSG_TIP, PROTOCOL_VERSION, ROLE_ARCHIVE, ROLE_FOLLOWER,
+    MSG_HELLO, MSG_HIT, MSG_NAK, MSG_TIP, MSG_TXS, PROTOCOL_VERSION, ROLE_ARCHIVE, ROLE_FOLLOWER,
     ROLE_ORDERING, ROLE_PRUNED, ROLE_SOLO,
 };
 
@@ -713,6 +713,49 @@ fn broadcast_block(ctx: &GossipCtx, b: &BlockV03) {
     });
 }
 
+/// Ordering-side: push one tx (standalone canonical wire form) to every live
+/// fan. Receivers dedupe by tx_id, so replays and loops die at the first
+/// pooled copy.
+fn broadcast_tx(ctx: &GossipCtx, face: &[u8]) {
+    let f = frame(MSG_TXS, face);
+    let mut fans = lock_ok(&ctx.fans);
+    fans.retain(|(_, w)| {
+        let mut w = lock_ok(w);
+        w.write_all(&f).is_ok()
+    });
+}
+
+/// The single mempool-admission gate for txs (RPC submit and gossip MSG_TXS
+/// share it, contract §3/§4): canonical decode (TX_MAX_BYTES-capped,
+/// trailing/truncation fail-closed), genesis fee rule (fail-closed to zero
+/// until the Forks table activates fees), dedupe by tx_id, MEMPOOL_CAP.
+/// Caller holds the chain lock.
+/// Ok(Some(id_hex)) = fresh insert (caller may relay); Ok(None) = already
+/// pooled (no news, no relay — this is the broadcast-loop breaker);
+/// Err = rejected with the reason (no panic, nothing mutated).
+fn admit_tx_locked(c: &mut Chain, face: &[u8]) -> Result<Option<String>, String> {
+    let t = decode_tx_v03(face)?;
+    // genesis fail-closed: fees are inactive (FEES_ACTIVE=false); the Forks
+    // table relaxes this gate when they activate — mirror assemble_block and
+    // accept_phase1, which would reject such a tx at mining time anyway.
+    if !FEES_ACTIVE && t.fee != 0 {
+        return Err("fee surfaces are fail-closed to zero until fees activate".into());
+    }
+    let id = tx_id_v03(&t)?;
+    let id_hex = hexs(&id);
+    if c.mempool
+        .iter()
+        .any(|m| tx_id_v03(m).map(|x| x == id).unwrap_or(false))
+    {
+        return Ok(None);
+    }
+    if c.mempool.len() >= MEMPOOL_CAP {
+        return Err(format!("mempool at cap ({MEMPOOL_CAP}); tx rejected"));
+    }
+    c.mempool.push(t);
+    Ok(Some(id_hex))
+}
+
 /// Ordering-side gossip accept loop: TIP -> answer TIP; GET -> BLKS/NAK;
 /// HIT -> full acceptance (then Blk broadcast on success, NAK on failure);
 /// everything else ignored loudly. Followers never process Hits and never
@@ -804,6 +847,24 @@ fn ordering_conn_loop(sock: TcpStream, peer: SocketAddr, ctx: GossipCtx) {
             }
             MSG_BLOCK => {
                 eprintln!("gossip: BLOCK from peer ignored (the ordering point is the only Blk origin)");
+            }
+            MSG_TXS => {
+                // relayed tx: same admission gate as the RPC submit. On a fresh
+                // insert fan it out to every live peer (the sender included —
+                // their tx_id dedupe makes the echo a no-op); duplicates are
+                // silent so a broadcast can never loop; rejects only log.
+                let outcome = {
+                    let mut c = lock_ok(&ctx.chain);
+                    admit_tx_locked(&mut c, &payload)
+                };
+                match outcome {
+                    Ok(Some(id)) => {
+                        println!("gossip: tx {id} pooled from {peer}");
+                        broadcast_tx(&ctx, &payload);
+                    }
+                    Ok(None) => {}
+                    Err(e) => eprintln!("gossip: tx from {peer} rejected: {e}"),
+                }
             }
             other => {
                 eprintln!("gossip: unexpected mtype {other} from {peer} ignored");
@@ -1140,6 +1201,20 @@ fn follower_conn_loop(sock: TcpStream, ctx: GossipCtx) -> String {
                     eprintln!("gossip: NAK from ordering: {reason}");
                     send_tip(&ctx);
                 }
+                MSG_TXS => {
+                    // tx relay from the ordering point: same admission gate as
+                    // the RPC submit; a follower never re-broadcasts (it has no
+                    // fans), so the chain of relays always ends here.
+                    let outcome = {
+                        let mut c = lock_ok(&ctx.chain);
+                        admit_tx_locked(&mut c, &payload)
+                    };
+                    match outcome {
+                        Ok(Some(id)) => println!("gossip: tx {id} pooled from ordering"),
+                        Ok(None) => {}
+                        Err(e) => eprintln!("gossip: tx rejected: {e}"),
+                    }
+                }
                 MSG_HIT | MSG_GET => {
                     eprintln!("gossip: mtype {mtype} to a follower ignored (Hit/Blk separation)");
                 }
@@ -1196,10 +1271,11 @@ fn degraded_accept(
     }
 }
 
-/// Node RPC (contract §3): {"tip"} | {"hit"} | {"acct"} | {"pool"}. Hit
-/// handling: ordering-family accepts through the choke point (then broadcasts);
-/// a follower forwards to its ordering peer when connected, and only degrades
-/// to a local acceptance when the uplink is dead.
+/// Node RPC (contract §3): {"tip"} | {"hit"} | {"acct"} | {"pool"} |
+/// {"submit":{"tx":"<hex>"}} (T1-node tx entry). Hit handling: ordering-family
+/// accepts through the choke point (then broadcasts); a follower forwards to
+/// its ordering peer when connected, and only degrades to a local acceptance
+/// when the uplink is dead.
 fn run_node_rpc(addr: String, ctx: GossipCtx) {
     let listener = TcpListener::bind(&addr).expect("bind node rpc");
     println!("node rpc listening on {addr}");
@@ -1314,6 +1390,49 @@ fn run_node_rpc(addr: String, ctx: GossipCtx) {
                             Err(e) => serde_json::json!({"err": e}),
                         }
                     }
+                    Some(k) if k == "submit" => {
+                        // tx entry (T1-node): hex -> decode -> fee gate ->
+                        // tx_id dedupe -> mempool (MEMPOOL_CAP). Every failure
+                        // answers {"err":...}; nothing panics, nothing mutates
+                        // on reject. A fresh insert relays the tx (ordering
+                        // fans it out over gossip; a follower forwards it to
+                        // its ordering uplink so the authority pools it too).
+                        let tx_hex = req["submit"]["tx"].as_str().unwrap_or("");
+                        let resp = if tx_hex.is_empty() {
+                            serde_json::json!({"err": "missing tx hex"})
+                        } else {
+                            match unhex(tx_hex) {
+                                Err(e) => serde_json::json!({"err": format!("bad tx hex: {e}")}),
+                                Ok(face) => {
+                                    let outcome = {
+                                        let mut c = lock_ok(&ctx.chain);
+                                        admit_tx_locked(&mut c, &face)
+                                    };
+                                    match outcome {
+                                        Ok(Some(id)) => {
+                                            if ctx.mode == Mode::Follower {
+                                                let relayed = uplink_send(&ctx, MSG_TXS, &face);
+                                                println!(
+                                                    "tx {id} pooled; uplink relay={relayed}"
+                                                );
+                                            } else {
+                                                broadcast_tx(&ctx, &face);
+                                                println!("tx {id} pooled; fanned out");
+                                            }
+                                            serde_json::json!({"ok": true, "tx_id": id})
+                                        }
+                                        Ok(None) => {
+                                            serde_json::json!({
+                                                "err": "duplicate: tx_id already in mempool"
+                                            })
+                                        }
+                                        Err(e) => serde_json::json!({"err": e}),
+                                    }
+                                }
+                            }
+                        };
+                        resp
+                    }
                     Some(k) if k == "pool" => {
                         let c = lock_ok(&ctx.chain);
                         let ids: Vec<String> = c
@@ -1324,7 +1443,18 @@ fn run_node_rpc(addr: String, ctx: GossipCtx) {
                                 Err(_) => String::new(),
                             })
                             .collect();
-                        serde_json::json!({"pool": {"size": c.mempool.len(), "ids": ids}})
+                        // "txs" (T1-node): standalone wire hex per pooled tx —
+                        // size/ids stay untouched (scan and other consumers of
+                        // the old pool shape keep working).
+                        let txs: Vec<String> = c
+                            .mempool
+                            .iter()
+                            .map(|t| match encode_tx_v03(t) {
+                                Ok(f) => hexs(&f),
+                                Err(_) => String::new(),
+                            })
+                            .collect();
+                        serde_json::json!({"pool": {"size": c.mempool.len(), "ids": ids, "txs": txs}})
                     }
                     _ => serde_json::json!({"err": "unknown rpc"}),
                 };
