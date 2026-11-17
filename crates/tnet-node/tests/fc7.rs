@@ -100,8 +100,10 @@ fn spawn_node(args: &[String], out_path: &Path, err_path: &Path) -> KillOnDrop {
 /// One JSON-line RPC round trip on a fresh TCP connection.
 fn rpc_call(addr: &str, req: &serde_json::Value) -> serde_json::Value {
     let s = TcpStream::connect(addr).unwrap_or_else(|e| panic!("rpc connect {addr} failed: {e}"));
-    s.set_read_timeout(Some(Duration::from_secs(60))).expect("read timeout");
-    s.set_write_timeout(Some(Duration::from_secs(10))).expect("write timeout");
+    s.set_read_timeout(Some(Duration::from_secs(60)))
+        .expect("read timeout");
+    s.set_write_timeout(Some(Duration::from_secs(10)))
+        .expect("write timeout");
     let mut w = s.try_clone().expect("try_clone rpc stream");
     writeln!(w, "{req}").expect("rpc write");
     let mut r = BufReader::new(s);
@@ -266,9 +268,8 @@ fn build_block(
     };
     let mut block = assemble_block(&params, &body).expect("block assembles");
     // honest envelope->seed binding (the node recomputes it from the header)
-    block.header.unit.seed =
-        tnet_core::v03::pow_seed_v03(&block.header, block.header.unit.nonce)
-            .expect("seed recomputes");
+    block.header.unit.seed = tnet_core::v03::pow_seed_v03(&block.header, block.header.unit.nonce)
+        .expect("seed recomputes");
     let hash = block_hash_v03(&block).expect("block hash computes");
     let face = encode_block_v03(&block).expect("block encodes");
     (face, hash)
@@ -392,7 +393,8 @@ fn fc7_reorg_semantics() {
     // d3: M's nonce 2 -> C.
     let m_tx_c = make_send(&m_sk, &m_pk, m_addr, 2, addr_c, true);
     ts_clock += 5;
-    let (face_d3, hash_d3) = build_block(3, hash_d2, ts_clock, m_addr, vec![m_tx_c.clone()], vec![]);
+    let (face_d3, hash_d3) =
+        build_block(3, hash_d2, ts_clock, m_addr, vec![m_tx_c.clone()], vec![]);
     submit_hit(&follower_rpc, &face_d3, 3, true, "d3");
     wait_file_contains(&follower_err, "DEGRADED local acceptance", 15);
 
@@ -494,7 +496,10 @@ fn fc7_reorg_semantics() {
         ftxt.contains("taking ordering branch"),
         "override log must declare the ordering branch decision"
     );
-    for line in ftxt.lines().filter(|l| l.contains("REORG authority-override")) {
+    for line in ftxt
+        .lines()
+        .filter(|l| l.contains("REORG authority-override"))
+    {
         println!("  follower log: {line}");
     }
 

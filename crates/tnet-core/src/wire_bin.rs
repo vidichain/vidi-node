@@ -55,11 +55,18 @@ impl<'a> Reader<'a> {
         Self { buf, pos: 0 }
     }
     pub(crate) fn take(&mut self, n: usize, what: &str) -> R<&'a [u8]> {
-        let end = self.pos.checked_add(n).ok_or_else(|| BinError(format!(
-            "length overflow: pos {} + {n}B for {what}", self.pos)))?;
+        let end = self.pos.checked_add(n).ok_or_else(|| {
+            BinError(format!(
+                "length overflow: pos {} + {n}B for {what}",
+                self.pos
+            ))
+        })?;
         if end > self.buf.len() {
-            return Err(BinError(format!("truncated {what}: need {n}B at {}, have {}",
-                self.pos, self.buf.len().saturating_sub(self.pos))));
+            return Err(BinError(format!(
+                "truncated {what}: need {n}B at {}, have {}",
+                self.pos,
+                self.buf.len().saturating_sub(self.pos)
+            )));
         }
         let s = &self.buf[self.pos..end];
         self.pos = end;
@@ -150,7 +157,9 @@ pub(crate) struct Writer {
 
 impl Writer {
     pub(crate) fn new() -> Self {
-        Self { out: Vec::with_capacity(4096) }
+        Self {
+            out: Vec::with_capacity(4096),
+        }
     }
     pub(crate) fn bytes(&mut self, b: &[u8]) {
         self.out.extend_from_slice(b);
@@ -192,7 +201,8 @@ pub fn encode_tx(tx: &Tx) -> R<Vec<u8>> {
     match tx.kind {
         crate::tx::TxKind::Send => {
             w.out.push(0x01);
-            let a = crate::tx::hex_to_bytes(&tx.to[5..]).map_err(|_| BinError("bad to hex".into()))?;
+            let a =
+                crate::tx::hex_to_bytes(&tx.to[5..]).map_err(|_| BinError("bad to hex".into()))?;
             if a.len() != 33 {
                 return Err(BinError("to is not a 33B v2 address".into()));
             }
@@ -220,7 +230,14 @@ pub fn decode_tx(buf: &[u8]) -> R<Tx> {
     let nonce = r.varint("nonce")?;
     let sig = r.sig()?;
     r.done()?;
-    Ok(Tx { kind, from, to, amount, nonce, sig })
+    Ok(Tx {
+        kind,
+        from,
+        to,
+        amount,
+        nonce,
+        sig,
+    })
 }
 
 // ---------------- block ----------------
@@ -255,7 +272,9 @@ pub fn encode_block(b: &Block) -> R<Vec<u8>> {
         w.varint(tb.len() as u64);
         w.bytes(&tb);
     }
-    w.bytes(&crate::tx::hex_to_bytes(&b.miner_pk).map_err(|_| BinError("bad miner_pk hex".into()))?);
+    w.bytes(
+        &crate::tx::hex_to_bytes(&b.miner_pk).map_err(|_| BinError("bad miner_pk hex".into()))?,
+    );
     w.bytes(&crate::tx::hex_to_bytes(&b.sig).map_err(|_| BinError("bad sig hex".into()))?);
     Ok(w.out)
 }
@@ -298,13 +317,25 @@ pub fn decode_block(buf: &[u8]) -> R<Block> {
     let sig = r.sig()?;
     r.done()?;
     Ok(Block {
-        height, prev, ts, bits,
-        unit: crate::Unit { seed, nonce, prompt_sha, toks, logits_digest, pow_digest },
+        height,
+        prev,
+        ts,
+        bits,
+        unit: crate::Unit {
+            seed,
+            nonce,
+            prompt_sha,
+            toks,
+            logits_digest,
+            pow_digest,
+        },
         miner,
-        coinbase_miner, coinbase_stake,
+        coinbase_miner,
+        coinbase_stake,
         txs,
         tx_root,
-        miner_pk, sig,
+        miner_pk,
+        sig,
     })
 }
 
@@ -332,12 +363,18 @@ pub fn unframe(buf: &[u8]) -> R<(u8, u8, &[u8])> {
         return Err(BinError(format!("frame length {len} out of range")));
     }
     if buf.len() != len + 4 {
-        return Err(BinError(format!("frame length mismatch: declared {len}, got {}", buf.len() - 4)));
+        return Err(BinError(format!(
+            "frame length mismatch: declared {len}, got {}",
+            buf.len() - 4
+        )));
     }
     r.pos = 4; // the 4-byte length header was read manually above
     let ver = r.u8("version")?;
     if ver != PROTOCOL_VERSION {
-        return Err(BinError(format!("protocol version {ver} != {}", PROTOCOL_VERSION)));
+        return Err(BinError(format!(
+            "protocol version {ver} != {}",
+            PROTOCOL_VERSION
+        )));
     }
     let mtype = r.u8("msg type")?;
     let payload = r.take(len - 2, "payload")?;
@@ -390,8 +427,8 @@ pub fn hello_decode(payload: &[u8]) -> R<(u64, u8, u8)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sha2::Digest;
     use crate::tx::TxKind;
+    use sha2::Digest;
 
     fn fake_sig() -> String {
         // length-correct placeholder (SIG_LEN bytes); codec tests never verify it
@@ -405,7 +442,11 @@ mod tests {
         Tx {
             kind,
             from: crate::tx::hex(&pk),
-            to: if kind == TxKind::Send { crate::keys::addr_of_pk(&pk) } else { String::new() },
+            to: if kind == TxKind::Send {
+                crate::keys::addr_of_pk(&pk)
+            } else {
+                String::new()
+            },
             amount: 42,
             nonce: 7,
             sig: fake_sig(), // placeholder bytes; not verified in codec tests
@@ -498,7 +539,12 @@ mod tests {
         let bin = encode_block(&b).unwrap();
         let json = serde_json::to_string(&b).unwrap().len();
         // per-tx binary: 1 + 2592 + 1 + 33 + ~5 + ~5 + 4627 = ~7264B vs JSON ~9.7KB
-        println!("BIN3 block(32tx): bin={} json={} ratio={:.3}", bin.len(), json, bin.len() as f64 / json as f64);
+        println!(
+            "BIN3 block(32tx): bin={} json={} ratio={:.3}",
+            bin.len(),
+            json,
+            bin.len() as f64 / json as f64
+        );
         let empty = base_block();
         let bin_e = encode_block(&empty).unwrap();
         let json_e = serde_json::to_string(&empty).unwrap().len();
@@ -561,7 +607,11 @@ mod tests {
         assert_eq!(MSG_TXS, 4);
 
         for role in [
-            ROLE_ORDERING, ROLE_FOLLOWER, ROLE_SOLO, ROLE_ARCHIVE, ROLE_PRUNED,
+            ROLE_ORDERING,
+            ROLE_FOLLOWER,
+            ROLE_SOLO,
+            ROLE_ARCHIVE,
+            ROLE_PRUNED,
         ] {
             let p = hello_encode(1, PROTOCOL_VERSION, role);
             assert_eq!(hello_decode(&p).unwrap(), (1, PROTOCOL_VERSION, role));
@@ -580,6 +630,9 @@ mod tests {
         let f = frame(MSG_HELLO, &hello_encode(1, PROTOCOL_VERSION, ROLE_FOLLOWER));
         let (_ver, mtype, payload) = unframe(&f).unwrap();
         assert_eq!(mtype, MSG_HELLO);
-        assert_eq!(hello_decode(payload).unwrap(), (1, PROTOCOL_VERSION, ROLE_FOLLOWER));
+        assert_eq!(
+            hello_decode(payload).unwrap(),
+            (1, PROTOCOL_VERSION, ROLE_FOLLOWER)
+        );
     }
 }

@@ -54,7 +54,11 @@ pub struct ChainMeta {
 
 impl ChainMeta {
     pub fn from_parts(tip_height: u64, tip_hash: [u8; 32], total_work: u64) -> Self {
-        Self { tip_height, tip_hash, total_work }
+        Self {
+            tip_height,
+            tip_hash,
+            total_work,
+        }
     }
 }
 
@@ -155,7 +159,11 @@ pub fn plan_reorg(
     if depth > MAX_REORG_DEPTH {
         return Err(PlanError::TooDeep { depth });
     }
-    Ok(ReorgPlan { fork_height, rollback_count: depth, apply: branch.to_vec() })
+    Ok(ReorgPlan {
+        fork_height,
+        rollback_count: depth,
+        apply: branch.to_vec(),
+    })
 }
 
 /// Rollback-only plan for the authority-shorter (degraded) case (charter §4
@@ -166,10 +174,7 @@ pub fn plan_reorg(
 /// `apply`). `plan_reorg` cannot express this case (an empty branch has no
 /// first block to derive the fork from), which is exactly why this sibling
 /// exists.
-pub fn plan_rollback(
-    local_hashes: &[[u8; 32]],
-    fork_height: u64,
-) -> Result<ReorgPlan, PlanError> {
+pub fn plan_rollback(local_hashes: &[[u8; 32]], fork_height: u64) -> Result<ReorgPlan, PlanError> {
     if fork_height as usize > local_hashes.len() {
         return Err(PlanError::BadBranch("rollback fork beyond local chain"));
     }
@@ -182,7 +187,11 @@ pub fn plan_rollback(
     if depth > MAX_REORG_DEPTH {
         return Err(PlanError::TooDeep { depth });
     }
-    Ok(ReorgPlan { fork_height, rollback_count: depth, apply: Vec::new() })
+    Ok(ReorgPlan {
+        fork_height,
+        rollback_count: depth,
+        apply: Vec::new(),
+    })
 }
 
 /// Charter §5: orphaned-block txs go back to the mempool in block order; a tx
@@ -202,7 +211,10 @@ pub fn requeue_txs(
             dropped += 1;
             continue;
         }
-        if mempool.iter().any(|x| x.from == t.from && x.nonce == t.nonce) {
+        if mempool
+            .iter()
+            .any(|x| x.from == t.from && x.nonce == t.nonce)
+        {
             dropped += 1;
             continue;
         }
@@ -252,7 +264,11 @@ mod tests {
                 base_fee: 0,
                 fee_burned: 0,
             },
-            &BodyV03 { txs: vec![], seals: vec![], vouches: vec![] },
+            &BodyV03 {
+                txs: vec![],
+                seals: vec![],
+                vouches: vec![],
+            },
         )
         .unwrap();
         let mut h = crate::v03::block_hash_v03(&b).unwrap();
@@ -430,8 +446,9 @@ mod tests {
             other => panic!("expected BadBranch, got {other:?}"),
         }
         // the depth gate still applies to rollbacks
-        let deep: Vec<[u8; 32]> =
-            (0..MAX_REORG_DEPTH + 3).map(|i| [(i % 256) as u8; 32]).collect();
+        let deep: Vec<[u8; 32]> = (0..MAX_REORG_DEPTH + 3)
+            .map(|i| [(i % 256) as u8; 32])
+            .collect();
         match plan_rollback(&deep, 0) {
             Err(PlanError::TooDeep { depth }) => assert_eq!(depth, MAX_REORG_DEPTH + 3),
             other => panic!("expected TooDeep, got {other:?}"),

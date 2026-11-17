@@ -83,7 +83,10 @@ impl StakeState {
         // instead of panicking and poisoning the thread holding the MutexGuard
         let carry = coinbase_stake.saturating_sub(paid);
         if paid > coinbase_stake {
-            eprintln!("stake split overpaid (saturated): paid={} > stake={}", paid, coinbase_stake);
+            eprintln!(
+                "stake split overpaid (saturated): paid={} > stake={}",
+                paid, coinbase_stake
+            );
         }
         self.pool += carry;
         // 4. txs
@@ -151,9 +154,6 @@ impl StakeState {
         self.slashed.insert(addr.to_string(), (total, height));
         total
     }
-
-
-
 }
 
 /// tx_root = sha256 of all tx_ids concatenated in order. Empty tx list -> sha256(b"").
@@ -187,14 +187,7 @@ mod tests {
 
     const E9: u64 = 1_000_000_000;
 
-    fn mk(
-        kind: TxKind,
-        seed: &[u8; 32],
-        pk: &[u8],
-        sk: &[u8],
-        amount: u64,
-        nonce: u64,
-    ) -> Tx {
+    fn mk(kind: TxKind, seed: &[u8; 32], pk: &[u8], sk: &[u8], amount: u64, nonce: u64) -> Tx {
         let mut tx = Tx {
             kind,
             from: crate::tx::hex(pk),
@@ -208,14 +201,7 @@ mod tests {
         tx
     }
 
-    fn mk_send(
-        seed: &[u8; 32],
-        pk: &[u8],
-        sk: &[u8],
-        to: &str,
-        amount: u64,
-        nonce: u64,
-    ) -> Tx {
+    fn mk_send(seed: &[u8; 32], pk: &[u8], sk: &[u8], to: &str, amount: u64, nonce: u64) -> Tx {
         let mut tx = Tx {
             kind: TxKind::Send,
             from: crate::tx::hex(pk),

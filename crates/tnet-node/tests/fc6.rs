@@ -39,9 +39,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tnet_core::tx::hex_to_bytes;
-use tnet_core::v03::{
-    assemble_block, block_hash_v03, encode_block_v03, AssembleParams, BodyV03,
-};
+use tnet_core::v03::{assemble_block, block_hash_v03, encode_block_v03, AssembleParams, BodyV03};
 use tnet_core::START_BITS;
 
 // shared fleet-drill helpers (reserve_port / FleetLock): tests/common/mod.rs
@@ -101,8 +99,7 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 /// Read a file to a string; on failure return a diagnostic placeholder so the
 /// text can still be embedded into assert/panic messages.
 fn read_file_to_string(path: &Path) -> String {
-    fs::read_to_string(path)
-        .unwrap_or_else(|e| format!("<could not read {}: {e}>", path.display()))
+    fs::read_to_string(path).unwrap_or_else(|e| format!("<could not read {}: {e}>", path.display()))
 }
 
 /// Spawn one vidid-genesis node process.
@@ -112,13 +109,18 @@ fn read_file_to_string(path: &Path) -> String {
 /// stdout/stderr redirected to `<data>/<tag>-stdout.log` / `-stderr.log` for
 /// later assertions. Rust's stdout is line-buffered, so log lines land in the
 /// files promptly even though they are regular files.
-fn spawn_node(exe: &str, args: &[String], data: &Path, tag: &str) -> (ChildGuard, PathBuf, PathBuf) {
+fn spawn_node(
+    exe: &str,
+    args: &[String],
+    data: &Path,
+    tag: &str,
+) -> (ChildGuard, PathBuf, PathBuf) {
     let stdout_log = data.join(format!("{tag}-stdout.log"));
     let stderr_log = data.join(format!("{tag}-stderr.log"));
-    let out_f = File::create(&stdout_log)
-        .unwrap_or_else(|e| panic!("fc6: create {tag} stdout log: {e}"));
-    let err_f = File::create(&stderr_log)
-        .unwrap_or_else(|e| panic!("fc6: create {tag} stderr log: {e}"));
+    let out_f =
+        File::create(&stdout_log).unwrap_or_else(|e| panic!("fc6: create {tag} stdout log: {e}"));
+    let err_f =
+        File::create(&stderr_log).unwrap_or_else(|e| panic!("fc6: create {tag} stderr log: {e}"));
     let child = Command::new(exe)
         .args(args)
         .env("TN_TEST_SKIP_GPU", "1")
@@ -225,7 +227,9 @@ fn rpc_call(addr: &str, body: &str) -> Result<Value, String> {
         .try_clone()
         .map_err(|e| format!("rpc {addr}: try_clone: {e}"))?;
     writeln!(writer, "{body}").map_err(|e| format!("rpc {addr}: send: {e}"))?;
-    writer.flush().map_err(|e| format!("rpc {addr}: flush: {e}"))?;
+    writer
+        .flush()
+        .map_err(|e| format!("rpc {addr}: flush: {e}"))?;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     let n = reader
@@ -247,7 +251,9 @@ fn get_tip(addr: &str) -> Result<(u64, String), String> {
     let resp = rpc_call(addr, "{\"tip\":null}")?;
     let tip = &resp["tip"];
     if !tip.is_object() {
-        return Err(format!("rpc {addr}: tip response has no tip object: {resp}"));
+        return Err(format!(
+            "rpc {addr}: tip response has no tip object: {resp}"
+        ));
     }
     let height = tip["height"]
         .as_u64()
@@ -265,7 +271,12 @@ fn get_tip(addr: &str) -> Result<(u64, String), String> {
 /// Tip-hash equality at equal height proves the whole prefix chain: each block
 /// hash covers its prev field, so identical (height, hash) at the tip implies
 /// byte-identical lineage back to genesis without comparing history explicitly.
-fn wait_tips_equal(ordering_rpc: &str, follower_rpcs: &[&str], cap_secs: u64, phase: &str) -> (u64, String) {
+fn wait_tips_equal(
+    ordering_rpc: &str,
+    follower_rpcs: &[&str],
+    cap_secs: u64,
+    phase: &str,
+) -> (u64, String) {
     let deadline = Instant::now() + Duration::from_secs(cap_secs);
     let mut last_observed = String::from("(no poll completed)");
     loop {
@@ -287,7 +298,12 @@ fn wait_tips_equal(ordering_rpc: &str, follower_rpcs: &[&str], cap_secs: u64, ph
         for rpc in follower_rpcs {
             match get_tip(rpc) {
                 Ok((f_height, f_hash)) => {
-                    observed.push_str(&format!("  {}=({}, {})", rpc, f_height, short_hash(&f_hash)));
+                    observed.push_str(&format!(
+                        "  {}=({}, {})",
+                        rpc,
+                        f_height,
+                        short_hash(&f_hash)
+                    ));
                     if f_height != o_height || f_hash != o_hash {
                         all_equal = false;
                     }
@@ -322,7 +338,12 @@ fn fc6_replica_consistency_and_restart() {
     let dir_o = unique_temp_dir("ordering");
     let dir_f1 = unique_temp_dir("follower1");
     let dir_f2 = unique_temp_dir("follower2");
-    println!("fc6: data dirs: {} | {} | {}", dir_o.display(), dir_f1.display(), dir_f2.display());
+    println!(
+        "fc6: data dirs: {} | {} | {}",
+        dir_o.display(),
+        dir_f1.display(),
+        dir_f2.display()
+    );
 
     // ---- Phase A, step 2: reserve ports ------------------------------------
     // Three RPC ports plus the ordering gossip port (four reservations). Each
@@ -399,11 +420,7 @@ fn fc6_replica_consistency_and_restart() {
     println!("fc6: all three rpc endpoints ready");
 
     // ---- Phase A, step 5: startup log lines -------------------------------
-    let ordering_log = wait_file_contains(
-        &ordering_stdout,
-        "vidid-genesis v0.3 mode=ordering",
-        10,
-    );
+    let ordering_log = wait_file_contains(&ordering_stdout, "vidid-genesis v0.3 mode=ordering", 10);
     assert!(
         ordering_log.contains("vidid-genesis v0.3 mode=ordering"),
         "ordering startup line missing"
@@ -429,8 +446,7 @@ fn fc6_replica_consistency_and_restart() {
         *b = 0xA1;
     }
 
-    let (h0, _hash0) =
-        get_tip(&rpc_o).unwrap_or_else(|e| panic!("fc6: ordering initial tip: {e}"));
+    let (h0, _hash0) = get_tip(&rpc_o).unwrap_or_else(|e| panic!("fc6: ordering initial tip: {e}"));
     assert_eq!(h0, 0, "ordering chain must start empty");
     // The empty-chain tip hash is deliberately not pinned here (the contract's
     // 64-zero hash vs the genesis-anchor hash is a node-side question); prev is
@@ -441,7 +457,11 @@ fn fc6_replica_consistency_and_restart() {
         // Strictly sequential: each block needs the fresh tip as its prev.
         let (tip_height, tip_hash) =
             get_tip(&rpc_o).unwrap_or_else(|e| panic!("fc6: ordering tip before h{height}: {e}"));
-        assert_eq!(tip_height, height - 1, "ordering tip must advance one per accepted block");
+        assert_eq!(
+            tip_height,
+            height - 1,
+            "ordering tip must advance one per accepted block"
+        );
 
         let prev_bytes =
             hex_to_bytes(&tip_hash).unwrap_or_else(|e| panic!("fc6: tip hash hex: {e}"));
@@ -459,7 +479,7 @@ fn fc6_replica_consistency_and_restart() {
             ts,
             bits: START_BITS as u8, // heights <= 30 always require START_BITS
             miner,
-            state_root: None,      // heights 1..3 are not state-root checkpoints
+            state_root: None, // heights 1..3 are not state-root checkpoints
             base_fee: 0,
             fee_burned: 0,
         };
@@ -476,14 +496,12 @@ fn fc6_replica_consistency_and_restart() {
         block.header.unit.seed =
             tnet_core::v03::pow_seed_v03(&block.header, block.header.unit.nonce)
                 .unwrap_or_else(|e| panic!("fc6: seed h{height}: {e}"));
-        let face = encode_block_v03(&block)
-            .unwrap_or_else(|e| panic!("fc6: encode h{height}: {e}"));
-        let hash = block_hash_v03(&block)
-            .unwrap_or_else(|e| panic!("fc6: hash h{height}: {e}"));
+        let face =
+            encode_block_v03(&block).unwrap_or_else(|e| panic!("fc6: encode h{height}: {e}"));
+        let hash = block_hash_v03(&block).unwrap_or_else(|e| panic!("fc6: hash h{height}: {e}"));
 
         let req = format!(r#"{{"hit":{{"face":"{}"}}}}"#, to_hex(&face));
-        let resp = rpc_call(&rpc_o, &req)
-            .unwrap_or_else(|e| panic!("fc6: hit h{height}: {e}"));
+        let resp = rpc_call(&rpc_o, &req).unwrap_or_else(|e| panic!("fc6: hit h{height}: {e}"));
         let hitr = &resp["hitr"];
         assert_eq!(
             hitr["ok"].as_bool(),
@@ -500,7 +518,10 @@ fn fc6_replica_consistency_and_restart() {
             Some(to_hex(&hash).as_str()),
             "fc6: hit h{height} hash mismatch: {resp}"
         );
-        println!("fc6: block h{height} accepted by ordering (hash {})", short_hash(&to_hex(&hash)));
+        println!(
+            "fc6: block h{height} accepted by ordering (hash {})",
+            short_hash(&to_hex(&hash))
+        );
     }
 
     // ---- Phase A, step 7: both followers converge to the ordering tip -----
@@ -508,7 +529,10 @@ fn fc6_replica_consistency_and_restart() {
     assert_eq!(a_height, 3, "phase A must converge at height 3");
     // Tip-hash equality at equal height proves the entire prefix chain (see
     // wait_tips_equal docs): block hashes cover their prev fields.
-    println!("fc6: phase A converged at height {a_height} (tip {})", short_hash(&a_hash));
+    println!(
+        "fc6: phase A converged at height {a_height} (tip {})",
+        short_hash(&a_hash)
+    );
 
     // ---- Phase B, step 8: kill follower1, confirm its rpc port is gone ----
     kill_and_reap(&mut follower1_node, "follower1");
@@ -524,8 +548,7 @@ fn fc6_replica_consistency_and_restart() {
         spawn_node(exe, &follower1_args, &dir_f1, "follower1-restart");
     wait_rpc_ready(&rpc_f1);
 
-    let reborn_log =
-        wait_file_contains(&f1_reborn_stdout, "genesis ledger replay:", 10);
+    let reborn_log = wait_file_contains(&f1_reborn_stdout, "genesis ledger replay:", 10);
     let replay_line = reborn_log
         .lines()
         .find(|l| l.contains("genesis ledger replay:"))
@@ -547,14 +570,15 @@ fn fc6_replica_consistency_and_restart() {
         .parse()
         .unwrap_or_else(|e| panic!("fc6: replay tip parse from {replay_line:?}: {e}"));
     assert_eq!(replayed_tip, 3, "fc6: follower1 must replay to tip 3");
-    println!(
-        "fc6: follower1 restarted, ledger replayed to tip {replayed_tip} ({replay_line})"
-    );
+    println!("fc6: follower1 restarted, ledger replayed to tip {replayed_tip} ({replay_line})");
 
     // ---- Phase B, step 10: follower1 reconverges with the ordering tip ----
     let (b_height, b_hash) = wait_tips_equal(&rpc_o, &[&rpc_f1], 60, "phase B");
     assert_eq!(b_height, 3, "phase B must reconverge at height 3");
-    println!("fc6: phase B converged at height {b_height} (tip {})", short_hash(&b_hash));
+    println!(
+        "fc6: phase B converged at height {b_height} (tip {})",
+        short_hash(&b_hash)
+    );
 
     // ---- Phase B, step 11: stop the fleet ---------------------------------
     kill_and_reap(&mut ordering_node, "ordering");

@@ -58,9 +58,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tnet_core::keys;
 use tnet_core::tx;
 use tnet_core::v03::{
-    addr_bytes_of_pk, assemble_block, coinbase_for, encode_block_v03, encode_seal_v03,
-    merkle_root, pow_seed_v03, seal_leaf, sign_seal, tx_sign_msg, AssembleParams, BodyV03,
-    SealV03, TxV03, TX_KIND_SEND,
+    addr_bytes_of_pk, assemble_block, coinbase_for, encode_block_v03, encode_seal_v03, merkle_root,
+    pow_seed_v03, seal_leaf, sign_seal, tx_sign_msg, AssembleParams, BodyV03, SealV03, TxV03,
+    TX_KIND_SEND,
 };
 
 const RPC_A: &str = "127.0.0.1:19520";
@@ -104,8 +104,14 @@ impl Kid {
         cmd.env("TN_TEST_SKIP_GPU", "1");
         cmd.stdout(Stdio::from(out_file));
         cmd.stderr(Stdio::from(err_file));
-        let child = cmd.spawn().unwrap_or_else(|e| panic!("spawn vidid-genesis: {e}"));
-        self.node = Some(NodeProc { child, stdout_path, stderr_path });
+        let child = cmd
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn vidid-genesis: {e}"));
+        self.node = Some(NodeProc {
+            child,
+            stdout_path,
+            stderr_path,
+        });
     }
 }
 
@@ -138,7 +144,9 @@ fn rpc_call(addr: &str, request: &str) -> Value {
     let stream = TcpStream::connect(addr).unwrap_or_else(|e| panic!("connect node rpc: {e}"));
     stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
     let mut stream = stream;
-    stream.write_all(request.as_bytes()).expect("write rpc request");
+    stream
+        .write_all(request.as_bytes())
+        .expect("write rpc request");
     stream.write_all(b"\n").expect("write rpc newline");
     stream.flush().expect("flush rpc request");
     let _ = stream.shutdown(std::net::Shutdown::Write);
@@ -222,19 +230,25 @@ fn signed_send(sk: &[u8], pk: &[u8]) -> TxV03 {
 /// template fields verbatim (miner echo included), body = caller's seals,
 /// unit zeroed then seed recomputed (honest envelope binding, accepted under
 /// TN_TEST_SKIP_GPU=1).
-fn assemble_from_template(
-    tpl: &Value,
-    seals: Vec<SealV03>,
-    ts: u64,
-) -> String {
-    let height = tpl.get("height").and_then(Value::as_u64).expect("template height");
-    let prev = hex32(tpl.get("prev").and_then(Value::as_str).expect("template prev"));
-    let bits = tpl.get("bits").and_then(Value::as_u64).expect("template bits") as u8;
-    let state_root = tpl
-        .get("state_root")
+fn assemble_from_template(tpl: &Value, seals: Vec<SealV03>, ts: u64) -> String {
+    let height = tpl
+        .get("height")
+        .and_then(Value::as_u64)
+        .expect("template height");
+    let prev = hex32(
+        tpl.get("prev")
+            .and_then(Value::as_str)
+            .expect("template prev"),
+    );
+    let bits = tpl
+        .get("bits")
+        .and_then(Value::as_u64)
+        .expect("template bits") as u8;
+    let state_root = tpl.get("state_root").and_then(Value::as_str).map(hex32);
+    let miner_hex = tpl
+        .get("miner")
         .and_then(Value::as_str)
-        .map(hex32);
-    let miner_hex = tpl.get("miner").and_then(Value::as_str).expect("template miner echo");
+        .expect("template miner echo");
     let miner: [u8; 33] = tx::hex_to_bytes(miner_hex)
         .expect("miner hex")
         .try_into()
@@ -251,18 +265,23 @@ fn assemble_from_template(
     };
     let mut block = assemble_block(
         &params,
-        &BodyV03 { txs: vec![], seals, vouches: vec![] },
+        &BodyV03 {
+            txs: vec![],
+            seals,
+            vouches: vec![],
+        },
     )
     .expect("assemble template block");
-    block.header.unit.seed =
-        pow_seed_v03(&block.header, block.header.unit.nonce).expect("seed");
+    block.header.unit.seed = pow_seed_v03(&block.header, block.header.unit.nonce).expect("seed");
     to_hex(&encode_block_v03(&block).expect("encode block"))
 }
 
 fn submit_hit_ok(addr: &str, face: &str, height: u64) -> [u8; 32] {
     let hit = rpc_call(addr, &format!(r#"{{"hit":{{"face":"{}"}}}}"#, face));
     assert_eq!(
-        hit.get("hitr").and_then(|x| x.get("ok")).and_then(Value::as_bool),
+        hit.get("hitr")
+            .and_then(|x| x.get("ok"))
+            .and_then(Value::as_bool),
         Some(true),
         "h={height}: block built from the template must be accepted (response: {hit})"
     );
@@ -326,7 +345,11 @@ fn genesis_anchor_hex() -> String {
     use tnet_core::v03::{block_hash_v03, genesis_header};
     let block = tnet_core::v03::BlockV03 {
         header: genesis_header(),
-        body: BodyV03 { txs: vec![], seals: vec![], vouches: vec![] },
+        body: BodyV03 {
+            txs: vec![],
+            seals: vec![],
+            vouches: vec![],
+        },
     };
     to_hex(&block_hash_v03(&block).expect("genesis anchor"))
 }
@@ -342,8 +365,7 @@ fn make_seal(
 ) -> SealV03 {
     let last = *hashes.keys().next_back().expect("non-empty seal range");
     let count = hashes.len() as u32;
-    let leaves: Vec<[u8; 32]> =
-        hashes.iter().map(|(h, hash)| seal_leaf(*h, hash)).collect();
+    let leaves: Vec<[u8; 32]> = hashes.iter().map(|(h, hash)| seal_leaf(*h, hash)).collect();
     let mut seal = SealV03 {
         carries_pk: true,
         miner: *miner,
@@ -381,19 +403,43 @@ fn tx_template_shape_eviction_and_checkpoint_mining() {
 
     // ---- phase 1: shape at h=1 ----
     let tpl = template_call(RPC_A, None, &[]);
-    assert_eq!(tpl.get("height").and_then(Value::as_u64), Some(1), "height = tip+1");
+    assert_eq!(
+        tpl.get("height").and_then(Value::as_u64),
+        Some(1),
+        "height = tip+1"
+    );
     let anchor = genesis_anchor_hex();
-    assert_eq!(tpl.get("prev").and_then(Value::as_str), Some(anchor.as_str()));
-    assert!(tpl.get("bits").and_then(Value::as_u64).is_some(), "bits must be present");
-    assert_eq!(tpl.get("prev_ts").and_then(Value::as_u64), Some(0), "no blocks yet");
+    assert_eq!(
+        tpl.get("prev").and_then(Value::as_str),
+        Some(anchor.as_str())
+    );
+    assert!(
+        tpl.get("bits").and_then(Value::as_u64).is_some(),
+        "bits must be present"
+    );
+    assert_eq!(
+        tpl.get("prev_ts").and_then(Value::as_u64),
+        Some(0),
+        "no blocks yet"
+    );
     assert!(
         tpl.get("state_root").map(Value::is_null) == Some(true),
         "h=1 is no checkpoint: state_root must be null ({tpl})"
     );
-    assert_eq!(tpl.get("txs").and_then(Value::as_array).map(|a| a.len()), Some(0));
-    assert_eq!(tpl.get("seals_echo").and_then(Value::as_array).map(|a| a.len()), Some(0));
-    let miner_hex =
-        tpl.get("miner").and_then(Value::as_str).unwrap_or_else(|| panic!("miner echo missing"));
+    assert_eq!(
+        tpl.get("txs").and_then(Value::as_array).map(|a| a.len()),
+        Some(0)
+    );
+    assert_eq!(
+        tpl.get("seals_echo")
+            .and_then(Value::as_array)
+            .map(|a| a.len()),
+        Some(0)
+    );
+    let miner_hex = tpl
+        .get("miner")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("miner echo missing"));
     assert_eq!(miner_hex.len(), 66, "miner echo is a 33B hex identity");
     println!("txtemplate: phase 1 shape ok at h=1 (prev=anchor)");
 
@@ -406,7 +452,10 @@ fn tx_template_shape_eviction_and_checkpoint_mining() {
     );
     let empty_seals = template_call(RPC_A, None, &[]);
     assert_eq!(
-        empty_seals.get("seals_echo").and_then(Value::as_array).map(|a| a.len()),
+        empty_seals
+            .get("seals_echo")
+            .and_then(Value::as_array)
+            .map(|a| a.len()),
         Some(0),
         "empty seals stay fully compatible: echo empty"
     );
@@ -422,7 +471,10 @@ fn tx_template_shape_eviction_and_checkpoint_mining() {
     let (sk, pk) = keys::keypair_from_seed(&seed);
     let t = signed_send(&sk, &pk);
     let face = tnet_core::v03::encode_tx_v03(&t).expect("encode tx");
-    let sub = rpc_call(RPC_A, &format!(r#"{{"submit":{{"tx":"{}"}}}}"#, to_hex(&face)));
+    let sub = rpc_call(
+        RPC_A,
+        &format!(r#"{{"submit":{{"tx":"{}"}}}}"#, to_hex(&face)),
+    );
     assert_eq!(
         sub.get("ok").and_then(Value::as_bool),
         Some(true),
@@ -437,7 +489,11 @@ fn tx_template_shape_eviction_and_checkpoint_mining() {
         Some(0),
         "zero-balance tx must be truncated out of the pinned prefix: {tpl2}"
     );
-    assert_eq!(pool_size(RPC_A), 0, "the rejected tx must be evicted from the mempool");
+    assert_eq!(
+        pool_size(RPC_A),
+        0,
+        "the rejected tx must be evicted from the mempool"
+    );
     println!("txtemplate: phase 3 transition-backed truncation + eviction ok");
 
     // ---- phase 4: fifty blocks mined purely from templates ----
@@ -491,7 +547,9 @@ fn tx_template_seals_release_and_checkpoint() {
         hashes.insert(h, prev);
     }
     assert_eq!(
-        acct(RPC_B, &miner_hex).get("balance").and_then(Value::as_u64),
+        acct(RPC_B, &miner_hex)
+            .get("balance")
+            .and_then(Value::as_u64),
         Some(0),
         "coinbase sits in escrow (keyed by miner), not in the balance"
     );
@@ -555,12 +613,17 @@ fn tx_template_seals_release_and_checkpoint() {
         "template must be for h=5"
     );
     assert_eq!(
-        tpl5.get("seals_echo").and_then(Value::as_array).map(|a| a.len()),
+        tpl5.get("seals_echo")
+            .and_then(Value::as_array)
+            .map(|a| a.len()),
         Some(1),
         "seals_echo must be a real echo of one seal ({tpl5})"
     );
     assert_eq!(
-        tpl5.get("seals_echo").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_str),
+        tpl5.get("seals_echo")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(Value::as_str),
         Some(seal1_hex.as_str()),
         "seals_echo must be the byte-exact encode_seal_v03 face of the input"
     );
@@ -575,7 +638,9 @@ fn tx_template_seals_release_and_checkpoint() {
     prev_ts += 1;
     // escrow release actually happened: balance = sum of M's coinbase shares 1..=4
     assert_eq!(
-        acct(RPC_B, &miner_hex).get("balance").and_then(Value::as_u64),
+        acct(RPC_B, &miner_hex)
+            .get("balance")
+            .and_then(Value::as_u64),
         Some(expected_1_4),
         "seal release must credit the released escrow to the miner balance"
     );
@@ -599,7 +664,11 @@ fn tx_template_seals_release_and_checkpoint() {
     let seal3 = make_seal(&sk, &pk, &miner, 37, &range(37, 49));
     let seal2_hex = seal_wire(&seal2);
     let seal3_hex = seal_wire(&seal3);
-    let tpl50 = template_call(RPC_B, Some(&miner_hex), &[seal2_hex.as_str(), seal3_hex.as_str()]);
+    let tpl50 = template_call(
+        RPC_B,
+        Some(&miner_hex),
+        &[seal2_hex.as_str(), seal3_hex.as_str()],
+    );
     assert!(
         tpl50.get("err").is_none(),
         "both checkpoint seals must pass the gate (response template: {tpl50})"
@@ -626,7 +695,9 @@ fn tx_template_seals_release_and_checkpoint() {
     // releases for 5..=36 and 37..=49 landed on top of 1..=4
     let expected_1_49: u64 = (1..=49).map(|h| coinbase_for(h).0).sum();
     assert_eq!(
-        acct(RPC_B, &miner_hex).get("balance").and_then(Value::as_u64),
+        acct(RPC_B, &miner_hex)
+            .get("balance")
+            .and_then(Value::as_u64),
         Some(expected_1_49),
         "checkpoint seal releases must complete the balance to sum(1..=49)"
     );

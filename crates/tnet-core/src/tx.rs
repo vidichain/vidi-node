@@ -70,7 +70,10 @@ pub fn addr_valid(a: &str) -> Result<(), String> {
     if ver != crate::keys::ADDR_VER_HEX {
         return Err(format!("unknown address version: {ver}"));
     }
-    if !a[7..].chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) {
+    if !a[7..]
+        .chars()
+        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    {
         return Err(format!("address contains non-lowercase hex chars: {head}…"));
     }
     Ok(())
@@ -121,10 +124,16 @@ pub fn verify_tx_sig(tx: &Tx) -> Result<(), String> {
     let scheme = crate::keys::scheme_of(&canonical_preimage(tx))?;
     let (want_pk, want_sig) = crate::keys::scheme_lens(&scheme)?;
     if pk.len() != want_pk {
-        return Err(format!("from pk length {} != scheme-derived {want_pk}B", pk.len()));
+        return Err(format!(
+            "from pk length {} != scheme-derived {want_pk}B",
+            pk.len()
+        ));
     }
     if sig.len() != want_sig {
-        return Err(format!("sig length {} != scheme-derived {want_sig}B", sig.len()));
+        return Err(format!(
+            "sig length {} != scheme-derived {want_sig}B",
+            sig.len()
+        ));
     }
     crate::keys::verify(&pk, canonical_preimage(tx).as_bytes(), &sig)
         .then_some(())
@@ -186,9 +195,13 @@ mod tests {
             "vidi/test/v0.1/tx/v1\nscheme 57\ntype lock\nfrom ab…\namount 42\nnonce 7\n"
                 .replace("ab…", &"ab".repeat(1296))
         );
-        let tx = Tx { kind: TxKind::Unlock, ..tx };
-        assert!(canonical_preimage(&tx)
-            .starts_with("vidi/test/v0.1/tx/v1\nscheme 57\ntype unlock\n"));
+        let tx = Tx {
+            kind: TxKind::Unlock,
+            ..tx
+        };
+        assert!(
+            canonical_preimage(&tx).starts_with("vidi/test/v0.1/tx/v1\nscheme 57\ntype unlock\n")
+        );
         assert!(!canonical_preimage(&tx).contains("to "));
     }
 
@@ -241,13 +254,23 @@ mod tests {
     #[test]
     fn addr_validation() {
         // v2 happy path: vidi1 + 01 + 64 lowercase hex
-        assert!(addr_valid(&format!("vidi1{}{}", crate::keys::ADDR_VER_HEX, "ab".repeat(32))).is_ok());
+        assert!(addr_valid(&format!(
+            "vidi1{}{}",
+            crate::keys::ADDR_VER_HEX,
+            "ab".repeat(32)
+        ))
+        .is_ok());
         // legacy v0.1 45-char address rejected
         assert!(addr_valid(&format!("vidi1{}", "ab".repeat(20))).is_err());
         // unknown version byte rejected
         assert!(addr_valid(&format!("vidi1{}{}", "02", "ab".repeat(32))).is_err());
         // uppercase rejected
-        assert!(addr_valid(&format!("vidi1{}{}", crate::keys::ADDR_VER_HEX, "AB".repeat(32))).is_err());
+        assert!(addr_valid(&format!(
+            "vidi1{}{}",
+            crate::keys::ADDR_VER_HEX,
+            "AB".repeat(32)
+        ))
+        .is_err());
         assert!(addr_valid("vidi1short").is_err());
         assert!(addr_valid("").is_err());
     }

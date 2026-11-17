@@ -34,7 +34,10 @@ fn read_line_bounded(r: &mut BufReader<TcpStream>) -> Option<String> {
         return None;
     }
     if line.len() as u64 >= MAX_LINE_BYTES && !line.ends_with('\n') {
-        eprintln!("conn: oversized line (>{}B) dropped, fail-closed", MAX_LINE_BYTES);
+        eprintln!(
+            "conn: oversized line (>{}B) dropped, fail-closed",
+            MAX_LINE_BYTES
+        );
         return None;
     }
     Some(line)
@@ -52,17 +55,20 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tnet_core::stake::StakeState;
 use tnet_core::tx::Tx;
-use tnet_core::{
-    bits_for_height, block_hash_hex, coinbase_split, Block, GossipMsg, LedgerRow,
-    MinerVerifyReq, MinerVerifyResp, NodeRpcReq, NodeRpcResp, GENESIS_PREV, REWARD_ATOMS,
-};
 use tnet_core::validate;
+use tnet_core::{
+    bits_for_height, block_hash_hex, coinbase_split, Block, GossipMsg, LedgerRow, MinerVerifyReq,
+    MinerVerifyResp, NodeRpcReq, NodeRpcResp, GENESIS_PREV, REWARD_ATOMS,
+};
 
 /// Sync window (retro §2.4): the maximum number of blocks carried by a single Tip/Get exchange.
 const SYNC_WINDOW: usize = 64;
 
 fn now_s() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
 }
 
 fn hex(b: &[u8]) -> String {
@@ -161,7 +167,11 @@ impl Chain {
         self.blocks.last().map(|b| b.block.ts).unwrap_or(0)
     }
     fn ts_of(&self, h: u64) -> u64 {
-        if h == 0 { 0 } else { self.blocks[(h - 1) as usize].block.ts }
+        if h == 0 {
+            0
+        } else {
+            self.blocks[(h - 1) as usize].block.ts
+        }
     }
     fn bits_for_next(&self) -> u32 {
         bits_for_height(self.tip_height() + 1, |h| self.ts_of(h))
@@ -170,7 +180,12 @@ impl Chain {
 
 /// Submit a staking tx: signature verification + state-projection validation
 /// (balance/locked/nonce against the state projected through the current mempool).
-fn tx_submit(t: &Tx, chain: &Arc<Mutex<Chain>>, peers: &Peers, mempool: &Mempool) -> Result<(), String> {
+fn tx_submit(
+    t: &Tx,
+    chain: &Arc<Mutex<Chain>>,
+    peers: &Peers,
+    mempool: &Mempool,
+) -> Result<(), String> {
     tnet_core::tx::verify_tx_sig(t)?;
     let mut m = lock_ok(&mempool);
     // dedupe same address + same nonce
@@ -196,7 +211,13 @@ fn tx_submit(t: &Tx, chain: &Arc<Mutex<Chain>>, peers: &Peers, mempool: &Mempool
     // submission order; lenient pass here
     m.push(t.clone());
     let _ = peers;
-    println!("TX-ACCEPT type={:?} from={}.. amount={} nonce={}", t.kind, &t.from[..8], t.amount, t.nonce);
+    println!(
+        "TX-ACCEPT type={:?} from={}.. amount={} nonce={}",
+        t.kind,
+        &t.from[..8],
+        t.amount,
+        t.nonce
+    );
     Ok(())
 }
 
@@ -218,11 +239,20 @@ fn load_chain(ledger: &PathBuf) -> Chain {
         if line.trim().is_empty() {
             continue;
         }
-        let row: LedgerRow =
-            serde_json::from_str(line).unwrap_or_else(|e| panic!("ledger line {} parse failed: {e}", i + 1));
+        let row: LedgerRow = serde_json::from_str(line)
+            .unwrap_or_else(|e| panic!("ledger line {} parse failed: {e}", i + 1));
         let bh = block_hash_hex(&row.block);
-        assert_eq!(bh, row.hash, "ledger line {} hash mismatch (replay validation fail-closed)", i + 1);
-        let tip_prev = if i == 0 { hex(&GENESIS_PREV) } else { hex(&c.hashes[i - 1]) };
+        assert_eq!(
+            bh,
+            row.hash,
+            "ledger line {} hash mismatch (replay validation fail-closed)",
+            i + 1
+        );
+        let tip_prev = if i == 0 {
+            hex(&GENESIS_PREV)
+        } else {
+            hex(&c.hashes[i - 1])
+        };
         c.state = validate::cheap(
             &row.block,
             i as u64,
@@ -234,8 +264,10 @@ fn load_chain(ledger: &PathBuf) -> Chain {
         )
         .unwrap_or_else(|e| panic!("ledger line {} cheap-layer replay failed: {e}", i + 1));
         if row.block.height > 0 {
-            c.signed
-                .insert((row.block.height, row.block.miner.clone()), row.hash.clone());
+            c.signed.insert(
+                (row.block.height, row.block.miner.clone()),
+                row.hash.clone(),
+            );
         }
         c.supply_miner += row.block.coinbase_miner;
         c.supply_stake += row.block.coinbase_stake;
@@ -243,7 +275,10 @@ fn load_chain(ledger: &PathBuf) -> Chain {
         c.hashes.push(unhex(&row.hash).try_into().unwrap());
         c.blocks.push(row);
     }
-    println!("ledger replay: {} blocks all passed (including signature/tx/state replay)", c.blocks.len());
+    println!(
+        "ledger replay: {} blocks all passed (including signature/tx/state replay)",
+        c.blocks.len()
+    );
     c
 }
 
@@ -285,10 +320,17 @@ fn accept_block(
             height: b.height,
             miner: b.miner.clone(),
         };
-        let resp: MinerVerifyResp =
-            rpc_call(miner_rpc, &req, Duration::from_secs(600)).map_err(|e| format!("GPU verify RPC failed: {e}"))?;
+        let resp: MinerVerifyResp = rpc_call(miner_rpc, &req, Duration::from_secs(600))
+            .map_err(|e| format!("GPU verify RPC failed: {e}"))?;
         let (toks, ld, pd, ps) = match resp {
-            MinerVerifyResp::Vr { ok: true, toks, logits_digest, pow_digest, prompt_sha, .. } => (
+            MinerVerifyResp::Vr {
+                ok: true,
+                toks,
+                logits_digest,
+                pow_digest,
+                prompt_sha,
+                ..
+            } => (
                 toks.ok_or("verify response missing toks")?,
                 logits_digest.ok_or("verify response missing logits_digest")?,
                 pow_digest.ok_or("verify response missing pow_digest")?,
@@ -302,7 +344,10 @@ fn accept_block(
             return Err("GPU full recompute prompt_sha divergence".into());
         }
         if toks != b.unit.toks {
-            return Err(format!("GPU full recompute toks divergence: {toks:?} vs {:?}", b.unit.toks));
+            return Err(format!(
+                "GPU full recompute toks divergence: {toks:?} vs {:?}",
+                b.unit.toks
+            ));
         }
         if ld != b.unit.logits_digest {
             return Err("GPU full recompute logits_digest divergence".into());
@@ -324,12 +369,19 @@ fn accept_block(
     }
     let exp_bits_now = c.bits_for_next();
     if b.bits != exp_bits_now {
-        return Err(format!("difficulty changed during verification: {} != {}", b.bits, exp_bits_now));
+        return Err(format!(
+            "difficulty changed during verification: {} != {}",
+            b.bits, exp_bits_now
+        ));
     }
     if c.seen.contains(&hash) {
         return Ok(hash); // idempotent
     }
-    let row = LedgerRow { block: b.clone(), hash: hash.clone(), gpu_verified: gpu };
+    let row = LedgerRow {
+        block: b.clone(),
+        hash: hash.clone(),
+        gpu_verified: gpu,
+    };
     let line = serde_json::to_string(&row).unwrap();
     let mut f = std::fs::OpenOptions::new()
         .create(true)
@@ -411,12 +463,16 @@ fn run_node_rpc(
                         let m = lock_ok(&mempool);
                         NodeRpcResp::PoolR { txs: m.clone() }
                     }
-                    NodeRpcReq::Tx { t } => {
-                        match tx_submit(&t, &chain, &peers, &mempool) {
-                            Ok(_) => NodeRpcResp::TxR { ok: true, err: None },
-                            Err(e) => NodeRpcResp::TxR { ok: false, err: Some(e) },
-                        }
-                    }
+                    NodeRpcReq::Tx { t } => match tx_submit(&t, &chain, &peers, &mempool) {
+                        Ok(_) => NodeRpcResp::TxR {
+                            ok: true,
+                            err: None,
+                        },
+                        Err(e) => NodeRpcResp::TxR {
+                            ok: false,
+                            err: Some(e),
+                        },
+                    },
                     NodeRpcReq::Hit { b } => {
                         // submit-confirm (structural fix after the 2026-11-16 lab orphan-chain
                         // incident): when peers exist, a local miner hit is only forwarded to
@@ -444,7 +500,12 @@ fn run_node_rpc(
                                         height: Some(b.height),
                                     }
                                 }
-                                Err(e) => NodeRpcResp::OkR { ok: false, err: Some(e), hash: None, height: None },
+                                Err(e) => NodeRpcResp::OkR {
+                                    ok: false,
+                                    err: Some(e),
+                                    hash: None,
+                                    height: None,
+                                },
                             }
                         }
                     }
@@ -522,7 +583,13 @@ fn peer_session(
     let mut r = BufReader::new(s);
     {
         let c = lock_ok(&chain);
-        send_msg(&mut w, &GossipMsg::Tip { height: c.tip_height(), hash: c.tip_prev_hex() });
+        send_msg(
+            &mut w,
+            &GossipMsg::Tip {
+                height: c.tip_height(),
+                hash: c.tip_prev_hex(),
+            },
+        );
     }
     loop {
         let line = match read_line_bounded(&mut r) {
@@ -539,7 +606,13 @@ fn peer_session(
                             || e.kind() == std::io::ErrorKind::TimedOut =>
                     {
                         let mine = lock_ok(&chain).tip_height();
-                        send_msg(&mut w, &GossipMsg::Tip { height: mine, hash: String::new() });
+                        send_msg(
+                            &mut w,
+                            &GossipMsg::Tip {
+                                height: mine,
+                                hash: String::new(),
+                            },
+                        );
                         continue;
                     }
                     _ => break,
@@ -560,7 +633,10 @@ fn peer_session(
                     // O(remaining) redundancy during catch-up)
                     send_msg(
                         &mut w,
-                        &GossipMsg::Get { from: mine, to: Some(mine + SYNC_WINDOW as u64) },
+                        &GossipMsg::Get {
+                            from: mine,
+                            to: Some(mine + SYNC_WINDOW as u64),
+                        },
                     );
                 } else if height < mine {
                     // peer behind -> send one window (SYNC_WINDOW blocks); the rest is pulled
@@ -582,8 +658,10 @@ fn peer_session(
                 let end = to
                     .map(|t| (t as usize).min(c.blocks.len()))
                     .unwrap_or(c.blocks.len());
-                let bs: Vec<Block> =
-                    c.blocks[start..end].iter().map(|r| r.block.clone()).collect();
+                let bs: Vec<Block> = c.blocks[start..end]
+                    .iter()
+                    .map(|r| r.block.clone())
+                    .collect();
                 drop(c);
                 send_msg(&mut w, &GossipMsg::Blks { bs });
             }
@@ -736,7 +814,15 @@ fn dial_peer(
             Ok(s) => {
                 println!("gossip: connected to peer {addr} (peer{id})");
                 lock_ok(&peers).push((id, s.try_clone().unwrap()));
-                peer_session_tx(id, s, chain.clone(), ledger.clone(), peers.clone(), &miner_rpc, mempool.clone());
+                peer_session_tx(
+                    id,
+                    s,
+                    chain.clone(),
+                    ledger.clone(),
+                    peers.clone(),
+                    &miner_rpc,
+                    mempool.clone(),
+                );
                 println!("gossip: peer {addr} disconnected, reconnecting in 5s");
             }
             Err(_) => {
@@ -757,7 +843,10 @@ fn run_selftest() {
     // miner field = sha256(pk)[..32] hex (pow_seed identity); balance address = addr(pk)
     let miner = {
         let h = Sha256::digest(&miner_pk);
-        h.iter().take(32).map(|x| format!("{x:02x}")).collect::<String>()
+        h.iter()
+            .take(32)
+            .map(|x| format!("{x:02x}"))
+            .collect::<String>()
     };
     let prev = hex(&GENESIS_PREV);
     let nonce = 42u64;
@@ -800,7 +889,11 @@ fn run_selftest() {
             miner_pk: hex(&miner_pk),
             sig: String::new(),
         };
-        blk.sig = hex(&keys::sign(&miner_sk, &tnet_core::canonical_block_without_sig(&blk).as_bytes()).unwrap());
+        blk.sig = hex(&keys::sign(
+            &miner_sk,
+            &tnet_core::canonical_block_without_sig(&blk).as_bytes(),
+        )
+        .unwrap());
         blk
     };
     let good = mk(pd.clone(), toks.clone(), 4, height, prev.clone(), cm, cs);
@@ -813,7 +906,10 @@ fn run_selftest() {
         println!(
             "selftest {name}: {} {}",
             if ok { "ACCEPT" } else { "REJECT" },
-            match &r { Err(e) => format!("({e})"), Ok(_) => String::new() }
+            match &r {
+                Err(e) => format!("({e})"),
+                Ok(_) => String::new(),
+            }
         );
         assert_eq!(ok, expect_ok, "selftest {name} verdict mismatch");
         if ok == expect_ok {
@@ -841,7 +937,12 @@ fn run_selftest() {
     case("wrong coinbase", &b, false, &mut n_pass);
     let mut b = good.clone();
     b.miner = "ee".repeat(32);
-    case("wrong miner (rejected by seed recompute)", &b, false, &mut n_pass);
+    case(
+        "wrong miner (rejected by seed recompute)",
+        &b,
+        false,
+        &mut n_pass,
+    );
     let mut b = good.clone();
     b.unit.prompt_sha = "00".repeat(32);
     case("wrong prompt_sha", &b, false, &mut n_pass);
@@ -857,7 +958,11 @@ fn run_selftest() {
     case("bad tx_root", &b, false, &mut n_pass);
     let mut b = good.clone();
     b.miner_pk = hex(&miner_pk);
-    b.sig = hex(&keys::sign(&miner_sk, &tnet_core::canonical_block_without_sig(&b).as_bytes()).unwrap());
+    b.sig = hex(&keys::sign(
+        &miner_sk,
+        &tnet_core::canonical_block_without_sig(&b).as_bytes(),
+    )
+    .unwrap());
     // scenario with a valid but different pk: miner changed, pk unchanged -> identity mismatch
     let mut b2 = good.clone();
     b2.miner_pk = "00".repeat(2592);
@@ -865,8 +970,16 @@ fn run_selftest() {
     let _ = b; // b was restored and left unused
     n_pass += 2;
 
-    assert_eq!(coinbase_split(9, 2), (7, 2), "D3: even-height remainder goes to the miner");
-    assert_eq!(coinbase_split(9, 3), (6, 3), "D3: odd-height remainder goes to staking");
+    assert_eq!(
+        coinbase_split(9, 2),
+        (7, 2),
+        "D3: even-height remainder goes to the miner"
+    );
+    assert_eq!(
+        coinbase_split(9, 3),
+        (6, 3),
+        "D3: odd-height remainder goes to staking"
+    );
     assert_eq!(
         coinbase_split(REWARD_ATOMS, 5).0 + coinbase_split(REWARD_ATOMS, 5).1,
         REWARD_ATOMS
@@ -963,7 +1076,9 @@ fn main() {
         let miner_rpc2 = miner_rpc.clone();
         let next_id = next_id.clone();
         let mempool = mempool.clone();
-        std::thread::spawn(move || dial_peer(p, chain, ledger, peers, miner_rpc2, mempool, next_id));
+        std::thread::spawn(move || {
+            dial_peer(p, chain, ledger, peers, miner_rpc2, mempool, next_id)
+        });
     }
     loop {
         std::thread::sleep(Duration::from_secs(60));

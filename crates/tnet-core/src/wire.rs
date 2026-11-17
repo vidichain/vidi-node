@@ -35,8 +35,16 @@ pub fn b64_encode(b: &[u8]) -> String {
         let n = (b0 << 16) | (b1 << 8) | b2;
         out.push(TBL[(n >> 18 & 63) as usize] as char);
         out.push(TBL[(n >> 12 & 63) as usize] as char);
-        out.push(if chunk.len() > 1 { TBL[(n >> 6 & 63) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TBL[(n & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            TBL[(n >> 6 & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TBL[(n & 63) as usize] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -177,7 +185,9 @@ mod tests {
             nonce: 1,
             sig: String::new(),
         };
-        tx.sig = crate::tx::hex(&crate::keys::sign(&sk, crate::tx::canonical_preimage(&tx).as_bytes()).unwrap());
+        tx.sig = crate::tx::hex(
+            &crate::keys::sign(&sk, crate::tx::canonical_preimage(&tx).as_bytes()).unwrap(),
+        );
         // new wire format: pk hex never hits the wire, base64 does; lossless roundtrip
         let j = serde_json::to_string(&tx).unwrap();
         assert!(!j.contains(&tx.from));
@@ -192,7 +202,10 @@ mod tests {
         let back2: crate::tx::Tx = serde_json::from_str(&j_hex).unwrap();
         assert_eq!(back2, tx);
         // preimage unaffected by the wire encoding (signature stays replayable)
-        assert_eq!(crate::tx::canonical_preimage(&back), crate::tx::canonical_preimage(&tx));
+        assert_eq!(
+            crate::tx::canonical_preimage(&back),
+            crate::tx::canonical_preimage(&tx)
+        );
     }
 
     #[test]
@@ -222,11 +235,13 @@ mod tests {
         // new wire format: miner_pk/sig travel as base64
         let j = serde_json::to_string(&blk).unwrap();
         assert!(!j.contains(&blk.miner_pk));
-        assert!(j.contains(&b64_encode(&crate::tx::hex_to_bytes(&blk.miner_pk).unwrap())));
+        assert!(j.contains(&b64_encode(
+            &crate::tx::hex_to_bytes(&blk.miner_pk).unwrap()
+        )));
         let back: crate::Block = serde_json::from_str(&j).unwrap();
         assert_eq!(back, blk);
         assert_eq!(crate::block_hash(&back), h); // encoding never touches the consensus byte surface
-        // legacy format (hex ledger rows written by old nodes) accepted as-is; missing miner_pk/sig also accepted
+                                                 // legacy format (hex ledger rows written by old nodes) accepted as-is; missing miner_pk/sig also accepted
         let legacy = serde_json::json!({
             "height": blk.height, "prev": blk.prev, "ts": blk.ts, "bits": blk.bits,
             "unit": {"seed": blk.unit.seed, "nonce": blk.unit.nonce,

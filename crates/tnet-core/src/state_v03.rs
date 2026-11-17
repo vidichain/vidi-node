@@ -23,7 +23,7 @@
 
 use crate::stake::{MATURITY, STAKE_PER_BLOCK};
 use crate::v03::{
-    coinbase_for, merkle_root, tx_weight, BatchOp, DOMAIN_STATE_LEAF, ESCROW_WINDOW, SealRelease,
+    coinbase_for, merkle_root, tx_weight, BatchOp, SealRelease, DOMAIN_STATE_LEAF, ESCROW_WINDOW,
     TX_KIND_BATCH, TX_KIND_LOCK, TX_KIND_SEND, TX_KIND_UNLOCK,
 };
 use sha2::{Digest, Sha256};
@@ -134,7 +134,11 @@ pub fn state_root_v03(st: &StateV03) -> [u8; 32] {
         let d = sha(pk);
         let mut v = [0u8; 8];
         v.copy_from_slice(&d[..8]);
-        leaves.push(state_leaf(StateLeafComp::Pubkeys, addr, u64::from_le_bytes(v)));
+        leaves.push(state_leaf(
+            StateLeafComp::Pubkeys,
+            addr,
+            u64::from_le_bytes(v),
+        ));
     }
     for (addr, ranges) in &st.sealed_ranges {
         for (first, last, root) in ranges {
@@ -144,7 +148,11 @@ pub fn state_root_v03(st: &StateV03) -> [u8; 32] {
             let d = sha(root);
             let mut v = [0u8; 8];
             v.copy_from_slice(&d[..8]);
-            leaves.push(state_leaf(StateLeafComp::Sealed, &key, u64::from_le_bytes(v)));
+            leaves.push(state_leaf(
+                StateLeafComp::Sealed,
+                &key,
+                u64::from_le_bytes(v),
+            ));
         }
     }
     for (addr, (total, height)) in &st.slashed {
@@ -166,7 +174,12 @@ pub fn state_root_v03(st: &StateV03) -> [u8; 32] {
 impl StateV03 {
     /// SPEC-2 conservation identity (full, incl. outstanding).
     pub fn escrow_conservation_v03(&self) -> Result<(), String> {
-        let outstanding: u64 = self.escrow.values().flat_map(|v| v.iter()).map(|(_, a)| a).sum();
+        let outstanding: u64 = self
+            .escrow
+            .values()
+            .flat_map(|v| v.iter())
+            .map(|(_, a)| a)
+            .sum();
         let lhs = self
             .escrow_claimed
             .saturating_add(outstanding)
@@ -220,7 +233,10 @@ impl StateV03 {
             });
             if conflict {
                 let total = self.slash_double_seal(&r.miner_addr, h);
-                println!("DoubleSeal confiscation at h={h}: miner={} burned={total}", hexs(&r.miner_addr));
+                println!(
+                    "DoubleSeal confiscation at h={h}: miner={} burned={total}",
+                    hexs(&r.miner_addr)
+                );
             } else {
                 releases.push(r.clone());
             }
@@ -270,10 +286,11 @@ impl StateV03 {
             }
             *self.balances.entry(r.miner_addr).or_insert(0) += released;
             self.escrow_claimed += released;
-            self.sealed_ranges
-                .entry(r.miner_addr)
-                .or_default()
-                .push((r.first, r.last, r.block_root));
+            self.sealed_ranges.entry(r.miner_addr).or_default().push((
+                r.first,
+                r.last,
+                r.block_root,
+            ));
         }
         // 4) txs: single nonce, registry-before-ops, atomic batch, fee wiring
         let mut tip_to_miner: u64 = 0;
@@ -284,7 +301,10 @@ impl StateV03 {
         //    pro-rata with pool carry (v0.2 split mechanics, STAKE_PER_BLOCK basis)
         let (coinbase_miner, coinbase_stake) = coinbase_for(h);
         if coinbase_miner > 0 {
-            self.escrow.entry(miner).or_default().push((h, coinbase_miner));
+            self.escrow
+                .entry(miner)
+                .or_default()
+                .push((h, coinbase_miner));
         }
         self.coinbase_miner_total += coinbase_miner;
         self.coinbase_stake_total += coinbase_stake;
@@ -338,7 +358,9 @@ impl StateV03 {
             }
             None => {
                 if !self.pubkeys.contains_key(&t.from) {
-                    return Err("spend from an unregistered address without inline pk (SPEC-3)".to_string());
+                    return Err(
+                        "spend from an unregistered address without inline pk (SPEC-3)".to_string(),
+                    );
                 }
             }
         }
@@ -436,8 +458,7 @@ mod tests {
     use super::*;
     use crate::keys;
     use crate::v03::{
-        addr_bytes_of_pk, merkle_root, seal_leaf, sign_seal, validate_seal, SealCtx,
-        SealV03,
+        addr_bytes_of_pk, merkle_root, seal_leaf, sign_seal, validate_seal, SealCtx, SealV03,
     };
 
     fn fake_hash(i: u64) -> [u8; 32] {
@@ -451,7 +472,15 @@ mod tests {
         }
         a
     }
-    fn signed_seal(sk: &[u8], pk: &[u8], first: u64, last: u64, count: u32, root: [u8; 32], carries_pk: bool) -> SealV03 {
+    fn signed_seal(
+        sk: &[u8],
+        pk: &[u8],
+        first: u64,
+        last: u64,
+        count: u32,
+        root: [u8; 32],
+        carries_pk: bool,
+    ) -> SealV03 {
         let mut sl = SealV03 {
             carries_pk,
             miner: addr_bytes_of_pk(pk),
@@ -487,7 +516,8 @@ mod tests {
             first_pk: Some(pk.clone()),
             sig: Vec::new(),
         };
-        st.advance_block_v03(1, fixed_addr(0x10), &[send], 0, &[]).unwrap();
+        st.advance_block_v03(1, fixed_addr(0x10), &[send], 0, &[])
+            .unwrap();
         assert_eq!(st.nonces.get(&from).copied(), Some(1));
         assert!(st.pubkeys.contains_key(&from));
         assert_eq!(st.balances.get(&from).copied().unwrap_or(0), 0);
@@ -505,7 +535,8 @@ mod tests {
             first_pk: Some(pk2.clone()),
             sig: Vec::new(),
         };
-        st.advance_block_v03(2, fixed_addr(0x10), &[lock], 0, &[]).unwrap();
+        st.advance_block_v03(2, fixed_addr(0x10), &[lock], 0, &[])
+            .unwrap();
         assert_eq!(st.locked.get(&from2).copied().unwrap_or(0), 0);
         // a NON-zero amount without balance still fails closed (clean Err)
         let send3 = crate::v03::TxV03 {
@@ -519,7 +550,9 @@ mod tests {
             first_pk: None,
             sig: Vec::new(),
         };
-        let err = st.advance_block_v03(3, fixed_addr(0x10), &[send3], 0, &[]).unwrap_err();
+        let err = st
+            .advance_block_v03(3, fixed_addr(0x10), &[send3], 0, &[])
+            .unwrap_err();
         assert!(err.contains("insufficient balance"), "{err}");
     }
 
@@ -533,9 +566,19 @@ mod tests {
         let (_sk2, pk2) = keys::keypair_from_seed(&[0x12u8; 32]);
         let miner_b = addr_bytes_of_pk(&pk2);
 
-        let hashes = |hh: u64| if (1..=80).contains(&hh) { Some(fake_hash(hh)) } else { None };
+        let hashes = |hh: u64| {
+            if (1..=80).contains(&hh) {
+                Some(fake_hash(hh))
+            } else {
+                None
+            }
+        };
         let mined_by = |hh: u64, _m: &[u8; 33]| {
-            if (1..=80).contains(&hh) { Some(fake_hash(hh)) } else { None }
+            if (1..=80).contains(&hh) {
+                Some(fake_hash(hh))
+            } else {
+                None
+            }
         };
         let registry: BTreeMap<[u8; 33], Vec<u8>> = [(miner, pk.clone())].into_iter().collect();
         let pk_of = |a: &[u8; 33]| registry.get(a).cloned();
@@ -558,12 +601,18 @@ mod tests {
         let r3 = coinbase_for(3).0;
         let r4 = coinbase_for(4).0;
         assert_eq!(st.escrow.get(&miner).unwrap().len(), 4);
-        assert_eq!(st.balances.get(&miner).copied().unwrap_or(0), 0, "miner share is escrowed, not paid");
+        assert_eq!(
+            st.balances.get(&miner).copied().unwrap_or(0),
+            0,
+            "miner share is escrowed, not paid"
+        );
         let expect4: u64 = (1..=4u64).map(crate::v03::reward_at).sum();
         assert_eq!(st.coinbase_miner_total + st.coinbase_stake_total, expect4);
 
-        let leaves: Vec<[u8; 32]> =
-            [1u64, 2].iter().map(|&h| seal_leaf(h, &fake_hash(h))).collect();
+        let leaves: Vec<[u8; 32]> = [1u64, 2]
+            .iter()
+            .map(|&h| seal_leaf(h, &fake_hash(h)))
+            .collect();
         let root = merkle_root(&leaves);
         let seal = signed_seal(&sk, &pk, 1, 2, 2, root, false);
         let rel = match validate_seal(&seal, &ctx(5)) {
@@ -587,9 +636,21 @@ mod tests {
             st.escrow_conservation_v03().unwrap();
         }
         assert_eq!(st.escrow_burned, r3 + r4);
-        assert_eq!(st.escrow.get(&miner).unwrap().len(), 63, "heights 7..=69 outstanding (no block-6 advance in this test)");
-        let outstanding: u64 = st.escrow.values().flat_map(|v| v.iter()).map(|(_, a)| a).sum();
-        assert_eq!(st.escrow_claimed + outstanding + st.escrow_burned, st.coinbase_miner_total);
+        assert_eq!(
+            st.escrow.get(&miner).unwrap().len(),
+            63,
+            "heights 7..=69 outstanding (no block-6 advance in this test)"
+        );
+        let outstanding: u64 = st
+            .escrow
+            .values()
+            .flat_map(|v| v.iter())
+            .map(|(_, a)| a)
+            .sum();
+        assert_eq!(
+            st.escrow_claimed + outstanding + st.escrow_burned,
+            st.coinbase_miner_total
+        );
         let _ = miner_str;
 
         // DoubleSeal confiscation
@@ -597,8 +658,15 @@ mod tests {
         st.locked.insert(miner_b, 7_000);
         let total = st.slash_double_seal(&miner_b, 70);
         assert_eq!(total, 12_000);
-        assert_eq!(st.slashed_double_seal.get(&miner_b).copied(), Some((12_000, 70)));
-        assert_eq!(st.slash_double_seal(&miner_b, 70), 0, "idempotent at same height");
+        assert_eq!(
+            st.slashed_double_seal.get(&miner_b).copied(),
+            Some((12_000, 70))
+        );
+        assert_eq!(
+            st.slash_double_seal(&miner_b, 70),
+            0,
+            "idempotent at same height"
+        );
         st.escrow_conservation_v03().unwrap();
     }
 
@@ -630,13 +698,22 @@ mod tests {
 
         // first spend WITHOUT pk -> rejected
         let e = st.apply_tx(1, &tx(None, 0, 100), 0).unwrap_err();
-        assert!(e.contains("unregistered"), "first spend without pk rejected: {e}");
-        assert_eq!(st.balances.get(&alice).copied(), Some(10_000), "nothing changed");
+        assert!(
+            e.contains("unregistered"),
+            "first spend without pk rejected: {e}"
+        );
+        assert_eq!(
+            st.balances.get(&alice).copied(),
+            Some(10_000),
+            "nothing changed"
+        );
         assert!(!st.pubkeys.contains_key(&alice));
 
         // first spend with a MISMATCHED pk -> rejected
         let (_sk2, pk2) = keys::keypair_from_seed(&[0x22u8; 32]);
-        let e = st.apply_tx(1, &tx(Some(pk2.clone()), 0, 100), 0).unwrap_err();
+        let e = st
+            .apply_tx(1, &tx(Some(pk2.clone()), 0, 100), 0)
+            .unwrap_err();
         assert!(e.contains("does not match"), "wrong pk rejected: {e}");
         assert!(!st.pubkeys.contains_key(&alice));
 
@@ -689,7 +766,10 @@ mod tests {
 
         // 256 mixed ops, all within balance -> atomic success
         let ops: Vec<crate::v03::BatchOp> = (0..crate::v03::MAX_BATCH_OPS)
-            .map(|j| crate::v03::BatchOp::Send { to: fixed_addr(0x50 + (j % 16) as u8), amount: 1 })
+            .map(|j| crate::v03::BatchOp::Send {
+                to: fixed_addr(0x50 + (j % 16) as u8),
+                amount: 1,
+            })
             .collect();
         st.apply_tx(1, &batch(ops, 0), 0).unwrap();
         assert_eq!(st.balances.get(&alice).copied(), Some(1_000 - 256));
@@ -697,15 +777,31 @@ mod tests {
 
         // one failing op mid-batch -> WHOLE tx rejected, nonce NOT consumed
         let failing = vec![
-            crate::v03::BatchOp::Send { to: fixed_addr(0x60), amount: 10 },
-            crate::v03::BatchOp::Send { to: fixed_addr(0x61), amount: 10 },
-            crate::v03::BatchOp::Send { to: fixed_addr(0x62), amount: 10_000_000 }, // insufficient
+            crate::v03::BatchOp::Send {
+                to: fixed_addr(0x60),
+                amount: 10,
+            },
+            crate::v03::BatchOp::Send {
+                to: fixed_addr(0x61),
+                amount: 10,
+            },
+            crate::v03::BatchOp::Send {
+                to: fixed_addr(0x62),
+                amount: 10_000_000,
+            }, // insufficient
         ];
         let before = st.clone();
         let e = st.apply_tx(1, &batch(failing, 1), 0).unwrap_err();
-        assert!(e.contains("insufficient"), "mid-batch failure surfaced: {e}");
+        assert!(
+            e.contains("insufficient"),
+            "mid-batch failure surfaced: {e}"
+        );
         assert_eq!(st, before, "atomic rollback: no state change");
-        assert_eq!(st.nonces.get(&alice).copied(), Some(1), "nonce not consumed on failure");
+        assert_eq!(
+            st.nonces.get(&alice).copied(),
+            Some(1),
+            "nonce not consumed on failure"
+        );
 
         // duplicate nonce (replay protection)
         let ok_ops = vec![crate::v03::BatchOp::Lock { amount: 100 }];
@@ -718,17 +814,26 @@ mod tests {
             crate::v03::BatchOp::Unlock { amount: 50 },
         ];
         st.apply_tx(2, &batch(lu, 1), 0).unwrap();
-        assert_eq!(st.locked.get(&alice).copied(), Some(150), "200 locked - 50 unlocked");
+        assert_eq!(
+            st.locked.get(&alice).copied(),
+            Some(150),
+            "200 locked - 50 unlocked"
+        );
         assert_eq!(st.unlocking.len(), 1);
         assert_eq!(st.unlocking[0], (alice, 50, 2 + crate::stake::MATURITY));
         // before maturity: not claimable
-        st.advance_block_v03(2 + crate::stake::MATURITY - 1, miner, &[], 0, &[]).unwrap();
+        st.advance_block_v03(2 + crate::stake::MATURITY - 1, miner, &[], 0, &[])
+            .unwrap();
         assert_eq!(st.unlocking.len(), 1);
         // at maturity: claimed
-        st.advance_block_v03(2 + crate::stake::MATURITY, miner, &[], 0, &[]).unwrap();
+        st.advance_block_v03(2 + crate::stake::MATURITY, miner, &[], 0, &[])
+            .unwrap();
         assert_eq!(st.unlocking.len(), 0);
-                // +300e9 staking income: alice is the sole staker over the maturation advances
-        assert_eq!(st.balances.get(&alice).copied(), Some(1_000 - 256 - 200 + 50 + 300_000_000_000));
+        // +300e9 staking income: alice is the sole staker over the maturation advances
+        assert_eq!(
+            st.balances.get(&alice).copied(),
+            Some(1_000 - 256 - 200 + 50 + 300_000_000_000)
+        );
     }
 
     /// SPEC-12 port: state root determinism + full-bucket sensitivity (native type).
@@ -747,9 +852,14 @@ mod tests {
         st.unlocking.push((fixed_addr(0x22), 700, 15));
         st.pool = 42;
         st.burned = 7;
-        st.escrow.insert(fixed_addr(0x23), vec![(1, 350_000_000_000), (2, 350_000_000_000)]);
-        st.pubkeys.insert(fixed_addr(0x24), vec![9u8; crate::keys::PK_LEN]);
-        st.sealed_ranges.insert(fixed_addr(0x25), vec![(1, 4, fake_hash(9))]);
+        st.escrow.insert(
+            fixed_addr(0x23),
+            vec![(1, 350_000_000_000), (2, 350_000_000_000)],
+        );
+        st.pubkeys
+            .insert(fixed_addr(0x24), vec![9u8; crate::keys::PK_LEN]);
+        st.sealed_ranges
+            .insert(fixed_addr(0x25), vec![(1, 4, fake_hash(9))]);
         st.slashed.insert(fixed_addr(0x26), (12_000, 70));
         st.slashed_double_seal.insert(fixed_addr(0x27), (5_000, 71));
         st.fee_burned_total = 3;
@@ -767,7 +877,11 @@ mod tests {
         st3.unlocking.insert(0, (fixed_addr(0x30), 1, 99));
         let mut st4 = st.clone();
         st4.unlocking.push((fixed_addr(0x30), 1, 99));
-        assert_eq!(state_root_v03(&st3), state_root_v03(&st4), "unlocking order-insensitive");
+        assert_eq!(
+            state_root_v03(&st3),
+            state_root_v03(&st4),
+            "unlocking order-insensitive"
+        );
     }
 
     /// A2 review supplement: atomicity under NONZERO base_fee — registration,
@@ -781,10 +895,22 @@ mod tests {
         let miner = addr_bytes_of_pk(&pk_m);
         let BASE_FEE = 7u64;
 
-        let mk = |fee: u64, nonce: u64, amount: u64, first_pk: Option<Vec<u8>>,
-                  ops: Vec<crate::v03::BatchOp>, to: [u8; 33], kind: u8| crate::v03::TxV03 {
-            kind, from: alice, nonce, fee, to, amount, ops,
-            first_pk: first_pk, sig: vec![1u8; keys::SIG_LEN],
+        let mk = |fee: u64,
+                  nonce: u64,
+                  amount: u64,
+                  first_pk: Option<Vec<u8>>,
+                  ops: Vec<crate::v03::BatchOp>,
+                  to: [u8; 33],
+                  kind: u8| crate::v03::TxV03 {
+            kind,
+            from: alice,
+            nonce,
+            fee,
+            to,
+            amount,
+            ops,
+            first_pk: first_pk,
+            sig: vec![1u8; keys::SIG_LEN],
         };
         let _ = sk_a;
 
@@ -795,34 +921,82 @@ mod tests {
         st.advance_block_v03(1, miner, &[], 0, &[]).unwrap();
         st.balances.insert(alice, 1_000);
         let before = st.clone();
-        let tx = mk(50_000, 0, 10_000_000, Some(pk_a.clone()), vec![], bob, crate::v03::TX_KIND_SEND);
-        assert!(st.apply_tx(2, &tx, BASE_FEE).is_err(), "insufficient send fails");
+        let tx = mk(
+            50_000,
+            0,
+            10_000_000,
+            Some(pk_a.clone()),
+            vec![],
+            bob,
+            crate::v03::TX_KIND_SEND,
+        );
+        assert!(
+            st.apply_tx(2, &tx, BASE_FEE).is_err(),
+            "insufficient send fails"
+        );
         assert_eq!(st, before, "bitwise unchanged after failed first-spend");
-        assert!(!st.pubkeys.contains_key(&alice), "NOT registered on failure");
+        assert!(
+            !st.pubkeys.contains_key(&alice),
+            "NOT registered on failure"
+        );
         assert_eq!(st.fee_burned_total, 0, "NOT burned on failure");
 
         // (2) nonce mismatch + nonzero base fee: no burn.
-        let first = mk(50_000, 0, 100, Some(pk_a.clone()), vec![], bob, crate::v03::TX_KIND_SEND);
+        let first = mk(
+            50_000,
+            0,
+            100,
+            Some(pk_a.clone()),
+            vec![],
+            bob,
+            crate::v03::TX_KIND_SEND,
+        );
         let tip_first = st.apply_tx(2, &first, BASE_FEE).unwrap();
         let charge_first = BASE_FEE * crate::v03::tx_weight(&first).unwrap();
         assert_eq!(tip_first, 50_000 - charge_first, "tip = fee - base charge");
         let registered_burn = st.fee_burned_total;
-        assert_eq!(registered_burn, charge_first, "successful tx burns exactly its base charge");
+        assert_eq!(
+            registered_burn, charge_first,
+            "successful tx burns exactly its base charge"
+        );
         let before = st.clone();
         let tx = mk(50_000, 5, 10, None, vec![], bob, crate::v03::TX_KIND_SEND); // wrong nonce
-        assert!(st.apply_tx(2, &tx, BASE_FEE).is_err(), "nonce mismatch fails");
-        assert_eq!(st.fee_burned_total, registered_burn, "no burn on nonce mismatch");
+        assert!(
+            st.apply_tx(2, &tx, BASE_FEE).is_err(),
+            "nonce mismatch fails"
+        );
+        assert_eq!(
+            st.fee_burned_total, registered_burn,
+            "no burn on nonce mismatch"
+        );
         assert_eq!(st, before, "bitwise unchanged on nonce mismatch");
 
         // (3) batch mid-fail + nonzero base fee: no burn, no nonce, unchanged.
         let before = st.clone();
         let ops = vec![
-            crate::v03::BatchOp::Send { to: fixed_addr(0x60), amount: 10 },
-            crate::v03::BatchOp::Send { to: fixed_addr(0x61), amount: 10_000_000 },
+            crate::v03::BatchOp::Send {
+                to: fixed_addr(0x60),
+                amount: 10,
+            },
+            crate::v03::BatchOp::Send {
+                to: fixed_addr(0x61),
+                amount: 10_000_000,
+            },
         ];
-        let tx = mk(50_000, 1, 0, None, ops, [0u8; 33], crate::v03::TX_KIND_BATCH);
+        let tx = mk(
+            50_000,
+            1,
+            0,
+            None,
+            ops,
+            [0u8; 33],
+            crate::v03::TX_KIND_BATCH,
+        );
         assert!(st.apply_tx(2, &tx, BASE_FEE).is_err());
-        assert_eq!(st.fee_burned_total, registered_burn, "no burn on batch failure");
+        assert_eq!(
+            st.fee_burned_total, registered_burn,
+            "no burn on batch failure"
+        );
         assert_eq!(st, before, "bitwise unchanged on batch failure");
 
         // (4) closing the loop through a FULL block advance: burn + tip credit to
@@ -831,7 +1005,8 @@ mod tests {
         let miner_bal_before = st.balances.get(&miner).copied().unwrap_or(0);
         let tx = mk(50_000, 1, 10, None, vec![], bob, crate::v03::TX_KIND_SEND);
         let charge = BASE_FEE * crate::v03::tx_weight(&tx).unwrap();
-        st.advance_block_v03(2, miner, &[tx], BASE_FEE, &[]).unwrap();
+        st.advance_block_v03(2, miner, &[tx], BASE_FEE, &[])
+            .unwrap();
         assert_eq!(st.fee_burned_total, burn_before + charge);
         assert_eq!(
             st.balances.get(&miner).copied().unwrap_or(0),
@@ -863,10 +1038,18 @@ mod tests {
         let a = mk(r_a);
         let b = mk(r_b);
         st.advance_block_v03(2, miner, &[], 0, &[a, b]).unwrap();
-        assert_eq!(st.slashed_double_seal.get(&miner).copied(), Some((5_000, 2)), "confiscated");
+        assert_eq!(
+            st.slashed_double_seal.get(&miner).copied(),
+            Some((5_000, 2)),
+            "confiscated"
+        );
         // the FIRST (non-conflicting) release still applies; the second is evidence
         let first_release = coinbase_for(1).0;
         assert_eq!(st.escrow_claimed, first_release);
-        assert_eq!(st.balances.get(&miner).copied(), Some(first_release), "slash zeroed, release re-credited");
+        assert_eq!(
+            st.balances.get(&miner).copied(),
+            Some(first_release),
+            "slash zeroed, release re-credited"
+        );
     }
 }

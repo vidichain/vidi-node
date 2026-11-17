@@ -34,19 +34,21 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tnet_core::fork_choice::{chain_work, plan_reorg, plan_rollback, requeue_txs, PlanError, MAX_REORG_DEPTH};
+use tnet_core::fork_choice::{
+    chain_work, plan_reorg, plan_rollback, requeue_txs, PlanError, MAX_REORG_DEPTH,
+};
 use tnet_core::state_v03::{state_root_v03, StateV03};
 use tnet_core::v03::{
     assemble_block, bits_for_height_v03, block_hash_v03, decode_block_v03, decode_seal_v03,
     decode_tx_v03, encode_block_v03, encode_seal_v03, encode_tx_v03, genesis_anchor, merkle_root,
     pow_seed_v03, seal_id_v03, tx_id_v03, tx_root_of_body, tx_sign_msg, validate_seal,
     validate_state_root_rule, validate_ts_v03, vouch_id_v03, AssembleParams, BlockV03, BodyV03,
-    CHAIN_ID_TESTNET, FEES_ACTIVE, SealCtx, SealRelease, SealVerdict, SealV03, TxV03,
-    STATE_ROOT_EVERY, VOUCHES_ACTIVE, MAX_SEALS, MAX_TXS,
+    SealCtx, SealRelease, SealV03, SealVerdict, TxV03, CHAIN_ID_TESTNET, FEES_ACTIVE, MAX_SEALS,
+    MAX_TXS, STATE_ROOT_EVERY, VOUCHES_ACTIVE,
 };
 use tnet_core::wire_bin::{
-    frame, hello_decode, hello_encode, unframe, MAX_FRAME, MSG_BLKS, MSG_BLOCK, MSG_GET,
-    MSG_HELLO, MSG_HIT, MSG_NAK, MSG_TIP, MSG_TXS, PROTOCOL_VERSION, ROLE_ARCHIVE, ROLE_FOLLOWER,
+    frame, hello_decode, hello_encode, unframe, MAX_FRAME, MSG_BLKS, MSG_BLOCK, MSG_GET, MSG_HELLO,
+    MSG_HIT, MSG_NAK, MSG_TIP, MSG_TXS, PROTOCOL_VERSION, ROLE_ARCHIVE, ROLE_FOLLOWER,
     ROLE_ORDERING, ROLE_PRUNED, ROLE_SOLO,
 };
 
@@ -67,7 +69,10 @@ const TIP_CADENCE_S: u64 = 10;
 const TEST_SKIP_GPU_ENV: &str = "TN_TEST_SKIP_GPU";
 
 fn now_s() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
 }
 
 fn hexs(b: &[u8]) -> String {
@@ -255,7 +260,10 @@ impl MempoolWal {
     fn new(path: PathBuf) -> MempoolWal {
         MempoolWal {
             path,
-            inner: Mutex::new(WalInner { file: None, live: HashSet::new() }),
+            inner: Mutex::new(WalInner {
+                file: None,
+                live: HashSet::new(),
+            }),
         }
     }
 
@@ -296,7 +304,8 @@ fn wal_write_line(g: &mut WalInner, path: &Path, line: &str) -> Result<(), Strin
         g.file = Some(f);
     }
     let f = g.file.as_mut().unwrap();
-    f.write_all(line.as_bytes()).map_err(|e| format!("wal write: {e}"))?;
+    f.write_all(line.as_bytes())
+        .map_err(|e| format!("wal write: {e}"))?;
     f.sync_all().map_err(|e| format!("wal fsync: {e}"))
 }
 
@@ -379,7 +388,9 @@ fn replay_mempool_wal_at(path: &Path, cap: usize) -> (Vec<TxV03>, Arc<MempoolWal
             for (_, t) in &live {
                 match encode_tx_v03(t) {
                     Ok(f) => body.push_str(&format!("{{\"add\":\"{}\"}}\n", hexs(&f))),
-                    Err(e) => eprintln!("mempool WAL: compact re-encode failed ({e}); line dropped"),
+                    Err(e) => {
+                        eprintln!("mempool WAL: compact re-encode failed ({e}); line dropped")
+                    }
                 }
             }
             let tmp = path.with_extension("wal.tmp");
@@ -406,7 +417,11 @@ fn replay_mempool_wal_at(path: &Path, cap: usize) -> (Vec<TxV03>, Arc<MempoolWal
         g.live = live.iter().map(|(x, _)| x.clone()).collect();
         // pre-open the append handle on the (possibly compacted) file so the
         // first pool mutation never pays the open cost mid-lock
-        if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        if let Ok(f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
             g.file = Some(f);
         }
     }
@@ -415,7 +430,11 @@ fn replay_mempool_wal_at(path: &Path, cap: usize) -> (Vec<TxV03>, Arc<MempoolWal
 
 /// Admission-surface checks for one replayed add record: canonical decode,
 /// genesis fee rule, duplicate tx_id, remaining pool capacity. Ok = (id_hex, tx).
-fn replay_check_add(add_hex: &str, cap: usize, live: &[(String, TxV03)]) -> Result<(String, TxV03), String> {
+fn replay_check_add(
+    add_hex: &str,
+    cap: usize,
+    live: &[(String, TxV03)],
+) -> Result<(String, TxV03), String> {
     let face = unhex(add_hex)?;
     let t = decode_tx_v03(&face)?;
     if !FEES_ACTIVE && t.fee != 0 {
@@ -449,10 +468,12 @@ fn load_chain(data: &Path) -> Chain {
         }
         let v: serde_json::Value = serde_json::from_str(line)
             .unwrap_or_else(|e| panic!("ledger line {} parse failed: {e}", i + 1));
-        let hash_hex =
-            v["hash"].as_str().unwrap_or_else(|| panic!("ledger line {} missing hash", i + 1));
-        let face_hex =
-            v["face"].as_str().unwrap_or_else(|| panic!("ledger line {} missing face", i + 1));
+        let hash_hex = v["hash"]
+            .as_str()
+            .unwrap_or_else(|| panic!("ledger line {} missing hash", i + 1));
+        let face_hex = v["face"]
+            .as_str()
+            .unwrap_or_else(|| panic!("ledger line {} missing face", i + 1));
         let gpu = v["gpu"].as_bool().unwrap_or(false);
         let face =
             unhex(face_hex).unwrap_or_else(|e| panic!("ledger line {} bad face hex: {e}", i + 1));
@@ -490,9 +511,17 @@ fn load_chain(data: &Path) -> Chain {
             )
             .unwrap_or_else(|e| panic!("ledger line {} state advance failed: {e}", i + 1));
         c.hashes.push(hash);
-        c.rows.push(Row { block, hash, gpu_verified: gpu });
+        c.rows.push(Row {
+            block,
+            hash,
+            gpu_verified: gpu,
+        });
     }
-    println!("genesis ledger replay: {} blocks ok (tip={})", c.rows.len(), c.tip_height());
+    println!(
+        "genesis ledger replay: {} blocks ok (tip={})",
+        c.rows.len(),
+        c.tip_height()
+    );
     c
 }
 
@@ -592,7 +621,10 @@ fn accept_phase1(
         }
     });
     if b.header.bits as u32 != exp_bits {
-        return Err(format!("bits mismatch: got {} want {}", b.header.bits, exp_bits));
+        return Err(format!(
+            "bits mismatch: got {} want {}",
+            b.header.bits, exp_bits
+        ));
     }
     validate_state_root_rule(&b.header)?;
     // three roots recomputed vs header (byte-ordered seal/vouch ids, same sort
@@ -635,7 +667,10 @@ fn accept_phase1(
         return Err("empty body must carry the zero tx_root".into());
     }
     if target_check
-        && !tnet_core::validate::check_target_v2(&hexs(&b.header.unit.pow_digest), b.header.bits as usize)
+        && !tnet_core::validate::check_target_v2(
+            &hexs(&b.header.unit.pow_digest),
+            b.header.bits as usize,
+        )
     {
         return Err("pow_digest below target (cheap layer)".into());
     }
@@ -739,7 +774,14 @@ fn commit_row(
         return Err("chain advanced during verification".into());
     }
     let hash = block_hash_v03(b)?;
-    append_ledger(data, &Row { block: b.clone(), hash, gpu_verified: gpu_flag })?;
+    append_ledger(
+        data,
+        &Row {
+            block: b.clone(),
+            hash,
+            gpu_verified: gpu_flag,
+        },
+    )?;
     // S2 WAL convergence: the pooled txs this block consumes (their mined
     // copies and any same-(from,nonce) supersedes) are tombstoned before the
     // pool mutation, right after the durable ledger append. A failed tombstone
@@ -749,7 +791,12 @@ fn commit_row(
     let consumed: Vec<String> = c
         .mempool
         .iter()
-        .filter(|m| b.body.txs.iter().any(|t| t.from == m.from && t.nonce == m.nonce))
+        .filter(|m| {
+            b.body
+                .txs
+                .iter()
+                .any(|t| t.from == m.from && t.nonce == m.nonce)
+        })
         .filter_map(|m| tx_id_v03(m).ok().map(|i| hexs(&i)))
         .collect();
     for id in &consumed {
@@ -758,10 +805,18 @@ fn commit_row(
         }
     }
     c.state = proj;
-    c.mempool
-        .retain(|m| !b.body.txs.iter().any(|t| t.from == m.from && t.nonce == m.nonce));
+    c.mempool.retain(|m| {
+        !b.body
+            .txs
+            .iter()
+            .any(|t| t.from == m.from && t.nonce == m.nonce)
+    });
     c.hashes.push(hash);
-    c.rows.push(Row { block: b.clone(), hash, gpu_verified: gpu_flag });
+    c.rows.push(Row {
+        block: b.clone(),
+        hash,
+        gpu_verified: gpu_flag,
+    });
     println!(
         "ACCEPT h={} hash={} txs={} seals={} gpu={gpu_flag}",
         b.header.height,
@@ -818,8 +873,7 @@ fn gpu_recompute(b: &BlockV03, miner_rpc: &str) -> Result<(), String> {
             "miner": hexs(&b.header.miner),
         }
     });
-    let resp: serde_json::Value =
-        rpc_call(miner_rpc, &req, Duration::from_secs(600))?;
+    let resp: serde_json::Value = rpc_call(miner_rpc, &req, Duration::from_secs(600))?;
     let ok = resp["vr"]["ok"].as_bool().unwrap_or(false);
     if !ok {
         return Err(format!("GPU verify rejected: {}", resp["vr"]["err"]));
@@ -854,7 +908,8 @@ fn rpc_call<T: serde::de::DeserializeOwned>(
     writeln!(w, "{line}").map_err(|e| format!("rpc send: {e}"))?;
     let mut r = BufReader::new(s);
     let mut resp = String::new();
-    r.read_line(&mut resp).map_err(|e| format!("rpc read: {e}"))?;
+    r.read_line(&mut resp)
+        .map_err(|e| format!("rpc read: {e}"))?;
     serde_json::from_str(resp.trim()).map_err(|e| format!("rpc decode: {e}"))
 }
 
@@ -888,7 +943,14 @@ fn recv_frame(r: &mut BufReader<TcpStream>) -> Result<Option<(u8, Vec<u8>)>, Str
     let mut lenb = [0u8; 4];
     match r.read_exact(&mut lenb) {
         Ok(()) => {}
-        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::Interrupted
+            ) =>
+        {
             return Ok(None);
         }
         Err(e) => return Err(format!("frame recv: {e}")),
@@ -899,7 +961,8 @@ fn recv_frame(r: &mut BufReader<TcpStream>) -> Result<Option<(u8, Vec<u8>)>, Str
     }
     let mut buf = vec![0u8; len + 4];
     buf[..4].copy_from_slice(&lenb);
-    r.read_exact(&mut buf[4..]).map_err(|e| format!("frame body recv: {e}"))?;
+    r.read_exact(&mut buf[4..])
+        .map_err(|e| format!("frame body recv: {e}"))?;
     let (_ver, mtype, payload) = unframe(&buf).map_err(|e| format!("frame decode: {e}"))?;
     Ok(Some((mtype, payload.to_vec())))
 }
@@ -907,7 +970,11 @@ fn recv_frame(r: &mut BufReader<TcpStream>) -> Result<Option<(u8, Vec<u8>)>, Str
 /// Gossip handshake: both sides send Hello first; chain_id / wire-version
 /// mismatch disconnects (contract §4, never a silent downgrade).
 fn gossip_handshake(sock: &mut TcpStream, my_role: u8) -> Result<(u64, u8, u8), String> {
-    send_frame(sock, MSG_HELLO, &hello_encode(CHAIN_ID_TESTNET, PROTOCOL_VERSION, my_role))?;
+    send_frame(
+        sock,
+        MSG_HELLO,
+        &hello_encode(CHAIN_ID_TESTNET, PROTOCOL_VERSION, my_role),
+    )?;
     let _ = sock.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
     let mut r = BufReader::new(sock.try_clone().map_err(|e| format!("clone: {e}"))?);
     let (mtype, payload) =
@@ -1051,7 +1118,11 @@ fn template_transition(
     };
     let draft = assemble_block(
         &params,
-        &BodyV03 { txs: txs.to_vec(), seals: seals.to_vec(), vouches: vec![] },
+        &BodyV03 {
+            txs: txs.to_vec(),
+            seals: seals.to_vec(),
+            vouches: vec![],
+        },
     )?;
     let (releases, offenders) = validate_body_seals(&draft, view)?;
     let mut proj = c.state.clone();
@@ -1075,9 +1146,8 @@ fn template_seal_check(
     miner: [u8; 33],
     seals: &[SealV03],
 ) -> Result<(), String> {
-    let probe = |txs: &[TxV03]| {
-        template_transition(c, view, h, prev, bits, miner, txs, seals).map(|_| ())
-    };
+    let probe =
+        |txs: &[TxV03]| template_transition(c, view, h, prev, bits, miner, txs, seals).map(|_| ());
     if probe(&[]).is_ok() {
         return Ok(());
     }
@@ -1088,7 +1158,9 @@ fn template_seal_check(
         let mut single = Vec::with_capacity(1);
         single.push(sl.clone());
         if let Err(e) = template_transition(c, view, h, prev, bits, miner, &[], &single) {
-            let id = seal_id_v03(sl).map(|v| hexs(&v)).unwrap_or_else(|_| "unidable".into());
+            let id = seal_id_v03(sl)
+                .map(|v| hexs(&v))
+                .unwrap_or_else(|_| "unidable".into());
             return Err(format!("seal[{i}] {id} rejected: {e}"));
         }
     }
@@ -1106,11 +1178,7 @@ fn template_seal_check(
 /// and the same holds for the seals: the sealed set in the response echo, the
 /// set inside the state-root transition and the set the miner puts into its
 /// block are one and the same).
-fn build_template(
-    ctx: &GossipCtx,
-    miner: [u8; 33],
-    seals: Vec<SealV03>,
-) -> serde_json::Value {
+fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serde_json::Value {
     let mut c = lock_ok(&ctx.chain);
     let h = c.tip_height() + 1;
     let prev = c.tip_hash();
@@ -1148,10 +1216,8 @@ fn build_template(
     let mut pinned_proj: Option<StateV03> = None;
     let mut pinned_len = 0usize;
     for i in (0..=prefix.len()).rev() {
-        pinned_proj = template_transition(
-            &c, &view, h, prev, bits as u8, miner, &prefix[..i], &seals,
-        )
-        .ok();
+        pinned_proj =
+            template_transition(&c, &view, h, prev, bits as u8, miner, &prefix[..i], &seals).ok();
         if pinned_proj.is_some() {
             pinned_len = i;
             break;
@@ -1165,9 +1231,12 @@ fn build_template(
             // the pool mutation. Failure is loud and non-fatal: the replayed
             // tx would fail the same transition and be evicted again.
             if let Err(e) = ctx.wal.append_del(&id_hex) {
-                eprintln!("WAL: tombstone {id_hex} failed ({e}); evicted tx may reappear after restart");
+                eprintln!(
+                    "WAL: tombstone {id_hex} failed ({e}); evicted tx may reappear after restart"
+                );
             }
-            c.mempool.retain(|m| tx_id_v03(m).map(|x| x != id).unwrap_or(true));
+            c.mempool
+                .retain(|m| tx_id_v03(m).map(|x| x != id).unwrap_or(true));
         }
     }
     prefix.truncate(pinned_len);
@@ -1225,7 +1294,9 @@ fn ordering_conn_loop(sock: TcpStream, peer: SocketAddr, ctx: GossipCtx) {
     // replies go through the shared fan writer so they cannot tear with broadcasts
     let my_writer = {
         let fans = lock_ok(&ctx.fans);
-        fans.iter().find(|(a, _)| *a == peer).map(|(_, w)| w.clone())
+        fans.iter()
+            .find(|(a, _)| *a == peer)
+            .map(|(_, w)| w.clone())
     };
     let Some(my_writer) = my_writer else { return };
     loop {
@@ -1284,25 +1355,32 @@ fn ordering_conn_loop(sock: TcpStream, peer: SocketAddr, ctx: GossipCtx) {
                     }
                 }
             }
-            MSG_HIT => {
-                match decode_block_v03(&payload) {
-                    Ok(b) => match accept_block(&b, &ctx.chain, &ctx.data, &ctx.wal, &ctx.miner_rpc, ctx.mode)
-                    {
-                        Ok(_) => broadcast_block(&ctx, &b),
-                        Err(e) => {
-                            println!("hit relay rejected h={} err={e}", b.header.height);
-                            let mut w = lock_ok(&my_writer);
-                            let _ = send_frame(&mut w, MSG_NAK, format!("accept failed: {e}").as_bytes());
-                        }
-                    },
+            MSG_HIT => match decode_block_v03(&payload) {
+                Ok(b) => match accept_block(
+                    &b,
+                    &ctx.chain,
+                    &ctx.data,
+                    &ctx.wal,
+                    &ctx.miner_rpc,
+                    ctx.mode,
+                ) {
+                    Ok(_) => broadcast_block(&ctx, &b),
                     Err(e) => {
+                        println!("hit relay rejected h={} err={e}", b.header.height);
                         let mut w = lock_ok(&my_writer);
-                        let _ = send_frame(&mut w, MSG_NAK, format!("decode failed: {e}").as_bytes());
+                        let _ =
+                            send_frame(&mut w, MSG_NAK, format!("accept failed: {e}").as_bytes());
                     }
+                },
+                Err(e) => {
+                    let mut w = lock_ok(&my_writer);
+                    let _ = send_frame(&mut w, MSG_NAK, format!("decode failed: {e}").as_bytes());
                 }
-            }
+            },
             MSG_BLOCK => {
-                eprintln!("gossip: BLOCK from peer ignored (the ordering point is the only Blk origin)");
+                eprintln!(
+                    "gossip: BLOCK from peer ignored (the ordering point is the only Blk origin)"
+                );
             }
             MSG_TXS => {
                 // relayed tx: same admission gate as the RPC submit. On a fresh
@@ -1420,7 +1498,9 @@ fn follower_on_blks(ctx: &GossipCtx, blocks: Vec<BlockV03>) {
     };
     if blocks[0].header.height == my_h + 1 && blocks[0].header.prev == my_hash {
         for b in &blocks {
-            if let Err(e) = accept_block(b, &ctx.chain, &ctx.data, &ctx.wal, &ctx.miner_rpc, ctx.mode) {
+            if let Err(e) =
+                accept_block(b, &ctx.chain, &ctx.data, &ctx.wal, &ctx.miner_rpc, ctx.mode)
+            {
                 eprintln!("gossip: BLKS apply failed at h={}: {e}", b.header.height);
                 send_tip(ctx);
                 return;
@@ -1445,7 +1525,14 @@ fn follower_on_blks(ctx: &GossipCtx, blocks: Vec<BlockV03>) {
     }
     // fork point = last height where the local and ordering hashes agree
     enum Outcome {
-        Plan(tnet_core::fork_choice::ReorgPlan, Vec<TxV03>, u64, u64, u64, u64),
+        Plan(
+            tnet_core::fork_choice::ReorgPlan,
+            Vec<TxV03>,
+            u64,
+            u64,
+            u64,
+            u64,
+        ),
         Keep(String),
     }
     let outcome = {
@@ -1499,12 +1586,21 @@ fn follower_on_blks(ctx: &GossipCtx, blocks: Vec<BlockV03>) {
                         .iter()
                         .flat_map(|r| r.block.body.txs.iter().cloned())
                         .collect();
-                    Outcome::Plan(plan, backlog, local_tail, ordering_tail, local_h, blocks.last().unwrap().header.height)
+                    Outcome::Plan(
+                        plan,
+                        backlog,
+                        local_tail,
+                        ordering_tail,
+                        local_h,
+                        blocks.last().unwrap().header.height,
+                    )
                 }
                 Err(PlanError::TooDeep { depth }) => Outcome::Keep(format!(
                     "reorg refused: depth {depth} > {MAX_REORG_DEPTH} (keeping local chain)"
                 )),
-                Err(e) => Outcome::Keep(format!("gossip: reorg plan failed: {e:?} (keeping local chain)")),
+                Err(e) => Outcome::Keep(format!(
+                    "gossip: reorg plan failed: {e:?} (keeping local chain)"
+                )),
             }
         }
     };
@@ -1584,7 +1680,9 @@ fn execute_reorg(
             match encode_tx_v03(t) {
                 Ok(f) => {
                     if let Err(e) = wal.append_add(&hexs(&f), &id_hex) {
-                        eprintln!("WAL: re-add {id_hex} failed ({e}); requeued tx may be lost on restart");
+                        eprintln!(
+                            "WAL: re-add {id_hex} failed ({e}); requeued tx may be lost on restart"
+                        );
                     }
                 }
                 Err(e) => eprintln!("WAL: re-add {id_hex} encode failed ({e})"),
@@ -1743,11 +1841,7 @@ fn run_follower_connector(ctx: GossipCtx, peer: String) {
 
 /// Follower degraded local acceptance (charter §4): full acceptance chain via
 /// the shared choke point, no GPU recompute, loud stderr, honest gpu=false.
-fn degraded_accept(
-    b: &BlockV03,
-    face: Vec<u8>,
-    ctx: &GossipCtx,
-) -> serde_json::Value {
+fn degraded_accept(b: &BlockV03, face: Vec<u8>, ctx: &GossipCtx) -> serde_json::Value {
     match accept_block(b, &ctx.chain, &ctx.data, &ctx.wal, &ctx.miner_rpc, ctx.mode) {
         Ok(h) => {
             eprintln!(
@@ -1830,7 +1924,9 @@ fn run_node_rpc(addr: String, ctx: GossipCtx) {
                             serde_json::json!({"hitr": {"ok": false, "err": "missing face"}})
                         } else {
                             match decode_block_v03(&face) {
-                                Err(e) => serde_json::json!({"hitr": {"ok": false, "err": format!("decode: {e}")}}),
+                                Err(e) => {
+                                    serde_json::json!({"hitr": {"ok": false, "err": format!("decode: {e}")}})
+                                }
                                 Ok(b) => {
                                     if ctx.mode.is_ordering_family() {
                                         match accept_block(
@@ -1846,7 +1942,10 @@ fn run_node_rpc(addr: String, ctx: GossipCtx) {
                                                 serde_json::json!({"hitr": {"ok": true, "hash": hexs(&h), "height": b.header.height}})
                                             }
                                             Err(e) => {
-                                                println!("hit rejected h={} err={e}", b.header.height);
+                                                println!(
+                                                    "hit rejected h={} err={e}",
+                                                    b.header.height
+                                                );
                                                 serde_json::json!({"hitr": {"ok": false, "err": e}})
                                             }
                                         }
@@ -1859,7 +1958,10 @@ fn run_node_rpc(addr: String, ctx: GossipCtx) {
                                                     send_frame(&mut w, MSG_HIT, &face).is_ok()
                                                 };
                                                 if sent {
-                                                    println!("hit forwarded to ordering h={}", b.header.height);
+                                                    println!(
+                                                        "hit forwarded to ordering h={}",
+                                                        b.header.height
+                                                    );
                                                     serde_json::json!({"hitr": {"ok": true, "forwarded": true}})
                                                 } else {
                                                     degraded_accept(&b, face, &ctx)
@@ -1909,9 +2011,7 @@ fn run_node_rpc(addr: String, ctx: GossipCtx) {
                                         Ok(Some(id)) => {
                                             if ctx.mode == Mode::Follower {
                                                 let relayed = uplink_send(&ctx, MSG_TXS, &face);
-                                                println!(
-                                                    "tx {id} pooled; uplink relay={relayed}"
-                                                );
+                                                println!("tx {id} pooled; uplink relay={relayed}");
                                             } else {
                                                 broadcast_tx(&ctx, &face);
                                                 println!("tx {id} pooled; fanned out");
@@ -1940,15 +2040,16 @@ fn run_node_rpc(addr: String, ctx: GossipCtx) {
                         // encode_seal_v03 hex; any undecodable or rejected seal
                         // fails the whole template with the seal named.
                         let seals = match req["template"]["seals"].as_array() {
-                            None => {
-                                match req["template"]["seals"] {
-                                    serde_json::Value::Null => Ok(Vec::new()),
-                                    _ => Err("seals must be an array of hex strings".to_string()),
-                                }
-                            }
+                            None => match req["template"]["seals"] {
+                                serde_json::Value::Null => Ok(Vec::new()),
+                                _ => Err("seals must be an array of hex strings".to_string()),
+                            },
                             Some(arr) => {
                                 if arr.len() > MAX_SEALS {
-                                    Err(format!("too many seals: {} > MAX_SEALS={MAX_SEALS}", arr.len()))
+                                    Err(format!(
+                                        "too many seals: {} > MAX_SEALS={MAX_SEALS}",
+                                        arr.len()
+                                    ))
                                 } else {
                                     let mut out = Vec::with_capacity(arr.len());
                                     let mut res = Ok(());
@@ -1957,7 +2058,8 @@ fn run_node_rpc(addr: String, ctx: GossipCtx) {
                                             .as_str()
                                             .ok_or_else(|| format!("seal[{i}] is not a string"))
                                             .and_then(|s| {
-                                                unhex(s).map_err(|e| format!("seal[{i}] bad hex: {e}"))
+                                                unhex(s)
+                                                    .map_err(|e| format!("seal[{i}] bad hex: {e}"))
                                             })
                                             .and_then(|b| {
                                                 decode_seal_v03(&b)
@@ -2190,7 +2292,10 @@ mod s2_wal_tests {
     fn tmp_dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
             "s2-wal-{tag}-{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -2269,7 +2374,9 @@ mod s2_wal_tests {
         let (_, face_c, _id_c) = make_signed_lock0(seeded(33), 0);
         std::fs::write(
             &path,
-            format!("{{\"add\":\"{face_a}\"}}\n{{\"add\":\"{face_b}\"}}\n{{\"add\":\"{face_c}\"}}\n"),
+            format!(
+                "{{\"add\":\"{face_a}\"}}\n{{\"add\":\"{face_b}\"}}\n{{\"add\":\"{face_c}\"}}\n"
+            ),
         )
         .unwrap();
         let (pool, _) = replay_mempool_wal_at(&path, 2);
@@ -2303,8 +2410,8 @@ mod s2_wal_tests {
     }
 
     fn pool_ids(addr: &str) -> Vec<String> {
-        let resp = rpc_line(addr, "{\"pool\":null}", Duration::from_secs(15))
-            .expect("pool rpc answered");
+        let resp =
+            rpc_line(addr, "{\"pool\":null}", Duration::from_secs(15)).expect("pool rpc answered");
         let v: serde_json::Value = serde_json::from_str(resp.trim()).expect("pool json");
         v["pool"]["ids"]
             .as_array()
@@ -2354,7 +2461,11 @@ mod s2_wal_tests {
         };
         let mut blk = assemble_block(
             &params,
-            &BodyV03 { txs: vec![t.clone()], seals: vec![], vouches: vec![] },
+            &BodyV03 {
+                txs: vec![t.clone()],
+                seals: vec![],
+                vouches: vec![],
+            },
         )
         .expect("assemble block");
         blk.header.unit.nonce = 0;
@@ -2373,7 +2484,11 @@ mod s2_wal_tests {
     fn s2_gate_kill9_restart_restores_pool_and_converges() {
         let exe = std::env::current_exe().expect("current_exe");
         let build_dir = exe.parent().unwrap().parent().unwrap().to_path_buf();
-        let bin = build_dir.join(if cfg!(windows) { "vidid-genesis.exe" } else { "vidid-genesis" });
+        let bin = build_dir.join(if cfg!(windows) {
+            "vidid-genesis.exe"
+        } else {
+            "vidid-genesis"
+        });
         assert!(
             bin.exists(),
             "vidid-genesis binary not found at {} — cargo test builds it next to deps/",
@@ -2389,8 +2504,9 @@ mod s2_wal_tests {
         let (tx0, tx0_face, tx0_id) = make_signed_lock0(seeded(41), 0);
         let (_, tx1_face, tx1_id) = make_signed_lock0(seeded(42), 0);
         let (_, tx2_face, tx2_id) = make_signed_lock0(seeded(43), 0);
-        let want3: BTreeSet<String> =
-            [tx0_id.clone(), tx1_id.clone(), tx2_id.clone()].into_iter().collect();
+        let want3: BTreeSet<String> = [tx0_id.clone(), tx1_id.clone(), tx2_id.clone()]
+            .into_iter()
+            .collect();
         let want2: BTreeSet<String> = [tx1_id.clone(), tx2_id.clone()].into_iter().collect();
 
         // gen 1: three real submits, then the hard kill
@@ -2407,7 +2523,10 @@ mod s2_wal_tests {
         }
         let got: BTreeSet<String> = pool_ids(rpc).into_iter().collect();
         assert_eq!(got, want3, "pool must hold exactly the 3 submitted tx_ids");
-        assert!(mempool_wal_path(&data).exists(), "WAL file must live in the data dir");
+        assert!(
+            mempool_wal_path(&data).exists(),
+            "WAL file must live in the data dir"
+        );
         child.kill().expect("kill gen1 (TerminateProcess)");
         child.wait().expect("reap gen1");
 
@@ -2418,7 +2537,10 @@ mod s2_wal_tests {
         assert_eq!(got, want3, "all 3 txs must survive the kill-9 restart");
         // replay printed its summary line
         let log = std::fs::read_to_string(work.join("gen2-stdout.log")).unwrap();
-        assert!(log.contains("mempool WAL:"), "replay summary missing: {log}");
+        assert!(
+            log.contains("mempool WAL:"),
+            "replay summary missing: {log}"
+        );
 
         // convergence: tx0 mined into a real accepted block via {"hit"}
         let face = block_face_with_tx(&tx0);
@@ -2438,7 +2560,10 @@ mod s2_wal_tests {
         let mut child = spawn_node(&bin, &data, &work, 3);
         assert!(wait_rpc_ready(rpc, ready), "gen3 rpc never came up");
         let got: BTreeSet<String> = pool_ids(rpc).into_iter().collect();
-        assert_eq!(got, want2, "tombstone must survive restart (WAL convergence)");
+        assert_eq!(
+            got, want2,
+            "tombstone must survive restart (WAL convergence)"
+        );
         child.kill().expect("kill gen3");
         child.wait().expect("reap gen3");
         eprintln!("[s2-gate] PASS — artifacts kept at {}", work.display());

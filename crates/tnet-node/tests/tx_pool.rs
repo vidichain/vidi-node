@@ -49,7 +49,8 @@ fn unique_dir(label: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .expect("system clock before unix epoch")
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("txpool_{}_{}_{}", label, std::process::id(), nanos));
+    let dir =
+        std::env::temp_dir().join(format!("txpool_{}_{}_{}", label, std::process::id(), nanos));
     std::fs::create_dir_all(&dir).expect("create temp data dir");
     dir
 }
@@ -115,7 +116,11 @@ impl Kids {
         let child = cmd
             .spawn()
             .unwrap_or_else(|e| panic!("spawn vidid-genesis (mode {}): {}", mode, e));
-        self.nodes.push(NodeProc { child, stdout_path, stderr_path });
+        self.nodes.push(NodeProc {
+            child,
+            stdout_path,
+            stderr_path,
+        });
         self.nodes.len() - 1
     }
     fn stdout_of(&self, i: usize) -> String {
@@ -171,11 +176,13 @@ fn wait_follower_connected(kids: &Kids, ordering_idx: usize) {
 
 /// One JSON-line rpc call: connect, write one line, read one line back.
 fn rpc_call(addr: &str, request: &str) -> Value {
-    let stream = TcpStream::connect(addr)
-        .unwrap_or_else(|e| panic!("connect node rpc {}: {}", addr, e));
+    let stream =
+        TcpStream::connect(addr).unwrap_or_else(|e| panic!("connect node rpc {}: {}", addr, e));
     stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
     let mut stream = stream;
-    stream.write_all(request.as_bytes()).expect("write rpc request");
+    stream
+        .write_all(request.as_bytes())
+        .expect("write rpc request");
     stream.write_all(b"\n").expect("write rpc newline");
     stream.flush().expect("flush rpc request");
     let _ = stream.shutdown(std::net::Shutdown::Write);
@@ -188,8 +195,12 @@ fn rpc_call(addr: &str, request: &str) -> Value {
     if line.is_empty() {
         panic!("empty rpc response from {} for {}", addr, request);
     }
-    serde_json::from_str(line)
-        .unwrap_or_else(|e| panic!("bad rpc json from {} for {}: {} ({})", addr, request, line, e))
+    serde_json::from_str(line).unwrap_or_else(|e| {
+        panic!(
+            "bad rpc json from {} for {}: {} ({})",
+            addr, request, line, e
+        )
+    })
 }
 
 fn pool_of(addr: &str) -> Value {
@@ -208,7 +219,10 @@ fn wait_pool_size(addr: &str, n: usize) -> Value {
             return pool;
         }
         if Instant::now() >= deadline {
-            panic!("pool at {} never reached size {} within 30s (last: {})", addr, n, pool);
+            panic!(
+                "pool at {} never reached size {} within 30s (last: {})",
+                addr, n, pool
+            );
         }
         thread::sleep(Duration::from_millis(300));
     }
@@ -267,7 +281,10 @@ fn tx_pool_rpc_submit_gossip_relay_and_dedupe() {
         "ordering stdout must announce gossip listening; stdout:\n{}",
         o_out
     );
-    println!("txpool: phase 1 ordering (rpc {}) + follower (rpc {}) connected", rpc_o, rpc_f);
+    println!(
+        "txpool: phase 1 ordering (rpc {}) + follower (rpc {}) connected",
+        rpc_o, rpc_f
+    );
 
     // ---- phase 2: two signed txs submitted via the ordering rpc ----
     let seed: [u8; 32] = std::array::from_fn(|i| i as u8);
@@ -304,7 +321,10 @@ fn tx_pool_rpc_submit_gossip_relay_and_dedupe() {
     let face1 = encode_tx_v03(&tx1).expect("encode tx1");
     let face2 = encode_tx_v03(&tx2).expect("encode tx2");
 
-    let r1 = rpc_call(&rpc_o, &format!(r#"{{"submit":{{"tx":"{}"}}}}"#, to_hex(&face1)));
+    let r1 = rpc_call(
+        &rpc_o,
+        &format!(r#"{{"submit":{{"tx":"{}"}}}}"#, to_hex(&face1)),
+    );
     assert_eq!(
         r1.get("ok").and_then(Value::as_bool),
         Some(true),
@@ -312,7 +332,10 @@ fn tx_pool_rpc_submit_gossip_relay_and_dedupe() {
         r1
     );
     assert_eq!(r1.get("tx_id").and_then(Value::as_str), Some(id1.as_str()));
-    let r2 = rpc_call(&rpc_o, &format!(r#"{{"submit":{{"tx":"{}"}}}}"#, to_hex(&face2)));
+    let r2 = rpc_call(
+        &rpc_o,
+        &format!(r#"{{"submit":{{"tx":"{}"}}}}"#, to_hex(&face2)),
+    );
     assert_eq!(
         r2.get("ok").and_then(Value::as_bool),
         Some(true),
@@ -329,8 +352,7 @@ fn tx_pool_rpc_submit_gossip_relay_and_dedupe() {
         .and_then(Value::as_array)
         .unwrap_or_else(|| panic!("pool missing ids: {}", pool));
     assert_eq!(ids.len(), 2, "pool ids must list both txs");
-    let got_ids: std::collections::HashSet<&str> =
-        ids.iter().filter_map(Value::as_str).collect();
+    let got_ids: std::collections::HashSet<&str> = ids.iter().filter_map(Value::as_str).collect();
     assert!(got_ids.contains(id1.as_str()) && got_ids.contains(id2.as_str()));
     let txs_hex = pool
         .get("txs")
@@ -339,8 +361,8 @@ fn tx_pool_rpc_submit_gossip_relay_and_dedupe() {
     assert_eq!(txs_hex.len(), 2, "pool txs must carry both wire faces");
     for h in txs_hex.iter().filter_map(Value::as_str) {
         let face = tx::hex_to_bytes(h).unwrap_or_else(|e| panic!("pool txs hex bad: {e}"));
-        let t = decode_tx_v03(&face)
-            .unwrap_or_else(|e| panic!("pool txs entry does not decode: {e}"));
+        let t =
+            decode_tx_v03(&face).unwrap_or_else(|e| panic!("pool txs entry does not decode: {e}"));
         let id = to_hex(&tx_id_v03(&t).expect("pooled tx id"));
         assert!(
             id == id1 || id == id2,
@@ -367,15 +389,29 @@ fn tx_pool_rpc_submit_gossip_relay_and_dedupe() {
     println!("txpool: phase 4 follower pool converged via MSG_TXS, no duplicates");
 
     // ---- phase 5: resubmission is rejected and never double-counts ----
-    let dup_o = rpc_call(&rpc_o, &format!(r#"{{"submit":{{"tx":"{}"}}}}"#, to_hex(&face1)));
+    let dup_o = rpc_call(
+        &rpc_o,
+        &format!(r#"{{"submit":{{"tx":"{}"}}}}"#, to_hex(&face1)),
+    );
     assert!(
-        dup_o.get("err").and_then(Value::as_str).map(|e| e.contains("duplicate")) == Some(true),
+        dup_o
+            .get("err")
+            .and_then(Value::as_str)
+            .map(|e| e.contains("duplicate"))
+            == Some(true),
         "ordering resubmit must answer a duplicate error (response: {})",
         dup_o
     );
-    let dup_f = rpc_call(&rpc_f, &format!(r#"{{"submit":{{"tx":"{}"}}}}"#, to_hex(&face1)));
+    let dup_f = rpc_call(
+        &rpc_f,
+        &format!(r#"{{"submit":{{"tx":"{}"}}}}"#, to_hex(&face1)),
+    );
     assert!(
-        dup_f.get("err").and_then(Value::as_str).map(|e| e.contains("duplicate")) == Some(true),
+        dup_f
+            .get("err")
+            .and_then(Value::as_str)
+            .map(|e| e.contains("duplicate"))
+            == Some(true),
         "follower resubmit must answer a duplicate error (response: {})",
         dup_f
     );
@@ -394,13 +430,27 @@ fn tx_pool_rpc_submit_gossip_relay_and_dedupe() {
 
     // ---- phase 6: negatives fail closed with {"err":...} ----
     let bad_hex = rpc_call(&rpc_o, r#"{"submit":{"tx":"zz.not-hex"}}"#);
-    assert!(bad_hex.get("err").is_some(), "bad hex must err: {}", bad_hex);
+    assert!(
+        bad_hex.get("err").is_some(),
+        "bad hex must err: {}",
+        bad_hex
+    );
     let mut trunc = face1.clone();
     trunc.truncate(trunc.len() - 10);
-    let trunc_resp = rpc_call(&rpc_o, &format!(r#"{{"submit":{{"tx":"{}"}}}}"#, to_hex(&trunc)));
-    assert!(trunc_resp.get("err").is_some(), "truncated wire must err: {}", trunc_resp);
+    let trunc_resp = rpc_call(
+        &rpc_o,
+        &format!(r#"{{"submit":{{"tx":"{}"}}}}"#, to_hex(&trunc)),
+    );
+    assert!(
+        trunc_resp.get("err").is_some(),
+        "truncated wire must err: {}",
+        trunc_resp
+    );
     let oversized = vec![0u8; TX_MAX_BYTES + 1];
-    let over_resp = rpc_call(&rpc_o, &format!(r#"{{"submit":{{"tx":"{}"}}}}"#, to_hex(&oversized)));
+    let over_resp = rpc_call(
+        &rpc_o,
+        &format!(r#"{{"submit":{{"tx":"{}"}}}}"#, to_hex(&oversized)),
+    );
     assert!(
         over_resp.get("err").is_some(),
         "over-cap wire must err: {}",
@@ -419,7 +469,10 @@ fn tx_pool_rpc_submit_gossip_relay_and_dedupe() {
     };
     signed_tx(&sk, &pk, &mut fee_tx);
     let fee_face = encode_tx_v03(&fee_tx).expect("encode fee tx");
-    let fee_resp = rpc_call(&rpc_o, &format!(r#"{{"submit":{{"tx":"{}"}}}}"#, to_hex(&fee_face)));
+    let fee_resp = rpc_call(
+        &rpc_o,
+        &format!(r#"{{"submit":{{"tx":"{}"}}}}"#, to_hex(&fee_face)),
+    );
     let fee_err = fee_resp.get("err").and_then(Value::as_str).unwrap_or("");
     assert!(
         fee_err.contains("fee"),

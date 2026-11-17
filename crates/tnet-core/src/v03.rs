@@ -136,12 +136,12 @@ pub fn hash_str(h: &[u8; 32]) -> String {
 /// Unit of verifiable work (the unit-derived set, protected by recomputation).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnitV03 {
-    pub seed: [u8; 32],      // pow_seed_v03 output
+    pub seed: [u8; 32], // pow_seed_v03 output
     pub nonce: u64,
     pub prompt_sha: [u8; 32],
-    pub toks: Vec<i64>,        // exactly 4, zigzag varints on the wire
+    pub toks: Vec<i64>, // exactly 4, zigzag varints on the wire
     pub logits_digest: [u8; 32],
-    pub pow_digest: [u8; 32],  // check_target_v2 input
+    pub pow_digest: [u8; 32], // check_target_v2 input
 }
 
 /// One op inside a general batch tx. Op kind codes reuse the tx kind codes.
@@ -172,7 +172,7 @@ pub struct TxV03 {
 /// [first_height, last_height] (non-contiguous), `count` of them, ≤ B.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SealV03 {
-    pub carries_pk: bool,     // flags bit0
+    pub carries_pk: bool, // flags bit0
     pub miner: [u8; 33],
     pub first_height: u64,
     pub last_height: u64,
@@ -259,7 +259,11 @@ pub fn merkle_root(leaves: &[[u8; 32]]) -> [u8; 32] {
         let mut i = 0;
         while i < level.len() {
             let l = level[i];
-            let r = if i + 1 < level.len() { level[i + 1] } else { level[i] }; // duplicate-last
+            let r = if i + 1 < level.len() {
+                level[i + 1]
+            } else {
+                level[i]
+            }; // duplicate-last
             let mut h = Sha256::new();
             h.update(DOMAIN_MERKLE_NODE.as_bytes());
             h.update(l);
@@ -301,7 +305,11 @@ pub fn merkle_proof(leaves: &[[u8; 32]], idx: usize) -> Option<Vec<[u8; 32]>> {
         let mut j = 0;
         while j < level.len() {
             let l = level[j];
-            let r = if j + 1 < level.len() { level[j + 1] } else { level[j] };
+            let r = if j + 1 < level.len() {
+                level[j + 1]
+            } else {
+                level[j]
+            };
             let mut h = Sha256::new();
             h.update(DOMAIN_MERKLE_NODE.as_bytes());
             h.update(l);
@@ -398,7 +406,11 @@ pub fn tx_body_bytes(t: &TxV03) -> Result<Vec<u8>, String> {
                 }
             }
         }
-        k => return Err(format!("tx kind {k} is not defined on the v0.3 face (fail-closed)")),
+        k => {
+            return Err(format!(
+                "tx kind {k} is not defined on the v0.3 face (fail-closed)"
+            ))
+        }
     }
     Ok(w.out)
 }
@@ -431,7 +443,11 @@ fn encode_tx_witness(w: &mut Writer, t: &TxV03) -> Result<(), String> {
     match &t.first_pk {
         Some(p) => {
             if p.len() != keys::PK_LEN {
-                return Err(format!("first_pk length {} != PK_LEN {}", p.len(), keys::PK_LEN));
+                return Err(format!(
+                    "first_pk length {} != PK_LEN {}",
+                    p.len(),
+                    keys::PK_LEN
+                ));
             }
             w.bytes(&[0x01]);
             w.bytes(p);
@@ -439,7 +455,11 @@ fn encode_tx_witness(w: &mut Writer, t: &TxV03) -> Result<(), String> {
         None => w.bytes(&[0x00]),
     }
     if t.sig.len() != keys::SIG_LEN {
-        return Err(format!("sig length {} != SIG_LEN {}", t.sig.len(), keys::SIG_LEN));
+        return Err(format!(
+            "sig length {} != SIG_LEN {}",
+            t.sig.len(),
+            keys::SIG_LEN
+        ));
     }
     w.bytes(&t.sig);
     Ok(())
@@ -461,7 +481,11 @@ fn decode_tx(r: &mut Reader) -> Result<TxV03, String> {
     let raw = r.take(blen, "tx body").map_err(b2s)?;
     let mut br = Reader::new(raw);
     let kind = br.varint("tx kind").map_err(b2s)? as u8;
-    let from: [u8; 33] = br.take(33, "tx from").map_err(b2s)?.try_into().map_err(|_| "tx from not 33B".to_string())?;
+    let from: [u8; 33] = br
+        .take(33, "tx from")
+        .map_err(b2s)?
+        .try_into()
+        .map_err(|_| "tx from not 33B".to_string())?;
     if from[0] != 0x01 {
         return Err("tx from address ver byte != 0x01 (fail-closed)".into());
     }
@@ -487,7 +511,11 @@ fn decode_tx(r: &mut Reader) -> Result<TxV03, String> {
             if out_count != 1 {
                 return Err(format!("send out_count must be 1, got {out_count}"));
             }
-            t.to = br.take(33, "tx to").map_err(b2s)?.try_into().map_err(|_| "tx to not 33B".to_string())?;
+            t.to = br
+                .take(33, "tx to")
+                .map_err(b2s)?
+                .try_into()
+                .map_err(|_| "tx to not 33B".to_string())?;
             if t.to[0] != 0x01 {
                 return Err("tx to address ver byte != 0x01 (fail-closed)".into());
             }
@@ -496,7 +524,9 @@ fn decode_tx(r: &mut Reader) -> Result<TxV03, String> {
         TX_KIND_BATCH => {
             let op_count = br.varint("tx op_count").map_err(b2s)? as usize;
             if op_count == 0 || op_count > MAX_BATCH_OPS {
-                return Err(format!("batch op_count {op_count} outside 1..={MAX_BATCH_OPS}"));
+                return Err(format!(
+                    "batch op_count {op_count} outside 1..={MAX_BATCH_OPS}"
+                ));
             }
             for _ in 0..op_count {
                 let ok = br.varint("op kind").map_err(b2s)? as u8;
@@ -514,16 +544,24 @@ fn decode_tx(r: &mut Reader) -> Result<TxV03, String> {
                         t.ops.push(BatchOp::Send { to, amount });
                     }
                     TX_KIND_LOCK => {
-                        t.ops.push(BatchOp::Lock { amount: br.varint("op amount").map_err(b2s)? });
+                        t.ops.push(BatchOp::Lock {
+                            amount: br.varint("op amount").map_err(b2s)?,
+                        });
                     }
                     TX_KIND_UNLOCK => {
-                        t.ops.push(BatchOp::Unlock { amount: br.varint("op amount").map_err(b2s)? });
+                        t.ops.push(BatchOp::Unlock {
+                            amount: br.varint("op amount").map_err(b2s)?,
+                        });
                     }
                     k => return Err(format!("batch op kind {k} undefined (fail-closed)")),
                 }
             }
         }
-        k => return Err(format!("tx kind {k} is not defined on the v0.3 face (fail-closed)")),
+        k => {
+            return Err(format!(
+                "tx kind {k} is not defined on the v0.3 face (fail-closed)"
+            ))
+        }
     }
     br.done().map_err(b2s)?;
     // witness segment: witness_len varint + witness (pk_flag + [pk] + sig)
@@ -549,7 +587,10 @@ pub fn encode_tx_v03(t: &TxV03) -> Result<Vec<u8>, String> {
     let mut w = Writer::new();
     encode_tx(&mut w, t)?;
     if w.out.len() > TX_MAX_BYTES {
-        return Err(format!("tx wire {}B exceeds TX_MAX_BYTES={TX_MAX_BYTES}", w.out.len()));
+        return Err(format!(
+            "tx wire {}B exceeds TX_MAX_BYTES={TX_MAX_BYTES}",
+            w.out.len()
+        ));
     }
     Ok(w.out)
 }
@@ -559,7 +600,10 @@ pub fn encode_tx_v03(t: &TxV03) -> Result<Vec<u8>, String> {
 /// witness segment are rejected (`r.done()`).
 pub fn decode_tx_v03(buf: &[u8]) -> Result<TxV03, String> {
     if buf.len() > TX_MAX_BYTES {
-        return Err(format!("tx wire {}B exceeds TX_MAX_BYTES={TX_MAX_BYTES}", buf.len()));
+        return Err(format!(
+            "tx wire {}B exceeds TX_MAX_BYTES={TX_MAX_BYTES}",
+            buf.len()
+        ));
     }
     let mut r = Reader::new(buf);
     let t = decode_tx(&mut r)?;
@@ -582,14 +626,22 @@ pub fn seal_face_bytes(s: &SealV03) -> Result<Vec<u8>, String> {
     if s.carries_pk {
         let pk = s.pk.as_ref().ok_or("carries_pk set but pk missing")?;
         if pk.len() != keys::PK_LEN {
-            return Err(format!("seal pk length {} != PK_LEN {}", pk.len(), keys::PK_LEN));
+            return Err(format!(
+                "seal pk length {} != PK_LEN {}",
+                pk.len(),
+                keys::PK_LEN
+            ));
         }
         w.bytes(pk);
     } else if s.pk.is_some() {
         return Err("pk present but carries_pk unset (encode fail-closed)".to_string());
     }
     if s.sig.len() != keys::SIG_LEN {
-        return Err(format!("seal sig length {} != SIG_LEN {}", s.sig.len(), keys::SIG_LEN));
+        return Err(format!(
+            "seal sig length {} != SIG_LEN {}",
+            s.sig.len(),
+            keys::SIG_LEN
+        ));
     }
     w.bytes(&s.sig);
     Ok(w.out)
@@ -623,7 +675,16 @@ fn decode_seal(r: &mut Reader) -> Result<SealV03, String> {
         None
     };
     let sig = r.take(keys::SIG_LEN, "seal sig").map_err(b2s)?.to_vec();
-    Ok(SealV03 { carries_pk, miner, first_height, last_height, count, block_root, pk, sig })
+    Ok(SealV03 {
+        carries_pk,
+        miner,
+        first_height,
+        last_height,
+        count,
+        block_root,
+        pk,
+        sig,
+    })
 }
 
 /// Standalone seal wire cap (miner RPC seal submission transport boundary) —
@@ -650,7 +711,10 @@ pub const SEAL_MAX_BYTES: usize = 8 * 1024;
 pub fn encode_seal_v03(s: &SealV03) -> Result<Vec<u8>, String> {
     let out = seal_face_bytes(s)?;
     if out.len() > SEAL_MAX_BYTES {
-        return Err(format!("seal wire {}B exceeds SEAL_MAX_BYTES={SEAL_MAX_BYTES}", out.len()));
+        return Err(format!(
+            "seal wire {}B exceeds SEAL_MAX_BYTES={SEAL_MAX_BYTES}",
+            out.len()
+        ));
     }
     Ok(out)
 }
@@ -660,7 +724,10 @@ pub fn encode_seal_v03(s: &SealV03) -> Result<Vec<u8>, String> {
 /// seal are rejected (`r.done()`).
 pub fn decode_seal_v03(buf: &[u8]) -> Result<SealV03, String> {
     if buf.len() > SEAL_MAX_BYTES {
-        return Err(format!("seal wire {}B exceeds SEAL_MAX_BYTES={SEAL_MAX_BYTES}", buf.len()));
+        return Err(format!(
+            "seal wire {}B exceeds SEAL_MAX_BYTES={SEAL_MAX_BYTES}",
+            buf.len()
+        ));
     }
     let mut r = Reader::new(buf);
     let s = decode_seal(&mut r)?;
@@ -679,7 +746,11 @@ pub fn vouch_face_bytes(v: &VouchV03) -> Result<Vec<u8>, String> {
     w.bytes(&v.signer);
     w.bytes(&v.block_hash);
     if v.sig.len() != keys::SIG_LEN {
-        return Err(format!("vouch sig length {} != SIG_LEN {}", v.sig.len(), keys::SIG_LEN));
+        return Err(format!(
+            "vouch sig length {} != SIG_LEN {}",
+            v.sig.len(),
+            keys::SIG_LEN
+        ));
     }
     w.bytes(&v.sig);
     Ok(w.out)
@@ -723,7 +794,10 @@ fn encode_header(h: &HeaderV03) -> Result<Vec<u8>, String> {
     w.varint(h.unit.nonce);
     w.bytes(&h.unit.prompt_sha);
     if h.unit.toks.len() != 4 {
-        return Err(format!("unit.toks must hold exactly 4 entries, got {}", h.unit.toks.len()));
+        return Err(format!(
+            "unit.toks must hold exactly 4 entries, got {}",
+            h.unit.toks.len()
+        ));
     }
     for t in &h.unit.toks {
         w.zigzag(*t);
@@ -741,7 +815,10 @@ fn encode_header(h: &HeaderV03) -> Result<Vec<u8>, String> {
         None => w.bytes(&[0x00]),
     }
     if h.seals_count > MAX_SEALS as u32 {
-        return Err(format!("seals_count {} exceeds MAX_SEALS={}", h.seals_count, MAX_SEALS));
+        return Err(format!(
+            "seals_count {} exceeds MAX_SEALS={}",
+            h.seals_count, MAX_SEALS
+        ));
     }
     w.bytes(&[h.seals_count as u8]);
     w.bytes(&h.seals_root);
@@ -759,21 +836,31 @@ fn encode_header(h: &HeaderV03) -> Result<Vec<u8>, String> {
 }
 
 fn take32(r: &mut Reader, what: &'static str) -> Result<[u8; 32], String> {
-    r.take(32, what).map_err(b2s)?.try_into().map_err(|_| format!("{what} not 32B"))
+    r.take(32, what)
+        .map_err(b2s)?
+        .try_into()
+        .map_err(|_| format!("{what} not 32B"))
 }
 
 fn take33(r: &mut Reader, what: &'static str) -> Result<[u8; 33], String> {
-    r.take(33, what).map_err(b2s)?.try_into().map_err(|_| format!("{what} not 33B"))
+    r.take(33, what)
+        .map_err(b2s)?
+        .try_into()
+        .map_err(|_| format!("{what} not 33B"))
 }
 
 fn decode_header(r: &mut Reader) -> Result<HeaderV03, String> {
     let version = r.u8("version").map_err(b2s)?;
     if version != BLOCK_VERSION_V03 {
-        return Err(format!("block version {version} != {BLOCK_VERSION_V03} (fail-closed)"));
+        return Err(format!(
+            "block version {version} != {BLOCK_VERSION_V03} (fail-closed)"
+        ));
     }
     let chain_id = r.varint("chain_id").map_err(b2s)?;
     if chain_id != CHAIN_ID_TESTNET {
-        return Err(format!("chain_id {chain_id} != {CHAIN_ID_TESTNET} (fail-closed)"));
+        return Err(format!(
+            "chain_id {chain_id} != {CHAIN_ID_TESTNET} (fail-closed)"
+        ));
     }
     let height = r.varint("height").map_err(b2s)?;
     let prev = take32(r, "prev")?;
@@ -805,7 +892,9 @@ fn decode_header(r: &mut Reader) -> Result<HeaderV03, String> {
     };
     let seals_count = r.u8("seals_count").map_err(b2s)? as u32;
     if seals_count as usize > MAX_SEALS {
-        return Err(format!("seals_count {seals_count} exceeds MAX_SEALS={MAX_SEALS}"));
+        return Err(format!(
+            "seals_count {seals_count} exceeds MAX_SEALS={MAX_SEALS}"
+        ));
     }
     let seals_root = take32(r, "seals_root")?;
     let vouches_count = r.u8("vouches_count").map_err(b2s)? as u32;
@@ -822,7 +911,14 @@ fn decode_header(r: &mut Reader) -> Result<HeaderV03, String> {
         prev,
         ts,
         bits,
-        unit: UnitV03 { seed, nonce, prompt_sha, toks, logits_digest, pow_digest },
+        unit: UnitV03 {
+            seed,
+            nonce,
+            prompt_sha,
+            toks,
+            logits_digest,
+            pow_digest,
+        },
         miner,
         tx_count,
         tx_root,
@@ -838,14 +934,22 @@ fn decode_header(r: &mut Reader) -> Result<HeaderV03, String> {
 
 fn encode_body(w: &mut Writer, b: &BodyV03) -> Result<(), String> {
     if b.txs.len() > MAX_TXS {
-        return Err(format!("tx_count {} exceeds MAX_TXS={}", b.txs.len(), MAX_TXS));
+        return Err(format!(
+            "tx_count {} exceeds MAX_TXS={}",
+            b.txs.len(),
+            MAX_TXS
+        ));
     }
     w.varint(b.txs.len() as u64);
     for t in &b.txs {
         encode_tx(w, t)?;
     }
     if b.seals.len() > MAX_SEALS {
-        return Err(format!("seals count {} exceeds MAX_SEALS={}", b.seals.len(), MAX_SEALS));
+        return Err(format!(
+            "seals count {} exceeds MAX_SEALS={}",
+            b.seals.len(),
+            MAX_SEALS
+        ));
     }
     w.bytes(&[b.seals.len() as u8]);
     for s in &b.seals {
@@ -870,7 +974,9 @@ fn decode_body(r: &mut Reader, hdr_counts: (u32, u32, u32)) -> Result<BodyV03, S
     // the body segment carries its own count; it must match the header's
     let body_tx_count = r.varint("body tx_count").map_err(b2s)? as u32;
     if body_tx_count != tx_count {
-        return Err(format!("tx count mismatch header={tx_count} body={body_tx_count}"));
+        return Err(format!(
+            "tx count mismatch header={tx_count} body={body_tx_count}"
+        ));
     }
     let mut txs = Vec::with_capacity(tx_count as usize);
     for _ in 0..tx_count {
@@ -878,7 +984,9 @@ fn decode_body(r: &mut Reader, hdr_counts: (u32, u32, u32)) -> Result<BodyV03, S
     }
     let sc = r.u8("body seals_count").map_err(b2s)? as u32;
     if sc != seals_count {
-        return Err(format!("seals count mismatch header={seals_count} body={sc}"));
+        return Err(format!(
+            "seals count mismatch header={seals_count} body={sc}"
+        ));
     }
     let mut seals = Vec::with_capacity(sc as usize);
     for _ in 0..sc {
@@ -886,7 +994,9 @@ fn decode_body(r: &mut Reader, hdr_counts: (u32, u32, u32)) -> Result<BodyV03, S
     }
     let vc = r.u8("body vouches_count").map_err(b2s)? as u32;
     if vc != vouches_count {
-        return Err(format!("vouches count mismatch header={vouches_count} body={vc}"));
+        return Err(format!(
+            "vouches count mismatch header={vouches_count} body={vc}"
+        ));
     }
     let mut vouches = Vec::with_capacity(vc as usize);
     for _ in 0..vc {
@@ -896,9 +1006,17 @@ fn decode_body(r: &mut Reader, hdr_counts: (u32, u32, u32)) -> Result<BodyV03, S
         }
         let block_hash = take32(r, "vouch block_hash")?;
         let sig = r.take(keys::SIG_LEN, "vouch sig").map_err(b2s)?.to_vec();
-        vouches.push(VouchV03 { signer, block_hash, sig });
+        vouches.push(VouchV03 {
+            signer,
+            block_hash,
+            sig,
+        });
     }
-    Ok(BodyV03 { txs, seals, vouches })
+    Ok(BodyV03 {
+        txs,
+        seals,
+        vouches,
+    })
 }
 
 /// Top-level wire form (§2.0): header_len + header + body_id + body_len + body.
@@ -914,7 +1032,11 @@ pub fn encode_block_v03(b: &BlockV03) -> Result<Vec<u8>, String> {
     let mut bw = Writer::new();
     encode_body(&mut bw, &b.body)?;
     if bw.out.len() > MAX_BLOCK_BYTES {
-        return Err(format!("body {}B exceeds MAX_BLOCK_BYTES={}", bw.out.len(), MAX_BLOCK_BYTES));
+        return Err(format!(
+            "body {}B exceeds MAX_BLOCK_BYTES={}",
+            bw.out.len(),
+            MAX_BLOCK_BYTES
+        ));
     }
     let mut w = Writer::new();
     w.varint(header.len() as u64);
@@ -932,7 +1054,9 @@ pub fn decode_block_v03(buf: &[u8]) -> Result<BlockV03, String> {
     let mut r = Reader::new(buf);
     let hlen = r.varint("header_len").map_err(b2s)? as usize;
     if hlen > HEADER_MAX_BYTES {
-        return Err(format!("header_len {hlen} exceeds HEADER_MAX_BYTES={HEADER_MAX_BYTES}"));
+        return Err(format!(
+            "header_len {hlen} exceeds HEADER_MAX_BYTES={HEADER_MAX_BYTES}"
+        ));
     }
     let hraw = r.take(hlen, "header").map_err(b2s)?;
     let mut hr = Reader::new(hraw);
@@ -941,7 +1065,9 @@ pub fn decode_block_v03(buf: &[u8]) -> Result<BlockV03, String> {
     let body_id = take32(&mut r, "body_id")?;
     let blen = r.varint("body_len").map_err(b2s)? as usize;
     if blen > MAX_BLOCK_BYTES {
-        return Err(format!("body_len {blen} exceeds MAX_BLOCK_BYTES={MAX_BLOCK_BYTES}"));
+        return Err(format!(
+            "body_len {blen} exceeds MAX_BLOCK_BYTES={MAX_BLOCK_BYTES}"
+        ));
     }
     let body_raw = r.take(blen, "body").map_err(b2s)?;
     r.done().map_err(b2s)?;
@@ -949,7 +1075,10 @@ pub fn decode_block_v03(buf: &[u8]) -> Result<BlockV03, String> {
         return Err("body_id mismatch (body does not match its digest)".into());
     }
     let mut br = Reader::new(body_raw);
-    let body = decode_body(&mut br, (header.tx_count, header.seals_count, header.vouches_count))?;
+    let body = decode_body(
+        &mut br,
+        (header.tx_count, header.seals_count, header.vouches_count),
+    )?;
     br.done().map_err(b2s)?;
     Ok(BlockV03 { header, body })
 }
@@ -1023,13 +1152,25 @@ pub struct AssembleParams {
 /// zeroed — the miner fills it from pow_seed_v03 on hit.
 pub fn assemble_block(p: &AssembleParams, body: &BodyV03) -> Result<BlockV03, String> {
     if body.txs.len() > MAX_TXS {
-        return Err(format!("tx_count {} exceeds MAX_TXS={}", body.txs.len(), MAX_TXS));
+        return Err(format!(
+            "tx_count {} exceeds MAX_TXS={}",
+            body.txs.len(),
+            MAX_TXS
+        ));
     }
     if body.seals.len() > MAX_SEALS {
-        return Err(format!("seals {} exceed MAX_SEALS={}", body.seals.len(), MAX_SEALS));
+        return Err(format!(
+            "seals {} exceed MAX_SEALS={}",
+            body.seals.len(),
+            MAX_SEALS
+        ));
     }
     if body.vouches.len() > MAX_VOUCHES {
-        return Err(format!("vouches {} exceed MAX_VOUCHES={}", body.vouches.len(), MAX_VOUCHES));
+        return Err(format!(
+            "vouches {} exceed MAX_VOUCHES={}",
+            body.vouches.len(),
+            MAX_VOUCHES
+        ));
     }
     // duplicate tx_id rejection (debt ⑩, SPEC-14)
     let mut seen_ids = std::collections::HashSet::new();
@@ -1042,14 +1183,17 @@ pub fn assemble_block(p: &AssembleParams, body: &BodyV03) -> Result<BlockV03, St
     if !FEES_ACTIVE && (p.base_fee != 0 || p.fee_burned != 0 || body.txs.iter().any(|t| t.fee != 0))
     {
         return Err(
-            "fee surfaces are fail-closed to zero until the Forks table activates fees".into()
+            "fee surfaces are fail-closed to zero until the Forks table activates fees".into(),
         );
     }
     if !VOUCHES_ACTIVE && !body.vouches.is_empty() {
         return Err("vouches are fail-closed to zero until the Forks table activates them".into());
     }
-    let tx_ids: Vec<[u8; 32]> =
-        body.txs.iter().map(|t| tx_id_v03(t)).collect::<Result<_, String>>()?;
+    let tx_ids: Vec<[u8; 32]> = body
+        .txs
+        .iter()
+        .map(|t| tx_id_v03(t))
+        .collect::<Result<_, String>>()?;
     let tx_root = merkle_root(&tx_ids);
     // seals sorted by (miner 33B byte order, first_height); byte order, never string order
     let mut seal_entries: Vec<(Vec<u8>, u64, [u8; 32])> = body
@@ -1090,7 +1234,10 @@ pub fn assemble_block(p: &AssembleParams, body: &BodyV03) -> Result<BlockV03, St
         base_fee: p.base_fee,
         fee_burned: p.fee_burned,
     };
-    Ok(BlockV03 { header, body: body.clone() })
+    Ok(BlockV03 {
+        header,
+        body: body.clone(),
+    })
 }
 
 // ---------------- ts rule + state-root flag rule (KAT-backed) ----------------
@@ -1101,7 +1248,10 @@ pub fn validate_ts_v03(h: &HeaderV03, prev_ts: u64, now_s: u64) -> Result<(), St
         return Err(format!("ts regression: {} <= {prev_ts}", h.ts));
     }
     if h.ts > now_s.saturating_add(TS_FUTURE_SKEW_S) {
-        return Err(format!("ts too far in the future: {} > {}+{}", h.ts, now_s, TS_FUTURE_SKEW_S));
+        return Err(format!(
+            "ts too far in the future: {} > {}+{}",
+            h.ts, now_s, TS_FUTURE_SKEW_S
+        ));
     }
     Ok(())
 }
@@ -1125,8 +1275,10 @@ pub fn validate_state_root_rule(h: &HeaderV03) -> Result<(), String> {
 // ---------------- roots over bodies ----------------
 
 pub fn tx_root_of_body(txs: &[TxV03]) -> Result<[u8; 32], String> {
-    let ids: Vec<[u8; 32]> =
-        txs.iter().map(|t| tx_id_v03(t)).collect::<Result<_, String>>()?;
+    let ids: Vec<[u8; 32]> = txs
+        .iter()
+        .map(|t| tx_id_v03(t))
+        .collect::<Result<_, String>>()?;
     Ok(merkle_root(&ids))
 }
 
@@ -1226,7 +1378,11 @@ pub enum SealVerdict {
     Valid(SealRelease),
     Reject(String),
     /// overlapping ranges with a DIFFERENT root — slash evidence + reject
-    DoubleSeal { evidence: (SealV03, SealV03), against: (u64, u64, [u8; 32]), reason: String },
+    DoubleSeal {
+        evidence: (SealV03, SealV03),
+        against: (u64, u64, [u8; 32]),
+        reason: String,
+    },
 }
 
 impl std::fmt::Debug for SealVerdict {
@@ -1234,7 +1390,9 @@ impl std::fmt::Debug for SealVerdict {
         match self {
             SealVerdict::Valid(r) => write!(f, "Valid({r:?})"),
             SealVerdict::Reject(m) => write!(f, "Reject({m})"),
-            SealVerdict::DoubleSeal { against, reason, .. } => {
+            SealVerdict::DoubleSeal {
+                against, reason, ..
+            } => {
                 write!(f, "DoubleSeal(against={against:?}, {reason})")
             }
         }
@@ -1247,7 +1405,10 @@ pub fn validate_seal(s: &SealV03, ctx: &SealCtx) -> SealVerdict {
         return rej("seal range invalid (need 1 <= first <= last)".into());
     }
     if s.count == 0 || s.count as u64 > SEAL_RUN_MAX {
-        return rej(format!("seal count {} outside 1..=B={SEAL_RUN_MAX}", s.count));
+        return rej(format!(
+            "seal count {} outside 1..=B={SEAL_RUN_MAX}",
+            s.count
+        ));
     }
     if s.last_height >= ctx.current_height {
         return rej("seal covers a block not strictly in the past (circularity guard)".into());
@@ -1396,7 +1557,9 @@ pub fn genesis_header() -> HeaderV03 {
         miner: zero_miner,
         tx_count: 0,
         tx_root: [0u8; 32],
-        state_root: Some(crate::state_v03::state_root_v03(&crate::state_v03::StateV03::default())),
+        state_root: Some(crate::state_v03::state_root_v03(
+            &crate::state_v03::StateV03::default(),
+        )),
         seals_count: 0,
         seals_root: [0u8; 32],
         vouches_count: 0,
@@ -1432,7 +1595,11 @@ mod tests {
     }
 
     fn sample_body() -> BodyV03 {
-        BodyV03 { txs: vec![], seals: vec![], vouches: vec![] }
+        BodyV03 {
+            txs: vec![],
+            seals: vec![],
+            vouches: vec![],
+        }
     }
 
     fn sample_block() -> BlockV03 {
@@ -1475,7 +1642,11 @@ mod tests {
                 to: fixed_addr(0x20 + i as u8),
                 amount: 1_000 + i,
                 ops: vec![],
-                first_pk: if i == 0 { Some(vec![7u8; keys::PK_LEN]) } else { None },
+                first_pk: if i == 0 {
+                    Some(vec![7u8; keys::PK_LEN])
+                } else {
+                    None
+                },
                 sig: vec![0xaau8; keys::SIG_LEN],
             });
         }
@@ -1506,7 +1677,11 @@ mod tests {
                 last_height: 8 + i as u64 * 8,
                 count: 8,
                 block_root: fake_hash(1000 + i as u64),
-                pk: if i == 0 { Some(vec![7u8; keys::PK_LEN]) } else { None },
+                pk: if i == 0 {
+                    Some(vec![7u8; keys::PK_LEN])
+                } else {
+                    None
+                },
                 sig: vec![0xbbu8; keys::SIG_LEN],
             })
             .collect();
@@ -1555,7 +1730,10 @@ mod tests {
         let dec = decode_block_v03(&enc).unwrap();
         assert_eq!(dec, b, "u64::MAX / i64::MIN edges must roundtrip");
 
-        assert!(decode_block_v03(&enc[..enc.len() - 1]).is_err(), "truncation rejected");
+        assert!(
+            decode_block_v03(&enc[..enc.len() - 1]).is_err(),
+            "truncation rejected"
+        );
         let mut t = enc.clone();
         t.push(0x00);
         assert!(decode_block_v03(&t).is_err(), "trailing bytes rejected");
@@ -1613,7 +1791,10 @@ mod tests {
         // forged seals_count at encode
         let mut forged_header = sample_block();
         forged_header.header.seals_count = MAX_SEALS as u32 + 1;
-        assert!(encode_block_v03(&forged_header).is_err(), "seals_count cap enforced");
+        assert!(
+            encode_block_v03(&forged_header).is_err(),
+            "seals_count cap enforced"
+        );
         // header/body count mismatch at decode: valid encoding with seals edited out
         let mut bm = sample_block();
         bm.body.seals = vec![SealV03 {
@@ -1644,7 +1825,10 @@ mod tests {
         let mut e2 = encode_block_v03(&assembled).unwrap();
         let n = e2.len();
         *e2.last_mut().unwrap() ^= 0x01; // corrupt the trailing seal bytes
-        assert!(decode_block_v03(&e2).is_err() || n == 0, "corrupted seal bytes rejected");
+        assert!(
+            decode_block_v03(&e2).is_err() || n == 0,
+            "corrupted seal bytes rejected"
+        );
     }
 
     /// SPEC-14: canonical varints — shortest form only, both at the Writer and the
@@ -1655,7 +1839,11 @@ mod tests {
         w.varint(0);
         w.varint(127);
         w.varint(128);
-        assert_eq!(w.out, vec![0x00, 0x7f, 0x80, 0x01], "LEB128 shortest form only");
+        assert_eq!(
+            w.out,
+            vec![0x00, 0x7f, 0x80, 0x01],
+            "LEB128 shortest form only"
+        );
         let mut z = Writer::new();
         z.zigzag(0);
         z.zigzag(-1);
@@ -1689,8 +1877,8 @@ mod tests {
         assert_eq!(
             block_hash_v03(&b).unwrap(),
             [
-                119, 89, 143, 112, 132, 186, 227, 79, 188, 88, 117, 39, 160, 88, 160, 227, 47,
-                201, 203, 113, 217, 52, 166, 238, 176, 64, 88, 131, 25, 233, 117, 167
+                119, 89, 143, 112, 132, 186, 227, 79, 188, 88, 117, 39, 160, 88, 160, 227, 47, 201,
+                203, 113, 217, 52, 166, 238, 176, 64, 88, 131, 25, 233, 117, 167
             ],
             "header hash KAT changed — byte face is consensus"
         );
@@ -1709,13 +1897,33 @@ mod tests {
         };
         assert_ne!(probe(&|h| h.ts += 1), s0, "ts binds");
         assert_ne!(probe(&|h| h.bits += 1), s0, "bits binds");
-        assert_ne!(probe(&|h| h.height += 1), s0, "height binds (formula param)");
-        assert_ne!(probe(&|h| h.prev = fake_hash(999)), s0, "prev binds (formula param)");
+        assert_ne!(
+            probe(&|h| h.height += 1),
+            s0,
+            "height binds (formula param)"
+        );
+        assert_ne!(
+            probe(&|h| h.prev = fake_hash(999)),
+            s0,
+            "prev binds (formula param)"
+        );
         assert_ne!(probe(&|h| h.miner = fixed_addr(0x99)), s0, "miner binds");
         assert_ne!(probe(&|h| h.tx_root = fake_hash(1)), s0, "tx_root binds");
-        assert_ne!(probe(&|h| h.state_root = Some(fake_hash(2))), s0, "state_root binds");
-        assert_ne!(probe(&|h| h.seals_root = fake_hash(3)), s0, "seals_root binds");
-        assert_ne!(probe(&|h| h.vouches_root = fake_hash(4)), s0, "vouches_root binds");
+        assert_ne!(
+            probe(&|h| h.state_root = Some(fake_hash(2))),
+            s0,
+            "state_root binds"
+        );
+        assert_ne!(
+            probe(&|h| h.seals_root = fake_hash(3)),
+            s0,
+            "seals_root binds"
+        );
+        assert_ne!(
+            probe(&|h| h.vouches_root = fake_hash(4)),
+            s0,
+            "vouches_root binds"
+        );
         assert_ne!(probe(&|h| h.base_fee = 1), s0, "base_fee binds");
         assert_ne!(probe(&|h| h.fee_burned = 1), s0, "fee_burned binds");
         // unit-derived set does NOT move the seed (rule ② territory)
@@ -1733,7 +1941,11 @@ mod tests {
             s0,
             "seed is the envelope output, not an input"
         );
-        assert_ne!(pow_seed_v03(&b.header, 43).unwrap(), s0, "nonce varies the seed");
+        assert_ne!(
+            pow_seed_v03(&b.header, 43).unwrap(),
+            s0,
+            "nonce varies the seed"
+        );
     }
 
     /// SPEC-14: Merkle — duplicate-last odd rule (hand-checked), empty root zeros,
@@ -1771,7 +1983,11 @@ mod tests {
                 for i in 0..level.len() / 2 + level.len() % 2 {
                     let j = i * 2;
                     let a = level[j];
-                    let b = if j + 1 < level.len() { level[j + 1] } else { level[j] };
+                    let b = if j + 1 < level.len() {
+                        level[j + 1]
+                    } else {
+                        level[j]
+                    };
                     next.push(hn(&a, &b));
                 }
                 level = next;
@@ -1783,11 +1999,16 @@ mod tests {
             assert_eq!(merkle_root(&ls), naive(&ls), "naive fold agrees at n={n}");
         }
         // proof/verify roundtrips, including the duplicated odd-last leaf
-        let ls: Vec<[u8; 32]> = (0..5u64).map(|i| sha(&(i * 11 + 1).to_le_bytes())).collect();
+        let ls: Vec<[u8; 32]> = (0..5u64)
+            .map(|i| sha(&(i * 11 + 1).to_le_bytes()))
+            .collect();
         let root = merkle_root(&ls);
         for idx in 0..5usize {
             let proof = merkle_proof(&ls, idx).unwrap();
-            assert!(merkle_verify(&root, &ls[idx], idx, &proof), "proof verifies at idx={idx}");
+            assert!(
+                merkle_verify(&root, &ls[idx], idx, &proof),
+                "proof verifies at idx={idx}"
+            );
             assert!(
                 !merkle_verify(&root, &ls[(idx + 1) % 5], idx, &proof),
                 "wrong leaf rejected"
@@ -1807,7 +2028,10 @@ mod tests {
             to: [0u8; 33],
             amount: 0,
             ops: vec![
-                BatchOp::Send { to: fixed_addr(0x21), amount: 500 },
+                BatchOp::Send {
+                    to: fixed_addr(0x21),
+                    amount: 500,
+                },
                 BatchOp::Lock { amount: 1_000 },
                 BatchOp::Unlock { amount: 250 },
             ],
@@ -1821,7 +2045,10 @@ mod tests {
         assert!(msg.starts_with(&prefix));
         assert!(msg[prefix.len()..].starts_with(DOMAIN_TX.as_bytes()));
         assert_eq!(&msg[prefix.len() + DOMAIN_TX.len()..], &body[..]);
-        assert_eq!(tx_weight(&t).unwrap(), body.len() as u64 + FEE_WEIGHT_PER_OP * 3);
+        assert_eq!(
+            tx_weight(&t).unwrap(),
+            body.len() as u64 + FEE_WEIGHT_PER_OP * 3
+        );
         let s = TxV03 {
             kind: TX_KIND_SEND,
             from: fixed_addr(0x10),
@@ -1848,7 +2075,10 @@ mod tests {
             to: [0u8; 33],
             amount: 0,
             ops: (0..MAX_BATCH_OPS)
-                .map(|j| BatchOp::Send { to: fixed_addr(0x30 + (j % 32) as u8), amount: j as u64 })
+                .map(|j| BatchOp::Send {
+                    to: fixed_addr(0x30 + (j % 32) as u8),
+                    amount: j as u64,
+                })
                 .collect(),
             first_pk: Some(vec![7u8; keys::PK_LEN]),
             sig: vec![0xaau8; keys::SIG_LEN],
@@ -1877,10 +2107,17 @@ mod tests {
         };
         for t in [batch, lock, send] {
             let enc = encode_tx_v03(&t).unwrap();
-            assert!(enc.len() <= TX_MAX_BYTES, "encoded tx must sit under the cap");
+            assert!(
+                enc.len() <= TX_MAX_BYTES,
+                "encoded tx must sit under the cap"
+            );
             let dec = decode_tx_v03(&enc).unwrap();
             assert_eq!(dec, t, "standalone roundtrip must be bit-exact");
-            assert_eq!(encode_tx_v03(&dec).unwrap(), enc, "re-encode must be canonical");
+            assert_eq!(
+                encode_tx_v03(&dec).unwrap(),
+                enc,
+                "re-encode must be canonical"
+            );
             assert_eq!(
                 tx_id_v03(&dec).unwrap(),
                 tx_id_v03(&t).unwrap(),
@@ -1905,10 +2142,16 @@ mod tests {
         };
         let mut enc = encode_tx_v03(&t).unwrap();
         enc.push(0x00);
-        assert!(decode_tx_v03(&enc).is_err(), "trailing byte must be rejected");
+        assert!(
+            decode_tx_v03(&enc).is_err(),
+            "trailing byte must be rejected"
+        );
         let mut enc2 = encode_tx_v03(&t).unwrap();
         enc2.extend_from_slice(&encode_tx_v03(&t).unwrap()); // a whole second tx
-        assert!(decode_tx_v03(&enc2).is_err(), "concatenated txs must be rejected");
+        assert!(
+            decode_tx_v03(&enc2).is_err(),
+            "concatenated txs must be rejected"
+        );
     }
 
     /// Standalone tx decode fails closed on truncation at every cut point.
@@ -1922,7 +2165,10 @@ mod tests {
             to: [0u8; 33],
             amount: 0,
             ops: vec![
-                BatchOp::Send { to: fixed_addr(0x21), amount: 1 },
+                BatchOp::Send {
+                    to: fixed_addr(0x21),
+                    amount: 1,
+                },
                 BatchOp::Lock { amount: 2 },
             ],
             first_pk: Some(vec![9u8; keys::PK_LEN]),
@@ -1943,7 +2189,10 @@ mod tests {
     #[test]
     fn tx_standalone_rejects_oversized() {
         let big = vec![0u8; TX_MAX_BYTES + 1];
-        assert!(decode_tx_v03(&big).is_err(), "over-cap buffer rejected outright");
+        assert!(
+            decode_tx_v03(&big).is_err(),
+            "over-cap buffer rejected outright"
+        );
         let at_cap = vec![0u8; TX_MAX_BYTES];
         // exactly at the cap parses (and fails as garbage — but must not trip the cap)
         let err = decode_tx_v03(&at_cap).unwrap_err();
@@ -1961,7 +2210,7 @@ mod tests {
         let full = SealV03 {
             carries_pk: true,
             miner: fixed_addr(0x51),
-            first_height: 300, // 2-byte varint
+            first_height: 300,    // 2-byte varint
             last_height: 100_000, // 3-byte varint
             count: 17,
             block_root: fake_hash(9),
@@ -1980,11 +2229,22 @@ mod tests {
         };
         for s in [full, slim] {
             let enc = encode_seal_v03(&s).unwrap();
-            assert!(enc.len() <= SEAL_MAX_BYTES, "encoded seal must sit under the cap");
-            assert_eq!(enc, seal_face_bytes(&s).unwrap(), "wire face must equal the in-body form");
+            assert!(
+                enc.len() <= SEAL_MAX_BYTES,
+                "encoded seal must sit under the cap"
+            );
+            assert_eq!(
+                enc,
+                seal_face_bytes(&s).unwrap(),
+                "wire face must equal the in-body form"
+            );
             let dec = decode_seal_v03(&enc).unwrap();
             assert_eq!(dec, s, "standalone roundtrip must be bit-exact");
-            assert_eq!(encode_seal_v03(&dec).unwrap(), enc, "re-encode must be canonical");
+            assert_eq!(
+                encode_seal_v03(&dec).unwrap(),
+                enc,
+                "re-encode must be canonical"
+            );
             assert_eq!(
                 seal_id_v03(&dec).unwrap(),
                 seal_id_v03(&s).unwrap(),
@@ -2008,10 +2268,16 @@ mod tests {
         };
         let mut enc = encode_seal_v03(&s).unwrap();
         enc.push(0x00);
-        assert!(decode_seal_v03(&enc).is_err(), "trailing byte must be rejected");
+        assert!(
+            decode_seal_v03(&enc).is_err(),
+            "trailing byte must be rejected"
+        );
         let mut enc2 = encode_seal_v03(&s).unwrap();
         enc2.extend_from_slice(&encode_seal_v03(&s).unwrap()); // a whole second seal
-        assert!(decode_seal_v03(&enc2).is_err(), "concatenated seals must be rejected");
+        assert!(
+            decode_seal_v03(&enc2).is_err(),
+            "concatenated seals must be rejected"
+        );
     }
 
     /// Standalone seal decode fails closed on truncation at every cut point
@@ -2042,7 +2308,10 @@ mod tests {
     #[test]
     fn seal_standalone_rejects_oversized() {
         let big = vec![0u8; SEAL_MAX_BYTES + 1];
-        assert!(decode_seal_v03(&big).is_err(), "over-cap buffer rejected outright");
+        assert!(
+            decode_seal_v03(&big).is_err(),
+            "over-cap buffer rejected outright"
+        );
         let at_cap = vec![0u8; SEAL_MAX_BYTES];
         // exactly at the cap parses (and fails as garbage — but must not trip the cap)
         let err = decode_seal_v03(&at_cap).unwrap_err();
@@ -2063,8 +2332,14 @@ mod tests {
         h.state_root = Some(fake_hash(1));
         assert!(validate_state_root_rule(&h).is_ok());
         h.height = 51;
-        assert!(validate_state_root_rule(&h).is_err(), "h=51 must not carry root");
-        assert!(validate_state_root_rule(&genesis_header()).is_ok(), "genesis exempt");
+        assert!(
+            validate_state_root_rule(&h).is_err(),
+            "h=51 must not carry root"
+        );
+        assert!(
+            validate_state_root_rule(&genesis_header()).is_ok(),
+            "genesis exempt"
+        );
     }
 
     fn signed_seal(
@@ -2100,7 +2375,13 @@ mod tests {
             .into_iter()
             .map(|(h, _)| (h, fake_hash(h)))
             .collect();
-        let hash_of = |hh: u64| if (1..=40).contains(&hh) { Some(fake_hash(hh)) } else { None };
+        let hash_of = |hh: u64| {
+            if (1..=40).contains(&hh) {
+                Some(fake_hash(hh))
+            } else {
+                None
+            }
+        };
         let mined_by = |hh: u64, m: &[u8; 33]| {
             if *m == miner && (1..=40).contains(&hh) {
                 mined.get(&hh).copied()
@@ -2110,7 +2391,8 @@ mod tests {
                 None
             }
         };
-        let registry: std::collections::HashMap<[u8; 33], Vec<u8>> = std::collections::HashMap::new();
+        let registry: std::collections::HashMap<[u8; 33], Vec<u8>> =
+            std::collections::HashMap::new();
         let pk_of = |a: &[u8; 33]| registry.get(a).cloned();
         let sealed_of = |_a: &[u8; 33]| Vec::new();
         let ctx = |cur: u64| SealCtx {
@@ -2121,14 +2403,19 @@ mod tests {
             sealed_of: &sealed_of,
         };
 
-        let leaves: Vec<[u8; 32]> =
-            [3u64, 5, 9].iter().map(|&h| seal_leaf(h, &fake_hash(h))).collect();
+        let leaves: Vec<[u8; 32]> = [3u64, 5, 9]
+            .iter()
+            .map(|&h| seal_leaf(h, &fake_hash(h)))
+            .collect();
         let root = merkle_root(&leaves);
         let s = signed_seal(&sk, &pk, 3, 10, 3, root, true);
         match validate_seal(&s, &ctx(11)) {
             SealVerdict::Valid(rel) => {
                 assert_eq!(rel.miner_addr, miner);
-                assert!(rel.registered_pk.is_some(), "first seal returns pk for registration");
+                assert!(
+                    rel.registered_pk.is_some(),
+                    "first seal returns pk for registration"
+                );
             }
             other => panic!("first seal must validate, got {other:?}"),
         }
@@ -2145,9 +2432,15 @@ mod tests {
             sealed_of: &sealed_of,
         };
         let s2 = signed_seal(&sk, &pk, 1, 40, 3, root, false);
-        assert!(matches!(validate_seal(&s2, &ctx_reg(41)), SealVerdict::Valid(_)));
+        assert!(matches!(
+            validate_seal(&s2, &ctx_reg(41)),
+            SealVerdict::Valid(_)
+        ));
         let s3 = signed_seal(&sk, &pk, 1, 40, 3, root, false);
-        assert!(matches!(validate_seal(&s3, &ctx(41)), SealVerdict::Reject(_)));
+        assert!(matches!(
+            validate_seal(&s3, &ctx(41)),
+            SealVerdict::Reject(_)
+        ));
 
         // wrong count / wrong root / covering the carrying block / count 0 / count>B
         for bad in [
@@ -2157,7 +2450,10 @@ mod tests {
             signed_seal(&sk, &pk, 3, 10, 0, root, true),
             signed_seal(&sk, &pk, 1, 40, 33, root, true),
         ] {
-            assert!(matches!(validate_seal(&bad, &ctx(11)), SealVerdict::Reject(_)));
+            assert!(matches!(
+                validate_seal(&bad, &ctx(11)),
+                SealVerdict::Reject(_)
+            ));
         }
 
         // acceptance table: duplicate (same root overlapping) -> reject;
@@ -2171,11 +2467,16 @@ mod tests {
             sealed_of: &sealed_same,
         };
         let sd = signed_seal(&sk, &pk, 4, 12, 3, root, true);
-        assert!(matches!(validate_seal(&sd, &ctx_dup(13)), SealVerdict::Reject(_)));
+        assert!(matches!(
+            validate_seal(&sd, &ctx_dup(13)),
+            SealVerdict::Reject(_)
+        ));
         let other_root = merkle_root(&[seal_leaf(3, &fake_hash(3))]);
         let sx = signed_seal(&sk, &pk, 4, 12, 2, other_root, true);
         match validate_seal(&sx, &ctx_dup(13)) {
-            SealVerdict::DoubleSeal { evidence, against, .. } => {
+            SealVerdict::DoubleSeal {
+                evidence, against, ..
+            } => {
                 assert_eq!(against, (3, 10, root));
                 assert_eq!(evidence.0.block_root, other_root);
             }
@@ -2194,7 +2495,10 @@ mod tests {
             pk: Some(pk.clone()),
             sig: vec![1u8; keys::SIG_LEN],
         };
-        assert!(!double_seal_conflict(&a, &b2), "disjoint ranges never conflict");
+        assert!(
+            !double_seal_conflict(&a, &b2),
+            "disjoint ranges never conflict"
+        );
     }
 
     /// Genesis anchor: deterministic, equals the genesis header hash, exempt from
@@ -2207,7 +2511,10 @@ mod tests {
         assert_eq!(g.height, 0);
         assert_eq!(g.base_fee, 0);
         assert!(validate_state_root_rule(&g).is_ok());
-        let gh = BlockV03 { header: g, body: sample_body() };
+        let gh = BlockV03 {
+            header: g,
+            body: sample_body(),
+        };
         assert_eq!(block_hash_v03(&gh).unwrap(), a1);
         println!("v0.3 genesis anchor = {}", hash_str(&a1));
     }
@@ -2227,50 +2534,65 @@ mod tests {
             first_pk: None,
             sig: vec![2u8; keys::SIG_LEN],
         });
-        assert!(assemble_block(
-            &AssembleParams {
-                height: 1,
-                prev: genesis_anchor().unwrap(),
-                ts: 1_794_000_000,
-                bits: 4,
-                miner: fixed_addr(0x10),
-                state_root: None,
-                base_fee: 0,
-                fee_burned: 0
-            },
-            &body
-        )
-        .is_err(), "nonzero fee rejected while fees inactive");
+        assert!(
+            assemble_block(
+                &AssembleParams {
+                    height: 1,
+                    prev: genesis_anchor().unwrap(),
+                    ts: 1_794_000_000,
+                    bits: 4,
+                    miner: fixed_addr(0x10),
+                    state_root: None,
+                    base_fee: 0,
+                    fee_burned: 0
+                },
+                &body
+            )
+            .is_err(),
+            "nonzero fee rejected while fees inactive"
+        );
         let mut body2 = sample_body();
         body2.vouches.push(VouchV03 {
             signer: fixed_addr(0x10),
             block_hash: fake_hash(1),
             sig: vec![3u8; keys::SIG_LEN],
         });
-        assert!(assemble_block(
-            &AssembleParams {
-                height: 1,
-                prev: genesis_anchor().unwrap(),
-                ts: 1_794_000_000,
-                bits: 4,
-                miner: fixed_addr(0x10),
-                state_root: None,
-                base_fee: 0,
-                fee_burned: 0
-            },
-            &body2
-        )
-        .is_err(), "vouches rejected while inactive");
+        assert!(
+            assemble_block(
+                &AssembleParams {
+                    height: 1,
+                    prev: genesis_anchor().unwrap(),
+                    ts: 1_794_000_000,
+                    bits: 4,
+                    miner: fixed_addr(0x10),
+                    state_root: None,
+                    base_fee: 0,
+                    fee_burned: 0
+                },
+                &body2
+            )
+            .is_err(),
+            "vouches rejected while inactive"
+        );
 
         let mut h = sample_block().header;
         h.ts = 1_000;
-        assert!(validate_ts_v03(&h, 1_000, 9_999_999).is_err(), "ts must advance");
+        assert!(
+            validate_ts_v03(&h, 1_000, 9_999_999).is_err(),
+            "ts must advance"
+        );
         h.ts = 1_001;
         assert!(validate_ts_v03(&h, 1_000, 1_001).is_ok());
         h.ts = 1_001 + TS_FUTURE_SKEW_S;
-        assert!(validate_ts_v03(&h, 1_000, 1_001).is_ok(), "exactly at the skew bound passes");
+        assert!(
+            validate_ts_v03(&h, 1_000, 1_001).is_ok(),
+            "exactly at the skew bound passes"
+        );
         h.ts = 1_001 + TS_FUTURE_SKEW_S + 1;
-        assert!(validate_ts_v03(&h, 1_000, 1_001).is_err(), "beyond skew rejected");
+        assert!(
+            validate_ts_v03(&h, 1_000, 1_001).is_err(),
+            "beyond skew rejected"
+        );
     }
 
     /// Address v2: bytes <-> display string <-> keys::addr_of_pk agree.
@@ -2319,9 +2641,16 @@ mod tests {
         assert!(reward_at(REWARD_DECAY - 1) >= reward_at(REWARD_DECAY));
         assert_eq!(reward_at(REWARD_DECAY + 1), REWARD_TAIL);
         // EM-3 split conserves R(h)
-        for h in
-            [1u64, 2, 3, REWARD_RAMP - 1, REWARD_RAMP, REWARD_RAMP + 1, REWARD_DECAY, REWARD_DECAY + 1]
-        {
+        for h in [
+            1u64,
+            2,
+            3,
+            REWARD_RAMP - 1,
+            REWARD_RAMP,
+            REWARD_RAMP + 1,
+            REWARD_DECAY,
+            REWARD_DECAY + 1,
+        ] {
             let (m, s) = coinbase_for(h);
             assert_eq!(m + s, reward_at(h), "split conserves R(h) at {h}");
         }
@@ -2359,8 +2688,11 @@ mod tests {
     #[test]
     fn vouch_face_and_signature() {
         let (sk, pk) = keys::keypair_from_seed(&[0x33u8; 32]);
-        let mut v =
-            VouchV03 { signer: addr_bytes_of_pk(&pk), block_hash: fake_hash(1), sig: Vec::new() };
+        let mut v = VouchV03 {
+            signer: addr_bytes_of_pk(&pk),
+            block_hash: fake_hash(1),
+            sig: Vec::new(),
+        };
         sign_vouch(&sk, &pk, &mut v).unwrap();
         assert!(verify_vouch(&v, &pk).unwrap());
         let face = vouch_face_bytes(&v).unwrap();

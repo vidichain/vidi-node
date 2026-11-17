@@ -112,7 +112,10 @@ pub fn sk_permissions_ok(path: &std::path::Path) -> Result<(), String> {
         let text = String::from_utf8_lossy(&out.stdout);
         for line in text.lines() {
             let l = line.to_lowercase();
-            if l.contains("everyone") || l.contains("builtin\\users") || l.contains("authenticated users") {
+            if l.contains("everyone")
+                || l.contains("builtin\\users")
+                || l.contains("authenticated users")
+            {
                 return Err(format!(
                     "key file {} ACL grants {} - restrict to the current user + SYSTEM (icacls /inheritance:r /grant:r)",
                     path.display(),
@@ -131,15 +134,19 @@ pub fn sk_permissions_ok(path: &std::path::Path) -> Result<(), String> {
 
 pub fn seed_random() -> Vec<u8> {
     let mut h = Sha256::new();
-    h.update(std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos()
-        .to_le_bytes());
+    h.update(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+            .to_le_bytes(),
+    );
     h.update(std::process::id().to_le_bytes());
-    h.update(std::env::current_exe()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default());
+    h.update(
+        std::env::current_exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    );
     let mut tail = [0u8; 16];
     let tick = std::time::Instant::now().elapsed().as_nanos().to_le_bytes();
     tail.copy_from_slice(&tick);
@@ -148,8 +155,12 @@ pub fn seed_random() -> Vec<u8> {
 }
 
 pub fn addr_of_sk(sk: &[u8]) -> Result<(String, Vec<u8>), String> {
-    let arr = Zeroizing::new(<[u8; SK_LEN]>::try_from(sk).map_err(|_| SignError::BadSecretKey("byte length is not SK_LEN"))?);
-    let sk = ml_dsa_87::PrivateKey::try_from_bytes(*arr).map_err(|e| SignError::Library(e).to_string())?;
+    let arr = Zeroizing::new(
+        <[u8; SK_LEN]>::try_from(sk)
+            .map_err(|_| SignError::BadSecretKey("byte length is not SK_LEN"))?,
+    );
+    let sk = ml_dsa_87::PrivateKey::try_from_bytes(*arr)
+        .map_err(|e| SignError::Library(e).to_string())?;
     let pk = sk.get_public_key().into_bytes().to_vec();
     Ok((addr_of_pk(&pk), pk))
 }
@@ -186,8 +197,12 @@ impl From<SignError> for String {
 /// same secret key and message always produce the same signature bytes, so
 /// block hashes are cross-machine reproducible. No RNG, no randomness reuse.
 pub fn sign(sk: &[u8], msg: &[u8]) -> Result<Vec<u8>, String> {
-    let arr = Zeroizing::new(<[u8; SK_LEN]>::try_from(sk).map_err(|_| SignError::BadSecretKey("byte length is not SK_LEN"))?);
-    let sk = ml_dsa_87::PrivateKey::try_from_bytes(*arr).map_err(|e| SignError::Library(e).to_string())?;
+    let arr = Zeroizing::new(
+        <[u8; SK_LEN]>::try_from(sk)
+            .map_err(|_| SignError::BadSecretKey("byte length is not SK_LEN"))?,
+    );
+    let sk = ml_dsa_87::PrivateKey::try_from_bytes(*arr)
+        .map_err(|e| SignError::Library(e).to_string())?;
     let sig = sk
         .try_sign_with_seed(&[0u8; 32], msg, CTX)
         .map_err(|e| SignError::Library(e).to_string())?;
@@ -199,7 +214,10 @@ pub fn sign(sk: &[u8], msg: &[u8]) -> Result<Vec<u8>, String> {
 /// producing blocks, the wallet exits non-zero. `pk` is passed in (the caller
 /// already holds it) — never re-derived here.
 pub fn sign_checked(sk: &[u8], pk: &[u8], msg: &[u8]) -> Result<Vec<u8>, SignError> {
-    let arr = Zeroizing::new(<[u8; SK_LEN]>::try_from(sk).map_err(|_| SignError::BadSecretKey("byte length is not SK_LEN"))?);
+    let arr = Zeroizing::new(
+        <[u8; SK_LEN]>::try_from(sk)
+            .map_err(|_| SignError::BadSecretKey("byte length is not SK_LEN"))?,
+    );
     let sk = ml_dsa_87::PrivateKey::try_from_bytes(*arr).map_err(SignError::Library)?;
     let sig = sk
         .try_sign_with_seed(&[0u8; 32], msg, CTX)
@@ -240,8 +258,10 @@ mod tests {
     /// (same seed formula -> identical pk fingerprint on win-221).
     #[test]
     fn kat_frozen_deterministic_signing() {
-        const KAT_SIG_SHA256: &str = "0038855571549c78a630d82ecd2dd04a0d23e2ffb3d230e872f9ffe577062a07";
-        const KAT_PK_SHA256: &str = "0a5c7ad16b1638378c4f77a87e0537741752ecf4021a2b6faef6ebc6f98342e5";
+        const KAT_SIG_SHA256: &str =
+            "0038855571549c78a630d82ecd2dd04a0d23e2ffb3d230e872f9ffe577062a07";
+        const KAT_PK_SHA256: &str =
+            "0a5c7ad16b1638378c4f77a87e0537741752ecf4021a2b6faef6ebc6f98342e5";
         let seed: [u8; 32] = std::array::from_fn(|i| (i as u64 * 31 + 5) as u8);
         let (sk, pk) = keypair_from_seed(&seed);
         assert_eq!(crate::tx::hex(&Sha256::digest(&pk)), KAT_PK_SHA256);
@@ -257,16 +277,17 @@ mod tests {
     /// wire bytes and must be a conscious protocol event, never an accident.
     #[test]
     fn fips204_version_pinned() {
-        let lock = std::fs::read_to_string(format!(
-            "{}/../../Cargo.lock",
-            env!("CARGO_MANIFEST_DIR")
-        ))
-        .unwrap();
+        let lock =
+            std::fs::read_to_string(format!("{}/../../Cargo.lock", env!("CARGO_MANIFEST_DIR")))
+                .unwrap();
         let block = lock
             .split("[[package]]")
             .find(|b| b.contains("name = \"fips204\""))
             .expect("fips204 in Cargo.lock");
-        assert!(block.contains("version = \"0.5.0\""), "fips204 version changed: re-baseline the signing KAT first");
+        assert!(
+            block.contains("version = \"0.5.0\""),
+            "fips204 version changed: re-baseline the signing KAT first"
+        );
     }
 
     /// Cross-context replay defense: a signature made under the VIDI test
@@ -316,7 +337,10 @@ mod tests {
         let s1 = crate::tx::hex(&sign(&sk, canon.as_bytes()).unwrap());
         let s2 = crate::tx::hex(&sign(&sk, canon.as_bytes()).unwrap());
         assert_eq!(s1, s2);
-        assert_eq!(crate::block_hash_hex(&mk_block(s1)), crate::block_hash_hex(&mk_block(s2)));
+        assert_eq!(
+            crate::block_hash_hex(&mk_block(s1)),
+            crate::block_hash_hex(&mk_block(s2))
+        );
     }
 
     #[test]
@@ -370,7 +394,9 @@ mod tests {
         let pre = format!("vidi/test/v0.1/tx/v1\nscheme {SCHEME_HEX}\ntype lock\n");
         assert_eq!(scheme_of(&pre).unwrap(), SCHEME_HEX);
         // block-canonical style: indented field lines, scheme not at a fixed position
-        let blockish = format!("VIDI-TESTNET\n         version 2\n         scheme {SCHEME_HEX}\n         height 1\n");
+        let blockish = format!(
+            "VIDI-TESTNET\n         version 2\n         scheme {SCHEME_HEX}\n         height 1\n"
+        );
         assert_eq!(scheme_of(&blockish).unwrap(), SCHEME_HEX);
         assert!(scheme_of("domain\nno-scheme-line\n").is_err());
         assert!(scheme_of("single-line").is_err());
@@ -385,7 +411,9 @@ mod tests {
         let addr = addr_of_pk(&pk);
         assert_eq!(addr.len(), ADDR_LEN);
         assert!(addr.starts_with(&format!("vidi1{ADDR_VER_HEX}")));
-        assert!(addr[7..].chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(addr[7..]
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
         // deterministic digest binding: same pk -> same address, different pk -> different
         assert_eq!(addr_of_pk(&pk), addr);
         let (_sk2, pk2) = keypair_from_seed(&seed(2));

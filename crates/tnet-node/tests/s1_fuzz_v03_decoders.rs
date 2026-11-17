@@ -74,7 +74,11 @@ impl Rng {
         z ^ (z >> 31)
     }
     fn below(&mut self, n: u64) -> u64 {
-        if n == 0 { 0 } else { self.next_u64() % n }
+        if n == 0 {
+            0
+        } else {
+            self.next_u64() % n
+        }
     }
     fn byte(&mut self) -> u8 {
         (self.next_u64() >> 24) as u8
@@ -88,7 +92,9 @@ impl Rng {
 fn case_rng(decoder: u64, family: usize, i: usize) -> Rng {
     let mut s = decoder
         ^ (family as u64).wrapping_mul(0xA24B_AED4_963E_E407)
-        ^ (i as u64).wrapping_mul(0x9FB2_1C65_1E98_DF25).rotate_left(17);
+        ^ (i as u64)
+            .wrapping_mul(0x9FB2_1C65_1E98_DF25)
+            .rotate_left(17);
     s ^= s >> 33;
     s = s.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
     s ^= s >> 33;
@@ -287,7 +293,8 @@ fn finish(
         );
     }
     assert_eq!(
-        stats.panics, 0,
+        stats.panics,
+        0,
         "S1 fuzz [{decoder}]: {} panic class(es) / {} panic hits — see S1 FUZZ REPORT above; \
          inputs are deterministic (family+idx), deliberately NOT fixed in this lane",
         findings.len(),
@@ -387,18 +394,18 @@ const LIE_V: &[u64] = &[
 /// Boundary varint byte patterns (longest canonical forms, non-shortest
 /// forms, over-long forms).
 const LONG_FORMS: &[&[u8]] = &[
-    &[0xFF; 11],                                                        // 10 continuation bytes -> exceeds u64
-    &[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00],      // non-shortest 0
-    &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00],      // padded, non-canonical
-    &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01],      // u64::MAX, canonical 10B
-    &[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01],      // 2^63, canonical 10B
-    &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F],      // near-MAX, canonical 10B
-    &[0x7F],                                                            // 1B max
-    &[0x80, 0x01],                                                      // 2B boundary
-    &[0xFF, 0x7F],                                                      // 2B max
-    &[0xFF, 0xFF, 0x7F],                                                // 3B max
-    &[0xFF, 0xFF, 0xFF, 0xFF, 0x7F],                                    // 5B max
-    &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F],            // 9B max
+    &[0xFF; 11], // 10 continuation bytes -> exceeds u64
+    &[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00], // non-shortest 0
+    &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00], // padded, non-canonical
+    &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01], // u64::MAX, canonical 10B
+    &[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01], // 2^63, canonical 10B
+    &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F], // near-MAX, canonical 10B
+    &[0x7F],     // 1B max
+    &[0x80, 0x01], // 2B boundary
+    &[0xFF, 0x7F], // 2B max
+    &[0xFF, 0xFF, 0x7F], // 3B max
+    &[0xFF, 0xFF, 0xFF, 0xFF, 0x7F], // 5B max
+    &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F], // 9B max
 ];
 
 // ---------------- valid-encoding corpora (public encoders only) ----------------
@@ -412,7 +419,11 @@ fn lock_tx(with_pk: bool) -> v03::TxV03 {
         to: [0u8; 33],
         amount: 9,
         ops: vec![],
-        first_pk: if with_pk { Some(vec![7u8; keys::PK_LEN]) } else { None },
+        first_pk: if with_pk {
+            Some(vec![7u8; keys::PK_LEN])
+        } else {
+            None
+        },
         sig: vec![0xaau8; keys::SIG_LEN],
     }
 }
@@ -440,7 +451,10 @@ fn batch_tx() -> v03::TxV03 {
         to: [0u8; 33],
         amount: 0,
         ops: (0..v03::MAX_BATCH_OPS)
-            .map(|j| v03::BatchOp::Send { to: addr((0x30 + (j % 32)) as u8), amount: j as u64 })
+            .map(|j| v03::BatchOp::Send {
+                to: addr((0x30 + (j % 32)) as u8),
+                amount: j as u64,
+            })
             .collect(),
         first_pk: Some(vec![9u8; keys::PK_LEN]),
         sig: vec![0xccu8; keys::SIG_LEN],
@@ -464,7 +478,11 @@ fn seal(carries_pk: bool) -> v03::SealV03 {
         last_height: 10,
         count: 3,
         block_root: root32(0x5a),
-        pk: if carries_pk { Some(vec![7u8; keys::PK_LEN]) } else { None },
+        pk: if carries_pk {
+            Some(vec![7u8; keys::PK_LEN])
+        } else {
+            None
+        },
         sig: vec![0xcdu8; keys::SIG_LEN],
     }
 }
@@ -477,7 +495,11 @@ fn seal_corpus() -> Vec<Vec<u8>> {
 }
 
 fn valid_block_1tx() -> v03::BlockV03 {
-    let body = v03::BodyV03 { txs: vec![lock_tx(false)], seals: vec![], vouches: vec![] };
+    let body = v03::BodyV03 {
+        txs: vec![lock_tx(false)],
+        seals: vec![],
+        vouches: vec![],
+    };
     v03::assemble_block(
         &v03::AssembleParams {
             height: 77,
@@ -506,7 +528,11 @@ fn valid_block_empty() -> v03::BlockV03 {
             base_fee: 0,
             fee_burned: 0,
         },
-        &v03::BodyV03 { txs: vec![], seals: vec![], vouches: vec![] },
+        &v03::BodyV03 {
+            txs: vec![],
+            seals: vec![],
+            vouches: vec![],
+        },
     )
     .unwrap()
 }
@@ -1144,7 +1170,13 @@ fn s1_fuzz_decode_seal_v03() {
     let mut findings: Vec<Finding> = Vec::new();
     let mut stats = Stats::default();
     let dec: &Decode = &|b: &[u8]| v03::decode_seal_v03(b).map(|_| ());
-    run_families("seal", dec, seal_families(&corpus), &mut findings, &mut stats);
+    run_families(
+        "seal",
+        dec,
+        seal_families(&corpus),
+        &mut findings,
+        &mut stats,
+    );
     finish("seal", t0, &findings, &stats, dec);
 }
 
@@ -1156,6 +1188,12 @@ fn s1_fuzz_decode_block_v03() {
     let mut findings: Vec<Finding> = Vec::new();
     let mut stats = Stats::default();
     let dec: &Decode = &|b: &[u8]| v03::decode_block_v03(b).map(|_| ());
-    run_families("block", dec, block_families(&corpus), &mut findings, &mut stats);
+    run_families(
+        "block",
+        dec,
+        block_families(&corpus),
+        &mut findings,
+        &mut stats,
+    );
     finish("block", t0, &findings, &stats, dec);
 }

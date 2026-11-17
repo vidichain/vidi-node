@@ -94,17 +94,10 @@ impl FleetLock {
         let path = std::env::temp_dir().join("tnet-node-fleet-drill.lock");
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
-            match OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&path)
-            {
+            match OpenOptions::new().create_new(true).write(true).open(&path) {
                 Ok(mut f) => {
                     let _ = writeln!(f, "{label} pid={}", std::process::id());
-                    return FleetLock {
-                        path,
-                        noop: false,
-                    };
+                    return FleetLock { path, noop: false };
                 }
                 Err(_) if Instant::now() < deadline => {
                     // A lock older than 10 minutes is a crashed run's

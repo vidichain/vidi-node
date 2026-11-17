@@ -153,7 +153,10 @@ fn wait_rpc_down(addr: &str) {
             return;
         }
         if Instant::now() >= deadline {
-            panic!("rpc {} still accepting 10s after the child was killed", addr);
+            panic!(
+                "rpc {} still accepting 10s after the child was killed",
+                addr
+            );
         }
         thread::sleep(Duration::from_millis(200));
     }
@@ -161,11 +164,9 @@ fn wait_rpc_down(addr: &str) {
 
 /// One JSON-line rpc call: connect, write one line, read one line back.
 fn rpc_call(addr: &str, request: &str) -> Value {
-    let stream = TcpStream::connect(addr)
-        .unwrap_or_else(|e| panic!("connect node rpc {}: {}", addr, e));
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .ok();
+    let stream =
+        TcpStream::connect(addr).unwrap_or_else(|e| panic!("connect node rpc {}: {}", addr, e));
+    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
     let mut stream = stream;
     stream
         .write_all(request.as_bytes())
@@ -182,8 +183,12 @@ fn rpc_call(addr: &str, request: &str) -> Value {
     if line.is_empty() {
         panic!("empty rpc response from {} for {}", addr, request);
     }
-    serde_json::from_str(line)
-        .unwrap_or_else(|e| panic!("bad rpc json from {} for {}: {} ({})", addr, request, line, e))
+    serde_json::from_str(line).unwrap_or_else(|e| {
+        panic!(
+            "bad rpc json from {} for {}: {} ({})",
+            addr, request, line, e
+        )
+    })
 }
 
 /// Current chain tip of a node as (height, hash-hex).
@@ -250,7 +255,11 @@ fn miner_with_body(body: u8) -> [u8; 33] {
 /// return the full block wire as lowercase hex (the rpc hit "face").
 fn build_empty_face(height: u64, prev_hex: &str, ts: u64, miner: [u8; 33]) -> String {
     let prev_bytes = tx::hex_to_bytes(prev_hex).expect("parse prev hash hex");
-    assert_eq!(prev_bytes.len(), 32, "prev hash hex must decode to 32 bytes");
+    assert_eq!(
+        prev_bytes.len(),
+        32,
+        "prev hash hex must decode to 32 bytes"
+    );
     let mut prev = [0u8; 32];
     prev.copy_from_slice(&prev_bytes);
 
@@ -294,9 +303,9 @@ fn submit_hit_expect_degraded(addr: &str, face: &str, label: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let resp = submit_hit(addr, face);
-        let hitr = resp.get("hitr").unwrap_or_else(|| {
-            panic!("{} hit response has no hitr field: {}", label, resp)
-        });
+        let hitr = resp
+            .get("hitr")
+            .unwrap_or_else(|| panic!("{} hit response has no hitr field: {}", label, resp));
         let ok = hitr.get("ok").and_then(Value::as_bool);
         let degraded = hitr.get("degraded").and_then(Value::as_bool);
         if ok == Some(true) && degraded == Some(true) {
@@ -395,7 +404,10 @@ fn fc8_three_replica_disconnect_drill() {
             out
         );
     }
-    println!("fc8: phase 2 followers up (F1 rpc {}, F2 rpc {})", rpc_f1, rpc_f2);
+    println!(
+        "fc8: phase 2 followers up (F1 rpc {}, F2 rpc {})",
+        rpc_f1, rpc_f2
+    );
 
     // ---- phase 3: normal sync of two empty blocks through the ordering node ----
     let base_ts = now_unix();
@@ -406,7 +418,9 @@ fn fc8_three_replica_disconnect_drill() {
     let face1 = build_empty_face(1, &prev1_hex, base_ts + 1, miner_sync);
     let r1 = submit_hit(&rpc_o, &face1);
     assert_eq!(
-        r1.get("hitr").and_then(|h| h.get("ok")).and_then(Value::as_bool),
+        r1.get("hitr")
+            .and_then(|h| h.get("ok"))
+            .and_then(Value::as_bool),
         Some(true),
         "ordering hitr for block 1 must be ok:true (response: {})",
         r1
@@ -416,7 +430,9 @@ fn fc8_three_replica_disconnect_drill() {
     let face2 = build_empty_face(2, &tip1.1, base_ts + 2, miner_sync);
     let r2 = submit_hit(&rpc_o, &face2);
     assert_eq!(
-        r2.get("hitr").and_then(|h| h.get("ok")).and_then(Value::as_bool),
+        r2.get("hitr")
+            .and_then(|h| h.get("ok"))
+            .and_then(Value::as_bool),
         Some(true),
         "ordering hitr for block 2 must be ok:true (response: {})",
         r2
@@ -453,7 +469,10 @@ fn fc8_three_replica_disconnect_drill() {
 
     let resp_da = submit_hit_expect_degraded(&rpc_f1, &face_da, "F1");
     assert_eq!(
-        resp_da.get("hitr").and_then(|h| h.get("degraded")).and_then(Value::as_bool),
+        resp_da
+            .get("hitr")
+            .and_then(|h| h.get("degraded"))
+            .and_then(Value::as_bool),
         Some(true),
         "F1 hitr must carry degraded:true (response: {})",
         resp_da
@@ -468,7 +487,10 @@ fn fc8_three_replica_disconnect_drill() {
 
     let resp_db = submit_hit_expect_degraded(&rpc_f2, &face_db, "F2");
     assert_eq!(
-        resp_db.get("hitr").and_then(|h| h.get("degraded")).and_then(Value::as_bool),
+        resp_db
+            .get("hitr")
+            .and_then(|h| h.get("degraded"))
+            .and_then(Value::as_bool),
         Some(true),
         "F2 hitr must carry degraded:true (response: {})",
         resp_db
@@ -481,7 +503,10 @@ fn fc8_three_replica_disconnect_drill() {
     );
     let t2 = wait_tip_height(&rpc_f2, 3);
 
-    assert_ne!(t1.1, t2.1, "the two followers must hold divergent height-3 tips");
+    assert_ne!(
+        t1.1, t2.1,
+        "the two followers must hold divergent height-3 tips"
+    );
     println!(
         "fc8: phase 5 divergence captured: F1 h={} {} vs F2 h={} {}",
         t1.0, t1.1, t2.0, t2.1

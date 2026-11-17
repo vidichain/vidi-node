@@ -10,18 +10,18 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
+/// Fork choice (charter stage 2): sum-of-work selection, reorg planning, tx requeue.
+pub mod fork_choice;
 pub mod keys;
-pub mod tx;
 pub mod stake;
-pub mod wire;
-pub mod wire_bin;
+/// v0.3 native consensus state (A2): bytes-native state machine + native state root.
+pub mod state_v03;
+pub mod tx;
 /// Block v0.3 genesis face (Step 1 DRAFT — byte face NOT frozen; awaiting the
 /// revised spec table. The state machine (escrow/seal logic) is the durable part.)
 pub mod v03;
-/// v0.3 native consensus state (A2): bytes-native state machine + native state root.
-pub mod state_v03;
-/// Fork choice (charter stage 2): sum-of-work selection, reorg planning, tx requeue.
-pub mod fork_choice;
+pub mod wire;
+pub mod wire_bin;
 
 pub const GENESIS_PREV: [u8; 32] = [0u8; 32];
 pub const MAGIC: &str = "VIDI-TESTNET-v0.1";
@@ -44,7 +44,7 @@ use sha2::{Digest, Sha256};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Unit {
-    pub seed: String,          // hex64
+    pub seed: String, // hex64
     pub nonce: u64,
     pub prompt_sha: String,    // hex64 (sha256 of the prompt as 384 x i64 LE)
     pub toks: Vec<i64>,        // 4 tokens
@@ -54,14 +54,14 @@ pub struct Unit {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Block {
-    pub height: u64, // >= 1; block 1's prev = GENESIS_PREV
+    pub height: u64,  // >= 1; block 1's prev = GENESIS_PREV
     pub prev: String, // hex64
-    pub ts: u64,     // unix seconds
+    pub ts: u64,      // unix seconds
     pub bits: u32,
     pub unit: Unit,
-    pub miner: String,          // hex64 = miner address (vidi1..., derived from miner_pk)
-    pub coinbase_miner: u64,    // atoms
-    pub coinbase_stake: u64,    // atoms
+    pub miner: String, // hex64 = miner address (vidi1..., derived from miner_pk)
+    pub coinbase_miner: u64, // atoms
+    pub coinbase_stake: u64, // atoms
     // ---- v0.1 (signatures + staking tx layer) ----
     #[serde(default)]
     pub txs: Vec<crate::tx::Tx>, // in-block transactions (applied in order)
@@ -148,8 +148,11 @@ pub fn canonical_block_string_inner(b: &Block, include_sig: bool) -> String {
 ";
     }
     if include_sig {
-        s += &format!("sig {}
-", b.sig);
+        s += &format!(
+            "sig {}
+",
+            b.sig
+        );
     }
     s
 }
@@ -160,7 +163,6 @@ pub fn canonical_block_string(b: &Block) -> String {
 pub fn canonical_block_without_sig(b: &Block) -> String {
     canonical_block_string_inner(b, false)
 }
-
 
 pub fn block_hash(b: &Block) -> [u8; 32] {
     Sha256::digest(canonical_block_string(b).as_bytes()).into()
@@ -214,7 +216,11 @@ pub fn bits_for_height<F: Fn(u64) -> u64>(h: u64, ts_of: F) -> u32 {
     // v1 segment: 10-block epochs, up to RETARGET2_HEIGHT inclusive — bit-identical with historical replay
     let mut e = EPOCH_BLOCKS;
     while h > e && e <= RETARGET2_HEIGHT {
-        let el = ts_of(e).saturating_sub(if e == EPOCH_BLOCKS { 0 } else { ts_of(e - EPOCH_BLOCKS) });
+        let el = ts_of(e).saturating_sub(if e == EPOCH_BLOCKS {
+            0
+        } else {
+            ts_of(e - EPOCH_BLOCKS)
+        });
         let adj: i32 = if el < 300 {
             4
         } else if el > 1200 {
@@ -250,11 +256,10 @@ pub fn bits_for_height<F: Fn(u64) -> u64>(h: u64, ts_of: F) -> u32 {
 /// Depends on pow2 (PCG64 prompt recompute) and prims (pow_seed/fx_digest/check_target).
 pub mod validate {
     use super::*;
-    use crate::stake::StakeState;
     use crate::keys;
+    use crate::stake::StakeState;
     use pow2_pcg64::prims::{
-        check_target, fx_digest, pow_seed_with_domain, DigestArray, DOM_FX_TEST,
-        DOM_SEED_TEST,
+        check_target, fx_digest, pow_seed_with_domain, DigestArray, DOM_FX_TEST, DOM_SEED_TEST,
     };
     use pow2_pcg64::prompt_from_seed;
     use sha2::Digest as _;
@@ -298,7 +303,9 @@ pub mod validate {
     pub fn check_target_v2(digest_hex: &str, target_bits: usize) -> bool {
         let mut remaining = target_bits as i32;
         for c in digest_hex.chars() {
-            let Some(v) = c.to_digit(16) else { return false };
+            let Some(v) = c.to_digit(16) else {
+                return false;
+            };
             if v == 0 {
                 remaining -= 4;
                 if remaining <= 0 {
@@ -319,7 +326,12 @@ pub mod validate {
         hex_to_bytes(s)
     }
 
-    pub fn pow_seed_test(prev: &str, miner: &str, nonce: u64, height: u64) -> Result<String, String> {
+    pub fn pow_seed_test(
+        prev: &str,
+        miner: &str,
+        nonce: u64,
+        height: u64,
+    ) -> Result<String, String> {
         let pb = hex_to_bytes(prev)?;
         let mb = hex_to_bytes(miner)?;
         if pb.len() != 32 || mb.len() != 32 {
@@ -341,7 +353,10 @@ pub mod validate {
         state: &StakeState,
     ) -> Result<StakeState, String> {
         if b.height != tip_height + 1 {
-            return Err(format!("height discontinuity: {} vs tip {}", b.height, tip_height));
+            return Err(format!(
+                "height discontinuity: {} vs tip {}",
+                b.height, tip_height
+            ));
         }
         if b.height == 1 {
             if b.prev != bytes_hex(&GENESIS_PREV) {
@@ -360,7 +375,11 @@ pub mod validate {
             return Err("ts in the future by >300s".into());
         }
         // structure
-        if hex_to_bytes(&b.miner).map_err(|e| format!("miner: {e}"))?.len() != 32 {
+        if hex_to_bytes(&b.miner)
+            .map_err(|e| format!("miner: {e}"))?
+            .len()
+            != 32
+        {
             return Err("miner is not 32B".into());
         }
         if b.unit.toks.len() != N_NEW {
@@ -369,7 +388,11 @@ pub mod validate {
         if b.unit.toks.iter().any(|&t| t < 0 || (t as u64) >= VOCAB) {
             return Err("toks out of range".into());
         }
-        if hex_to_bytes(&b.unit.seed).map_err(|e| format!("seed: {e}"))?.len() != 32 {
+        if hex_to_bytes(&b.unit.seed)
+            .map_err(|e| format!("seed: {e}"))?
+            .len()
+            != 32
+        {
             return Err("seed is not 32B".into());
         }
         // 1. seed recompute
@@ -436,7 +459,11 @@ pub mod validate {
             return Err("miner field != sha256(miner_pk)[..32] (identity binding mismatch)".into());
         }
         let miner_balance_addr = keys::addr_of_pk(&pk_bytes);
-        if !keys::verify(&pk_bytes, canonical_block_without_sig(b).as_bytes(), &sig_bytes) {
+        if !keys::verify(
+            &pk_bytes,
+            canonical_block_without_sig(b).as_bytes(),
+            &sig_bytes,
+        ) {
             return Err("miner signature verification failed".into());
         }
         // 7. tx_root consistency
@@ -450,7 +477,13 @@ pub mod validate {
             crate::tx::verify_tx_sig(t)?;
         }
         new_state
-            .advance(b.height, &miner_balance_addr, b.coinbase_miner, b.coinbase_stake, &b.txs)
+            .advance(
+                b.height,
+                &miner_balance_addr,
+                b.coinbase_miner,
+                b.coinbase_stake,
+                &b.txs,
+            )
             .map_err(|e| format!("tx state transition failed: {e}"))?;
         Ok(new_state)
     }
@@ -516,7 +549,12 @@ pub enum NodeRpcResp {
         supply_stake: u64,
     },
     #[serde(rename = "okr")]
-    OkR { ok: bool, err: Option<String>, hash: Option<String>, height: Option<u64> },
+    OkR {
+        ok: bool,
+        err: Option<String>,
+        hash: Option<String>,
+        height: Option<u64>,
+    },
     #[serde(rename = "poolr")]
     PoolR { txs: Vec<crate::tx::Tx> },
     #[serde(rename = "txr")]
@@ -619,11 +657,23 @@ mod tests {
                 (h / 20) * 2000 + 100
             }
         };
-        assert_eq!(super::bits_for_height(1000, ts), 8, "h=1000 settles only the first 99 epochs (the last one +4)");
-        assert_eq!(super::bits_for_height(1030, ts), 4, "h>1000 settles all 100 epochs first -> 4; epoch1 unsettled, no adjustment");
+        assert_eq!(
+            super::bits_for_height(1000, ts),
+            8,
+            "h=1000 settles only the first 99 epochs (the last one +4)"
+        );
+        assert_eq!(
+            super::bits_for_height(1030, ts),
+            4,
+            "h>1000 settles all 100 epochs first -> 4; epoch1 unsettled, no adjustment"
+        );
         assert_eq!(super::bits_for_height(1031, ts), 5, "epoch1 el=1000 -> +1");
         assert_eq!(super::bits_for_height(1060, ts), 5);
-        assert_eq!(super::bits_for_height(1061, ts), 5, "epoch2 in-band -> unchanged");
+        assert_eq!(
+            super::bits_for_height(1061, ts),
+            5,
+            "epoch2 in-band -> unchanged"
+        );
         assert_eq!(super::bits_for_height(1090, ts), 5);
         assert_eq!(super::bits_for_height(1091, ts), 4, "epoch3 el=3000 -> -1");
     }
