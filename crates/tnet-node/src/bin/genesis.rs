@@ -996,6 +996,11 @@ fn admit_tx_locked(c: &mut Chain, wal: &MempoolWal, face: &[u8]) -> Result<Optio
     // push leaves the tx on disk only — the startup replay restores it. The
     // face is re-encoded from the decoded tx so the WAL always stores the
     // canonical bytes, never a caller-controlled echo.
+    //
+    // Known limit: the fsync runs under the chain lock. Acceptable while
+    // block time is far greater than fsync latency (~2 min blocks vs ~1-10 ms
+    // fsync); if block time drops below ~1 s or submit concurrency grows,
+    // switch to group commit (batch fsync across multiple submissions).
     let face_hex = hexs(&encode_tx_v03(&t).map_err(|e| format!("tx re-encode: {e}"))?);
     wal.append_add(&face_hex, &id_hex)?;
     c.mempool.push(t);
