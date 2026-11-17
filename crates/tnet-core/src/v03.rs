@@ -67,7 +67,6 @@ pub const VOUCHES_ACTIVE: bool = false;
 pub const DOMAIN_ENV: &str = "vidi/test/v0.3/env/v2";
 pub const DOMAIN_SEAL: &str = "vidi/test/v0.3/seal/v1";
 pub const DOMAIN_SEAL_LEAF: &str = "vidi/test/v0.3/seal/leaf/v1";
-pub const DOMAIN_SEAL_ROOT: &str = "vidi/test/v0.3/seal/root/v1";
 pub const DOMAIN_TX: &str = "vidi/test/v0.3/tx/v1";
 pub const DOMAIN_VOUCH: &str = "vidi/test/v0.3/vouch/v1";
 pub const DOMAIN_STATE_LEAF: &str = "vidi/test/v0.3/state/leaf/v1";
@@ -1158,16 +1157,6 @@ pub fn seal_leaf(height: u64, header_hash: &[u8; 32]) -> [u8; 32] {
     sha(&h.finalize())
 }
 
-/// root = sha256(DOMAIN_SEAL_ROOT || leaves ascending by height)
-pub fn seal_root_from_leaves(leaves: &[[u8; 32]]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(DOMAIN_SEAL_ROOT.as_bytes());
-    for l in leaves {
-        h.update(l);
-    }
-    sha(&h.finalize())
-}
-
 /// Seal signature preimage: DOMAIN_SEAL || flags || miner(33B) || first(varint) ||
 /// last(varint) || count(varint) || block_root(32B). pk is not in the message —
 /// bound to the miner identity by sha256(pk)[..32]+ver == miner.
@@ -1299,7 +1288,7 @@ pub fn validate_seal(s: &SealV03, ctx: &SealCtx) -> SealVerdict {
             leaves.len()
         ));
     }
-    if seal_root_from_leaves(&leaves) != s.block_root {
+    if merkle_root(&leaves) != s.block_root {
         return rej("seal block_root mismatch".into());
     }
     let msg = match seal_msg_bytes(s) {
@@ -1918,7 +1907,7 @@ mod tests {
 
         let leaves: Vec<[u8; 32]> =
             [3u64, 5, 9].iter().map(|&h| seal_leaf(h, &fake_hash(h))).collect();
-        let root = seal_root_from_leaves(&leaves);
+        let root = merkle_root(&leaves);
         let s = signed_seal(&sk, &pk, 3, 10, 3, root, true);
         match validate_seal(&s, &ctx(11)) {
             SealVerdict::Valid(rel) => {
@@ -1967,7 +1956,7 @@ mod tests {
         };
         let sd = signed_seal(&sk, &pk, 4, 12, 3, root, true);
         assert!(matches!(validate_seal(&sd, &ctx_dup(13)), SealVerdict::Reject(_)));
-        let other_root = seal_root_from_leaves(&[seal_leaf(3, &fake_hash(3))]);
+        let other_root = merkle_root(&[seal_leaf(3, &fake_hash(3))]);
         let sx = signed_seal(&sk, &pk, 4, 12, 2, other_root, true);
         match validate_seal(&sx, &ctx_dup(13)) {
             SealVerdict::DoubleSeal { evidence, against, .. } => {
@@ -2034,7 +2023,7 @@ mod tests {
 
         let leaves: Vec<[u8; 32]> =
             [1u64, 2].iter().map(|&h| seal_leaf(h, &fake_hash(h))).collect();
-        let root = seal_root_from_leaves(&leaves);
+        let root = merkle_root(&leaves);
         let seal = signed_seal(&sk, &pk, 1, 2, 2, root, false);
         let rel = match validate_seal(&seal, &ctx(5)) {
             SealVerdict::Valid(r) => r,
