@@ -626,6 +626,48 @@ fn decode_seal(r: &mut Reader) -> Result<SealV03, String> {
     Ok(SealV03 { carries_pk, miner, first_height, last_height, count, block_root, pk, sig })
 }
 
+/// Standalone seal wire cap (miner RPC seal submission transport boundary) —
+/// computed from the worst-case canonical encoding, not guessed. Worst seal is
+/// `carries_pk` set with u64::MAX-height varints, ML-DSA-87 witness
+/// (PK_LEN = 2592, SIG_LEN = 4627):
+///
+/// ```text
+/// flags(1) + miner(33) + first varint(<=10) + last varint(<=10) + count varint(<=10)
+///           + block_root(32) + pk(2592) + sig(4627)                    = 7,315B
+/// ```
+///
+/// That ceiling cross-validates against the spec's "Seal ≈ 7.3KB" line item.
+/// 8 KiB is the next power-of-two boundary above it (~12% headroom); the wire
+/// face is fully frozen (every field fixed-size except the three varints, all
+/// counted at max width), so no growth vector exists. Anything larger is
+/// rejected before any parsing.
+pub const SEAL_MAX_BYTES: usize = 8 * 1024;
+
+/// Standalone seal wire face (miner RPC submission): exactly the in-body
+/// encoding, re-exposed without the block wrapper — the body encoder writes
+/// `seal_face_bytes` verbatim, so bytes accepted here are byte-identical to
+/// the seal once it is mined into a block body.
+pub fn encode_seal_v03(s: &SealV03) -> Result<Vec<u8>, String> {
+    let out = seal_face_bytes(s)?;
+    if out.len() > SEAL_MAX_BYTES {
+        return Err(format!("seal wire {}B exceeds SEAL_MAX_BYTES={SEAL_MAX_BYTES}", out.len()));
+    }
+    Ok(out)
+}
+
+/// Standalone seal decode. Length-capped at SEAL_MAX_BYTES before any parsing,
+/// truncation fails closed inside the shared Reader, trailing bytes after the
+/// seal are rejected (`r.done()`).
+pub fn decode_seal_v03(buf: &[u8]) -> Result<SealV03, String> {
+    if buf.len() > SEAL_MAX_BYTES {
+        return Err(format!("seal wire {}B exceeds SEAL_MAX_BYTES={SEAL_MAX_BYTES}", buf.len()));
+    }
+    let mut r = Reader::new(buf);
+    let s = decode_seal(&mut r)?;
+    r.done().map_err(b2s)?;
+    Ok(s)
+}
+
 /// seal_id = sha256(canonical seal face).
 pub fn seal_id_v03(s: &SealV03) -> Result<[u8; 32], String> {
     Ok(sha(&seal_face_bytes(s)?))
@@ -1907,6 +1949,105 @@ mod tests {
         let err = decode_tx_v03(&at_cap).unwrap_err();
         assert!(
             !err.contains("TX_MAX_BYTES"),
+            "at-cap buffer must not be rejected by the cap itself: {err}"
+        );
+    }
+
+    /// Standalone seal wire face roundtrip: bit-exact, canonical re-encode,
+    /// seal_id identical in and out of the wire face, and the wire bytes equal
+    /// the in-body form (body encoder writes seal_face_bytes verbatim).
+    #[test]
+    fn seal_standalone_roundtrip() {
+        let full = SealV03 {
+            carries_pk: true,
+            miner: fixed_addr(0x51),
+            first_height: 300, // 2-byte varint
+            last_height: 100_000, // 3-byte varint
+            count: 17,
+            block_root: fake_hash(9),
+            pk: Some(vec![7u8; keys::PK_LEN]),
+            sig: vec![0xcdu8; keys::SIG_LEN],
+        };
+        let slim = SealV03 {
+            carries_pk: false,
+            miner: fixed_addr(0x52),
+            first_height: 1,
+            last_height: 8,
+            count: 8,
+            block_root: fake_hash(10),
+            pk: None,
+            sig: vec![0xceu8; keys::SIG_LEN],
+        };
+        for s in [full, slim] {
+            let enc = encode_seal_v03(&s).unwrap();
+            assert!(enc.len() <= SEAL_MAX_BYTES, "encoded seal must sit under the cap");
+            assert_eq!(enc, seal_face_bytes(&s).unwrap(), "wire face must equal the in-body form");
+            let dec = decode_seal_v03(&enc).unwrap();
+            assert_eq!(dec, s, "standalone roundtrip must be bit-exact");
+            assert_eq!(encode_seal_v03(&dec).unwrap(), enc, "re-encode must be canonical");
+            assert_eq!(
+                seal_id_v03(&dec).unwrap(),
+                seal_id_v03(&s).unwrap(),
+                "seal_id must be identical in and out of the wire face"
+            );
+        }
+    }
+
+    /// Standalone seal decode rejects trailing bytes after the seal.
+    #[test]
+    fn seal_standalone_rejects_trailing() {
+        let s = SealV03 {
+            carries_pk: false,
+            miner: fixed_addr(0x53),
+            first_height: 3,
+            last_height: 10,
+            count: 3,
+            block_root: fake_hash(11),
+            pk: None,
+            sig: vec![1u8; keys::SIG_LEN],
+        };
+        let mut enc = encode_seal_v03(&s).unwrap();
+        enc.push(0x00);
+        assert!(decode_seal_v03(&enc).is_err(), "trailing byte must be rejected");
+        let mut enc2 = encode_seal_v03(&s).unwrap();
+        enc2.extend_from_slice(&encode_seal_v03(&s).unwrap()); // a whole second seal
+        assert!(decode_seal_v03(&enc2).is_err(), "concatenated seals must be rejected");
+    }
+
+    /// Standalone seal decode fails closed on truncation at every cut point
+    /// (long form with the pk segment, so cuts land inside every field class).
+    #[test]
+    fn seal_standalone_rejects_truncation() {
+        let s = SealV03 {
+            carries_pk: true,
+            miner: fixed_addr(0x54),
+            first_height: 300,
+            last_height: 100_000,
+            count: 17,
+            block_root: fake_hash(12),
+            pk: Some(vec![9u8; keys::PK_LEN]),
+            sig: vec![2u8; keys::SIG_LEN],
+        };
+        let enc = encode_seal_v03(&s).unwrap();
+        for cut in [0, 1, enc.len() / 2, enc.len() - 2, enc.len() - 1] {
+            assert!(
+                decode_seal_v03(&enc[..cut]).is_err(),
+                "truncation at {cut} must be rejected"
+            );
+        }
+        assert!(decode_seal_v03(&[]).is_err(), "empty buffer rejected");
+    }
+
+    /// Standalone seal decode enforces SEAL_MAX_BYTES before parsing (fail-closed).
+    #[test]
+    fn seal_standalone_rejects_oversized() {
+        let big = vec![0u8; SEAL_MAX_BYTES + 1];
+        assert!(decode_seal_v03(&big).is_err(), "over-cap buffer rejected outright");
+        let at_cap = vec![0u8; SEAL_MAX_BYTES];
+        // exactly at the cap parses (and fails as garbage — but must not trip the cap)
+        let err = decode_seal_v03(&at_cap).unwrap_err();
+        assert!(
+            !err.contains("SEAL_MAX_BYTES"),
             "at-cap buffer must not be rejected by the cap itself: {err}"
         );
     }
