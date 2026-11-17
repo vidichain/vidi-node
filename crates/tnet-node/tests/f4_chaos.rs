@@ -1,0 +1,279 @@
+//! F4 chaos drill: disk-full semantics on the commit path.
+//!
+//! Contract under test: when the ledger append fails (disk full, here
+//! simulated with a read-only ledger file — the same "write refused" class),
+//! commit_row must fail BEFORE any in-memory mutation (atomicity), the hit
+//! must be rejected loudly, the chain must refuse to advance, and after the
+//! condition clears the SAME block must commit cleanly with zero corruption.
+//!
+//! The other F4 faces are covered by existing drills: kill-mid-append and
+//! bad-ledger-row by e1_ledger_integrity, gossip disconnect/rejoin by fc8
+//! (ordering down, degraded, authority override on reconnect) and p34
+//! (late-join backfill), follower restart by fc6 phase B.
+
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tnet_core::tx::hex_to_bytes;
+use tnet_core::v03::{
+    assemble_block, block_hash_v03, encode_block_v03, pow_seed_v03, AssembleParams, BodyV03,
+};
+use tnet_core::START_BITS;
+
+mod common;
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock is after the unix epoch")
+        .as_secs()
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{:02x}", b));
+    }
+    s
+}
+
+static DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let n = DIR_SEQ.fetch_add(1, Ordering::SeqCst);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "f4-{}-{}-{}-{}",
+        std::process::id(),
+        nanos,
+        n,
+        label
+    ));
+    fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("f4: create temp dir: {e}"));
+    dir
+}
+
+fn spawn_node(exe: &str, args: &[String], data: &Path, tag: &str) -> (ChildGuard, PathBuf) {
+    let stdout_log = data.join(format!("{tag}-stdout.log"));
+    let stderr_log = data.join(format!("{tag}-stderr.log"));
+    let out_f =
+        File::create(&stdout_log).unwrap_or_else(|e| panic!("f4: create {tag} stdout: {e}"));
+    let err_f =
+        File::create(&stderr_log).unwrap_or_else(|e| panic!("f4: create {tag} stderr: {e}"));
+    let child = Command::new(exe)
+        .args(args)
+        .env("TN_TEST_SKIP_GPU", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out_f))
+        .stderr(Stdio::from(err_f))
+        .spawn()
+        .unwrap_or_else(|e| panic!("f4: spawn {tag}: {e}"));
+    (ChildGuard { child }, stdout_log)
+}
+
+struct ChildGuard {
+    child: Child,
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn wait_rpc_ready(addr: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if TcpStream::connect(addr).is_ok() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!("f4: rpc {addr} not ready within 30s");
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn rpc_call(addr: &str, body: &str) -> serde_json::Value {
+    let stream = TcpStream::connect(addr).expect("f4: rpc connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut writer = stream.try_clone().expect("f4: try_clone");
+    writeln!(writer, "{body}").expect("f4: rpc send");
+    writer.flush().unwrap();
+    let mut line = String::new();
+    BufReader::new(stream)
+        .read_line(&mut line)
+        .expect("f4: rpc read");
+    serde_json::from_str(line.trim()).expect("f4: rpc decode")
+}
+
+fn get_tip(addr: &str) -> (u64, String) {
+    let t = &rpc_call(addr, "{\"tip\":null}")["tip"];
+    (
+        t["height"].as_u64().unwrap(),
+        t["hash"].as_str().unwrap().to_string(),
+    )
+}
+
+fn build_block(height: u64, tip_hash: &str) -> (String, String) {
+    let prev_bytes = hex_to_bytes(tip_hash).expect("f4: tip hex");
+    let mut prev = [0u8; 32];
+    prev.copy_from_slice(&prev_bytes);
+    let params = AssembleParams {
+        height,
+        prev,
+        ts: now_unix() + height,
+        bits: START_BITS as u8,
+        miner: {
+            let mut a = [0u8; 33];
+            a[0] = 0x01;
+            a
+        },
+        state_root: None,
+        base_fee: 0,
+        fee_burned: 0,
+    };
+    let body = BodyV03 {
+        txs: Vec::new(),
+        seals: Vec::new(),
+        vouches: Vec::new(),
+    };
+    let mut block = assemble_block(&params, &body).unwrap_or_else(|e| panic!("f4: assemble: {e}"));
+    block.header.unit.seed = pow_seed_v03(&block.header, block.header.unit.nonce)
+        .unwrap_or_else(|e| panic!("f4: seed: {e}"));
+    let face = encode_block_v03(&block).unwrap_or_else(|e| panic!("f4: encode: {e}"));
+    let hash = block_hash_v03(&block).unwrap_or_else(|e| panic!("f4: hash: {e}"));
+    (to_hex(&face), to_hex(&hash))
+}
+
+#[test]
+fn f4_ledger_write_refusal_is_atomic_and_recoverable() {
+    let _fleet = common::FleetLock::acquire("f4");
+    let exe = env!("CARGO_BIN_EXE_vidid-genesis");
+
+    let dir = unique_temp_dir("ordering");
+    let rpc_r = common::reserve_port();
+    let gossip_r = common::reserve_port();
+    let rpc = format!("127.0.0.1:{}", rpc_r.port());
+    let args = vec![
+        "--mode".into(),
+        "ordering".into(),
+        "--data".into(),
+        dir.to_string_lossy().into_owned(),
+        "--rpc".into(),
+        rpc.clone(),
+        "--gossip".into(),
+        format!("127.0.0.1:{}", gossip_r.port()),
+    ];
+    drop(rpc_r);
+    drop(gossip_r);
+    let (mut node, log) = spawn_node(exe, &args, &dir, "ordering");
+    wait_rpc_ready(&rpc);
+
+    // two clean blocks
+    for h in 1..=2u64 {
+        let (_tip_h, tip_hash) = get_tip(&rpc);
+        let (face, _hash) = build_block(h, &tip_hash);
+        let hitr = rpc_call(&rpc, &format!(r#"{{"hit":{{"face":"{face}"}}}}"#));
+        assert_eq!(
+            hitr["hitr"]["ok"].as_bool(),
+            Some(true),
+            "f4: hit h{h}: {hitr}"
+        );
+    }
+    let ledger = dir.join("genesis_ledger.jsonl");
+    assert_eq!(fs::read(&ledger).unwrap().lines().count(), 2);
+
+    // ---- chaos: the ledger refuses writes (the disk-full class) ----
+    let mut perms = fs::metadata(&ledger).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&ledger, perms.clone()).unwrap();
+
+    let (_tip_h, tip_hash2) = get_tip(&rpc);
+    let (face3, _hash3) = build_block(3, &tip_hash2);
+    let hitr3 = rpc_call(&rpc, &format!(r#"{{"hit":{{"face":"{face3}"}}}}"#));
+    assert_eq!(
+        hitr3["hitr"]["ok"].as_bool(),
+        Some(false),
+        "f4: the commit must fail loudly under write refusal: {hitr3}"
+    );
+    let err3 = hitr3["hitr"]["err"].as_str().unwrap_or("");
+    assert!(
+        err3.contains("ledger"),
+        "f4: the rejection must name the ledger write (got {err3:?})"
+    );
+    // the chain refused to advance
+    let (tip_h_after, tip_hash_after) = get_tip(&rpc);
+    assert_eq!(
+        tip_h_after, 2,
+        "f4: tip must not advance under write refusal"
+    );
+    assert_eq!(
+        fs::read(&ledger).unwrap().lines().count(),
+        2,
+        "f4: ledger untouched"
+    );
+    assert_eq!(tip_hash_after, tip_hash2, "f4: tip hash unchanged");
+
+    // ---- recovery: writability restored -> the same block commits cleanly ----
+    perms.set_readonly(false);
+    fs::set_permissions(&ledger, perms).unwrap();
+    let hitr3b = rpc_call(&rpc, &format!(r#"{{"hit":{{"face":"{face3}"}}}}"#));
+    assert_eq!(
+        hitr3b["hitr"]["ok"].as_bool(),
+        Some(true),
+        "f4: the same block must commit after recovery: {hitr3b}"
+    );
+    let (tip_h_final, _) = get_tip(&rpc);
+    assert_eq!(tip_h_final, 3, "f4: tip advances after recovery");
+    assert_eq!(
+        fs::read(&ledger).unwrap().lines().count(),
+        3,
+        "f4: exactly three lines"
+    );
+    let _replay = wait_file_contains(&log, "genesis ledger replay:", 1); // log exists; replay check happens on restart below
+
+    // restart: the recovered ledger replays fully (no quarantine, no loss)
+    drop(node);
+    let (mut node2, log2) = spawn_node(exe, &args, &dir, "restart");
+    wait_rpc_ready(&rpc);
+    let replay = wait_file_contains(&log2, "genesis ledger replay:", 15);
+    assert!(
+        replay.contains("3 blocks ok (tip=3)"),
+        "f4: the recovered ledger must replay clean (no quarantine): {replay}"
+    );
+    assert!(
+        !fs::read_to_string(&log2)
+            .unwrap_or_default()
+            .contains("LEDGER TAIL QUARANTINE"),
+        "f4: a clean recovery must not quarantine anything"
+    );
+
+    drop(node2);
+    fs::remove_dir_all(&dir).ok();
+}
+
+fn wait_file_contains(path: &Path, needle: &str, cap_secs: u64) -> String {
+    let deadline = Instant::now() + Duration::from_secs(cap_secs);
+    loop {
+        if let Ok(content) = fs::read_to_string(path) {
+            if content.contains(needle) {
+                return content;
+            }
+        }
+        if Instant::now() >= deadline {
+            return fs::read_to_string(path).unwrap_or_default();
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
