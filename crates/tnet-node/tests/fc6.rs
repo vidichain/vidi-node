@@ -33,7 +33,7 @@
 use serde_json::Value;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -43,6 +43,9 @@ use tnet_core::v03::{
     assemble_block, block_hash_v03, encode_block_v03, AssembleParams, BodyV03,
 };
 use tnet_core::START_BITS;
+
+// shared fleet-drill helpers (reserve_port / FleetLock): tests/common/mod.rs
+mod common;
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -68,25 +71,6 @@ fn to_hex(bytes: &[u8]) -> String {
 /// First 8 hex chars of a hash string, for compact progress output only.
 fn short_hash(h: &str) -> String {
     h.chars().take(8).collect()
-}
-
-/// Pick a free TCP port by binding 127.0.0.1:0, reading the assigned port and
-/// dropping the probe listener.
-///
-/// Known tiny reuse race (accepted by the frozen contract, section 8): between
-/// dropping the probe and the child process binding the port, another process
-/// could claim it. The failure mode is a readiness timeout with the node's
-/// stdout/stderr log files preserved in its data dir, which makes the cause
-/// obvious; the contract deems retry-with-another-port acceptable but the
-/// collision probability is negligible for three short-lived spawns.
-fn free_port() -> u16 {
-    let probe = TcpListener::bind("127.0.0.1:0").expect("probe bind 127.0.0.1:0");
-    let port = probe
-        .local_addr()
-        .expect("probe listener local_addr")
-        .port();
-    drop(probe);
-    port
 }
 
 /// Monotonic counter so simultaneous dir creations inside this process can
@@ -328,6 +312,9 @@ fn wait_tips_equal(ordering_rpc: &str, follower_rpcs: &[&str], cap_secs: u64, ph
 
 #[test]
 fn fc6_replica_consistency_and_restart() {
+    // Loud, patient arbitration against a concurrent cargo-test invocation
+    // running another fleet drill (see common::FleetLock).
+    let _fleet = common::FleetLock::acquire("fc6");
     let exe = env!("CARGO_BIN_EXE_vidid-genesis");
     println!("fc6: starting fc6_replica_consistency_and_restart");
 
@@ -337,18 +324,22 @@ fn fc6_replica_consistency_and_restart() {
     let dir_f2 = unique_temp_dir("follower2");
     println!("fc6: data dirs: {} | {} | {}", dir_o.display(), dir_f1.display(), dir_f2.display());
 
-    // ---- Phase A, step 2: free ports --------------------------------------
-    // Three RPC ports plus the ordering gossip port (four probes total). The
-    // tiny reuse race between probe drop and child bind is documented on
-    // free_port() and accepted per the frozen contract, section 8.
-    let rpc_o_port = free_port();
-    let rpc_f1_port = free_port();
-    let rpc_f2_port = free_port();
-    let gossip_o_port = free_port();
-    let rpc_o = format!("127.0.0.1:{rpc_o_port}");
-    let rpc_f1 = format!("127.0.0.1:{rpc_f1_port}");
-    let rpc_f2 = format!("127.0.0.1:{rpc_f2_port}");
-    let gossip_o = format!("127.0.0.1:{gossip_o_port}");
+    // ---- Phase A, step 2: reserve ports ------------------------------------
+    // Three RPC ports plus the ordering gossip port (four reservations). Each
+    // reservation is a HELD listener (common::reserve_port): the kernel cannot
+    // re-hand a co-held port and no outside process can take it during the
+    // probe→spawn window; every guard drops at the statement immediately
+    // before its node's spawn. (The old probe-and-drop free_port documented
+    // and accepted the reuse race per the frozen contract, section 8 — the
+    // race is closed, the contract note retired with it.)
+    let rpc_o_r = common::reserve_port();
+    let rpc_f1_r = common::reserve_port();
+    let rpc_f2_r = common::reserve_port();
+    let gossip_o_r = common::reserve_port();
+    let rpc_o = format!("127.0.0.1:{}", rpc_o_r.port());
+    let rpc_f1 = format!("127.0.0.1:{}", rpc_f1_r.port());
+    let rpc_f2 = format!("127.0.0.1:{}", rpc_f2_r.port());
+    let gossip_o = format!("127.0.0.1:{}", gossip_o_r.port());
     println!(
         "fc6: ports: ordering rpc={rpc_o} gossip={gossip_o} | f1 rpc={rpc_f1} | f2 rpc={rpc_f2}"
     );
@@ -389,10 +380,14 @@ fn fc6_replica_consistency_and_restart() {
         gossip_o.clone(),
     ];
 
+    drop(rpc_o_r);
+    drop(gossip_o_r);
     let (mut ordering_node, ordering_stdout, _ordering_stderr) =
         spawn_node(exe, &ordering_args, &dir_o, "ordering");
+    drop(rpc_f1_r);
     let (mut follower1_node, follower1_stdout, _follower1_stderr) =
         spawn_node(exe, &follower1_args, &dir_f1, "follower1");
+    drop(rpc_f2_r);
     let (mut follower2_node, follower2_stdout, _follower2_stderr) =
         spawn_node(exe, &follower2_args, &dir_f2, "follower2");
     // From here on every spawned node is guarded: any panic kills them all.

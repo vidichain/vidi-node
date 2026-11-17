@@ -24,7 +24,7 @@
 // compliance with the License.
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -32,6 +32,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tnet_core::v03::{assemble_block, encode_block_v03, AssembleParams, BodyV03};
 use tnet_core::{tx, START_BITS};
+
+// shared fleet-drill helpers (reserve_port / FleetLock): tests/common/mod.rs
+mod common;
 
 // ---------------- small utilities ----------------
 
@@ -54,15 +57,6 @@ fn unique_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("fc8_{}_{}_{}", label, std::process::id(), nanos));
     std::fs::create_dir_all(&dir).expect("create temp data dir");
     dir
-}
-
-/// Ephemeral port: bind 127.0.0.1:0, read the actual port, drop the listener.
-/// Small bind races are acceptable per the test conventions.
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    let port = listener.local_addr().expect("local addr").port();
-    drop(listener);
-    port
 }
 
 fn addr_of(port: u16) -> String {
@@ -330,16 +324,28 @@ fn submit_hit_expect_degraded(addr: &str, face: &str, label: &str) -> Value {
 
 #[test]
 fn fc8_three_replica_disconnect_drill() {
+    // Loud, patient arbitration against a concurrent cargo-test invocation
+    // running another fleet drill (see common::FleetLock).
+    let _fleet = common::FleetLock::acquire("fc8");
     // ---- phase 1: spawn the ordering node and check banner discipline ----
     let dir_o = unique_dir("ordering");
     let dir_f1 = unique_dir("follower1");
     let dir_f2 = unique_dir("follower2");
 
-    let rpc_o = addr_of(free_port());
-    let gossip_o = addr_of(free_port());
-    let rpc_f1 = addr_of(free_port());
-    let rpc_f2 = addr_of(free_port());
+    // HELD reservations (common::reserve_port): guards drop immediately
+    // before each node's spawn; the follower rpc ports stay reserved through
+    // the ordering's readiness checks.
+    let rpc_o_r = common::reserve_port();
+    let gossip_o_r = common::reserve_port();
+    let rpc_f1_r = common::reserve_port();
+    let rpc_f2_r = common::reserve_port();
+    let rpc_o = addr_of(rpc_o_r.port());
+    let gossip_o = addr_of(gossip_o_r.port());
+    let rpc_f1 = addr_of(rpc_f1_r.port());
+    let rpc_f2 = addr_of(rpc_f2_r.port());
 
+    drop(rpc_o_r);
+    drop(gossip_o_r);
     let mut ordering = spawn_node("ordering", &dir_o, &rpc_o, Some(&gossip_o), None);
     wait_rpc_ready(&rpc_o);
 
@@ -366,7 +372,9 @@ fn fc8_three_replica_disconnect_drill() {
     );
 
     // ---- phase 2: two followers join via --peer to the ordering gossip addr ----
+    drop(rpc_f1_r);
     let mut f1 = spawn_node("follower", &dir_f1, &rpc_f1, None, Some(&gossip_o));
+    drop(rpc_f2_r);
     let mut f2 = spawn_node("follower", &dir_f2, &rpc_f2, None, Some(&gossip_o));
     wait_rpc_ready(&rpc_f1);
     wait_rpc_ready(&rpc_f2);

@@ -35,7 +35,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -45,6 +45,9 @@ use tnet_core::v03::{
     genesis_anchor, merkle_root, seal_leaf, sign_seal, tx_id_v03, tx_sign_msg, AssembleParams,
     BodyV03, SealV03, TxV03, TX_KIND_SEND,
 };
+
+// shared fleet-drill helpers (reserve_port / FleetLock): tests/common/mod.rs
+mod common;
 
 // ---------------- small helpers ----------------
 
@@ -61,13 +64,6 @@ fn synth_addr(tag: u8) -> [u8; 33] {
         *b = tag;
     }
     a
-}
-
-/// Grab a free port by binding :0 and dropping the listener (contract test
-/// convention: the small bind race is accepted).
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
-    l.local_addr().expect("local_addr").port()
 }
 
 /// Read a u64 out of a JSON object field with a loud failure.
@@ -282,6 +278,9 @@ fn build_block(
 
 #[test]
 fn fc7_reorg_semantics() {
+    // Loud, patient arbitration against a concurrent cargo-test invocation
+    // running another fleet drill (see common::FleetLock).
+    let _fleet = common::FleetLock::acquire("fc7");
     // ---- phase 0: identities, ports, dirs, spawn the follower first ----
     // M: the degraded-branch miner (escrow + seal); P: a second spender whose
     // nonce-0 tx exists on BOTH branches in different forms.
@@ -302,9 +301,16 @@ fn fc7_reorg_semantics() {
         *b = 0xB2;
     }
 
-    let follower_rpc_port = free_port();
-    let ordering_rpc_port = free_port();
-    let ordering_gossip_port = free_port();
+    // Ports are HELD reservations (common::reserve_port): the ordering ports
+    // in particular must survive the whole degraded-mode sequence below
+    // (minutes) without an outside process claiming them. Each guard drops at
+    // the statement immediately before its node's spawn.
+    let follower_rpc_r = common::reserve_port();
+    let ordering_rpc_r = common::reserve_port();
+    let ordering_gossip_r = common::reserve_port();
+    let follower_rpc_port = follower_rpc_r.port();
+    let ordering_rpc_port = ordering_rpc_r.port();
+    let ordering_gossip_port = ordering_gossip_r.port();
     let follower_rpc = format!("127.0.0.1:{follower_rpc_port}");
     let ordering_rpc = format!("127.0.0.1:{ordering_rpc_port}");
     let ordering_gossip = format!("127.0.0.1:{ordering_gossip_port}");
@@ -350,6 +356,7 @@ fn fc7_reorg_semantics() {
         "--peer".to_string(),
         ordering_gossip.clone(),
     ];
+    drop(follower_rpc_r);
     let follower = spawn_node(&follower_args, &follower_out, &follower_err);
     wait_rpc_ready(&follower_rpc, &follower_err);
     wait_file_contains(&follower_err, "TEST MODE", 10);
@@ -444,6 +451,8 @@ fn fc7_reorg_semantics() {
         "--gossip".to_string(),
         ordering_gossip.clone(),
     ];
+    drop(ordering_rpc_r);
+    drop(ordering_gossip_r);
     let ordering = spawn_node(&ordering_args, &ordering_out, &ordering_err);
     wait_rpc_ready(&ordering_rpc, &ordering_err);
     wait_file_contains(&ordering_err, "TEST MODE", 10);

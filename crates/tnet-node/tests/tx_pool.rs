@@ -27,7 +27,7 @@
 // compliance with the License.
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -39,6 +39,9 @@ use tnet_core::v03::{
     TX_KIND_SEND, TX_MAX_BYTES,
 };
 
+// shared fleet-drill helpers (reserve_port / FleetLock): tests/common/mod.rs
+mod common;
+
 // ---------------- small utilities ----------------
 
 fn unique_dir(label: &str) -> PathBuf {
@@ -49,14 +52,6 @@ fn unique_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("txpool_{}_{}_{}", label, std::process::id(), nanos));
     std::fs::create_dir_all(&dir).expect("create temp data dir");
     dir
-}
-
-/// Ephemeral port: bind 127.0.0.1:0, read the actual port, drop the listener.
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    let port = listener.local_addr().expect("local addr").port();
-    drop(listener);
-    port
 }
 
 fn addr_of(port: u16) -> String {
@@ -242,17 +237,27 @@ fn to_hex(bytes: &[u8]) -> String {
 
 #[test]
 fn tx_pool_rpc_submit_gossip_relay_and_dedupe() {
+    // Loud, patient arbitration against a concurrent cargo-test invocation
+    // running another fleet drill (see common::FleetLock).
+    let _fleet = common::FleetLock::acquire("tx_pool");
     let mut kids = Kids::new();
 
     // ---- phase 1: ordering + follower up, follower connected BEFORE submits ----
     let dir_o = unique_dir("ordering");
     let dir_f = unique_dir("follower");
-    let rpc_o = addr_of(free_port());
-    let gossip_o = addr_of(free_port());
-    let rpc_f = addr_of(free_port());
+    // HELD reservations; guards drop immediately before each node's spawn.
+    let rpc_o_r = common::reserve_port();
+    let gossip_o_r = common::reserve_port();
+    let rpc_f_r = common::reserve_port();
+    let rpc_o = addr_of(rpc_o_r.port());
+    let gossip_o = addr_of(gossip_o_r.port());
+    let rpc_f = addr_of(rpc_f_r.port());
 
+    drop(rpc_o_r);
+    drop(gossip_o_r);
     let io = kids.spawn("ordering", &dir_o, &rpc_o, Some(&gossip_o), None);
     wait_rpc_ready(&rpc_o);
+    drop(rpc_f_r);
     let _if = kids.spawn("follower", &dir_f, &rpc_f, None, Some(&gossip_o));
     wait_rpc_ready(&rpc_f);
     wait_follower_connected(&kids, io);
