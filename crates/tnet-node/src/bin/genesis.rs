@@ -459,70 +459,134 @@ fn load_chain(data: &Path) -> Chain {
     };
     let path = ledger_path(data);
     if !path.exists() {
+        // defensive: a ledger-less data dir must not inherit a stale index
+        let _ = rebuild_ledger_index(data, &[]);
         return c;
     }
-    let text = std::fs::read_to_string(&path).unwrap();
-    for (i, line) in text.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
+    // E1: byte-offset-tracked entries — (line-start offset, line text).
+    let raw = std::fs::read(&path).unwrap();
+    let mut entries: Vec<(u64, String)> = Vec::new();
+    let mut off = 0u64;
+    for chunk in raw.split_inclusive(|b| *b == b'\n') {
+        let s = String::from_utf8_lossy(chunk);
+        let t = s.trim_end_matches(['\n', '\r']);
+        if !t.trim().is_empty() {
+            entries.push((off, t.to_string()));
         }
-        let v: serde_json::Value = serde_json::from_str(line)
-            .unwrap_or_else(|e| panic!("ledger line {} parse failed: {e}", i + 1));
-        let hash_hex = v["hash"]
-            .as_str()
-            .unwrap_or_else(|| panic!("ledger line {} missing hash", i + 1));
-        let face_hex = v["face"]
-            .as_str()
-            .unwrap_or_else(|| panic!("ledger line {} missing face", i + 1));
-        let gpu = v["gpu"].as_bool().unwrap_or(false);
-        let face =
-            unhex(face_hex).unwrap_or_else(|e| panic!("ledger line {} bad face hex: {e}", i + 1));
-        let block = decode_block_v03(&face)
-            .unwrap_or_else(|e| panic!("ledger line {} decode failed: {e}", i + 1));
-        let hash = block_hash_v03(&block).unwrap();
-        assert_eq!(hexs(&hash), hash_hex, "ledger line {} hash mismatch", i + 1);
-        let prev_ok = block.header.prev == *c.hashes.last().unwrap_or(&c.anchor());
-        assert!(prev_ok, "ledger line {} prev mismatch", i + 1);
-        // Replay faithfulness: seal verdicts (releases + double-seal offenders)
-        // are recomputed against the replayed prefix, exactly like live
-        // acceptance, so the post-restart state is bit-identical to the
-        // pre-restart one (state_root checkpoints at height % 50).
-        let view = ChainView {
-            anchor: c.anchor(),
-            hashes: &c.hashes,
-            rows: &c.rows,
-            pubkeys: &c.state.pubkeys,
-            sealed_ranges: &c.state.sealed_ranges,
-        };
-        let (releases, offenders) = match validate_body_seals(&block, &view) {
-            Ok(x) => x,
-            Err(e) => panic!("ledger line {} seal replay failed: {e}", i + 1),
-        };
-        for off in &offenders {
-            c.state.slash_double_seal(off, block.header.height);
-        }
-        c.state
-            .advance_block_v03(
-                block.header.height,
-                block.header.miner,
-                &block.body.txs,
-                block.header.base_fee,
-                &releases,
-            )
-            .unwrap_or_else(|e| panic!("ledger line {} state advance failed: {e}", i + 1));
-        c.hashes.push(hash);
-        c.rows.push(Row {
-            block,
-            hash,
-            gpu_verified: gpu,
-        });
+        off += chunk.len() as u64;
     }
+    // E1 torn-tail quarantine: a kill mid-append leaves a truncated FINAL
+    // line. Only the LAST entry may fail — that is the crash window; its raw
+    // bytes are preserved in `genesis_ledger.jsonl.corrupt` and the ledger is
+    // truncated to the good prefix (loud). Any EARLIER failure is real
+    // corruption and stays a loud panic (fail-closed, never auto-dropped).
+    let mut idx_offsets: Vec<u64> = Vec::new();
+    let mut quarantined: Option<(u64, String, String)> = None;
+    for (i, (off, line)) in entries.iter().enumerate() {
+        let is_last = i + 1 == entries.len();
+        match replay_ledger_line(&mut c, line) {
+            Ok(()) => idx_offsets.push(*off),
+            Err(e) => {
+                if is_last {
+                    quarantined = Some((*off, line.clone(), e));
+                } else {
+                    panic!(
+                        "ledger line {} replay failed: {e} (mid-file corruption is fail-closed)",
+                        i + 1
+                    );
+                }
+                break;
+            }
+        }
+    }
+    if let Some((qoff, qline, reason)) = quarantined {
+        let corrupt = path.with_extension("jsonl.corrupt");
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&corrupt)
+                .unwrap_or_else(|e| panic!("quarantine open {}: {e}", corrupt.display()));
+            writeln!(f, "{qline}").unwrap_or_else(|e| panic!("quarantine write: {e}"));
+            f.sync_all()
+                .unwrap_or_else(|e| panic!("quarantine sync: {e}"));
+        }
+        {
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap_or_else(|e| panic!("ledger truncate open: {e}"));
+            f.set_len(qoff)
+                .unwrap_or_else(|e| panic!("ledger truncate to {qoff}: {e}"));
+            f.sync_all()
+                .unwrap_or_else(|e| panic!("ledger truncate sync: {e}"));
+        }
+        println!(
+            "LEDGER TAIL QUARANTINE: final line failed ({reason}); raw bytes preserved in {} and the ledger truncated to {} good bytes — crash-window recovery, not silent loss",
+            corrupt.display(),
+            qoff
+        );
+    }
+    rebuild_ledger_index(data, &idx_offsets)
+        .unwrap_or_else(|e| panic!("ledger index rebuild: {e}"));
     println!(
         "genesis ledger replay: {} blocks ok (tip={})",
         c.rows.len(),
         c.tip_height()
     );
     c
+}
+
+/// Replay ONE ledger line into the chain. All failure paths return Err —
+/// the caller decides panic (mid-file) vs quarantine (final line).
+fn replay_ledger_line(c: &mut Chain, line: &str) -> Result<(), String> {
+    let v: serde_json::Value = serde_json::from_str(line).map_err(|e| format!("parse: {e}"))?;
+    let hash_hex = v["hash"].as_str().ok_or("missing hash")?;
+    let face_hex = v["face"].as_str().ok_or("missing face")?;
+    let gpu = v["gpu"].as_bool().unwrap_or(false);
+    let face = unhex(face_hex).map_err(|e| format!("bad face hex: {e}"))?;
+    let block = decode_block_v03(&face).map_err(|e| format!("decode failed: {e}"))?;
+    let hash = block_hash_v03(&block)?;
+    if hexs(&hash) != hash_hex {
+        return Err("hash mismatch".into());
+    }
+    let prev_ok = block.header.prev == *c.hashes.last().unwrap_or(&c.anchor());
+    if !prev_ok {
+        return Err("prev mismatch".into());
+    }
+    // Replay faithfulness: seal verdicts (releases + double-seal offenders)
+    // are recomputed against the replayed prefix, exactly like live
+    // acceptance, so the post-restart state is bit-identical to the
+    // pre-restart one (state_root checkpoints at height % 50).
+    let view = ChainView {
+        anchor: c.anchor(),
+        hashes: &c.hashes,
+        rows: &c.rows,
+        pubkeys: &c.state.pubkeys,
+        sealed_ranges: &c.state.sealed_ranges,
+    };
+    let (releases, offenders) =
+        validate_body_seals(&block, &view).map_err(|e| format!("seal replay failed: {e}"))?;
+    for off in &offenders {
+        c.state.slash_double_seal(off, block.header.height);
+    }
+    c.state
+        .advance_block_v03(
+            block.header.height,
+            block.header.miner,
+            &block.body.txs,
+            block.header.base_fee,
+            &releases,
+        )
+        .map_err(|e| format!("state advance failed: {e}"))?;
+    c.hashes.push(hash);
+    c.rows.push(Row {
+        block,
+        hash,
+        gpu_verified: gpu,
+    });
+    Ok(())
 }
 
 fn append_ledger(data: &Path, row: &Row) -> Result<(), String> {
@@ -533,12 +597,59 @@ fn append_ledger(data: &Path, row: &Row) -> Result<(), String> {
         "face": hexs(&face),
         "gpu": row.gpu_verified,
     });
+    let ledger = ledger_path(data);
     let mut f = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(ledger_path(data))
+        .open(&ledger)
         .map_err(|e| format!("ledger open: {e}"))?;
-    writeln!(f, "{line}").map_err(|e| format!("ledger write: {e}"))
+    // E1: the byte offset of the line we are about to write becomes the
+    // height->offset index entry; fsync both files before returning so a
+    // crash cannot leave the ledger and its index disagreeing about a block.
+    let offset = f
+        .metadata()
+        .map_err(|e| format!("ledger metadata: {e}"))?
+        .len();
+    writeln!(f, "{line}").map_err(|e| format!("ledger write: {e}"))?;
+    f.sync_all().map_err(|e| format!("ledger sync: {e}"))?;
+    let mut idx = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(ledger_index_path(data))
+        .map_err(|e| format!("ledger index open: {e}"))?;
+    idx.write_all(&offset.to_le_bytes())
+        .map_err(|e| format!("ledger index write: {e}"))?;
+    idx.sync_all()
+        .map_err(|e| format!("ledger index sync: {e}"))?;
+    Ok(())
+}
+
+/// E1: sidecar height->offset index over the append-only ledger — one
+/// little-endian u64 per height, height h = entry h-1. Fsynced on every
+/// append; rebuilt from the ledger at every replay (atomic temp+rename).
+fn ledger_index_path(data: &Path) -> PathBuf {
+    ledger_path(data).with_extension("jsonl.idx")
+}
+
+/// Rebuild the ledger index from the good prefix's line-start offsets,
+/// atomically (temp + fsync + rename).
+fn rebuild_ledger_index(data: &Path, offsets: &[u64]) -> Result<(), String> {
+    use std::fs::OpenOptions;
+    let idx = ledger_index_path(data);
+    let tmp = idx.with_extension("jsonl.idx.tmp");
+    let mut f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&tmp)
+        .map_err(|e| format!("index tmp open: {e}"))?;
+    for o in offsets {
+        f.write_all(&o.to_le_bytes())
+            .map_err(|e| format!("index tmp write: {e}"))?;
+    }
+    f.sync_all().map_err(|e| format!("index tmp sync: {e}"))?;
+    drop(f);
+    std::fs::rename(&tmp, &idx).map_err(|e| format!("index rename: {e}"))
 }
 
 /// Seal validation shared by live acceptance and replay. `Reject` fails the
