@@ -55,12 +55,14 @@ impl<'a> Reader<'a> {
         Self { buf, pos: 0 }
     }
     pub(crate) fn take(&mut self, n: usize, what: &str) -> R<&'a [u8]> {
-        if self.pos + n > self.buf.len() {
+        let end = self.pos.checked_add(n).ok_or_else(|| BinError(format!(
+            "length overflow: pos {} + {n}B for {what}", self.pos)))?;
+        if end > self.buf.len() {
             return Err(BinError(format!("truncated {what}: need {n}B at {}, have {}",
-                self.pos, self.buf.len() - self.pos)));
+                self.pos, self.buf.len().saturating_sub(self.pos))));
         }
-        let s = &self.buf[self.pos..self.pos + n];
-        self.pos += n;
+        let s = &self.buf[self.pos..end];
+        self.pos = end;
         Ok(s)
     }
     pub(crate) fn u8(&mut self, what: &str) -> R<u8> {
