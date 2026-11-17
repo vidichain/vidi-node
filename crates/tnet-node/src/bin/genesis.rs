@@ -1,0 +1,1424 @@
+//! vidid-genesis — v0.3 testnet node (genesis plan A3b, 2026-11-17).
+//!
+//! Modes (all explicit — the has-peers heuristic is GONE):
+//! - `--mode ordering`: THE acceptance authority. Validates (cheap layer + GPU
+//!   full recompute via the miner's verify RPC), commits, and is the ONLY origin
+//!   of Blk broadcasts. Miner hits arrive via the RPC `hit` endpoint or relayed
+//!   over gossip (MSG_HIT from followers).
+//! - `--mode follower`: never accepts Hits from the network, never originates a
+//!   Blk. Syncs from its single ordering peer. A local miner hit is forwarded;
+//!   only when the ordering peer is unreachable does the hit degrade to a local
+//!   acceptance (charter §4 ruling A), reconciled by the authority override on
+//!   reconnect.
+//! - `--mode solo`: an ordering point that refuses peers entirely.
+//! - `--mode archive`: ordering with explicit full retention (loud startup log).
+//! - `--mode pruned`: ACCEPTED BUT NOT IMPLEMENTED — runs with full retention and
+//!   a loud startup warning; body pruning lands with A4's block index.
+//!
+//! Wire face (frozen contract, `.local` ops doc 2026-11-17):
+//! frames `[u32 LE payload+2][u8 ver=1][u8 mtype][payload]`, mtypes
+//! HELLO=1/TIP=2/BLOCK=3/TXS=4/HIT=5/NAK=6/GET=7/BLKS=8,
+//! Hello = varint(chain_id)+u8(wire ver)+u8(role), chain_id/wire mismatch
+//! disconnects (never a silent downgrade).
+//!
+//! The v0.2 binary (`vidid-test`) is untouched: it remains the live-fleet binary
+//! and the old-chain replay/audit tool.
+
+// Copyright 2026 The VIDI Project Authors
+// SPDX-License-Identifier: Apache-2.0
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use tnet_core::fork_choice::{chain_work, plan_reorg, requeue_txs, PlanError, MAX_REORG_DEPTH};
+use tnet_core::state_v03::{state_root_v03, StateV03};
+use tnet_core::v03::{
+    bits_for_height_v03, block_hash_v03, decode_block_v03, encode_block_v03, genesis_anchor,
+    merkle_root, pow_seed_v03, seal_id_v03, tx_id_v03, tx_root_of_body, tx_sign_msg,
+    validate_seal, validate_state_root_rule, validate_ts_v03, vouch_id_v03, BlockV03,
+    CHAIN_ID_TESTNET, FEES_ACTIVE, SealCtx, SealRelease, SealVerdict, TxV03, VOUCHES_ACTIVE,
+    MAX_TXS,
+};
+use tnet_core::wire_bin::{
+    frame, hello_decode, hello_encode, unframe, MAX_FRAME, MSG_BLKS, MSG_BLOCK, MSG_GET,
+    MSG_HELLO, MSG_HIT, MSG_NAK, MSG_TIP, PROTOCOL_VERSION, ROLE_ARCHIVE, ROLE_FOLLOWER,
+    ROLE_ORDERING, ROLE_PRUNED, ROLE_SOLO,
+};
+
+const MAX_LEDGER_TXS: usize = MAX_TXS;
+const CONN_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const GOSSIP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CONNECTIONS: usize = 16;
+/// Max blocks carried in one BLKS answer.
+const SYNC_WINDOW: u64 = 64;
+const MEMPOOL_CAP: usize = 4096;
+/// Follower reconnect backoff and TIP cadence.
+const RECONNECT_BACKOFF_S: u64 = 2;
+const TIP_CADENCE_S: u64 = 10;
+/// Test-only acceptance switch: skips the GPU full-recompute and target checks so
+/// fork-choice drills can run without miners. MUST be absent in deployment; the
+/// startup banner screams when set.
+const TEST_SKIP_GPU_ENV: &str = "TN_TEST_SKIP_GPU";
+
+fn now_s() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+}
+
+fn hexs(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Fail-closed hex decode (transport boundary only; consensus bytes stay
+/// bytes-native).
+fn unhex(s: &str) -> Result<Vec<u8>, String> {
+    tnet_core::tx::hex_to_bytes(s)
+}
+
+fn lock_ok<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match m.lock() {
+        Ok(g) => g,
+        Err(p) => {
+            eprintln!("WARN: poisoned lock recovered (ledger replay at restart is authoritative)");
+            p.into_inner()
+        }
+    }
+}
+
+fn write_varint(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+fn read_varint(buf: &[u8], pos: &mut usize, what: &str) -> Result<u64, String> {
+    let mut v: u64 = 0;
+    let mut shift = 0u32;
+    loop {
+        let b = *buf.get(*pos).ok_or_else(|| format!("truncated {what}"))?;
+        *pos += 1;
+        if shift >= 64 {
+            return Err(format!("{what}: varint too long"));
+        }
+        v |= ((b & 0x7f) as u64) << shift;
+        if b & 0x80 == 0 {
+            return Ok(v);
+        }
+        shift += 7;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    Ordering,
+    Follower,
+    Solo,
+    Archive,
+    Pruned,
+}
+
+impl Mode {
+    fn parse(s: &str) -> Option<Mode> {
+        Some(match s {
+            "ordering" => Mode::Ordering,
+            "follower" => Mode::Follower,
+            "solo" => Mode::Solo,
+            "archive" => Mode::Archive,
+            "pruned" => Mode::Pruned,
+            _ => return None,
+        })
+    }
+    /// Solo binds no gossip socket and accepts no peers at all.
+    fn binds_gossip(self) -> bool {
+        !matches!(self, Mode::Solo | Mode::Follower)
+    }
+    /// The acceptance-authority family (local hits run the full acceptance chain).
+    fn is_ordering_family(self) -> bool {
+        !matches!(self, Mode::Follower)
+    }
+    fn role(self) -> u8 {
+        match self {
+            Mode::Ordering => ROLE_ORDERING,
+            Mode::Follower => ROLE_FOLLOWER,
+            Mode::Solo => ROLE_SOLO,
+            Mode::Archive => ROLE_ARCHIVE,
+            Mode::Pruned => ROLE_PRUNED,
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Mode::Ordering => "ordering",
+            Mode::Follower => "follower",
+            Mode::Solo => "solo",
+            Mode::Archive => "archive",
+            Mode::Pruned => "pruned",
+        }
+    }
+}
+
+/// One accepted block + its header hash + honest gpu flag.
+#[derive(Clone, Debug)]
+struct Row {
+    block: BlockV03,
+    hash: [u8; 32],
+    gpu_verified: bool,
+}
+
+struct Chain {
+    rows: Vec<Row>,
+    hashes: Vec<[u8; 32]>,
+    state: StateV03,
+    mempool: Vec<TxV03>,
+}
+
+impl Chain {
+    fn tip_height(&self) -> u64 {
+        self.rows.len() as u64
+    }
+    fn tip_hash(&self) -> [u8; 32] {
+        // empty chain: the genesis anchor IS the height-0 hash (spec §7.3:
+        // block 1.prev = anchor). One basis for acceptance, replay, rpc tips
+        // and gossip TIP payloads — the old zeros fallback made a block 1 that
+        // was accepted online unplayable at restart.
+        match self.hashes.last() {
+            Some(h) => *h,
+            None => self.anchor(),
+        }
+    }
+    fn anchor(&self) -> [u8; 32] {
+        genesis_anchor().unwrap_or([0u8; 32])
+    }
+}
+
+/// Immutable view of a chain prefix for seal validation. Shared by the live
+/// acceptance path and the ledger replay so the two cannot drift (replay
+/// faithfulness: releases + double-seal slashes are recomputed identically).
+struct ChainView<'a> {
+    anchor: [u8; 32],
+    hashes: &'a [[u8; 32]],
+    rows: &'a [Row],
+    pubkeys: &'a BTreeMap<[u8; 33], Vec<u8>>,
+    sealed_ranges: &'a BTreeMap<[u8; 33], Vec<(u64, u64, [u8; 32])>>,
+}
+
+/// A3 interim ledger: one JSON object per line — hash hex, hex-encoded v0.3 face,
+/// honest gpu flag. The BINARY ledger (hash 32B + face) lands with A4's block
+/// index; this format replays through decode_block_v03 unchanged.
+fn ledger_path(data: &Path) -> PathBuf {
+    data.join("genesis_ledger.jsonl")
+}
+
+fn load_chain(data: &Path) -> Chain {
+    let mut c = Chain {
+        rows: vec![],
+        hashes: vec![],
+        state: StateV03::default(),
+        mempool: vec![],
+    };
+    let path = ledger_path(data);
+    if !path.exists() {
+        return c;
+    }
+    let text = std::fs::read_to_string(&path).unwrap();
+    for (i, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let v: serde_json::Value = serde_json::from_str(line)
+            .unwrap_or_else(|e| panic!("ledger line {} parse failed: {e}", i + 1));
+        let hash_hex =
+            v["hash"].as_str().unwrap_or_else(|| panic!("ledger line {} missing hash", i + 1));
+        let face_hex =
+            v["face"].as_str().unwrap_or_else(|| panic!("ledger line {} missing face", i + 1));
+        let gpu = v["gpu"].as_bool().unwrap_or(false);
+        let face =
+            unhex(face_hex).unwrap_or_else(|e| panic!("ledger line {} bad face hex: {e}", i + 1));
+        let block = decode_block_v03(&face)
+            .unwrap_or_else(|e| panic!("ledger line {} decode failed: {e}", i + 1));
+        let hash = block_hash_v03(&block).unwrap();
+        assert_eq!(hexs(&hash), hash_hex, "ledger line {} hash mismatch", i + 1);
+        let prev_ok = block.header.prev == *c.hashes.last().unwrap_or(&c.anchor());
+        assert!(prev_ok, "ledger line {} prev mismatch", i + 1);
+        // Replay faithfulness: seal verdicts (releases + double-seal offenders)
+        // are recomputed against the replayed prefix, exactly like live
+        // acceptance, so the post-restart state is bit-identical to the
+        // pre-restart one (state_root checkpoints at height % 50).
+        let view = ChainView {
+            anchor: c.anchor(),
+            hashes: &c.hashes,
+            rows: &c.rows,
+            pubkeys: &c.state.pubkeys,
+            sealed_ranges: &c.state.sealed_ranges,
+        };
+        let (releases, offenders) = match validate_body_seals(&block, &view) {
+            Ok(x) => x,
+            Err(e) => panic!("ledger line {} seal replay failed: {e}", i + 1),
+        };
+        for off in &offenders {
+            c.state.slash_double_seal(off, block.header.height);
+        }
+        c.state
+            .advance_block_v03(
+                block.header.height,
+                block.header.miner,
+                &block.body.txs,
+                block.header.base_fee,
+                &releases,
+            )
+            .unwrap_or_else(|e| panic!("ledger line {} state advance failed: {e}", i + 1));
+        c.hashes.push(hash);
+        c.rows.push(Row { block, hash, gpu_verified: gpu });
+    }
+    println!("genesis ledger replay: {} blocks ok (tip={})", c.rows.len(), c.tip_height());
+    c
+}
+
+fn append_ledger(data: &Path, row: &Row) -> Result<(), String> {
+    use std::fs::OpenOptions;
+    let face = encode_block_v03(&row.block)?;
+    let line = serde_json::json!({
+        "hash": hexs(&row.hash),
+        "face": hexs(&face),
+        "gpu": row.gpu_verified,
+    });
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(ledger_path(data))
+        .map_err(|e| format!("ledger open: {e}"))?;
+    writeln!(f, "{line}").map_err(|e| format!("ledger write: {e}"))
+}
+
+/// Seal validation shared by live acceptance and replay. `Reject` fails the
+/// whole block; `DoubleSeal` is per spec §4.2/§4.3: the offending seal is
+/// rejected SINGLY (no release) and its miner is returned as a slash offender —
+/// the block itself survives, the slash lands on the state projection before
+/// any release is credited (§4.3 ordering: ①validate ②reject evidence seal
+/// ③slash ④apply non-conflicting releases).
+fn validate_body_seals(
+    b: &BlockV03,
+    view: &ChainView,
+) -> Result<(Vec<SealRelease>, Vec<[u8; 33]>), String> {
+    let mut releases = Vec::new();
+    let mut offenders = Vec::new();
+    for sl in &b.body.seals {
+        let hash_of = |hh: u64| -> Option<[u8; 32]> {
+            if hh == 0 {
+                Some(view.anchor)
+            } else if hh >= 1 && hh <= view.hashes.len() as u64 {
+                Some(view.hashes[(hh - 1) as usize])
+            } else {
+                None
+            }
+        };
+        let mined_by = |hh: u64, m: &[u8; 33]| -> Option<[u8; 32]> {
+            if hh >= 1
+                && hh <= view.rows.len() as u64
+                && view.rows[(hh - 1) as usize].block.header.miner == *m
+            {
+                hash_of(hh)
+            } else {
+                None
+            }
+        };
+        let pk_of = |a: &[u8; 33]| -> Option<Vec<u8>> { view.pubkeys.get(a).cloned() };
+        let sealed_of = |a: &[u8; 33]| -> Vec<(u64, u64, [u8; 32])> {
+            view.sealed_ranges.get(a).cloned().unwrap_or_default()
+        };
+        let ctx = SealCtx {
+            current_height: b.header.height,
+            hash_of: &hash_of,
+            mined_by: &mined_by,
+            pk_of: &pk_of,
+            sealed_of: &sealed_of,
+        };
+        match validate_seal(sl, &ctx) {
+            SealVerdict::Valid(r) => releases.push(r),
+            SealVerdict::DoubleSeal { .. } => offenders.push(sl.miner),
+            SealVerdict::Reject(e) => return Err(format!("seal rejected: {e}")),
+        }
+    }
+    Ok((releases, offenders))
+}
+
+/// Acceptance phase 1 (cheap layer, pure with respect to the chain): continuity,
+/// ts, bits, state-root flag rule, ALL THREE body roots recomputed against the
+/// header, caps, target check, seal verdicts. Contract §6 order.
+fn accept_phase1(
+    c: &Chain,
+    b: &BlockV03,
+    target_check: bool,
+) -> Result<(Vec<SealRelease>, Vec<[u8; 33]>), String> {
+    if b.header.height != c.tip_height() + 1 {
+        return Err(format!(
+            "height mismatch: got {} want {}",
+            b.header.height,
+            c.tip_height() + 1
+        ));
+    }
+    if b.header.prev != c.tip_hash() {
+        return Err("prev != tip hash".into());
+    }
+    let prev_ts = c.rows.last().map(|r| r.block.header.ts).unwrap_or(0);
+    validate_ts_v03(&b.header, prev_ts, now_s())?;
+    let exp_bits = bits_for_height_v03(b.header.height, |hh| {
+        if hh == 0 || hh > c.tip_height() {
+            0
+        } else {
+            c.rows[(hh - 1) as usize].block.header.ts
+        }
+    });
+    if b.header.bits as u32 != exp_bits {
+        return Err(format!("bits mismatch: got {} want {}", b.header.bits, exp_bits));
+    }
+    validate_state_root_rule(&b.header)?;
+    // three roots recomputed vs header (byte-ordered seal/vouch ids, same sort
+    // keys as assemble_block)
+    let tx_root = tx_root_of_body(&b.body.txs)?;
+    if tx_root != b.header.tx_root {
+        return Err("tx_root mismatch (body vs header)".into());
+    }
+    let mut seal_ids: Vec<(Vec<u8>, u64, [u8; 32])> = b
+        .body
+        .seals
+        .iter()
+        .map(|s| Ok((s.miner.to_vec(), s.first_height, seal_id_v03(s)?)))
+        .collect::<Result<_, String>>()?;
+    seal_ids.sort_by(|a, z| a.0.cmp(&z.0).then(a.1.cmp(&z.1)));
+    let seals_root = merkle_root(&seal_ids.iter().map(|e| e.2).collect::<Vec<_>>());
+    if seals_root != b.header.seals_root {
+        return Err("seals_root mismatch (body vs header)".into());
+    }
+    let mut vouch_ids: Vec<(Vec<u8>, [u8; 32])> = b
+        .body
+        .vouches
+        .iter()
+        .map(|v| Ok((v.signer.to_vec(), vouch_id_v03(v)?)))
+        .collect::<Result<_, String>>()?;
+    vouch_ids.sort_by(|a, z| a.0.cmp(&z.0));
+    let vouches_root = merkle_root(&vouch_ids.iter().map(|e| e.1).collect::<Vec<_>>());
+    if vouches_root != b.header.vouches_root {
+        return Err("vouches_root mismatch (body vs header)".into());
+    }
+    if b.body.seals.len() as u32 != b.header.seals_count
+        || b.body.vouches.len() as u32 != b.header.vouches_count
+    {
+        return Err("body/header count mismatch".into());
+    }
+    if b.body.txs.len() > MAX_LEDGER_TXS {
+        return Err(format!("tx_count {} exceeds MAX_TXS", b.body.txs.len()));
+    }
+    if b.body.txs.is_empty() && b.header.tx_root != [0u8; 32] {
+        return Err("empty body must carry the zero tx_root".into());
+    }
+    if target_check
+        && !tnet_core::validate::check_target_v2(&hexs(&b.header.unit.pow_digest), b.header.bits as usize)
+    {
+        return Err("pow_digest below target (cheap layer)".into());
+    }
+    // envelope binding (cheap layer): the seed must recompute from the header's
+    // own fields (envelope hash covers every non-unit field), so a GPU proof
+    // cannot be transplanted onto a different ts/miner/prev
+    if b.header.unit.seed != pow_seed_v03(&b.header, b.header.unit.nonce)? {
+        return Err("unit.seed does not recompute from the envelope (binding failure)".into());
+    }
+    // genesis fail-closed surfaces (mirror assemble_block; acceptance must not
+    // be laxer than construction)
+    if !FEES_ACTIVE
+        && (b.header.base_fee != 0
+            || b.header.fee_burned != 0
+            || b.body.txs.iter().any(|t| t.fee != 0))
+    {
+        return Err("fee surfaces are fail-closed to zero until fees activate".into());
+    }
+    if !VOUCHES_ACTIVE && !b.body.vouches.is_empty() {
+        return Err("vouches are fail-closed to zero until vouches activate".into());
+    }
+    // duplicate tx_id rejection (defense in depth; nonce sequencing would also
+    // reject, but the block-level rule is explicit in assemble_block)
+    {
+        let mut seen = std::collections::HashSet::new();
+        for t in &b.body.txs {
+            if !seen.insert(tx_id_v03(t)?) {
+                return Err("duplicate tx_id in block (fail-closed)".into());
+            }
+        }
+    }
+    let view = ChainView {
+        anchor: c.anchor(),
+        hashes: &c.hashes,
+        rows: &c.rows,
+        pubkeys: &c.state.pubkeys,
+        sealed_ranges: &c.state.sealed_ranges,
+    };
+    validate_body_seals(b, &view)
+}
+
+/// State transition (no lock): tx signatures, then on the projection the §4.3
+/// double-seal slashes and the advance, then the state_root value check. Pure
+/// with respect to the chain — aborting here leaves no residue.
+fn state_transition(
+    proj: &mut StateV03,
+    b: &BlockV03,
+    releases: &[SealRelease],
+    offenders: &[[u8; 33]],
+) -> Result<(), String> {
+    for t in &b.body.txs {
+        let pk = t
+            .first_pk
+            .clone()
+            .or_else(|| proj.pubkeys.get(&t.from).cloned())
+            .ok_or("tx spend from an unregistered address (no pk)")?;
+        let msg = tx_sign_msg(t)?;
+        if !tnet_core::keys::verify(&pk, &msg, &t.sig) {
+            return Err("tx signature invalid".into());
+        }
+    }
+    // §4.3: slash offenders BEFORE advancing (zeroed balances are then credited
+    // only by surviving releases — deterministic for every implementation)
+    for off in offenders {
+        proj.slash_double_seal(off, b.header.height);
+    }
+    proj.advance_block_v03(
+        b.header.height,
+        b.header.miner,
+        &b.body.txs,
+        b.header.base_fee,
+        releases,
+    )?;
+    if let Some(claimed) = b.header.state_root {
+        let actual = state_root_v03(proj);
+        if actual != claimed {
+            return Err(format!(
+                "state_root mismatch: claimed {} actual {}",
+                hexs(&claimed),
+                hexs(&actual)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Commit (caller holds the lock): re-check continuity, append the ledger
+/// BEFORE any memory mutation (a failed append must leave no ghost state),
+/// then swap the state in and update the chain.
+fn commit_row(
+    c: &mut Chain,
+    data: &Path,
+    b: &BlockV03,
+    proj: StateV03,
+    gpu_flag: bool,
+) -> Result<[u8; 32], String> {
+    if b.header.height != c.tip_height() + 1 || b.header.prev != c.tip_hash() {
+        return Err("chain advanced during verification".into());
+    }
+    let hash = block_hash_v03(b)?;
+    append_ledger(data, &Row { block: b.clone(), hash, gpu_verified: gpu_flag })?;
+    c.state = proj;
+    c.mempool
+        .retain(|m| !b.body.txs.iter().any(|t| t.from == m.from && t.nonce == m.nonce));
+    c.hashes.push(hash);
+    c.rows.push(Row { block: b.clone(), hash, gpu_verified: gpu_flag });
+    println!(
+        "ACCEPT h={} hash={} txs={} seals={} gpu={gpu_flag}",
+        b.header.height,
+        hexs(&hash)[..16].to_string(),
+        b.body.txs.len(),
+        b.body.seals.len(),
+    );
+    Ok(hash)
+}
+
+/// The single choke point for chain mutation on ANY accepting mode (contract §5:
+/// local rpc hits and relayed gossip hits take the same entry). Phase 1 under
+/// the lock, the state transition without it, GPU recompute LAST (contract §6 —
+/// the most expensive gate runs only after every cheap rejection has passed),
+/// and the commit under the lock again.
+fn accept_block(
+    b: &BlockV03,
+    chain: &Arc<Mutex<Chain>>,
+    data: &Path,
+    miner_rpc: &str,
+    mode: Mode,
+) -> Result<[u8; 32], String> {
+    let skip_gpu = skip_gpu_env();
+    let (mut proj, releases, offenders) = {
+        let c = lock_ok(chain);
+        let (releases, offenders) = accept_phase1(&c, b, !skip_gpu)?;
+        (c.state.clone(), releases, offenders)
+    };
+    state_transition(&mut proj, b, &releases, &offenders)?;
+    let gpu_flag = if !skip_gpu && mode.is_ordering_family() {
+        gpu_recompute(b, miner_rpc)?;
+        true
+    } else {
+        false
+    };
+    let hash = {
+        let mut c = lock_ok(chain);
+        commit_row(&mut c, data, b, proj, gpu_flag)?
+    };
+    Ok(hash)
+}
+
+fn skip_gpu_env() -> bool {
+    std::env::var(TEST_SKIP_GPU_ENV).is_ok()
+}
+
+fn gpu_recompute(b: &BlockV03, miner_rpc: &str) -> Result<(), String> {
+    let req = serde_json::json!({
+        "verify": {
+            "seed": hexs(&b.header.unit.seed),
+            "nonce": b.header.unit.nonce,
+            "height": b.header.height,
+            "miner": hexs(&b.header.miner),
+        }
+    });
+    let resp: serde_json::Value =
+        rpc_call(miner_rpc, &req, Duration::from_secs(600))?;
+    let ok = resp["vr"]["ok"].as_bool().unwrap_or(false);
+    if !ok {
+        return Err(format!("GPU verify rejected: {}", resp["vr"]["err"]));
+    }
+    let toks: Vec<i64> = resp["vr"]["toks"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+        .unwrap_or_default();
+    if toks != b.header.unit.toks {
+        return Err(format!("GPU recompute toks divergence: {toks:?}"));
+    }
+    let ld = resp["vr"]["logits_digest"].as_str().unwrap_or("");
+    if hexs(&b.header.unit.logits_digest) != ld {
+        return Err("GPU recompute logits_digest divergence".into());
+    }
+    let ps = resp["vr"]["prompt_sha"].as_str().unwrap_or("");
+    if hexs(&b.header.unit.prompt_sha) != ps {
+        return Err("GPU recompute prompt_sha divergence".into());
+    }
+    Ok(())
+}
+
+fn rpc_call<T: serde::de::DeserializeOwned>(
+    addr: &str,
+    req: &serde_json::Value,
+    timeout: Duration,
+) -> Result<T, String> {
+    let s = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
+    s.set_read_timeout(Some(timeout)).unwrap();
+    let line = serde_json::to_string(req).unwrap();
+    let mut w = &s;
+    writeln!(w, "{line}").map_err(|e| format!("rpc send: {e}"))?;
+    let mut r = BufReader::new(s);
+    let mut resp = String::new();
+    r.read_line(&mut resp).map_err(|e| format!("rpc read: {e}"))?;
+    serde_json::from_str(resp.trim()).map_err(|e| format!("rpc decode: {e}"))
+}
+
+// ---------------- gossip transport (framed) ----------------
+
+/// Shared node context for the rpc surface and both gossip sides. Writes are
+/// always serialized through the per-connection writer mutexes so frames can
+/// never tear (rpc threads and gossip threads share sockets).
+#[derive(Clone)]
+struct GossipCtx {
+    chain: Arc<Mutex<Chain>>,
+    data: PathBuf,
+    mode: Mode,
+    miner_rpc: String,
+    /// follower side: the single ordering uplink writer
+    uplink: Arc<Mutex<Option<Arc<Mutex<TcpStream>>>>>,
+    /// ordering side: (peer addr, writer) for every live gossip connection
+    fans: Arc<Mutex<Vec<(SocketAddr, Arc<Mutex<TcpStream>>)>>>,
+}
+
+fn send_frame(w: &mut TcpStream, mtype: u8, payload: &[u8]) -> Result<(), String> {
+    let f = frame(mtype, payload);
+    w.write_all(&f).map_err(|e| format!("frame send: {e}"))
+}
+
+/// Read exactly one frame. `Ok(None)` = read timeout (idle), not an error.
+fn recv_frame(r: &mut BufReader<TcpStream>) -> Result<Option<(u8, Vec<u8>)>, String> {
+    let mut lenb = [0u8; 4];
+    match r.read_exact(&mut lenb) {
+        Ok(()) => {}
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {
+            return Ok(None);
+        }
+        Err(e) => return Err(format!("frame recv: {e}")),
+    }
+    let len = u32::from_le_bytes(lenb) as usize;
+    if len < 2 || len > MAX_FRAME {
+        return Err(format!("frame length {len} out of range"));
+    }
+    let mut buf = vec![0u8; len + 4];
+    buf[..4].copy_from_slice(&lenb);
+    r.read_exact(&mut buf[4..]).map_err(|e| format!("frame body recv: {e}"))?;
+    let (_ver, mtype, payload) = unframe(&buf).map_err(|e| format!("frame decode: {e}"))?;
+    Ok(Some((mtype, payload.to_vec())))
+}
+
+/// Gossip handshake: both sides send Hello first; chain_id / wire-version
+/// mismatch disconnects (contract §4, never a silent downgrade).
+fn gossip_handshake(sock: &mut TcpStream, my_role: u8) -> Result<(u64, u8, u8), String> {
+    send_frame(sock, MSG_HELLO, &hello_encode(CHAIN_ID_TESTNET, PROTOCOL_VERSION, my_role))?;
+    let _ = sock.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+    let mut r = BufReader::new(sock.try_clone().map_err(|e| format!("clone: {e}"))?);
+    let (mtype, payload) =
+        recv_frame(&mut r)?.ok_or_else(|| "hello handshake timed out".to_string())?;
+    if mtype != MSG_HELLO {
+        return Err(format!("hello mismatch: first frame was mtype {mtype}"));
+    }
+    let (cid, ver, role) =
+        hello_decode(&payload).map_err(|e| format!("hello mismatch: bad payload: {e}"))?;
+    if cid != CHAIN_ID_TESTNET || ver != PROTOCOL_VERSION {
+        return Err(format!(
+            "hello mismatch: their chain_id={cid} wire_version={ver} (want {CHAIN_ID_TESTNET}/{PROTOCOL_VERSION})"
+        ));
+    }
+    Ok((cid, ver, role))
+}
+
+fn tip_payload(c: &Chain) -> Vec<u8> {
+    let mut p = Vec::new();
+    write_varint(&mut p, c.tip_height());
+    p.extend_from_slice(&c.tip_hash());
+    p
+}
+
+/// Ordering-side: push a freshly accepted block to every live follower; dead
+/// writers are dropped as a side effect of the broadcast.
+fn broadcast_block(ctx: &GossipCtx, b: &BlockV03) {
+    let face = match encode_block_v03(b) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("gossip: broadcast encode failed: {e}");
+            return;
+        }
+    };
+    let f = frame(MSG_BLOCK, &face);
+    let mut fans = lock_ok(&ctx.fans);
+    fans.retain(|(_, w)| {
+        let mut w = lock_ok(w);
+        w.write_all(&f).is_ok()
+    });
+}
+
+/// Ordering-side gossip accept loop: TIP -> answer TIP; GET -> BLKS/NAK;
+/// HIT -> full acceptance (then Blk broadcast on success, NAK on failure);
+/// everything else ignored loudly. Followers never process Hits and never
+/// originate Blocks — Hit/Blk separation is the h=15 fork root-cause fix.
+fn ordering_conn_loop(sock: TcpStream, peer: SocketAddr, ctx: GossipCtx) {
+    let _ = sock.set_read_timeout(Some(GOSSIP_IDLE_TIMEOUT));
+    let mut r = match sock.try_clone() {
+        Ok(s) => BufReader::new(s),
+        Err(_) => return,
+    };
+    // replies go through the shared fan writer so they cannot tear with broadcasts
+    let my_writer = {
+        let fans = lock_ok(&ctx.fans);
+        fans.iter().find(|(a, _)| *a == peer).map(|(_, w)| w.clone())
+    };
+    let Some(my_writer) = my_writer else { return };
+    loop {
+        let (mtype, payload) = match recv_frame(&mut r) {
+            Ok(Some(x)) => x,
+            Ok(None) => continue,
+            Err(_) => break,
+        };
+        match mtype {
+            MSG_TIP => {
+                let p = {
+                    let c = lock_ok(&ctx.chain);
+                    tip_payload(&c)
+                };
+                let mut w = lock_ok(&my_writer);
+                let _ = send_frame(&mut w, MSG_TIP, &p);
+            }
+            MSG_GET => {
+                let from = read_varint(&payload, &mut 0usize, "GET height").unwrap_or(0);
+                let answer = {
+                    let c = lock_ok(&ctx.chain);
+                    if from == 0 || from > c.tip_height() {
+                        None
+                    } else {
+                        let end = c.tip_height().min(from + SYNC_WINDOW - 1);
+                        let mut buf = Vec::new();
+                        write_varint(&mut buf, end - from + 1);
+                        let mut bad = false;
+                        for h in from..=end {
+                            match encode_block_v03(&c.rows[(h - 1) as usize].block) {
+                                Ok(face) => {
+                                    write_varint(&mut buf, face.len() as u64);
+                                    buf.extend_from_slice(&face);
+                                }
+                                Err(e) => {
+                                    eprintln!("gossip: GET encode failed at h={h}: {e}");
+                                    bad = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if bad {
+                            None
+                        } else {
+                            Some(buf)
+                        }
+                    }
+                };
+                let mut w = lock_ok(&my_writer);
+                match answer {
+                    Some(p) => {
+                        let _ = send_frame(&mut w, MSG_BLKS, &p);
+                    }
+                    None => {
+                        let _ = send_frame(&mut w, MSG_NAK, b"height beyond tip");
+                    }
+                }
+            }
+            MSG_HIT => {
+                match decode_block_v03(&payload) {
+                    Ok(b) => match accept_block(&b, &ctx.chain, &ctx.data, &ctx.miner_rpc, ctx.mode)
+                    {
+                        Ok(_) => broadcast_block(&ctx, &b),
+                        Err(e) => {
+                            println!("hit relay rejected h={} err={e}", b.header.height);
+                            let mut w = lock_ok(&my_writer);
+                            let _ = send_frame(&mut w, MSG_NAK, format!("accept failed: {e}").as_bytes());
+                        }
+                    },
+                    Err(e) => {
+                        let mut w = lock_ok(&my_writer);
+                        let _ = send_frame(&mut w, MSG_NAK, format!("decode failed: {e}").as_bytes());
+                    }
+                }
+            }
+            MSG_BLOCK => {
+                eprintln!("gossip: BLOCK from peer ignored (the ordering point is the only Blk origin)");
+            }
+            other => {
+                eprintln!("gossip: unexpected mtype {other} from {peer} ignored");
+            }
+        }
+    }
+    lock_ok(&ctx.fans).retain(|(a, _)| *a != peer);
+    println!("gossip: peer {peer} disconnected");
+}
+
+/// Ordering-family gossip listener.
+fn run_gossip_listener(ctx: GossipCtx, addr: String) {
+    let listener = TcpListener::bind(&addr).expect("bind gossip listener");
+    println!("gossip listening on {addr}");
+    for st in listener.incoming() {
+        let Ok(sock) = st else { continue };
+        if lock_ok(&ctx.fans).len() >= MAX_CONNECTIONS {
+            eprintln!("gossip: connection refused, at cap ({MAX_CONNECTIONS})");
+            continue;
+        }
+        let peer = match sock.peer_addr() {
+            Ok(a) => a,
+            Err(_) => continue,
+        };
+        let mut sock = sock;
+        let ctx = ctx.clone();
+        match gossip_handshake(&mut sock, ctx.mode.role()) {
+            Err(e) => {
+                eprintln!("gossip: {e}");
+                continue;
+            }
+            Ok((_, _, peer_role)) => {
+                println!("gossip: peer {peer} connected role={peer_role}");
+                let writer = Arc::new(Mutex::new(sock.try_clone().expect("clone fan writer")));
+                lock_ok(&ctx.fans).push((peer, writer));
+                std::thread::spawn(move || ordering_conn_loop(sock, peer, ctx));
+            }
+        }
+    }
+}
+
+/// Follower-side: all writes go through the uplink writer mutex (shared with
+/// the rpc hit-forwarding path) so frames never tear.
+fn uplink_send(ctx: &GossipCtx, mtype: u8, payload: &[u8]) -> bool {
+    let up = lock_ok(&ctx.uplink).clone();
+    match up {
+        Some(w) => {
+            let mut w = lock_ok(&w);
+            send_frame(&mut w, mtype, payload).is_ok()
+        }
+        None => false,
+    }
+}
+
+fn send_tip(ctx: &GossipCtx) -> bool {
+    let p = {
+        let c = lock_ok(&ctx.chain);
+        tip_payload(&c)
+    };
+    uplink_send(ctx, MSG_TIP, &p)
+}
+
+fn send_get(ctx: &GossipCtx, from: u64) -> bool {
+    let mut p = Vec::new();
+    write_varint(&mut p, from);
+    uplink_send(ctx, MSG_GET, &p)
+}
+
+/// Follower TIP comparison (contract §4.2): ordering taller -> extend from my
+/// tip; same height different hash, or ordering LOWER (degraded local blocks) ->
+/// full branch pull; the ordering branch always wins (authority override).
+fn follower_on_tip(ctx: &GossipCtx, p_h: u64, p_hash: [u8; 32]) {
+    let (my_h, my_hash) = {
+        let c = lock_ok(&ctx.chain);
+        (c.tip_height(), c.tip_hash())
+    };
+    if p_h > my_h {
+        send_get(ctx, my_h + 1);
+    } else if p_h == my_h && p_hash != my_hash {
+        send_get(ctx, 1);
+    } else if p_h < my_h {
+        send_get(ctx, 1);
+    }
+}
+
+/// Follower BLKS handling (contract §4.3). Sequential extension when the
+/// branch builds on the local tip; otherwise fork resolution + plan_reorg +
+/// authority override (truncate, replay, apply, requeue).
+fn follower_on_blks(ctx: &GossipCtx, blocks: Vec<BlockV03>) {
+    if blocks.is_empty() {
+        eprintln!("gossip: empty BLKS ignored");
+        return;
+    }
+    let (my_h, my_hash) = {
+        let c = lock_ok(&ctx.chain);
+        (c.tip_height(), c.tip_hash())
+    };
+    if blocks[0].header.height == my_h + 1 && blocks[0].header.prev == my_hash {
+        for b in &blocks {
+            if let Err(e) = accept_block(b, &ctx.chain, &ctx.data, &ctx.miner_rpc, ctx.mode) {
+                eprintln!("gossip: BLKS apply failed at h={}: {e}", b.header.height);
+                send_tip(ctx);
+                return;
+            }
+        }
+        return;
+    }
+    // fork resolution needs the whole branch from height 1
+    if blocks[0].header.height != 1 {
+        send_get(ctx, 1);
+        return;
+    }
+    let mut hashes = Vec::with_capacity(blocks.len());
+    for b in &blocks {
+        match block_hash_v03(b) {
+            Ok(h) => hashes.push(h),
+            Err(e) => {
+                eprintln!("gossip: BLKS hash failed: {e}");
+                return;
+            }
+        }
+    }
+    // fork point = last height where the local and ordering hashes agree
+    enum Outcome {
+        Plan(tnet_core::fork_choice::ReorgPlan, Vec<TxV03>, u64, u64, u64, u64),
+        Keep(String),
+    }
+    let outcome = {
+        let c = lock_ok(&ctx.chain);
+        let anchor = c.anchor();
+        let common_top = c.tip_height().min(blocks.last().unwrap().header.height);
+        let mut fork: u64 = 0;
+        for k in (1..=common_top).rev() {
+            let mine = c.hashes[(k - 1) as usize];
+            let theirs = hashes[(k - 1) as usize];
+            if mine == theirs {
+                fork = k;
+                break;
+            }
+        }
+        let branch = &blocks[(fork as usize)..];
+        let branch_hashes = &hashes[(fork as usize)..];
+        match plan_reorg(&c.hashes, anchor, branch, branch_hashes) {
+            Ok(plan) => {
+                // pure sum-of-work comparison, logged verbatim next to the
+                // override (charter §4 ruling A): tail work above the common
+                // fork prefix
+                let mut local_tail: u64 = 0;
+                for r in &c.rows[(fork as usize)..] {
+                    local_tail = local_tail.saturating_add(
+                        tnet_core::fork_choice::block_work(r.block.header.bits).unwrap_or(0),
+                    );
+                }
+                let ordering_tail = chain_work(&plan.apply).unwrap_or(0);
+                let local_h = c.tip_height();
+                let backlog: Vec<TxV03> = c.rows[(fork as usize)..]
+                    .iter()
+                    .flat_map(|r| r.block.body.txs.iter().cloned())
+                    .collect();
+                Outcome::Plan(plan, backlog, local_tail, ordering_tail, local_h, blocks.last().unwrap().header.height)
+            }
+            Err(PlanError::TooDeep { depth }) => Outcome::Keep(format!(
+                "reorg refused: depth {depth} > {MAX_REORG_DEPTH} (keeping local chain)"
+            )),
+            Err(e) => Outcome::Keep(format!("gossip: reorg plan failed: {e:?} (keeping local chain)")),
+        }
+    };
+    match outcome {
+        Outcome::Keep(msg) => eprintln!("{msg}"),
+        Outcome::Plan(plan, backlog, local_w, ordering_w, local_h, ordering_h) => {
+            println!(
+                "REORG authority-override: local_work={local_w} (h={local_h}) vs ordering_work={ordering_w} (h={ordering_h}) -> taking ordering branch (authority override; common prefix excluded)"
+            );
+            let skip_gpu = skip_gpu_env();
+            let mut c = lock_ok(&ctx.chain);
+            if execute_reorg(&mut c, &ctx.data, plan, backlog, !skip_gpu).is_err() {
+                // logged inside; leave the chain as-is (fail-closed)
+            }
+        }
+    }
+}
+
+/// Reorg executor (caller holds the lock): truncate the ledger to the fork
+/// prefix atomically, rebuild by full replay, keep the mempool, apply the
+/// ordering branch through the same acceptance phases, then requeue the
+/// orphaned txs in block order.
+fn execute_reorg(
+    c: &mut Chain,
+    data: &Path,
+    plan: tnet_core::fork_choice::ReorgPlan,
+    backlog: Vec<TxV03>,
+    target_check: bool,
+) -> Result<(), String> {
+    let path = ledger_path(data);
+    let all = std::fs::read_to_string(&path).map_err(|e| format!("ledger read: {e}"))?;
+    let kept: Vec<&str> = all.lines().take(plan.fork_height as usize).collect();
+    let mut out = kept.join("\n");
+    if !kept.is_empty() {
+        out.push('\n');
+    }
+    let tmp = path.with_extension("jsonl.reorg");
+    std::fs::write(&tmp, out).map_err(|e| format!("ledger tmp write: {e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("ledger rename: {e}"))?;
+    let rebuilt = load_chain(data);
+    let pool = std::mem::take(&mut c.mempool);
+    *c = Chain {
+        rows: rebuilt.rows,
+        hashes: rebuilt.hashes,
+        state: rebuilt.state,
+        mempool: pool,
+    };
+    for b in &plan.apply {
+        let (releases, offenders) = accept_phase1(c, b, target_check)
+            .map_err(|e| format!("reorg branch h={} rejected: {e}", b.header.height))?;
+        let mut proj = c.state.clone();
+        state_transition(&mut proj, b, &releases, &offenders)
+            .map_err(|e| format!("reorg branch h={} transition failed: {e}", b.header.height))?;
+        commit_row(c, data, b, proj, false)
+            .map_err(|e| format!("reorg branch h={} commit failed: {e}", b.header.height))?;
+    }
+    let applied = c.state.nonces.clone();
+    let (queued, dropped) = requeue_txs(&backlog, &mut c.mempool, &applied, MEMPOOL_CAP);
+    println!(
+        "REORG apply: fork={} rolled_back={} applied={} requeued={queued} dropped={dropped} pool={}",
+        plan.fork_height,
+        plan.rollback_count,
+        plan.apply.len(),
+        c.mempool.len(),
+    );
+    Ok(())
+}
+
+/// Follower gossip read loop: immediate TIP after handshake, then TIP on every
+/// idle timeout (cadence + keepalive), plus frame handling per contract §4.1.
+fn follower_conn_loop(sock: TcpStream, ctx: GossipCtx) -> String {
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(TIP_CADENCE_S)));
+    let mut r = match sock.try_clone() {
+        Ok(s) => BufReader::new(s),
+        Err(e) => return format!("clone: {e}"),
+    };
+    send_tip(&ctx);
+    loop {
+        match recv_frame(&mut r) {
+            Err(e) => return e,
+            Ok(None) => {
+                send_tip(&ctx);
+                continue;
+            }
+            Ok(Some((mtype, payload))) => match mtype {
+                MSG_TIP => {
+                    let mut pos = 0usize;
+                    match read_varint(&payload, &mut pos, "TIP height") {
+                        Ok(h) if payload.len() >= pos + 32 => {
+                            let mut hash = [0u8; 32];
+                            hash.copy_from_slice(&payload[pos..pos + 32]);
+                            follower_on_tip(&ctx, h, hash);
+                        }
+                        _ => eprintln!("gossip: malformed TIP ignored"),
+                    }
+                }
+                MSG_BLOCK => match decode_block_v03(&payload) {
+                    Ok(b) => {
+                        let (my_h, my_hash) = {
+                            let c = lock_ok(&ctx.chain);
+                            (c.tip_height(), c.tip_hash())
+                        };
+                        if b.header.height == my_h + 1 && b.header.prev == my_hash {
+                            if let Err(e) =
+                                accept_block(&b, &ctx.chain, &ctx.data, &ctx.miner_rpc, ctx.mode)
+                            {
+                                eprintln!("gossip: BLOCK apply failed h={}: {e}", b.header.height);
+                                send_tip(&ctx);
+                            }
+                        } else {
+                            // missed a broadcast -> re-sync via TIP
+                            eprintln!(
+                                "gossip: BLOCK out of sequence h={} (tip {my_h}); requesting resync",
+                                b.header.height
+                            );
+                            send_tip(&ctx);
+                        }
+                    }
+                    Err(e) => eprintln!("gossip: BLOCK decode failed: {e}"),
+                },
+                MSG_BLKS => {
+                    let mut pos = 0usize;
+                    let parsed = read_varint(&payload, &mut pos, "BLKS count")
+                        .ok()
+                        .map(|count| {
+                            let mut blocks = Vec::new();
+                            for _ in 0..count {
+                                let Ok(len) = read_varint(&payload, &mut pos, "BLKS block len")
+                                else {
+                                    return None;
+                                };
+                                if pos + (len as usize) > payload.len() {
+                                    return None;
+                                }
+                                match decode_block_v03(&payload[pos..pos + len as usize]) {
+                                    Ok(b) => blocks.push(b),
+                                    Err(_) => return None,
+                                }
+                                pos += len as usize;
+                            }
+                            Some(blocks)
+                        });
+                    match parsed {
+                        Some(Some(blocks)) => follower_on_blks(&ctx, blocks),
+                        _ => eprintln!("gossip: malformed BLKS ignored"),
+                    }
+                }
+                MSG_NAK => {
+                    let reason = String::from_utf8_lossy(&payload);
+                    eprintln!("gossip: NAK from ordering: {reason}");
+                    send_tip(&ctx);
+                }
+                MSG_HIT | MSG_GET => {
+                    eprintln!("gossip: mtype {mtype} to a follower ignored (Hit/Blk separation)");
+                }
+                other => eprintln!("gossip: unexpected mtype {other} ignored"),
+            },
+        }
+    }
+}
+
+/// Follower connector: handshake, register the uplink, run the read loop,
+/// clear the uplink, back off, repeat forever.
+fn run_follower_connector(ctx: GossipCtx, peer: String) {
+    loop {
+        match TcpStream::connect(&peer) {
+            Err(_) => std::thread::sleep(Duration::from_secs(RECONNECT_BACKOFF_S)),
+            Ok(sock) => {
+                let mut sock = sock;
+                match gossip_handshake(&mut sock, ctx.mode.role()) {
+                    Err(e) => {
+                        eprintln!("gossip: {e}");
+                        std::thread::sleep(Duration::from_secs(RECONNECT_BACKOFF_S));
+                    }
+                    Ok((_, _, role)) => {
+                        println!("gossip: connected to ordering {peer} role={role}");
+                        let writer = sock.try_clone().ok().map(|w| Arc::new(Mutex::new(w)));
+                        *lock_ok(&ctx.uplink) = writer.clone();
+                        let err = follower_conn_loop(sock, ctx.clone());
+                        *lock_ok(&ctx.uplink) = None;
+                        eprintln!("gossip: ordering link lost ({err}); retrying in {RECONNECT_BACKOFF_S}s");
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_secs(RECONNECT_BACKOFF_S));
+    }
+}
+
+/// Follower degraded local acceptance (charter §4): full acceptance chain via
+/// the shared choke point, no GPU recompute, loud stderr, honest gpu=false.
+fn degraded_accept(
+    b: &BlockV03,
+    face: Vec<u8>,
+    ctx: &GossipCtx,
+) -> serde_json::Value {
+    match accept_block(b, &ctx.chain, &ctx.data, &ctx.miner_rpc, ctx.mode) {
+        Ok(h) => {
+            eprintln!(
+                "DEGRADED local acceptance h={} (ordering unreachable); fork-choice will reconcile",
+                b.header.height
+            );
+            serde_json::json!({"hitr": {"ok": true, "hash": hexs(&h), "height": b.header.height, "degraded": true, "_face_len": face.len()}})
+        }
+        Err(e) => serde_json::json!({"hitr": {"ok": false, "err": e}}),
+    }
+}
+
+/// Node RPC (contract §3): {"tip"} | {"hit"} | {"acct"} | {"pool"}. Hit
+/// handling: ordering-family accepts through the choke point (then broadcasts);
+/// a follower forwards to its ordering peer when connected, and only degrades
+/// to a local acceptance when the uplink is dead.
+fn run_node_rpc(addr: String, ctx: GossipCtx) {
+    let listener = TcpListener::bind(&addr).expect("bind node rpc");
+    println!("node rpc listening on {addr}");
+    let conns = Arc::new(AtomicUsize::new(0));
+    for st in listener.incoming() {
+        let Ok(s) = st else { continue };
+        if conns.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+            eprintln!("rpc: connection refused, at cap ({MAX_CONNECTIONS})");
+            drop(s);
+            continue;
+        }
+        conns.fetch_add(1, Ordering::SeqCst);
+        let conns = conns.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            struct G<'a>(&'a AtomicUsize);
+            impl Drop for G<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            let _g = G(&conns);
+            let _ = s.set_read_timeout(Some(CONN_READ_TIMEOUT));
+            let mut w = match s.try_clone() {
+                Ok(w) => w,
+                Err(_) => return,
+            };
+            let mut r = BufReader::new(s);
+            loop {
+                let mut line = String::new();
+                match r.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                if line.len() > 1_048_576 {
+                    eprintln!("rpc: oversized request line dropped");
+                    break;
+                }
+                let req: serde_json::Value = match serde_json::from_str(line.trim()) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                let resp = match req.as_object().map(|o| o.keys().next().cloned()).flatten() {
+                    Some(k) if k == "tip" => {
+                        let c = lock_ok(&ctx.chain);
+                        serde_json::json!({
+                            "tip": {
+                                "height": c.tip_height(),
+                                "hash": hexs(&c.tip_hash()),
+                            }
+                        })
+                    }
+                    Some(k) if k == "hit" => {
+                        let face_hex = req["hit"]["face"].as_str().unwrap_or("");
+                        let face = match unhex(face_hex) {
+                            Ok(f) => f,
+                            Err(_) => Vec::new(),
+                        };
+                        if face.is_empty() && !face_hex.is_empty() {
+                            serde_json::json!({"hitr": {"ok": false, "err": "bad face hex"}})
+                        } else if face.is_empty() {
+                            serde_json::json!({"hitr": {"ok": false, "err": "missing face"}})
+                        } else {
+                            match decode_block_v03(&face) {
+                                Err(e) => serde_json::json!({"hitr": {"ok": false, "err": format!("decode: {e}")}}),
+                                Ok(b) => {
+                                    if ctx.mode.is_ordering_family() {
+                                        match accept_block(&b, &ctx.chain, &ctx.data, &ctx.miner_rpc, ctx.mode) {
+                                            Ok(h) => {
+                                                broadcast_block(&ctx, &b);
+                                                serde_json::json!({"hitr": {"ok": true, "hash": hexs(&h), "height": b.header.height}})
+                                            }
+                                            Err(e) => {
+                                                println!("hit rejected h={} err={e}", b.header.height);
+                                                serde_json::json!({"hitr": {"ok": false, "err": e}})
+                                            }
+                                        }
+                                    } else {
+                                        let up = lock_ok(&ctx.uplink).clone();
+                                        match up {
+                                            Some(w) => {
+                                                let sent = {
+                                                    let mut w = lock_ok(&w);
+                                                    send_frame(&mut w, MSG_HIT, &face).is_ok()
+                                                };
+                                                if sent {
+                                                    println!("hit forwarded to ordering h={}", b.header.height);
+                                                    serde_json::json!({"hitr": {"ok": true, "forwarded": true}})
+                                                } else {
+                                                    degraded_accept(&b, face, &ctx)
+                                                }
+                                            }
+                                            None => degraded_accept(&b, face, &ctx),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(k) if k == "acct" => {
+                        let a_hex = req["acct"]["a"].as_str().unwrap_or("");
+                        let c = lock_ok(&ctx.chain);
+                        match unhex(a_hex).and_then(|b| {
+                            <[u8; 33]>::try_from(b).map_err(|_| "not 33B".to_string())
+                        }) {
+                            Ok(a) => serde_json::json!({"acct": {
+                                "balance": c.state.balances.get(&a).copied().unwrap_or(0),
+                                "locked": c.state.locked.get(&a).copied().unwrap_or(0),
+                                "nonce": c.state.nonces.get(&a).copied().unwrap_or(0),
+                                "registered": c.state.pubkeys.contains_key(&a),
+                            }}),
+                            Err(e) => serde_json::json!({"err": e}),
+                        }
+                    }
+                    Some(k) if k == "pool" => {
+                        let c = lock_ok(&ctx.chain);
+                        let ids: Vec<String> = c
+                            .mempool
+                            .iter()
+                            .map(|t| match tnet_core::v03::tx_id_v03(t) {
+                                Ok(id) => hexs(&id),
+                                Err(_) => String::new(),
+                            })
+                            .collect();
+                        serde_json::json!({"pool": {"size": c.mempool.len(), "ids": ids}})
+                    }
+                    _ => serde_json::json!({"err": "unknown rpc"}),
+                };
+                if writeln!(&mut w, "{resp}").is_err() {
+                    break;
+                }
+            }
+            println!("rpc session ended");
+        });
+    }
+}
+
+fn main() {
+    let mut data = PathBuf::from(".");
+    let mut rpc_addr = "127.0.0.1:9211".to_string();
+    let mut gossip_addr = "127.0.0.1:9212".to_string();
+    let mut miner_rpc = "127.0.0.1:9222".to_string();
+    let mut peers: Vec<String> = vec![];
+    let mut mode: Option<Mode> = None;
+    let mut selftest = false;
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--data" => data = PathBuf::from(args.next().unwrap()),
+            "--peer" => peers.push(args.next().unwrap()),
+            "--rpc" => rpc_addr = args.next().unwrap(),
+            "--gossip" => gossip_addr = args.next().unwrap(),
+            "--miner-rpc" => miner_rpc = args.next().unwrap(),
+            "--mode" => mode = Mode::parse(&args.next().unwrap_or_default()),
+            "--selftest" => selftest = true,
+            x => panic!("unknown arg {x}"),
+        }
+    }
+    let mode = mode
+        .unwrap_or_else(|| panic!("--mode is mandatory: ordering|follower|solo|archive|pruned"));
+    if selftest {
+        run_selftest();
+        return;
+    }
+    if mode == Mode::Follower && peers.len() != 1 {
+        panic!("follower mode requires exactly one --peer (the ordering point)");
+    }
+    if mode == Mode::Solo && !peers.is_empty() {
+        panic!("solo mode refuses --peer (single-machine ordering point)");
+    }
+    std::fs::create_dir_all(&data).unwrap();
+    let skip_gpu = skip_gpu_env();
+    if skip_gpu {
+        eprintln!(
+            "*** TEST MODE: GPU full recompute + target checks are SKIPPED ({TEST_SKIP_GPU_ENV} set) — NEVER deploy like this ***"
+        );
+    }
+    if mode == Mode::Pruned {
+        eprintln!(
+            "*** pruned mode: body pruning lands with A4 (block index) — running with FULL retention until then ***"
+        );
+    }
+    let chain = Arc::new(Mutex::new(load_chain(&data)));
+    {
+        let c = lock_ok(&chain);
+        println!(
+            "vidid-genesis v0.3 mode={} tip={} peers={:?} test_skip_gpu={} anchor={}",
+            mode.label(),
+            c.tip_height(),
+            peers,
+            skip_gpu,
+            hexs(&c.anchor())[..16].to_string(),
+        );
+    }
+    let ctx = GossipCtx {
+        chain: chain.clone(),
+        data: data.clone(),
+        mode,
+        miner_rpc: miner_rpc.clone(),
+        uplink: Arc::new(Mutex::new(None)),
+        fans: Arc::new(Mutex::new(Vec::new())),
+    };
+    // gossip threads per mode (contract §1 binding rules)
+    if mode.binds_gossip() {
+        let ctx2 = ctx.clone();
+        let addr = gossip_addr.clone();
+        std::thread::spawn(move || run_gossip_listener(ctx2, addr));
+    }
+    if mode == Mode::Follower {
+        let ctx2 = ctx.clone();
+        let peer = peers[0].clone();
+        std::thread::spawn(move || run_follower_connector(ctx2, peer));
+    }
+    // heartbeat (60s cadence, contract §2)
+    {
+        let chain = chain.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(60));
+            let c = lock_ok(&chain);
+            println!(
+                "vidid-genesis heartbeat mode={} tip={} pool={} balances={} pubkeys={} escrow_miners={}",
+                mode.label(),
+                c.tip_height(),
+                c.state.pool,
+                c.state.balances.len(),
+                c.state.pubkeys.len(),
+                c.state.escrow.len()
+            );
+        });
+    }
+    run_node_rpc(rpc_addr, ctx);
+}
+
+fn run_selftest() {
+    let anchor = genesis_anchor().unwrap();
+    assert_eq!(
+        hexs(&anchor),
+        "f98598e1cb7c56345ebf65ecd689710f918a58eebe8c18c32eac968f940b4ace",
+        "genesis anchor drifted"
+    );
+    println!("vidid-genesis selftest: anchor OK");
+}

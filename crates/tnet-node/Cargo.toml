@@ -8,11 +8,21 @@ homepage = "https://vidichain.org"
 description = "vidid-test - the VIDI testnet node: gossip, block submission and ledger settlement"
 keywords = ["blockchain", "node", "testnet", "p2p"]
 categories = ["network-programming", "command-line-utilities"]
+# explicit bin targets only (autodiscovery would pick up stray src files)
+autobins = false
 
-# vidid-test — testnet v0 node (charter testnet W1, first slice)
+# vidid-test — testnet v0 node (charter testnet W1, first slice). The live-fleet
+# binary: untouched by the v0.3 genesis work (rollback path stays intact).
 [[bin]]
 name = "vidid-test"
 path = "src/main.rs"
+
+# vidid-genesis — v0.3 genesis testnet node (A3b): five explicit modes,
+# Hit/Blk separation, fork-choice convergence. Does NOT replace vidid-test
+# until the genesis launch (A5).
+[[bin]]
+name = "vidid-genesis"
+path = "src/bin/genesis.rs"
 
 [dependencies]
 tnet-core = { path = "../tnet-core" }
