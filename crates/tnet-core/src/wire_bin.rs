@@ -37,20 +37,24 @@ impl std::fmt::Display for BinError {
     }
 }
 
-type R<T> = Result<T, BinError>;
-
 // ---------------- primitives ----------------
+// pub(crate): the v0.3 block face (v03.rs) reuses the exact same LEB128/zigzag
+// implementations so the two codec faces cannot drift apart. SPEC-1 (genesis Step 1)
+// additionally demands zigzag survive i64::MIN, which the old `(v << 1) ^ (v >> 63)`
+// only satisfied in release builds (debug: shift-left overflow panic). The rewrite
+// below produces byte-identical output for every input.
+pub(crate) type R<T> = Result<T, BinError>;
 
-struct Reader<'a> {
-    buf: &'a [u8],
-    pos: usize,
+pub(crate) struct Reader<'a> {
+    pub(crate) buf: &'a [u8],
+    pub(crate) pos: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn new(buf: &'a [u8]) -> Self {
+    pub(crate) fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
-    fn take(&mut self, n: usize, what: &str) -> R<&'a [u8]> {
+    pub(crate) fn take(&mut self, n: usize, what: &str) -> R<&'a [u8]> {
         if self.pos + n > self.buf.len() {
             return Err(BinError(format!("truncated {what}: need {n}B at {}, have {}",
                 self.pos, self.buf.len() - self.pos)));
@@ -59,10 +63,10 @@ impl<'a> Reader<'a> {
         self.pos += n;
         Ok(s)
     }
-    fn u8(&mut self, what: &str) -> R<u8> {
+    pub(crate) fn u8(&mut self, what: &str) -> R<u8> {
         Ok(self.take(1, what)?[0])
     }
-    fn varint(&mut self, what: &str) -> R<u64> {
+    pub(crate) fn varint(&mut self, what: &str) -> R<u64> {
         let mut v: u64 = 0;
         let mut shift = 0u32;
         loop {
@@ -80,20 +84,20 @@ impl<'a> Reader<'a> {
             }
         }
     }
-    fn zigzag(&mut self, what: &str) -> R<i64> {
+    pub(crate) fn zigzag(&mut self, what: &str) -> R<i64> {
         let v = self.varint(what)?;
         Ok(((v >> 1) as i64) ^ -((v & 1) as i64))
     }
-    fn hash32(&mut self, what: &str) -> R<String> {
+    pub(crate) fn hash32(&mut self, what: &str) -> R<String> {
         Ok(crate::tx::hex(self.take(32, what)?))
     }
-    fn pk(&mut self) -> R<String> {
+    pub(crate) fn pk(&mut self) -> R<String> {
         Ok(crate::tx::hex(self.take(PK_LEN, "pk")?))
     }
-    fn sig(&mut self) -> R<String> {
+    pub(crate) fn sig(&mut self) -> R<String> {
         Ok(crate::tx::hex(self.take(SIG_LEN, "sig")?))
     }
-    fn addr(&mut self, what: &str) -> R<String> {
+    pub(crate) fn addr(&mut self, what: &str) -> R<String> {
         let raw = self.take(33, what)?;
         let mut s = String::with_capacity(ADDR_LEN);
         s.push_str("vidi1");
@@ -103,14 +107,14 @@ impl<'a> Reader<'a> {
         crate::tx::addr_valid(&s).map_err(BinError)?;
         Ok(s)
     }
-    fn to_field(&mut self) -> R<String> {
+    pub(crate) fn to_field(&mut self) -> R<String> {
         match self.u8("to flag")? {
             0x00 => Ok(String::new()),
             0x01 => self.addr("to"),
             v => Err(BinError(format!("bad to flag: {v:#x}"))),
         }
     }
-    fn done(&self) -> R<()> {
+    pub(crate) fn done(&self) -> R<()> {
         if self.pos != self.buf.len() {
             return Err(BinError(format!(
                 "trailing bytes: {} of {} unconsumed",
@@ -122,18 +126,18 @@ impl<'a> Reader<'a> {
     }
 }
 
-struct Writer {
-    out: Vec<u8>,
+pub(crate) struct Writer {
+    pub(crate) out: Vec<u8>,
 }
 
 impl Writer {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { out: Vec::with_capacity(4096) }
     }
-    fn bytes(&mut self, b: &[u8]) {
+    pub(crate) fn bytes(&mut self, b: &[u8]) {
         self.out.extend_from_slice(b);
     }
-    fn varint(&mut self, mut v: u64) {
+    pub(crate) fn varint(&mut self, mut v: u64) {
         loop {
             let b = (v & 0x7f) as u8;
             v >>= 7;
@@ -144,10 +148,10 @@ impl Writer {
             self.out.push(b | 0x80);
         }
     }
-    fn zigzag(&mut self, v: i64) {
-        self.varint(((v << 1) ^ (v >> 63)) as u64);
+    pub(crate) fn zigzag(&mut self, v: i64) {
+        self.varint(((v as u64) << 1) ^ ((v >> 63) as u64));
     }
-    fn hash32(&mut self, hex64: &str, what: &str) -> R<()> {
+    pub(crate) fn hash32(&mut self, hex64: &str, what: &str) -> R<()> {
         let b = crate::tx::hex_to_bytes(hex64).map_err(|_| BinError(format!("bad {what} hex")))?;
         if b.len() != 32 {
             return Err(BinError(format!("{what} is not 32B")));
