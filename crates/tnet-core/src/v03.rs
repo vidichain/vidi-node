@@ -2039,6 +2039,20 @@ mod tests {
         assert_eq!(tx_root_v03(&ids), crate::stake::tx_root(&ids));
     }
 
+    /// v0.3 difficulty schedule: v2 epochs from genesis, +/-1, clamp [1,16].
+    #[test]
+    fn bits_v03_schedule() {
+        let ideal = |h: u64| h * 60; // exactly the ideal epoch length: no adjustment
+        assert_eq!(bits_for_height_v03(1, ideal), crate::START_BITS);
+        assert_eq!(bits_for_height_v03(30, ideal), crate::START_BITS);
+        assert_eq!(bits_for_height_v03(31, ideal), crate::START_BITS);
+        let fast = |h: u64| h * 30; // epoch el=900 < ideal*3/4 -> +1
+        assert_eq!(bits_for_height_v03(31, fast), crate::START_BITS + 1);
+        let slow = |h: u64| h * 200; // epoch el=6000 > ideal*3/2 -> -1
+        assert_eq!(bits_for_height_v03(31, slow), crate::START_BITS - 1);
+        assert_eq!(bits_for_height_v03(121, slow), 1, "clamps at BITS_MIN");
+    }
+
     /// Vouch face + signature roundtrip + tamper rejection.
     #[test]
     fn vouch_face_and_signature() {
