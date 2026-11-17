@@ -314,18 +314,27 @@ impl StateV03 {
     }
 
     /// Apply one tx (the caller has verified its signature). Returns the miner tip.
-    /// Atomic: the tx applies onto a projection; ANY failure rejects it with no
-    /// state change (the nonce is not consumed).
+    /// Atomic (A2 review fix): ALL mutations — registry registration, fee burn,
+    /// ops, nonce — happen on the projection and commit together; every failure
+    /// path before the commit is pure (read-only), so a rejected tx changes
+    /// nothing (no registration, no burn, no nonce).
     fn apply_tx(&mut self, h: u64, t: &crate::v03::TxV03, base_fee: u64) -> Result<u64, String> {
-        // registry first-spend: registration happens BEFORE this tx's ops run (§5,
-        // debt item ⑨ — a self-funding first spend works)
+        // pure pre-checks (read-only): fee, nonce, registry eligibility
+        let weight = tx_weight(t)?;
+        let base_charge = base_fee.saturating_mul(weight);
+        if t.fee < base_charge {
+            return Err(format!("fee {} below base charge {}", t.fee, base_charge));
+        }
+        let tip = t.fee - base_charge;
+        let want = self.nonces.get(&t.from).copied().unwrap_or(0);
+        if t.nonce != want {
+            return Err(format!("nonce mismatch: tx={} expected={}", t.nonce, want));
+        }
         match &t.first_pk {
             Some(pk) => {
-                let derived = crate::v03::addr_bytes_of_pk(pk);
-                if derived != t.from {
+                if crate::v03::addr_bytes_of_pk(pk) != t.from {
                     return Err("first-spend pk does not match the from address".into());
                 }
-                self.pubkeys.entry(t.from).or_insert_with(|| pk.clone());
             }
             None => {
                 if !self.pubkeys.contains_key(&t.from) {
@@ -333,21 +342,15 @@ impl StateV03 {
                 }
             }
         }
-        // fee wiring (§6.2): base charge burns 100%, tip goes to the miner
-        let weight = tx_weight(t)?;
-        let base_charge = base_fee.saturating_mul(weight);
-        if t.fee < base_charge {
-            return Err(format!("fee {} below base charge {}", t.fee, base_charge));
-        }
-        let tip = t.fee - base_charge;
-        self.fee_burned_total += base_charge;
-        // single nonce for the whole tx (batch included)
-        let want = self.nonces.get(&t.from).copied().unwrap_or(0);
-        if t.nonce != want {
-            return Err(format!("nonce mismatch: tx={} expected={}", t.nonce, want));
-        }
-        // atomic application: project, commit only on success
+        // atomic application: every mutation below happens on the projection
         let mut proj = self.clone();
+        // registry first-spend: registration happens BEFORE this tx's ops run (§5,
+        // debt item ⑨ — a self-funding first spend works), inside the projection
+        if let Some(pk) = &t.first_pk {
+            proj.pubkeys.entry(t.from).or_insert_with(|| pk.clone());
+        }
+        // fee burn (§6.2) also inside the projection
+        proj.fee_burned_total += base_charge;
         match t.kind {
             TX_KIND_LOCK | TX_KIND_UNLOCK => {
                 if t.to != zero_addr() || !t.ops.is_empty() {
@@ -705,6 +708,77 @@ mod tests {
         let mut st4 = st.clone();
         st4.unlocking.push((fixed_addr(0x30), 1, 99));
         assert_eq!(state_root_v03(&st3), state_root_v03(&st4), "unlocking order-insensitive");
+    }
+
+    /// A2 review supplement: atomicity under NONZERO base_fee — registration,
+    /// fee burn, nonce and ops all live inside one projection.
+    #[test]
+    fn fee_atomicity_nonzero_base_fee() {
+        let (sk_a, pk_a) = keys::keypair_from_seed(&[0x51u8; 32]);
+        let alice = addr_bytes_of_pk(&pk_a);
+        let bob = fixed_addr(0xB0);
+        let (sk_m, pk_m) = keys::keypair_from_seed(&[0x52u8; 32]);
+        let miner = addr_bytes_of_pk(&pk_m);
+        let BASE_FEE = 7u64;
+
+        let mk = |fee: u64, nonce: u64, amount: u64, first_pk: Option<Vec<u8>>,
+                  ops: Vec<crate::v03::BatchOp>, to: [u8; 33], kind: u8| crate::v03::TxV03 {
+            kind, from: alice, nonce, fee, to, amount, ops,
+            first_pk: first_pk, sig: vec![1u8; keys::SIG_LEN],
+        };
+        let _ = sk_a;
+
+        // (1) first-spend with the CORRECT pk but an op that fails (amount over
+        //     balance) under a nonzero base fee: nothing may change — no
+        //     registration, no burn, no nonce, bitwise-identical state.
+        let mut st = StateV03::default();
+        st.advance_block_v03(1, miner, &[], 0, &[]).unwrap();
+        st.balances.insert(alice, 1_000);
+        let before = st.clone();
+        let tx = mk(50_000, 0, 10_000_000, Some(pk_a.clone()), vec![], bob, crate::v03::TX_KIND_SEND);
+        assert!(st.apply_tx(2, &tx, BASE_FEE).is_err(), "insufficient send fails");
+        assert_eq!(st, before, "bitwise unchanged after failed first-spend");
+        assert!(!st.pubkeys.contains_key(&alice), "NOT registered on failure");
+        assert_eq!(st.fee_burned_total, 0, "NOT burned on failure");
+
+        // (2) nonce mismatch + nonzero base fee: no burn.
+        let first = mk(50_000, 0, 100, Some(pk_a.clone()), vec![], bob, crate::v03::TX_KIND_SEND);
+        let tip_first = st.apply_tx(2, &first, BASE_FEE).unwrap();
+        let charge_first = BASE_FEE * crate::v03::tx_weight(&first).unwrap();
+        assert_eq!(tip_first, 50_000 - charge_first, "tip = fee - base charge");
+        let registered_burn = st.fee_burned_total;
+        assert_eq!(registered_burn, charge_first, "successful tx burns exactly its base charge");
+        let before = st.clone();
+        let tx = mk(50_000, 5, 10, None, vec![], bob, crate::v03::TX_KIND_SEND); // wrong nonce
+        assert!(st.apply_tx(2, &tx, BASE_FEE).is_err(), "nonce mismatch fails");
+        assert_eq!(st.fee_burned_total, registered_burn, "no burn on nonce mismatch");
+        assert_eq!(st, before, "bitwise unchanged on nonce mismatch");
+
+        // (3) batch mid-fail + nonzero base fee: no burn, no nonce, unchanged.
+        let before = st.clone();
+        let ops = vec![
+            crate::v03::BatchOp::Send { to: fixed_addr(0x60), amount: 10 },
+            crate::v03::BatchOp::Send { to: fixed_addr(0x61), amount: 10_000_000 },
+        ];
+        let tx = mk(50_000, 1, 0, None, ops, [0u8; 33], crate::v03::TX_KIND_BATCH);
+        assert!(st.apply_tx(2, &tx, BASE_FEE).is_err());
+        assert_eq!(st.fee_burned_total, registered_burn, "no burn on batch failure");
+        assert_eq!(st, before, "bitwise unchanged on batch failure");
+
+        // (4) closing the loop through a FULL block advance: burn + tip credit to
+        // the miner happen together (advance_block aggregates tips).
+        let burn_before = st.fee_burned_total;
+        let miner_bal_before = st.balances.get(&miner).copied().unwrap_or(0);
+        let tx = mk(50_000, 1, 10, None, vec![], bob, crate::v03::TX_KIND_SEND);
+        let charge = BASE_FEE * crate::v03::tx_weight(&tx).unwrap();
+        st.advance_block_v03(2, miner, &[tx], BASE_FEE, &[]).unwrap();
+        assert_eq!(st.fee_burned_total, burn_before + charge);
+        assert_eq!(
+            st.balances.get(&miner).copied().unwrap_or(0),
+            miner_bal_before + (50_000 - charge),
+            "tip credited to the miner outside the 350 share"
+        );
+        let _ = sk_m;
     }
 
     /// In-block double-seal evidence: overlapping different-root releases from the
