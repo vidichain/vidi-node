@@ -20,6 +20,8 @@ pub mod wire_bin;
 pub mod v03;
 /// v0.3 native consensus state (A2): bytes-native state machine + native state root.
 pub mod state_v03;
+/// Fork choice (charter stage 2): sum-of-work selection, reorg planning, tx requeue.
+pub mod fork_choice;
 
 pub const GENESIS_PREV: [u8; 32] = [0u8; 32];
 pub const MAGIC: &str = "VIDI-TESTNET-v0.1";
