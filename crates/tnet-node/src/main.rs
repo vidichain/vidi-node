@@ -290,7 +290,7 @@ fn accept_block(
     gpu: bool,
 ) -> Result<String, String> {
     // phase 1 (holding the lock): snapshot validation + clone state
-    let (exp_bits, tip_height, tip_prev_hex, tip_ts, mut new_state) = {
+    let (_exp_bits, _tip_height, _tip_prev_hex, tip_ts, new_state) = {
         let c = lock_ok(&chain);
         let exp_bits = c.bits_for_next();
         let new_state = validate::cheap(
@@ -572,7 +572,7 @@ fn peer_session(
     chain: Arc<Mutex<Chain>>,
     ledger: PathBuf,
     peers: Peers,
-    mempool: Mempool,
+    _mempool: Mempool,
     miner_rpc: &str,
 ) {
     let mut w = match s.try_clone() {
@@ -836,7 +836,7 @@ fn dial_peer(
 
 fn run_selftest() {
     use tnet_core::keys;
-    use tnet_core::stake::{tx_root, StakeState, MATURITY, STAKE_PER_BLOCK};
+    use tnet_core::stake::{tx_root, StakeState};
     use tnet_core::validate::{pow_digest_of, pow_seed_test, prompt_sha_of};
     let seed: [u8; 32] = [7u8; 32];
     let (miner_sk, miner_pk) = keys::keypair_from_seed(&seed);

@@ -63,10 +63,6 @@ fn to_hex(bytes: &[u8]) -> String {
     s
 }
 
-fn short_hash(h: &str) -> String {
-    h.chars().take(8).collect()
-}
-
 static DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 fn unique_temp_dir(label: &str) -> PathBuf {
@@ -240,7 +236,6 @@ impl FakeCfg {
 struct FakeMiner {
     addr: String,
     requests: Arc<AtomicUsize>,
-    cfg: Arc<Mutex<FakeCfg>>,
     /// Send `()` to release a parked (stalling) response — the stale-race
     /// drill's primary holds its answer until the chain has moved on.
     release: Option<mpsc::Sender<()>>,
@@ -312,7 +307,6 @@ fn spawn_fake_miner(
     FakeMiner {
         addr,
         requests,
-        cfg,
         release: if park { Some(release_tx) } else { None },
     }
 }
@@ -373,7 +367,7 @@ fn build_hit_block(
     // GPU layer, chosen by the test. logits_digest derives from a salted hash
     // so the pow digest can be re-mined cheaply until it meets START_BITS.
     let ld_base = format!("vdel-ld-{height}");
-    let mut toks_vec = toks.to_vec();
+    let toks_vec = toks.to_vec();
     let (ld_hex, pd_hex) = {
         let mut salt: u32 = 0;
         loop {

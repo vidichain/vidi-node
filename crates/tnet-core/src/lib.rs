@@ -262,7 +262,6 @@ pub mod validate {
         check_target, fx_digest, pow_seed_with_domain, DigestArray, DOM_FX_TEST, DOM_SEED_TEST,
     };
     use pow2_pcg64::prompt_from_seed;
-    use sha2::Digest as _;
 
     pub fn prompt_sha_of(seed_hex: &str) -> Result<String, String> {
         let sb = hex_to_bytes(seed_hex)?;
