@@ -1,0 +1,403 @@
+//! D2: account-level state proofs over the v0.3 native state root (module-first).
+//!
+//! The v0.3 state root (`tnet_core::state_v03::state_root_v03`) flattens eleven
+//! components, in pinned tag order, into one leaf sequence folded by the shared
+//! domain-separated Merkle (`tnet_core::v03::merkle_root`). This module exposes
+//! the proof surface WITHOUT inventing a second tree:
+//!
+//! - `account_leaf` reproduces the canonical leaf hash byte-for-byte
+//!   (domain string taken from `v03::DOMAIN_STATE_LEAF`, never hardcoded);
+//! - `state_leaves` reproduces the canonical leaf sequence of a state, so
+//!   `merkle_root(&state_leaves(st)) == state_root_v03(st)` holds bitwise —
+//!   this equality is the total bit-consistency gate and is pinned by tests;
+//! - `account_proof` / `verify_account_proof` are thin fail-closed wrappers over
+//!   `v03::merkle_proof` / `v03::merkle_verify` (no second Merkle implementation);
+//! - `prove_account` / `prove_unlocking_entry` / `prove_escrow_entry` map an
+//!   account key (address + optional entry qualifier) to its canonical leaf
+//!   index and emit a proof; a missing account is a hard `Err`, never silence.
+//!
+//! Structural caveats (mirrored from `state_root_v03` as shipped):
+//! - the root covers the account-facing state only; conservation counters
+//!   (`fee_burned_total`, `escrow_claimed`, `escrow_burned`,
+//!   `coinbase_miner_total`, `coinbase_stake_total`) are NOT leaves — they are
+//!   audited via the SPEC-2 identity, not via this proof surface;
+//! - one account spans several leaves (balance / locked / nonce / pubkey, plus
+//!   escrow / unlocking / sealed / slashed entries); a full account statement is
+//!   a set of per-component inclusion proofs against the ONE root;
+//! - pubkey and sealed-range leaves commit to `sha256(x)[..8]` (u64 LE): the
+//!   verifier recomputes the leaf from the FULL pk / block_root it was handed;
+//! - escrow and sealed-range entries are walked in stored `Vec` order (live
+//!   chain pushes in increasing height, but the structure is stored-order);
+//! - unlocking entries are walked in `(addr, amount, mature)` sort order (the
+//!   code's tuple `sort()`; note the function doc comment says
+//!   `(addr, mature, amount)` — the CODE is what hashes).
+//!
+//! Compile surface note: tnet-node has no lib target (`autobins = false`), so
+//! this module is exercised via
+//! `#[path = "../src/stateproof.rs"] mod stateproof;` in
+//! `tests/stateproof_tests.rs` and compiles identically under a future
+//! `mod stateproof;` in the genesis bin (only `tnet_core::` / `sha2` absolute
+//! paths are used — no `crate::` paths).
+
+use sha2::{Digest, Sha256};
+use tnet_core::state_v03::{StateLeafComp, StateV03};
+use tnet_core::v03::{merkle_proof, merkle_verify, DOMAIN_STATE_LEAF};
+
+fn sha(b: &[u8]) -> [u8; 32] {
+    Sha256::digest(b).into()
+}
+
+fn hexs(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+// ---------------- canonical leaves ----------------
+
+/// Canonical state-tree leaf hash. Byte-for-byte the private
+/// `state_v03::state_leaf`: `sha256(DOMAIN_STATE_LEAF || tag || key || 0x00 ||
+/// value_u64_le)`. The single-0x00 separator and LE integer encoding are part
+/// of the pinned preimage; equivalence with the consensus implementation is
+/// enforced end-to-end by the `merkle_root(state_leaves(st)) ==
+/// state_root_v03(st)` tests.
+pub fn account_leaf(comp: StateLeafComp, key: &[u8], value: u64) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(DOMAIN_STATE_LEAF.as_bytes());
+    h.update(&[comp as u8]);
+    h.update(key);
+    h.update(&[0x00]);
+    h.update(value.to_le_bytes());
+    sha(&h.finalize())
+}
+
+/// Balance leaf (tag 1): key = 33B address.
+pub fn balance_leaf(addr: &[u8; 33], amount: u64) -> [u8; 32] {
+    account_leaf(StateLeafComp::Balances, addr, amount)
+}
+
+/// Locked leaf (tag 2): key = 33B address.
+pub fn locked_leaf(addr: &[u8; 33], amount: u64) -> [u8; 32] {
+    account_leaf(StateLeafComp::Locked, addr, amount)
+}
+
+/// Nonce leaf (tag 3): key = 33B address.
+pub fn nonce_leaf(addr: &[u8; 33], nonce: u64) -> [u8; 32] {
+    account_leaf(StateLeafComp::Nonces, addr, nonce)
+}
+
+/// Unlocking entry leaf (tag 4): key = addr || mature_le8, value = amount.
+pub fn unlocking_leaf(addr: &[u8; 33], amount: u64, mature: u64) -> [u8; 32] {
+    let mut key = addr.to_vec();
+    key.extend_from_slice(&mature.to_le_bytes());
+    account_leaf(StateLeafComp::Unlocking, &key, amount)
+}
+
+/// Pool scalar leaf (tag 5): key = b"pool" (always present, even at 0).
+pub fn pool_leaf(pool: u64) -> [u8; 32] {
+    account_leaf(StateLeafComp::Pool, b"pool", pool)
+}
+
+/// Burned scalar leaf (tag 6): key = b"burned" (always present, even at 0).
+pub fn burned_leaf(burned: u64) -> [u8; 32] {
+    account_leaf(StateLeafComp::Burned, b"burned", burned)
+}
+
+/// Escrow entry leaf (tag 7): key = addr || credited_height_le8.
+pub fn escrow_leaf(addr: &[u8; 33], credited_height: u64, amount: u64) -> [u8; 32] {
+    let mut key = addr.to_vec();
+    key.extend_from_slice(&credited_height.to_le_bytes());
+    account_leaf(StateLeafComp::Escrow, &key, amount)
+}
+
+/// Pubkey registry leaf (tag 8): value = u64::from_le(sha256(pk)[..8]); the
+/// verifier must hold the full pk to recompute the leaf.
+pub fn pubkey_leaf(addr: &[u8; 33], pk: &[u8]) -> [u8; 32] {
+    let d = sha(pk);
+    let mut v = [0u8; 8];
+    v.copy_from_slice(&d[..8]);
+    account_leaf(StateLeafComp::Pubkeys, addr, u64::from_le_bytes(v))
+}
+
+/// Sealed-range leaf (tag 9): key = addr || first_le8 || last_le8, value =
+/// u64::from_le(sha256(block_root)[..8]); the verifier must hold the full
+/// block_root.
+pub fn sealed_leaf(addr: &[u8; 33], first: u64, last: u64, block_root: &[u8; 32]) -> [u8; 32] {
+    let mut key = addr.to_vec();
+    key.extend_from_slice(&first.to_le_bytes());
+    key.extend_from_slice(&last.to_le_bytes());
+    let d = sha(block_root);
+    let mut v = [0u8; 8];
+    v.copy_from_slice(&d[..8]);
+    account_leaf(StateLeafComp::Sealed, &key, u64::from_le_bytes(v))
+}
+
+/// Slashing leaf (tag 10): reason 0x01 = equivocation (`slashed`), 0x02 =
+/// double-seal confiscation (`slashed_double_seal`); key = addr || reason ||
+/// height_le8.
+pub fn slashed_leaf(reason_evidence: u8, addr: &[u8; 33], total: u64, height: u64) -> [u8; 32] {
+    let mut key = addr.to_vec();
+    key.push(reason_evidence);
+    key.extend_from_slice(&height.to_le_bytes());
+    account_leaf(StateLeafComp::Slashed, &key, total)
+}
+
+/// FeePool scalar leaf (tag 11): key = b"fee_pool" (always present).
+pub fn fee_pool_leaf(fee_pool: u64) -> [u8; 32] {
+    account_leaf(StateLeafComp::FeePool, b"fee_pool", fee_pool)
+}
+
+// ---------------- canonical leaf sequence ----------------
+
+/// The canonical leaf sequence whose Merkle root IS `state_root_v03(st)`:
+/// components in tag order (spec §2.5), BTreeMap byte order within maps,
+/// unlocking sorted by the full tuple `(addr, amount, mature)`, escrow and
+/// sealed ranges in stored `Vec` order. This is a line-for-line mirror of the
+/// traversal in `state_root_v03`; the root-equality tests are the guard that
+/// the mirror never drifts.
+pub fn state_leaves(st: &StateV03) -> Vec<[u8; 32]> {
+    let mut leaves: Vec<[u8; 32]> = Vec::new();
+    for (addr, bal) in &st.balances {
+        leaves.push(balance_leaf(addr, *bal));
+    }
+    for (addr, amt) in &st.locked {
+        leaves.push(locked_leaf(addr, *amt));
+    }
+    for (addr, n) in &st.nonces {
+        leaves.push(nonce_leaf(addr, *n));
+    }
+    let mut unlocking = st.unlocking.clone();
+    unlocking.sort();
+    for (addr, amt, mature) in &unlocking {
+        leaves.push(unlocking_leaf(addr, *amt, *mature));
+    }
+    leaves.push(pool_leaf(st.pool));
+    leaves.push(burned_leaf(st.burned));
+    for (addr, entries) in &st.escrow {
+        for (eh, amt) in entries {
+            leaves.push(escrow_leaf(addr, *eh, *amt));
+        }
+    }
+    for (addr, pk) in &st.pubkeys {
+        leaves.push(pubkey_leaf(addr, pk));
+    }
+    for (addr, ranges) in &st.sealed_ranges {
+        for (first, last, root) in ranges {
+            leaves.push(sealed_leaf(addr, *first, *last, root));
+        }
+    }
+    for (addr, (total, height)) in &st.slashed {
+        leaves.push(slashed_leaf(0x01, addr, *total, *height));
+    }
+    for (addr, (total, height)) in &st.slashed_double_seal {
+        leaves.push(slashed_leaf(0x02, addr, *total, *height));
+    }
+    leaves.push(fee_pool_leaf(st.fee_pool));
+    leaves
+}
+
+// ---------------- proofs ----------------
+
+/// Inclusion proof for one canonical leaf: the leaf itself, its index in the
+/// canonical sequence, and the bottom-up sibling path (`v03::merkle_proof`
+/// output order).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountProof {
+    pub leaf: [u8; 32],
+    pub index: usize,
+    pub path: Vec<[u8; 32]>,
+}
+
+/// Build an inclusion proof for leaf `idx` of the canonical sequence.
+/// Fail-closed: an empty sequence or an out-of-range index is a hard error.
+pub fn account_proof(leaves: &[[u8; 32]], idx: usize) -> Result<AccountProof, String> {
+    if leaves.is_empty() {
+        return Err("stateproof: empty leaf sequence — nothing to prove".into());
+    }
+    if idx >= leaves.len() {
+        return Err(format!(
+            "stateproof: leaf index {idx} out of range (len={})",
+            leaves.len()
+        ));
+    }
+    let path = merkle_proof(leaves, idx).ok_or_else(|| {
+        format!(
+            "stateproof: merkle_proof returned None for idx={idx} len={}",
+            leaves.len()
+        )
+    })?;
+    Ok(AccountProof {
+        leaf: leaves[idx],
+        index: idx,
+        path,
+    })
+}
+
+/// Verify an inclusion proof against a state root (raw form; thin wrapper over
+/// `v03::merkle_verify`, which folds `idx` parity bottom-up). Any tampering
+/// with the leaf, the path, the index parity or the root yields `false` —
+/// never a panic.
+pub fn verify_account_proof(
+    root: &[u8; 32],
+    leaf: &[u8; 32],
+    idx: usize,
+    path: &[[u8; 32]],
+) -> bool {
+    merkle_verify(root, leaf, idx, path)
+}
+
+/// Verify a structured [`AccountProof`] against a state root.
+pub fn verify_proof(root: &[u8; 32], proof: &AccountProof) -> bool {
+    merkle_verify(root, &proof.leaf, proof.index, &proof.path)
+}
+
+// ---------------- key -> canonical index ----------------
+
+/// The per-address, single-entry-per-address components (the "account fields").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccountField {
+    Balance,
+    Locked,
+    Nonce,
+    Pubkey,
+}
+
+/// Leaves preceding the Escrow component in tag order: balances + locked +
+/// nonces + unlocking + the pool/burned scalar pair.
+fn escrow_base(st: &StateV03) -> usize {
+    st.balances.len() + st.locked.len() + st.nonces.len() + st.unlocking.len() + 2
+}
+
+/// Total number of leaves preceding the Pubkeys component in tag order:
+/// escrow base + all escrow entries.
+fn pubkey_base(st: &StateV03) -> usize {
+    let escrow_total: usize = st.escrow.values().map(|v| v.len()).sum();
+    escrow_base(st) + escrow_total
+}
+
+/// Canonical leaf index of `addr`'s entry in the given account field.
+/// `None` = the address has no entry there (missing account — callers must
+/// surface this as a hard error, not silence). The index is exact: the leaf at
+/// that position of `state_leaves(st)` is the component's canonical leaf for
+/// this address.
+pub fn account_leaf_index(st: &StateV03, field: AccountField, addr: &[u8; 33]) -> Option<usize> {
+    match field {
+        AccountField::Balance => {
+            if !st.balances.contains_key(addr) {
+                return None;
+            }
+            Some(st.balances.range(..*addr).count())
+        }
+        AccountField::Locked => {
+            let base = st.balances.len();
+            if !st.locked.contains_key(addr) {
+                return None;
+            }
+            Some(base + st.locked.range(..*addr).count())
+        }
+        AccountField::Nonce => {
+            let base = st.balances.len() + st.locked.len();
+            if !st.nonces.contains_key(addr) {
+                return None;
+            }
+            Some(base + st.nonces.range(..*addr).count())
+        }
+        AccountField::Pubkey => {
+            let base = pubkey_base(st);
+            if !st.pubkeys.contains_key(addr) {
+                return None;
+            }
+            Some(base + st.pubkeys.range(..*addr).count())
+        }
+    }
+}
+
+/// Canonical leaf index of the first unlocking entry of `addr` with the given
+/// `mature` height (entries sort by `(addr, amount, mature)`; two entries
+/// sharing `(addr, mature)` are resolved to the first in that order — the
+/// ambiguity is inherent to the structure and deterministic given the state).
+pub fn unlocking_leaf_index(st: &StateV03, addr: &[u8; 33], mature: u64) -> Option<usize> {
+    let mut unlocking = st.unlocking.clone();
+    unlocking.sort();
+    let pos = unlocking
+        .iter()
+        .position(|(a, _, m)| a == addr && *m == mature)?;
+    Some(st.balances.len() + st.locked.len() + st.nonces.len() + pos)
+}
+
+/// Canonical leaf index of `addr`'s escrow entry credited at `credited_h`
+/// (entries are walked in stored `Vec` order; the first entry matching the
+/// credited height wins).
+pub fn escrow_leaf_index(st: &StateV03, addr: &[u8; 33], credited_h: u64) -> Option<usize> {
+    let base = escrow_base(st);
+    let before: usize = st.escrow.range(..*addr).map(|(_, v)| v.len()).sum();
+    let entries = st.escrow.get(addr)?;
+    let pos = entries.iter().position(|(e, _)| *e == credited_h)?;
+    Some(base + before + pos)
+}
+
+// ---------------- key -> proof ----------------
+
+/// Prove one account field (balance / locked / nonce / pubkey) against the
+/// canonical leaf sequence of `st`. Missing account -> hard `Err`.
+pub fn prove_account(st: &StateV03, field: AccountField, addr: &[u8; 33]) -> Result<AccountProof, String> {
+    let leaves = state_leaves(st);
+    let idx = account_leaf_index(st, field, addr).ok_or_else(|| {
+        format!(
+            "stateproof: missing account — no {:?} entry for {}",
+            field,
+            hexs(addr)
+        )
+    })?;
+    account_proof(&leaves, idx)
+}
+
+/// Prove an unlocking entry identified by `(addr, mature)`. Missing -> `Err`.
+pub fn prove_unlocking_entry(st: &StateV03, addr: &[u8; 33], mature: u64) -> Result<AccountProof, String> {
+    let leaves = state_leaves(st);
+    let idx = unlocking_leaf_index(st, addr, mature).ok_or_else(|| {
+        format!(
+            "stateproof: missing entry — no unlocking entry for {} at mature={mature}",
+            hexs(addr)
+        )
+    })?;
+    account_proof(&leaves, idx)
+}
+
+/// Prove an escrow entry identified by `(addr, credited_height)`. Missing -> `Err`.
+pub fn prove_escrow_entry(st: &StateV03, addr: &[u8; 33], credited_h: u64) -> Result<AccountProof, String> {
+    let leaves = state_leaves(st);
+    let idx = escrow_leaf_index(st, addr, credited_h).ok_or_else(|| {
+        format!(
+            "stateproof: missing entry — no escrow entry for {} at credited_height={credited_h}",
+            hexs(addr)
+        )
+    })?;
+    account_proof(&leaves, idx)
+}
+
+// ---------------- wiring notes (BY THE MAIN SESSION — not wired here) ----------------
+//
+// genesis.rs (vidid-genesis) is the natural host: this module is pure
+// read-side (state -> leaves -> proofs) and needs the replayed v0.3 state at a
+// height, which the genesis bin already owns.
+//
+// 1. Verb surface: add a read-only `stateproof` verb to the genesis bin's face
+//    (alongside the existing read-only status verb):
+//      `stateproof --height H --addr vidi1... --field balance|locked|nonce|pubkey`
+//      (optionally `--entry mature=H` / `--entry credited=H`)
+//    -> node replays to H with tnet-core same-source logic, then emits JSON:
+//      { height, state_root (hex64), leaf (hex64), index, path: [hex64...] }
+//    A third party recomputes the leaf from its claimed account data via the
+//    `*_leaf` constructors and checks `verify_account_proof` against the
+//    state_root — no node trust required beyond the root itself.
+// 2. Escrow/unlocking variants: `--field escrow --entry credited=H` and
+//    `--field unlocking --entry mature=H` map to `prove_escrow_entry` /
+//    `prove_unlocking_entry`.
+// 3. If a full account statement is wanted: emit one proof per present
+//    component for the address (balance/locked/nonce/pubkey plus each escrow /
+//    unlocking entry), all against the same root.
+// 4. tnet-node/src/bin/genesis.rs is INTENTIONALLY untouched in this lane
+//    (D2 module-first); wiring the `mod stateproof;` declaration and the verb
+//    is the main session's call, together with any wire-format (base64 vs hex)
+//    decision.
+//
+// ---------------- end wiring notes ----------------
