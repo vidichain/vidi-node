@@ -403,6 +403,20 @@ impl StateV03 {
         }
         // atomic application: every mutation below happens on the projection
         let mut proj = self.clone();
+        // BUG-2 fix: the sender PAYS the fee (base burn + miner tip) on top
+        // of the transfer amounts. Previously the fee was booked — burned
+        // into fee_burned_total and tipped to the miner — without ever being
+        // charged to the sender: a dormant supply-minting path that activates
+        // the moment fees do. Sufficiency is fail-closed; the ops' own
+        // checks below see the post-fee balance.
+        let bal = proj.balances.get(&t.from).copied().unwrap_or(0);
+        if bal < t.fee {
+            return Err(format!(
+                "insufficient balance for fee: {bal} < {}",
+                t.fee
+            ));
+        }
+        *proj.balances.entry(t.from).or_insert(0) -= t.fee;
         // registry first-spend: registration happens BEFORE this tx's ops run (§5,
         // debt item ⑨ — a self-funding first spend works), inside the projection
         if let Some(pk) = &t.first_pk {
@@ -464,11 +478,24 @@ impl StateV03 {
                 *self.locked.entry(from).or_insert(0) += amount;
             }
             TX_KIND_UNLOCK => {
+                // fail-closed on every degenerate path (BUG-1 fix): a signed
+                // zero-amount unlock or an unlock from an address with no
+                // locked entry used to reach `locked.get_mut(...).unwrap()`
+                // and panic the caller's thread — reject, never panic.
+                if amount == 0 {
+                    return Err("unlock amount must be positive".into());
+                }
                 let lk = self.locked.get(&from).copied().unwrap_or(0);
+                if lk == 0 {
+                    return Err("no locked entry to unlock".into());
+                }
                 if lk < amount {
                     return Err(format!("insufficient locked: {lk} < {amount}"));
                 }
-                *self.locked.get_mut(&from).unwrap() -= amount;
+                *self
+                    .locked
+                    .get_mut(&from)
+                    .ok_or_else(|| "locked entry vanished (internal)".to_string())? -= amount;
                 self.unlocking.push((from, amount, h + MATURITY));
             }
             TX_KIND_SEND => {
@@ -532,6 +559,123 @@ mod tests {
         sign_seal(sk, pk, &mut sl).unwrap();
         sl
     }
+
+    /// BUG-1 regression: the unlock failure paths that used to panic must
+    /// return clean typed Errs — zero amount, no locked entry, over-unlock —
+    /// and the funded happy path still schedules the maturity entry.
+    #[test]
+    fn unlock_failure_paths_return_err_never_panic() {
+        let (_sk, pk) = keys::keypair_from_seed(&[0x41u8; 32]);
+        let from = addr_bytes_of_pk(&pk);
+        let mut st = StateV03::default();
+        let mk_unlock = |nonce: u64, amount: u64| crate::v03::TxV03 {
+            kind: crate::v03::TX_KIND_UNLOCK,
+            from,
+            nonce,
+            fee: 0,
+            to: [0u8; 33],
+            amount,
+            ops: vec![],
+            first_pk: Some(pk.clone()),
+            sig: Vec::new(),
+        };
+        // zero amount, no locked entry: reject (old code panicked here)
+        let r = st.advance_block_v03(1, fixed_addr(0x10), &[mk_unlock(0, 0)], 0, &[]);
+        assert!(r.is_err(), "zero-amount unlock must reject");
+        assert!(r.unwrap_err().contains("positive"), "typed reason");
+        // positive amount, no locked entry: reject (old code panicked here too)
+        let r = st.advance_block_v03(2, fixed_addr(0x10), &[mk_unlock(0, 5)], 0, &[]);
+        assert!(r.is_err(), "unlock without a locked entry must reject");
+        assert!(r.unwrap_err().contains("no locked entry"), "typed reason");
+        // fund, lock, then over-unlock past the locked amount
+        st.balances.insert(from, 1000);
+        let lock = crate::v03::TxV03 {
+            kind: crate::v03::TX_KIND_LOCK,
+            from,
+            nonce: 0,
+            fee: 0,
+            to: [0u8; 33],
+            amount: 300,
+            ops: vec![],
+            first_pk: Some(pk.clone()),
+            sig: Vec::new(),
+        };
+        st.advance_block_v03(3, fixed_addr(0x10), &[lock], 0, &[]).unwrap();
+        let r = st.advance_block_v03(4, fixed_addr(0x10), &[mk_unlock(1, 301)], 0, &[]);
+        assert!(r.is_err(), "over-unlock must reject");
+        assert!(r.unwrap_err().contains("insufficient locked"), "typed reason");
+        // happy path: exact unlock schedules the maturity entry
+        st.advance_block_v03(5, fixed_addr(0x10), &[mk_unlock(1, 300)], 0, &[]).unwrap();
+        assert_eq!(
+            st.unlocking.last().copied(),
+            Some((from, 300, 5 + crate::stake::MATURITY))
+        );
+    }
+
+    /// BUG-2 regression: with a non-zero base fee the sender pays
+    /// amount + fee (no supply minted), the base charge lands in
+    /// fee_burned_total, and the tip is the miner's income.
+    #[test]
+    fn fee_is_charged_not_minted() {
+        let (_sk, pk) = keys::keypair_from_seed(&[0x42u8; 32]);
+        let sender = addr_bytes_of_pk(&pk);
+        let recipient = fixed_addr(0x99);
+        let miner = fixed_addr(0x10);
+        let mut st = StateV03::default();
+        st.balances.insert(sender, 1_000_000);
+        let base_fee = 50u64;
+        let mut tx = crate::v03::TxV03 {
+            kind: crate::v03::TX_KIND_SEND,
+            from: sender,
+            nonce: 0,
+            fee: 50_000,
+            to: recipient,
+            amount: 100_000,
+            ops: vec![],
+            first_pk: Some(pk.clone()),
+            sig: Vec::new(),
+        };
+        // tx_weight covers the encoded fee length, so the charge is computed
+        // from the FINAL tx (fixed point of that circularity)
+        let base_charge = base_fee * crate::v03::tx_weight(&tx).unwrap();
+        assert!(base_charge > 0, "precondition: a non-zero base charge");
+        assert!(base_charge < 50_000, "precondition: tip positive");
+        st.advance_block_v03(1, miner, &[tx], base_fee, &[]).unwrap();
+        let tip = 50_000 - base_charge;
+        assert_eq!(st.balances.get(&sender).copied(), Some(1_000_000 - 100_000 - 50_000));
+        assert_eq!(st.balances.get(&recipient).copied(), Some(100_000));
+        assert_eq!(st.balances.get(&miner).copied(), Some(tip), "tip only");
+        assert_eq!(st.fee_burned_total, base_charge);
+        // conservation: the pre-funded supply split exactly into balances +
+        // burn (the tip is inside balances, the burn is the only sink)
+        let total_balances: u128 = st.balances.values().map(|v| *v as u128).sum();
+        assert_eq!(
+            total_balances + st.fee_burned_total as u128,
+            1_000_000,
+            "no minting: pre-funded supply == balances + burned"
+        );
+        // an unaffordable fee+amount fails closed without touching anything
+        let tx2 = crate::v03::TxV03 {
+            kind: crate::v03::TX_KIND_SEND,
+            from: sender,
+            nonce: 1,
+            fee: 10_000_000,
+            to: recipient,
+            amount: 100_000_000,
+            ops: vec![],
+            first_pk: Some(pk.clone()),
+            sig: Vec::new(),
+        };
+        let r = st.advance_block_v03(2, miner, &[tx2], base_fee, &[]);
+        assert!(r.is_err(), "fee+amount beyond balance must reject");
+        assert_eq!(
+            st.balances.get(&sender).copied(),
+            Some(1_000_000 - 100_000 - 50_000),
+            "rejected tx must leave the balance untouched"
+        );
+        assert_eq!(st.nonces.get(&sender).copied(), Some(1), "rejected tx must not burn a nonce");
+    }
+
 
     /// Regression (FC-7 node drill): zero-amount ops from addresses with NO
     /// balance entry must apply/reject cleanly — the old
@@ -1018,7 +1162,10 @@ mod tests {
         //     registration, no burn, no nonce, bitwise-identical state.
         let mut st = StateV03::default();
         st.advance_block_v03(1, miner, &[], 0, &[]).unwrap();
-        st.balances.insert(alice, 1_000);
+        // BUG-2 fix: the sender now pays fee + amount, so alice funds every
+        // phase (fee passes; op-level insufficiency in (1)/(3) stays the
+        // rejection these scenarios are about)
+        st.balances.insert(alice, 500_000);
         let before = st.clone();
         let tx = mk(
             50_000,
