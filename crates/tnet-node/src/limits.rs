@@ -1,0 +1,326 @@
+// Copyright 2026 The VIDI Project Authors
+// SPDX-License-Identifier: Apache-2.0
+// Licensed under the Apache License, Version 2.0 — see the LICENSE file
+// shipped alongside this crate. You may not use this file except in
+// compliance with the License.
+
+//! E7: resource limits and clock-skew verdicts for the node faces.
+//!
+//! Pure-function library — every function takes its time as a parameter, so
+//! nothing here reads a clock, opens a socket, takes a lock or touches disk.
+//! `tnet-node` has no lib target, so the unit face compiles through
+//! `tests/limits_tests.rs` via `#[path = "../src/limits.rs"] mod limits;`;
+//! neither bin is touched. Wiring into `vidid-genesis` is deliberately left
+//! to the main session — each item below carries a "WIRING POINT" note with
+//! the exact insertion site in `src/bin/genesis.rs` (line numbers as of
+//! 2026-11-18).
+//!
+//! Boundary conventions, chosen to be byte-compatible with the live faces:
+//! - connection caps and size caps use "at cap = refuse" (`current >= cap`),
+//!   matching the existing total-connection gate (`genesis.rs:2086`);
+//! - size uses a strict-greater reject, so `len == max_bytes` passes —
+//!   identical to the existing rpc line check (`genesis.rs:2116`);
+//! - clock skew passes when the offset is exactly at the threshold and
+//!   rejects only past it.
+
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+
+// ---------------------------------------------------------------------------
+// Suggested defaults
+// ---------------------------------------------------------------------------
+
+/// rpc request-line cap: the live rpc drops any line over exactly this
+/// bound (`genesis.rs:2116`). FACT — matches the shipped behavior.
+pub const RPC_LINE_MAX_BYTES: usize = 1_048_576;
+
+/// gossip frame cap: `tnet-core::wire_bin::MAX_FRAME` (wire_bin.rs:385),
+/// enforced on the declared length at receive (`genesis.rs:1117`). FACT.
+pub const GOSSIP_FRAME_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// single-tx cap: `tnet-core::v03::TX_MAX_BYTES` (v03.rs:86; one tx is at
+/// most 18,544 B on the wire, 32 KiB leaves ~1.7x headroom). FACT.
+pub const TX_MAX_BYTES: usize = 32 * 1024;
+
+/// total-connection cap: `MAX_CONNECTIONS` (genesis.rs:67), enforced at the
+/// rpc accept loop (genesis.rs:2086) and the gossip accept loop
+/// (genesis.rs:1579). FACT.
+pub const DEFAULT_MAX_TOTAL_CONNECTIONS: usize = 16;
+
+/// per-address connection cap. PROPOSAL for the main session to ratify: no
+/// per-address gate exists today (genesis.rs:2086 counts only the total);
+/// 4-of-16 leaves headroom for a legit peer holding a few sockets while
+/// capping a one-address flood.
+pub const DEFAULT_MAX_CONNECTIONS_PER_ADDR: usize = 4;
+
+/// clock-skew tolerance. PROPOSAL for the main session to ratify: the
+/// nominal retarget pace is 60s (tnet-core v03.rs:1296), so a 5s tolerance
+/// is well under one block while absorbing coarse NTP corrections.
+pub const DEFAULT_MAX_SKEW_SECS: u64 = 5;
+
+// ---------------------------------------------------------------------------
+// Deny reasons
+// ---------------------------------------------------------------------------
+
+/// Why a connection or a payload was denied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenyReason {
+    /// Total live-connection count is at the cap.
+    TotalCap,
+    /// Live connections from this one peer address are at the cap.
+    PerAddrCap,
+    /// Payload is over the size cap.
+    SizeCap,
+}
+
+impl fmt::Display for DenyReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DenyReason::TotalCap => write!(f, "connection refused: total cap"),
+            DenyReason::PerAddrCap => write!(f, "connection refused: per-address cap"),
+            DenyReason::SizeCap => write!(f, "payload rejected: over size cap"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Connection admission
+// ---------------------------------------------------------------------------
+
+/// Caps for incoming connections: one for the whole node, one per peer
+/// address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectionLimits {
+    /// Maximum live connections across all peers (today: `MAX_CONNECTIONS`,
+    /// genesis.rs:67, counted by the `conns` AtomicUsize at genesis.rs:2083).
+    pub max_total: usize,
+    /// Maximum live connections from any single peer address. Not tracked on
+    /// the node today — the wiring must add a per-address counter beside
+    /// `conns` (see the WIRING POINT below).
+    pub max_per_addr: usize,
+}
+
+impl ConnectionLimits {
+    pub fn new(max_total: usize, max_per_addr: usize) -> Self {
+        Self {
+            max_total,
+            max_per_addr,
+        }
+    }
+}
+
+/// Gate one incoming connection.
+///
+/// `current_total` is the node-wide live count (the `conns` counter read at
+/// genesis.rs:2086); `current_from_addr` is the live count already accepted
+/// from the SAME peer address. Cap semantics are "at cap = refuse":
+/// admission requires `current < cap`, byte-compatible with the existing
+/// `>= MAX_CONNECTIONS` check. The total gate is evaluated first so the
+/// outer cap wins when both are saturated (same order as today's single
+/// gate).
+///
+/// WIRING POINT (wired by the main session): rpc accept loop
+/// `run_node_rpc` (genesis.rs:2084-2090) — today it only checks the total
+/// (`conns.load(..) >= MAX_CONNECTIONS`, genesis.rs:2086); keep that shape
+/// and add a `Arc<Mutex<HashMap<SocketAddr, usize>>>` beside `conns`
+/// (genesis.rs:2083), call this before spawning, and have the per-connection
+/// Drop guard `G` (genesis.rs:2097-2103) decrement both maps. The gossip
+/// accept loop needs the same treatment (genesis.rs:1579). Deny path stays
+/// the loud eprintln + drop used today (genesis.rs:2087-2089).
+pub fn conn_admit(
+    current_total: usize,
+    current_from_addr: usize,
+    limits: &ConnectionLimits,
+) -> Result<(), DenyReason> {
+    if current_total >= limits.max_total {
+        return Err(DenyReason::TotalCap);
+    }
+    if current_from_addr >= limits.max_per_addr {
+        return Err(DenyReason::PerAddrCap);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 2. Request size admission
+// ---------------------------------------------------------------------------
+
+/// Gate one payload of `len` bytes against `max_bytes`.
+///
+/// Boundary is strict-greater: `len == max_bytes` passes, `len + 1` is
+/// denied — byte-identical to the live rpc line check
+/// (`line.len() > 1_048_576`, genesis.rs:2116).
+///
+/// WIRING POINT (wired by the main session): replace the inline rpc check at
+/// genesis.rs:2116 with `size_admit(line.len(), RPC_LINE_MAX_BYTES)` — a
+/// zero-behavior-change refactor. The gossip frame face is already bounded
+/// against `MAX_FRAME` at receive (genesis.rs:1117) and single txs are
+/// already bounded by `TX_MAX_BYTES` at decode (tnet-core v03.rs:86); leave
+/// both as they are.
+pub fn size_admit(len: usize, max_bytes: usize) -> Result<(), DenyReason> {
+    if len > max_bytes {
+        Err(DenyReason::SizeCap)
+    } else {
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Sliding-window rate limiting
+// ---------------------------------------------------------------------------
+
+/// Sliding-window rate limiter: per key, an event is admitted while fewer
+/// than `max_events` events were admitted inside the trailing `window_secs`.
+///
+/// Determinism contract: the caller feeds `now_secs` (unix seconds); nothing
+/// here reads a clock. Feed `now_secs` monotonically non-decreasing across
+/// calls — node uptime and `now_s()` (genesis.rs:79-83) both satisfy this;
+/// behavior on a time regression is unspecified but never panics.
+///
+/// Semantics:
+/// - an event stamped `ts` stays in the window while `ts + window_secs >
+///   now_secs`; at `now == ts + window_secs` it has slid out (oldest-first
+///   eviction, one second of window age = expired);
+/// - only ADMITTED events are recorded — a denied event consumes nothing,
+///   so a burst can never extend its own lockout;
+/// - keys are independent: arbitrary byte strings (peer `SocketAddr` octets,
+///   `verb|addr` concatenations, ...).
+///
+/// Memory hygiene: a key whose window drains is removed entirely; keys
+/// still inside their window stay until touched. A long-running face that
+/// sees unbounded distinct peers should pair this with a periodic sweep of
+/// `tracked_keys()` — that policy lives at the wiring, not here.
+///
+/// WIRING POINT (wired by the main session): one shared
+/// `Arc<Mutex<RateLimiter>>` consulted at the per-verb entry of the rpc
+/// match (genesis.rs:2124) — `hit` (genesis.rs:2134), `submit`, `template`
+/// (genesis.rs:2298) — keyed by the peer address bytes, with
+/// `now_s()` (genesis.rs:79) as the clock. Cheap verbs (`tip`, `status`)
+/// may stay ungated at the main session's discretion.
+#[derive(Debug)]
+pub struct RateLimiter {
+    max_events: usize,
+    window_secs: u64,
+    events: HashMap<Vec<u8>, VecDeque<u64>>,
+}
+
+impl RateLimiter {
+    /// `max_events` admissions per sliding `window_secs`, per key.
+    /// `max_events == 0` denies everything.
+    pub fn new(max_events: usize, window_secs: u64) -> Self {
+        Self {
+            max_events,
+            window_secs,
+            events: HashMap::new(),
+        }
+    }
+
+    pub fn max_events(&self) -> usize {
+        self.max_events
+    }
+
+    pub fn window_secs(&self) -> u64 {
+        self.window_secs
+    }
+
+    /// Number of keys currently holding window state (sweep-policy hook).
+    pub fn tracked_keys(&self) -> usize {
+        self.events.len()
+    }
+
+    /// True = admitted (and recorded); false = denied (nothing recorded).
+    pub fn admit(&mut self, now_secs: u64, key: &[u8]) -> bool {
+        let q = self.events.entry(key.to_vec()).or_default();
+        // Evict everything that slid out of the trailing window.
+        // `ts + window <= now` = expired; checked_add so a timestamp near
+        // u64::MAX can never overflow (it would stay fresh forever, the
+        // safe direction).
+        while let Some(&ts) = q.front() {
+            match ts.checked_add(self.window_secs) {
+                Some(limit) if limit <= now_secs => {
+                    q.pop_front();
+                }
+                _ => break,
+            }
+        }
+        if q.is_empty() {
+            self.events.remove(key);
+        }
+        let tracked = match self.events.get(key) {
+            Some(q) => q.len(),
+            None => 0,
+        };
+        if tracked >= self.max_events {
+            return false;
+        }
+        self.events
+            .entry(key.to_vec())
+            .or_default()
+            .push_back(now_secs);
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Clock-skew verdict
+// ---------------------------------------------------------------------------
+
+/// How a peer clock sits relative to the local clock under `max_skew_secs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Skew {
+    /// |offset| <= max_skew_secs: accept.
+    Within,
+    /// Peer claims a time more than max_skew_secs in the future: reject.
+    Ahead,
+    /// Peer claims a time more than max_skew_secs in the past: reject.
+    Behind,
+}
+
+impl fmt::Display for Skew {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Skew::Within => write!(f, "within skew"),
+            Skew::Ahead => write!(f, "peer clock ahead"),
+            Skew::Behind => write!(f, "peer clock behind"),
+        }
+    }
+}
+
+impl Skew {
+    /// Convenience for accept gates: only `Within` passes.
+    pub fn accepted(&self) -> bool {
+        matches!(self, Skew::Within)
+    }
+}
+
+/// Verdict on a peer timestamp against the local clock.
+///
+/// Passing boundary: an offset of exactly `max_skew_secs` is `Within`
+/// (accepted); `max_skew_secs + 1` rejects. Unsigned-safe by construction —
+/// the difference is taken on the ordered branch, no wrap.
+///
+/// WIRING POINT (wired by the main session): the cheap layers of hit
+/// acceptance — the decoded face carries `header.ts` (stamped with
+/// `now_s()` at assemble, genesis.rs:1270 and genesis.rs:2814); compare it
+/// against the local `now_s()` (genesis.rs:79) BEFORE any verify delegation,
+/// so a badly skewed face is rejected without spending a recompute. The
+/// template face exposes `prev_ts` (genesis.rs:1429), giving the miner-side
+/// assertion the same gate at submission time. `DEFAULT_MAX_SKEW_SECS` is a
+/// proposal — the main session ratifies the wired value.
+pub fn clock_verdict(local_unix: u64, peer_unix: u64, max_skew_secs: u64) -> Skew {
+    if peer_unix >= local_unix {
+        let offset = peer_unix - local_unix;
+        if offset <= max_skew_secs {
+            Skew::Within
+        } else {
+            Skew::Ahead
+        }
+    } else {
+        let offset = local_unix - peer_unix;
+        if offset <= max_skew_secs {
+            Skew::Within
+        } else {
+            Skew::Behind
+        }
+    }
+}
