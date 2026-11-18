@@ -4,7 +4,15 @@
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
 //! GEN-7 policy matrix: zero-amount sends from addresses with no balance
-//! entry (audit finding — USER RULING PENDING, no side taken in this file).
+//! entry (audit finding).
+//!
+//! USER RULING (2026-11-19, via dispatcher): **P2 SELECTED, P1 REJECTED.**
+//! Zero-amount sends stay accepted with today's tx-level effects (no state
+//! change this round); the P2 root-semantics change activates together with
+//! the fees/Forks table — once a registration fee prices every tx, zero
+//! entries stop being free and the root formula stops witnessing them (a
+//! coordinated-release change, see P2's contract below). P2's test stays
+//! `#[ignore]`d until that activation; P1 stays as the decision record.
 //!
 //! THE FINDING (behavior as it stands today, pinned ACTIVE below):
 //! `StateV03::apply_single`'s SEND arm reads the sender balance with
@@ -150,8 +158,9 @@ fn pin_current_zero_amount_send_mints_zero_balance_leaves() {
 
 // ---------------- candidate policy P1 (ignored until ruled) ----------------
 
-/// CANDIDATE POLICY P1: reject zero-amount sends. (RULING PENDING — this
-/// file does not choose; this test only writes P1's full contract.)
+/// CANDIDATE POLICY P1: reject zero-amount sends. (**REJECTED by the user
+/// ruling of 2026-11-19** — kept verbatim as the decision record; the chosen
+/// policy is P2 below. Do not activate without a new ruling.)
 ///
 /// Expected behavior once P1 is adopted:
 /// 1. Any SEND with `amount == 0` — from a funded address, a zero-valued
@@ -173,7 +182,7 @@ fn pin_current_zero_amount_send_mints_zero_balance_leaves() {
 ///    (`pin_current_zero_amount_send_mints_zero_balance_leaves`) must be
 ///    flipped in the same change; its first and third assertions will red.
 #[test]
-#[ignore = "policy candidate P1 (reject zero-amount sends) - GEN-7 ruling pending; the ACTIVE pin test carries today's behavior"]
+#[ignore = "policy candidate P1 (reject zero-amount sends) - REJECTED by user ruling 2026-11-19; kept as the decision record"]
 fn policy_p1_reject_zero_amount_sends() {
     let pk = keypair(0xB7);
     let from = addr_bytes_of_pk(&pk);
@@ -260,8 +269,12 @@ fn policy_p1_reject_zero_amount_sends() {
 // ---------------- candidate policy P2 (ignored until ruled) ----------------
 
 /// CANDIDATE POLICY P2: accept zero-amount sends but keep zero-valued
-/// entries OUT of the state-root leaf set. (RULING PENDING — this file does
-/// not choose; this test only writes P2's full contract.)
+/// entries OUT of the state-root leaf set. (**SELECTED by the user ruling of
+/// 2026-11-19** — activation is DEFERRED until the fees/Forks table activates:
+/// the registration fee prices every tx, and this root-semantics change then
+/// stops the root from witnessing free zero entries. The test stays
+/// `#[ignore]`d until that activation lands; the ACTIVE pin carries today's
+/// behavior until then.)
 ///
 /// Expected behavior once P2 is adopted:
 /// 1. The zero-amount send itself stays ACCEPTED with today's tx-level
@@ -286,7 +299,7 @@ fn policy_p1_reject_zero_amount_sends() {
 ///    sensitivity assert (2) inverts — removing zero entries would no
 ///    longer move the root.
 #[test]
-#[ignore = "policy candidate P2 (zero entries out of the root leaf set; a root-semantics change) - GEN-7 ruling pending; the ACTIVE pin test carries today's behavior"]
+#[ignore = "policy candidate P2 (zero entries out of the root leaf set) - SELECTED 2026-11-19, activation deferred until fees/Forks activate; the ACTIVE pin test carries today's behavior until then"]
 fn policy_p2_zero_entries_out_of_the_root_leaf_set() {
     let pk = keypair(0xC7);
     let from = addr_bytes_of_pk(&pk);
