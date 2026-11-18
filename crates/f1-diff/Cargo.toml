@@ -1,0 +1,16 @@
+# Copyright 2026 The VIDI Project Authors
+# SPDX-License-Identifier: Apache-2.0
+# Licensed under the Apache License, Version 2.0 — see the LICENSE file
+# shipped alongside this crate. You may not use this file except in
+# compliance with the License.
+[package]
+name = "f1-diff"
+version = "0.1.0"
+edition = "2021"
+publish = false
+# F1 differential test harness: an independent second implementation of the
+# v0.3 ledger semantics (ShadowLedger) reconciled account-by-account against
+# tnet-core's StateV03 on scenario-level state transitions.
+
+[dependencies]
+tnet-core = { path = "../tnet-core" }
