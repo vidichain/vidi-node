@@ -40,6 +40,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 // rate, hit clock-skew observation). Both live one level up from src/bin/.
 #[path = "../stateproof.rs"]
 mod stateproof;
+#[path = "../snapshot.rs"]
+mod snapshot;
+#[path = "../cone.rs"]
+mod cone;
+#[path = "../header_relay.rs"]
+mod header_relay;
 #[path = "../limits.rs"]
 mod limits;
 // Lane B (2026-11-18): the tx-signature precheck with same-block first-spend
@@ -229,6 +235,12 @@ struct Chain {
     hashes: Vec<[u8; 32]>,
     state: StateV03,
     mempool: Vec<TxV03>,
+    /// D1: Some(h) once a state snapshot was installed at checkpoint h
+    /// (fast-sync). While the local tip is below h, block acceptance refuses
+    /// loudly: the blocks under the snapshot are not held locally, and
+    /// applying them onto the snapshot state would double-count their
+    /// effects. Block catch-up past the snapshot is header-relay work (D4).
+    snapshot_at: Option<u64>,
 }
 
 impl Chain {
@@ -500,9 +512,16 @@ fn load_chain(data: &Path) -> Chain {
         hashes: vec![],
         state: StateV03::default(),
         mempool: vec![],
+        snapshot_at: None,
     };
     let path = ledger_path(data);
     if !path.exists() {
+        // D1 fast-sync boot: a snapshot marker with no ledger restores the
+        // checkpoint state (re-verified against its pinned root every time —
+        // the marker is data, not trust)
+        if snapshot_marker_path(data).exists() {
+            return install_snapshot_marker(data);
+        }
         // defensive: a ledger-less data dir must not inherit a stale index
         let _ = rebuild_ledger_index(data, &[]);
         return c;
@@ -579,7 +598,63 @@ fn load_chain(data: &Path) -> Chain {
         c.rows.len(),
         c.tip_height()
     );
+    if snapshot_marker_path(data).exists() {
+        panic!(
+            "both a ledger and a snapshot marker exist in {} — a snapshot \
+             fast-sync node must not hold a ledger (fail-closed)",
+            data.display()
+        );
+    }
     c
+}
+
+/// D1 snapshot marker: written by the {"snapshot_apply"} verb on a replica,
+/// read at startup. Carries the full envelope so the state is re-verified
+/// (checksum, canonical encoding, pinned root) on every boot.
+fn snapshot_marker_path(data: &Path) -> PathBuf {
+    data.join("snapshot_state.json")
+}
+
+fn install_snapshot_marker(data: &Path) -> Chain {
+    let path = snapshot_marker_path(data);
+    let raw =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("snapshot marker read: {e}"));
+    let v: serde_json::Value =
+        serde_json::from_str(&raw).unwrap_or_else(|e| panic!("snapshot marker parse: {e}"));
+    let height = v["height"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("snapshot marker: missing height"));
+    let root_hex = v["root"]
+        .as_str()
+        .unwrap_or_else(|| panic!("snapshot marker: missing root"));
+    let env_hex = v["envelope"]
+        .as_str()
+        .unwrap_or_else(|| panic!("snapshot marker: missing envelope"));
+    let env = unhex(env_hex).unwrap_or_else(|e| panic!("snapshot marker envelope hex: {e}"));
+    let root_raw = unhex(root_hex).unwrap_or_else(|e| panic!("snapshot marker root hex: {e}"));
+    let root: [u8; 32] = root_raw
+        .try_into()
+        .unwrap_or_else(|_| panic!("snapshot marker root not 32B"));
+    let dec = snapshot::decode_snapshot(&env, Some(&root))
+        .unwrap_or_else(|e| panic!("snapshot marker verify failed: {e}"));
+    if dec.height != height {
+        panic!(
+            "snapshot marker height {} != envelope height {}",
+            height, dec.height
+        );
+    }
+    println!(
+        "snapshot fast-sync state installed at h={} (root {})",
+        dec.height,
+        hexs(&dec.state_root)[..16].to_string()
+    );
+    Chain {
+        rows: vec![],
+        hashes: vec![],
+        state: dec.state,
+        mempool: vec![],
+        snapshot_at: Some(dec.height),
+    }
 }
 
 /// Replay ONE ledger line into the chain. All failure paths return Err —
@@ -595,6 +670,13 @@ fn replay_ledger_line(c: &mut Chain, line: &str) -> Result<(), String> {
     if hexs(&hash) != hash_hex {
         return Err("hash mismatch".into());
     }
+    replay_row(c, block, hash, gpu)
+}
+
+/// Apply one block to a replay chain: the shared body of the ledger-line
+/// replay and the in-memory row replay (D1 snapshot serve at pre-tip
+/// checkpoint heights).
+fn replay_row(c: &mut Chain, block: BlockV03, hash: [u8; 32], gpu: bool) -> Result<(), String> {
     let prev_ok = block.header.prev == *c.hashes.last().unwrap_or(&c.anchor());
     if !prev_ok {
         return Err("prev mismatch".into());
@@ -631,6 +713,24 @@ fn replay_ledger_line(c: &mut Chain, line: &str) -> Result<(), String> {
         gpu_verified: gpu,
     });
     Ok(())
+}
+
+/// D1: rebuild the state at height `upto` by replaying the first `upto`
+/// accepted rows in memory (snapshot serve at h < tip). Same code path as
+/// the ledger replay, so the served state is bit-identical to what a node
+/// at that height would have held.
+fn replay_rows_upto(rows: &[Row], upto: u64) -> Result<StateV03, String> {
+    let mut c = Chain {
+        rows: vec![],
+        hashes: vec![],
+        state: StateV03::default(),
+        mempool: vec![],
+        snapshot_at: None,
+    };
+    for row in rows.iter().take(upto as usize) {
+        replay_row(&mut c, row.block.clone(), row.hash, row.gpu_verified)?;
+    }
+    Ok(c.state)
 }
 
 fn append_ledger(data: &Path, row: &Row) -> Result<(), String> {
@@ -756,6 +856,18 @@ fn accept_phase1(
     b: &BlockV03,
     target_check: bool,
 ) -> Result<(Vec<SealRelease>, Vec<[u8; 33]>), String> {
+    // D1: a snapshot fast-sync node holds no blocks at all (its state is the
+    // checkpoint state). It can serve state proofs, but it cannot validate a
+    // continuing block yet — that needs the header relay (D4) plus block
+    // catch-up, so acceptance refuses loudly instead of building on a
+    // prefix it does not hold.
+    if let Some(snap_h) = c.snapshot_at {
+        return Err(format!(
+            "snapshot fast-sync state installed at h={snap_h}; block acceptance is \
+             disabled until header-relay block catch-up lands (the state already \
+             includes every block up to the snapshot height)"
+        ));
+    }
     if b.header.height != c.tip_height() + 1 {
         return Err(format!(
             "height mismatch: got {} want {}",
@@ -1025,8 +1137,8 @@ fn skip_gpu_env() -> bool {
 ///   is walked in order (V2-3, 2026-11-18): hit-carried primary, then the
 ///   configured `--miner-rpc`, then the extra `--verify-pool` endpoints,
 ///   deduped. Before the pool this had exactly one fallback that in the live
-///   fleet pointed at the SAME lab tunnel as the primary — a tunnel break
-///   killed the hit twice (3× 10061 at h=181).
+///   fleet pointed at the SAME secondary tunnel as the primary — a tunnel
+///   break killed the hit twice (3× 10061 at h=181).
 /// - **Semantic**: `Ok(resp)` body checks below (`vr.ok` / toks / logits_digest /
 ///   prompt_sha divergence). Never falls back — the hitting miner is the honest
 ///   recomputer of its own block, so a semantic reject is final (recorded
@@ -1921,6 +2033,7 @@ fn execute_reorg(
         hashes: rebuilt.hashes,
         state: rebuilt.state,
         mempool: pool,
+        snapshot_at: rebuilt.snapshot_at,
     };
     for b in &plan.apply {
         let (releases, offenders) = accept_phase1(c, b, target_check)
@@ -2776,7 +2889,9 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
                             match proof {
                                 Ok(p) => Ok(serde_json::json!({"stateproof": {
                                     "ok": true,
-                                    "height": c.tip_height(),
+                                    "height": c
+                                        .snapshot_at
+                                        .map_or(c.tip_height(), |h| h.max(c.tip_height())),
                                     "state_root": hexs(&state_root_v03(&c.state)),
                                     "leaf": hexs(&p.leaf),
                                     "index": p.index,
@@ -2784,6 +2899,147 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
                                 }})),
                                 Err(e) => Err(serde_json::json!({"stateproof": {"ok": false, "err": e}})),
                             }
+                        })();
+                        match parsed {
+                            Ok(resp) | Err(resp) => resp,
+                        }
+                    }
+                    Some(k) if k == "snapshot" => {
+                        // D1 wiring (2026-11-18): serve the checkpoint state
+                        // as a snapshot envelope. h == tip serves the live
+                        // state; h < tip replays the first h rows through the
+                        // SAME replay path the boot uses, so both answers are
+                        // bit-identical; a fast-sync replica re-serves its
+                        // installed checkpoint (h == snapshot_at > tip) —
+                        // canonical encoding makes that byte-identical to
+                        // what it installed. Non-checkpoint heights refuse
+                        // (no header root could anchor them).
+                        let sp = &req["snapshot"];
+                        let parsed = (|| -> Result<serde_json::Value, serde_json::Value> {
+                            let h = sp["height"].as_u64().ok_or_else(|| {
+                                serde_json::json!({"snapshot": {"ok": false,
+                                    "err": "missing height"}})
+                            })?;
+                            let c = lock_ok(&ctx.chain);
+                            let tip = c.tip_height();
+                            if h == 0 || h % STATE_ROOT_EVERY != 0 {
+                                return Err(serde_json::json!({"snapshot": {"ok": false,
+                                    "err": format!("height {h} is not a checkpoint \
+                                        (want > 0, % {STATE_ROOT_EVERY} == 0)")}}));
+                            }
+                            if h > tip && c.snapshot_at != Some(h) {
+                                return Err(serde_json::json!({"snapshot": {"ok": false,
+                                    "err": format!("height {h} is not servable (tip {tip}, \
+                                        installed snapshot {:?})", c.snapshot_at)}}));
+                            }
+                            let st = if h == tip || c.snapshot_at == Some(h) {
+                                c.state.clone()
+                            } else {
+                                replay_rows_upto(&c.rows, h).map_err(|e| {
+                                    serde_json::json!({"snapshot": {"ok": false, "err": e}})
+                                })?
+                            };
+                            let envelope = snapshot::encode_snapshot(h, &st).map_err(|e| {
+                                serde_json::json!({"snapshot": {"ok": false, "err": e}})
+                            })?;
+                            Ok(serde_json::json!({"snapshot": {
+                                "ok": true,
+                                "height": h,
+                                "state_root": hexs(&state_root_v03(&st)),
+                                "envelope": hexs(&envelope),
+                            }}))
+                        })();
+                        match parsed {
+                            Ok(resp) | Err(resp) => resp,
+                        }
+                    }
+                    Some(k) if k == "snapshot_apply" => {
+                        // D1 wiring (2026-11-18): replica-side fast sync.
+                        // Verifies the envelope (checksum, canonical
+                        // encoding, pinned header root) and installs the
+                        // checkpoint state on an EMPTY chain only — a node
+                        // that already holds blocks refuses (fail-closed).
+                        // The durable marker is re-verified on every boot.
+                        let sp = &req["snapshot_apply"];
+                        let parsed = (|| -> Result<serde_json::Value, serde_json::Value> {
+                            let env_hex = sp["envelope"].as_str().ok_or_else(|| {
+                                serde_json::json!({"snapshot_apply": {"ok": false,
+                                    "err": "missing envelope"}})
+                            })?;
+                            let root_hex = sp["root"].as_str().ok_or_else(|| {
+                                serde_json::json!({"snapshot_apply": {"ok": false,
+                                    "err": "missing root (pin the checkpoint header's \
+                                        state_root)"}})
+                            })?;
+                            let env = unhex(env_hex).map_err(|e| {
+                                serde_json::json!({"snapshot_apply": {"ok": false,
+                                    "err": format!("envelope hex: {e}")}})
+                            })?;
+                            let root_raw = unhex(root_hex).map_err(|e| {
+                                serde_json::json!({"snapshot_apply": {"ok": false,
+                                    "err": format!("root hex: {e}")}})
+                            })?;
+                            let root: [u8; 32] = root_raw.try_into().map_err(|_| {
+                                serde_json::json!({"snapshot_apply": {"ok": false,
+                                    "err": "root not 32B"}})
+                            })?;
+                            let mut c = lock_ok(&ctx.chain);
+                            if !c.rows.is_empty() || !c.hashes.is_empty() {
+                                return Err(serde_json::json!({"snapshot_apply": {"ok": false,
+                                    "err": format!("chain not empty (tip {}): snapshot \
+                                        install is only for a fresh replica", c.tip_height())}}));
+                            }
+                            if c.snapshot_at.is_some() {
+                                return Err(serde_json::json!({"snapshot_apply": {"ok": false,
+                                    "err": "snapshot already installed (one install per \
+                                        data dir)"}}));
+                            }
+                            let marker = snapshot_marker_path(&ctx.data);
+                            if marker.exists() {
+                                return Err(serde_json::json!({"snapshot_apply": {"ok": false,
+                                    "err": "snapshot marker already exists on disk"}}));
+                            }
+                            let dec = snapshot::decode_snapshot(&env, Some(&root)).map_err(|e| {
+                                serde_json::json!({"snapshot_apply": {"ok": false, "err": e}})
+                            })?;
+                            {
+                                use std::io::Write as _;
+                                let mut f = std::fs::OpenOptions::new()
+                                    .create_new(true)
+                                    .write(true)
+                                    .open(&marker)
+                                    .map_err(|e| {
+                                        serde_json::json!({"snapshot_apply": {"ok": false,
+                                            "err": format!("marker create: {e}")}})
+                                    })?;
+                                let record = serde_json::json!({
+                                    "height": dec.height,
+                                    "root": hexs(&dec.state_root),
+                                    "envelope": hexs(&env),
+                                });
+                                f.write_all(record.to_string().as_bytes()).map_err(|e| {
+                                    serde_json::json!({"snapshot_apply": {"ok": false,
+                                        "err": format!("marker write: {e}")}})
+                                })?;
+                                f.sync_all().map_err(|e| {
+                                    serde_json::json!({"snapshot_apply": {"ok": false,
+                                        "err": format!("marker fsync: {e}")}})
+                                })?;
+                            }
+                            let h = dec.height;
+                            let root_out = hexs(&dec.state_root);
+                            c.state = dec.state;
+                            c.snapshot_at = Some(h);
+                            println!(
+                                "SNAPSHOT APPLY h={h} root={} — fast-sync state installed; \
+                                 block acceptance disabled until header-relay catch-up",
+                                root_out[..16].to_string()
+                            );
+                            Ok(serde_json::json!({"snapshot_apply": {
+                                "ok": true,
+                                "height": h,
+                                "state_root": root_out,
+                            }}))
                         })();
                         match parsed {
                             Ok(resp) | Err(resp) => resp,
