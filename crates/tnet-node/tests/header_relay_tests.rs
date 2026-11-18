@@ -584,14 +584,38 @@ fn bits_tamper_rejects_and_requires_fallback() {
 
 #[test]
 fn pow_target_gate_and_mined_chain() {
-    // A digest without enough leading zero bits misses the target.
+    // Cheap gate: the ALL-ZERO digest is rejected outright with a typed
+    // error — it used to slip through (64 leading zeros meet any bit target),
+    // which the old pin below documented. The explicit rejection keeps the
+    // degenerate case fail-closed and loud; it is still only a cheap gate,
+    // not the security boundary (the target check remains the anchor).
     let chain = chain_of(4, 60, None, false);
     let anchor = anchor_at(&chain, 0);
-    let mut headers = post_genesis_headers(&chain);
-    headers[2].unit.pow_digest = [0xff; 32]; // height 3: no leading zero bits
+    let zeroed = post_genesis_headers(&chain);
     let verdict = validate_window(
         &anchor,
-        &headers,
+        &zeroed,
+        NOW_S,
+        &Checks { target_check: true },
+    );
+    let err = expect_reject(&verdict);
+    match err {
+        RelayError::ZeroPowDigest { at_height } => assert_eq!(*at_height, 1),
+        other => panic!("expected ZeroPowDigest, got {other:?}"),
+    }
+    assert!(fallback_required(err));
+
+    // A digest with entropy but not enough leading zero bits misses the
+    // target. Exercised on a MINED chain so the earlier headers carry real
+    // digests and the failure isolates to the corrupted height (on an unmined
+    // chain the zero-digest gate now fires first).
+    let mined = chain_of(4, 60, None, true);
+    let mined_anchor = anchor_at(&mined, 0);
+    let mut mined_headers = post_genesis_headers(&mined);
+    mined_headers[2].unit.pow_digest = [0xff; 32]; // height 3: no leading zero bits
+    let verdict = validate_window(
+        &mined_anchor,
+        &mined_headers,
         NOW_S,
         &Checks { target_check: true },
     );
@@ -605,23 +629,7 @@ fn pow_target_gate_and_mined_chain() {
     }
     assert!(fallback_required(err));
 
-    // Observed cheap-layer fact, pinned here deliberately: the ALL-ZERO
-    // digest trivially meets any bit target (64 leading zeros), so the cheap
-    // gate alone cannot distinguish zeroed synthetic units — that is the GPU
-    // recompute layer's job (outside header relay). The node's skip switch
-    // for synthetic traffic mirrors exactly this reality.
-    let zeroed = post_genesis_headers(&chain);
-    let (_, tip_height) = expect_valid(&validate_window(
-        &anchor,
-        &zeroed,
-        NOW_S,
-        &Checks { target_check: true },
-    ));
-    assert_eq!(tip_height, 4);
-
     // The same chain with mined digests passes the gate end-to-end.
-    let mined = chain_of(4, 60, None, true);
-    let mined_anchor = anchor_at(&mined, 0);
     let mined_headers = post_genesis_headers(&mined);
     let (tip_hash, tip_height) = expect_valid(&validate_window(
         &mined_anchor,

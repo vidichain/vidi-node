@@ -28,9 +28,11 @@
 //! 9. unit seed binding: `unit.seed` recomputes via `v03::pow_seed_v03` from
 //!    the header's own fields (a GPU proof cannot be transplanted onto a
 //!    different prev/ts/miner — same cheap-layer check the node performs);
-//! 10. PoW target: `validate::check_target_v2` over `unit.pow_digest` at the
-//!     header's bits (toggleable via `Checks::target_check`, mirroring the
-//!     node's skip switch for synthetic test traffic).
+//! 10. PoW surface (toggleable via `Checks::target_check`, mirroring the
+//!     node's skip switch for synthetic test traffic): a zero-scan cheap gate
+//!     rejecting the degenerate all-zero `unit.pow_digest`, then the target
+//!     check `validate::check_target_v2` over `unit.pow_digest` at the
+//!     header's bits.
 //!
 //! What is deliberately NOT here: body-root verification (tx/seals/vouches
 //! Merkle roots against bodies), signature verification, GPU recomputation and
@@ -136,9 +138,9 @@ impl WindowPlan {
 /// Per-window check switches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Checks {
-    /// Cheap PoW target check (`check_target_v2`). On for real peers; the node
-    /// may switch it off for synthetic test traffic (same semantics as the
-    /// node's skip-GPU test switch).
+    /// Cheap PoW surface check: the zero-digest gate plus `check_target_v2`.
+    /// On for real peers; the node may switch it off for synthetic test
+    /// traffic (same semantics as the node's skip-GPU test switch).
     pub target_check: bool,
 }
 
@@ -210,6 +212,9 @@ pub enum RelayError {
     },
     /// `unit.seed` does not recompute from the header's own fields.
     SeedBinding { at_height: u64 },
+    /// `unit.pow_digest` is the degenerate all-zero digest (cheap gate; the
+    /// security anchor remains the target check at the same layer).
+    ZeroPowDigest { at_height: u64 },
     /// `unit.pow_digest` does not meet the header's bits target.
     TargetMiss { at_height: u64, bits: u32 },
 }
@@ -546,7 +551,15 @@ pub fn validate_window(
         if h.unit.seed != recomputed {
             return reject(RelayError::SeedBinding { at_height: at });
         }
-        // 9. cheap PoW target
+        // 9. cheap PoW surface, under the same `Checks::target_check` switch
+        // as the target math (the node's synthetic-traffic skip covers the
+        // whole PoW surface). First a CHEAP GATE: one zero-scan, no crypto,
+        // catching the degenerate all-zero digest early; NOT the security
+        // boundary — the trust anchor remains the full PoW target check
+        // (mode-A pattern verification) right below.
+        if checks.target_check && h.unit.pow_digest == [0; 32] {
+            return reject(RelayError::ZeroPowDigest { at_height: at });
+        }
         if checks.target_check
             && !check_target_v2(&hash_str(&h.unit.pow_digest), h.bits as usize)
         {
@@ -666,6 +679,7 @@ mod tests {
                 reason: "unit.toks holds 3 entries".into(),
             },
             RelayError::SeedBinding { at_height: 6 },
+            RelayError::ZeroPowDigest { at_height: 6 },
             RelayError::TargetMiss { at_height: 6, bits: 4 },
         ];
         for err in table {
@@ -797,6 +811,71 @@ mod tests {
                     step
                 );
             }
+        }
+    }
+
+    /// One-header window anchored at the `anchor(0, START_BITS)` helper that
+    /// clears every layer ahead of the PoW surface (well-formedness, anchor
+    /// binding, carried schedule, ts rule, state-root rule, fee surface, seed
+    /// binding). `pow_digest` is the knob under test.
+    fn pow_layer_header(pow_digest: [u8; 32]) -> HeaderV03 {
+        let mut h = HeaderV03 {
+            height: 1,
+            prev: [0x55; 32],
+            ts: 1_000_001,
+            bits: START_BITS as u8,
+            unit: crate_units_placeholder(),
+            miner: [0; 33],
+            tx_count: 0,
+            tx_root: [0; 32],
+            state_root: None,
+            seals_count: 0,
+            seals_root: [0; 32],
+            vouches_count: 0,
+            vouches_root: [0; 32],
+            base_fee: 0,
+            fee_burned: 0,
+        };
+        h.unit.pow_digest = pow_digest;
+        h.unit.seed = pow_seed_v03(&h, h.unit.nonce).expect("seed recomputes");
+        h
+    }
+
+    #[test]
+    fn all_zero_pow_digest_fails_cheap_gate() {
+        // The all-zero digest clears the seed binding (the envelope never
+        // covers the unit) and would meet ANY target (every nibble is zero),
+        // so only the cheap gate stops it at this layer.
+        let anchor = anchor(0, START_BITS as u8);
+        let headers = vec![pow_layer_header([0; 32])];
+        let verdict = validate_window(&anchor, &headers, 1_001_000, &Checks::default());
+        match verdict {
+            RelayVerdict::Reject {
+                error: RelayError::ZeroPowDigest { at_height },
+            } => assert_eq!(at_height, 1),
+            other => panic!("expected ZeroPowDigest, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn non_zero_pow_digest_meeting_target_still_validates() {
+        // Adjacent positive case: the same fixture with one non-zero trailing
+        // byte (248 leading zero bits, far inside BITS_MAX) passes the cheap
+        // gate and the target math, validating to the header's own hash.
+        let anchor = anchor(0, START_BITS as u8);
+        let mut digest = [0u8; 32];
+        digest[31] = 1;
+        let headers = vec![pow_layer_header(digest)];
+        let verdict = validate_window(&anchor, &headers, 1_001_000, &Checks::default());
+        match verdict {
+            RelayVerdict::Valid {
+                tip_hash,
+                tip_height,
+            } => {
+                assert_eq!(tip_height, 1);
+                assert_eq!(tip_hash, header_hash(&headers[0]).expect("header hash"));
+            }
+            other => panic!("expected Valid, got {other:?}"),
         }
     }
 
