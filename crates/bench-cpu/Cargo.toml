@@ -1,0 +1,19 @@
+# Copyright 2026 The VIDI Project Authors
+# SPDX-License-Identifier: Apache-2.0
+# Licensed under the Apache License, Version 2.0 — see the LICENSE file
+# shipped alongside this crate. You may not use this file except in
+# compliance with the License.
+[package]
+name = "bench-cpu"
+version = "0.1.0"
+edition = "2021"
+publish = false
+# F6 CPU performance benchmark harness (budget gate P-8, spec §9.5). Measures
+# the node's CPU acceptance path (block verify, state_root, ML-DSA-87 verify,
+# 1000-block replay) against the pre-registered budgets with a std-only timer
+# (no criterion — offline environment). Synthetic data only; keys are derived
+# from fixed seeds via keypair_from_seed; no real key file, GPU, live chain or
+# network port is ever touched.
+
+[dependencies]
+tnet-core = { path = "../tnet-core" }

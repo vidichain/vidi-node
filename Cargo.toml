@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/tnet-core", "crates/tnet-node", "crates/f1-diff"]
+members = ["crates/tnet-core", "crates/tnet-node", "crates/f1-diff", "crates/bench-cpu"]
 
 [profile.release]
 opt-level = 3
