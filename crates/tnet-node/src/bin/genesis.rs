@@ -32,7 +32,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tnet_core::fork_choice::{
     chain_work, plan_reorg, plan_rollback, requeue_txs, PlanError, MAX_REORG_DEPTH,
@@ -51,6 +51,14 @@ use tnet_core::wire_bin::{
     MSG_HIT, MSG_NAK, MSG_TIP, MSG_TXS, PROTOCOL_VERSION, ROLE_ARCHIVE, ROLE_FOLLOWER,
     ROLE_ORDERING, ROLE_PRUNED, ROLE_SOLO,
 };
+
+// E5 log-rotation helper (ops-side tooling; see module docs for the
+// redirected-stdout caveat). The file lives at src/logrotate.rs: a bare
+// `mod` inside src/bin/genesis.rs would resolve against src/bin/, so the
+// explicit path attribute anchors it one level up. autobins=false keeps the
+// stray source file from ever being auto-discovered as a target.
+#[path = "../logrotate.rs"]
+mod logrotate;
 
 const MAX_LEDGER_TXS: usize = MAX_TXS;
 const CONN_READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1078,6 +1086,9 @@ struct GossipCtx {
     uplink: Arc<Mutex<Option<Arc<Mutex<TcpStream>>>>>,
     /// ordering side: (peer addr, writer) for every live gossip connection
     fans: Arc<Mutex<Vec<(SocketAddr, Arc<Mutex<TcpStream>>)>>>,
+    /// E5 {"status"} only: the gossip bind address when this mode binds one
+    /// (solo/follower never do -> None). Read-only projection, never mutated.
+    gossip_addr: Option<String>,
 }
 
 fn send_frame(w: &mut TcpStream, mtype: u8, payload: &[u8]) -> Result<(), String> {
@@ -2019,13 +2030,54 @@ fn degraded_accept(b: &BlockV03, face: Vec<u8>, ctx: &GossipCtx) -> serde_json::
     }
 }
 
+/// Everything the {"status"} snapshot needs, gathered by the thin RPC shell
+/// so the projection itself stays a pure function: unit-testable without
+/// sockets, locks, a live chain or a clock.
+struct StatusInputs<'a> {
+    mode: Mode,
+    tip_height: u64,
+    tip_hash: &'a [u8; 32],
+    mempool_len: usize,
+    peers: usize,
+    uptime_secs: u64,
+    gpu_skip: bool,
+    rpc_addr: &'a str,
+    gossip_addr: Option<&'a str>,
+    miner_rpc: &'a str,
+}
+
+/// {"status"} read-only snapshot (E5, 2026-11-18). Pure projection of
+/// `StatusInputs`: takes no locks, touches no disk, sends no frames, reads no
+/// clock or env of its own. The RPC branch is the only state reader; it hands
+/// over scalars and writes the returned Value as one line. Additive verb —
+/// every other verb and the unknown-verb fallthrough are untouched.
+fn status_snapshot(i: &StatusInputs<'_>) -> serde_json::Value {
+    serde_json::json!({
+        "status": {
+            "mode": i.mode.label(),
+            "role": i.mode.role(),
+            "tip": { "height": i.tip_height, "hash": hexs(i.tip_hash) },
+            "uptime_secs": i.uptime_secs,
+            "peers": i.peers,
+            "mempool": i.mempool_len,
+            "gpu": { "test_skip_gpu": i.gpu_skip },
+            "listeners": {
+                "rpc": i.rpc_addr,
+                "gossip": i.gossip_addr,
+                "miner_rpc": i.miner_rpc,
+            },
+        }
+    })
+}
+
 /// Node RPC (contract §3): {"tip"} | {"hit"} | {"acct"} | {"pool"} |
 /// {"submit":{"tx":"<hex>"}} (T1-node tx entry) | {"template":{"seals":[...],
-/// "miner":"<hex66>"}} (T1-node miner template; seals/miner optional). Hit
+/// "miner":"<hex66>"}} (T1-node miner template; seals/miner optional) |
+/// {"status":null} (E5 read-only snapshot). Hit
 /// handling: ordering-family accepts through the choke point (then
 /// broadcasts); a follower forwards to its ordering peer when connected, and
 /// only degrades to a local acceptance when the uplink is dead.
-fn run_node_rpc(addr: String, ctx: GossipCtx) {
+fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
     let listener = TcpListener::bind(&addr).expect("bind node rpc");
     println!("node rpc listening on {addr}");
     let conns = Arc::new(AtomicUsize::new(0));
@@ -2039,6 +2091,8 @@ fn run_node_rpc(addr: String, ctx: GossipCtx) {
         conns.fetch_add(1, Ordering::SeqCst);
         let conns = conns.clone();
         let ctx = ctx.clone();
+        // per-connection clone: the spawned thread must own its copy ('static)
+        let rpc_addr = addr.clone();
         std::thread::spawn(move || {
             struct G<'a>(&'a AtomicUsize);
             impl Drop for G<'_> {
@@ -2394,6 +2448,37 @@ fn run_node_rpc(addr: String, ctx: GossipCtx) {
                             }
                         }
                     }
+                    Some(k) if k == "status" => {
+                        // E5 read-only node snapshot. Strictly read-only:
+                        // two read locks collect scalars, nothing is
+                        // written (state, disk, network). `peers`: the
+                        // follower's single uplink liveness, otherwise the
+                        // live gossip fan count (solo binds no gossip, so
+                        // its fans stay empty). `uptime_secs`: process-
+                        // local Instant taken once in main — no wall
+                        // clock, no persisted state.
+                        let (tip_height, tip_hash, mempool_len) = {
+                            let c = lock_ok(&ctx.chain);
+                            (c.tip_height(), c.tip_hash(), c.mempool.len())
+                        };
+                        let peers = if ctx.mode == Mode::Follower {
+                            usize::from(lock_ok(&ctx.uplink).is_some())
+                        } else {
+                            lock_ok(&ctx.fans).len()
+                        };
+                        status_snapshot(&StatusInputs {
+                            mode: ctx.mode,
+                            tip_height,
+                            tip_hash: &tip_hash,
+                            mempool_len,
+                            peers,
+                            uptime_secs: started.elapsed().as_secs(),
+                            gpu_skip: skip_gpu_env(),
+                            rpc_addr: &rpc_addr,
+                            gossip_addr: ctx.gossip_addr.as_deref(),
+                            miner_rpc: &ctx.miner_rpc,
+                        })
+                    }
                     _ => serde_json::json!({"err": "unknown rpc"}),
                 };
                 if writeln!(&mut w, "{resp}").is_err() {
@@ -2451,6 +2536,9 @@ fn main() {
         );
     }
     let chain = Arc::new(Mutex::new(load_chain(&data)));
+    // E5 {"status"} uptime origin: process-local monotonic clock, taken once
+    // before any thread exists. Never persisted, never wall-clock-derived.
+    let started = Instant::now();
     // S2: restore the acknowledged-but-unmined txs from the WAL BEFORE any
     // rpc/gossip thread exists — a restart no longer silently drops the pool.
     let (restored_pool, wal) = replay_mempool_wal(&data);
@@ -2477,6 +2565,7 @@ fn main() {
         wal,
         uplink: Arc::new(Mutex::new(None)),
         fans: Arc::new(Mutex::new(Vec::new())),
+        gossip_addr: mode.binds_gossip().then(|| gossip_addr.clone()),
     };
     // gossip threads per mode (contract §1 binding rules)
     if mode.binds_gossip() {
@@ -2506,7 +2595,7 @@ fn main() {
             );
         });
     }
-    run_node_rpc(rpc_addr, ctx);
+    run_node_rpc(rpc_addr, ctx, started);
 }
 
 fn run_selftest() {
@@ -2837,5 +2926,92 @@ mod s2_wal_tests {
         child.kill().expect("kill gen3");
         child.wait().expect("reap gen3");
         eprintln!("[s2-gate] PASS — artifacts kept at {}", work.display());
+    }
+}
+
+// ---------------- E5 {"status"} snapshot tests ----------------
+
+#[cfg(test)]
+mod e5_status_tests {
+    use super::*;
+
+    /// Synthetic inputs only — no chain, no sockets, no locks. `tip_hash` is
+    /// a promoted constant so the struct is 'static-clean.
+    fn synthetic(mode: Mode) -> StatusInputs<'static> {
+        StatusInputs {
+            mode,
+            tip_height: 7,
+            tip_hash: &[0xab_u8; 32],
+            mempool_len: 5,
+            peers: 2,
+            uptime_secs: 3601,
+            gpu_skip: false,
+            rpc_addr: "127.0.0.1:9211",
+            gossip_addr: Some("127.0.0.1:9212"),
+            miner_rpc: "127.0.0.1:9222",
+        }
+    }
+
+    #[test]
+    fn status_fields_match_inputs() {
+        let v = status_snapshot(&synthetic(Mode::Ordering));
+        let s = v["status"].as_object().expect("status object present");
+        assert_eq!(s["mode"], "ordering");
+        assert_eq!(s["role"], Mode::Ordering.role(), "wire role byte");
+        assert_eq!(s["tip"]["height"], 7);
+        assert_eq!(s["tip"]["hash"], hexs(&[0xab_u8; 32]));
+        assert_eq!(s["uptime_secs"], 3601);
+        assert_eq!(s["peers"], 2);
+        assert_eq!(s["mempool"], 5);
+        assert_eq!(s["gpu"]["test_skip_gpu"], false);
+        assert_eq!(s["listeners"]["rpc"], "127.0.0.1:9211");
+        assert_eq!(s["listeners"]["gossip"], "127.0.0.1:9212");
+        assert_eq!(s["listeners"]["miner_rpc"], "127.0.0.1:9222");
+        // the real one-line answer, for the ops doc / report sample
+        println!("status sample: {v}");
+    }
+
+    #[test]
+    fn status_is_pure_by_construction() {
+        // Same inputs -> identical Value, twice in a row: the projection
+        // cannot hide state (no locks, no clock, no env reads inside).
+        let a = status_snapshot(&synthetic(Mode::Archive));
+        let b = status_snapshot(&synthetic(Mode::Archive));
+        assert_eq!(a, b, "pure function: deterministic on equal inputs");
+        // The RPC shell writes one line per response; the Value must stay
+        // single-line.
+        let line = format!("{a}");
+        assert!(!line.contains('\n'), "snapshot must render as one line");
+        assert_eq!(a["status"]["mode"], "archive");
+        assert_eq!(a["status"]["role"], ROLE_ARCHIVE);
+    }
+
+    #[test]
+    fn status_solo_binds_no_gossip_and_no_peers() {
+        let mut i = synthetic(Mode::Solo);
+        i.gossip_addr = None;
+        i.peers = 0;
+        let v = status_snapshot(&i);
+        assert_eq!(v["status"]["mode"], "solo");
+        assert_eq!(v["status"]["role"], ROLE_SOLO);
+        assert!(
+            v["status"]["listeners"]["gossip"].is_null(),
+            "unbound gossip listener projects as null"
+        );
+        assert_eq!(v["status"]["peers"], 0);
+    }
+
+    #[test]
+    fn status_follower_reports_gpu_skip_flag() {
+        let mut i = synthetic(Mode::Follower);
+        i.gossip_addr = None;
+        i.peers = 1;
+        i.gpu_skip = true;
+        let v = status_snapshot(&i);
+        assert_eq!(v["status"]["mode"], "follower");
+        assert_eq!(v["status"]["role"], ROLE_FOLLOWER);
+        assert_eq!(v["status"]["gpu"]["test_skip_gpu"], true);
+        assert!(v["status"]["listeners"]["gossip"].is_null());
+        assert_eq!(v["status"]["peers"], 1);
     }
 }
