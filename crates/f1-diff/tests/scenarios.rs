@@ -33,6 +33,11 @@
 //! - `s11_unlock_happy_schedule_after_fix` — the fixed unlock happy path:
 //!   lock h2, unlock h3, maturity h3+MATURITY, claim lands exactly there and
 //!   is spendable the same block
+//! - `s12_tip_destroyed_when_a_later_tx_aborts_the_block` — #[ignore]d
+//!   EMPIRICAL reproduction of the dormant tip-destruction defect (Finding
+//!   C, see the crate docs): a fee-carrying tx commits, a later tx aborts
+//!   the block, the committed tip is destroyed, and global conservation is
+//!   off by EXACTLY the tip; real and shadow agree on the defect
 
 use f1_diff::{coinbase_for, shadow_tx_weight, DiffHarness, MATURITY};
 use tnet_core::keys;
@@ -1199,4 +1204,158 @@ fn s11_unlock_happy_schedule_after_fix() {
     assert_eq!(hz.actual.balances.get(&alice), Some(&exp_alice));
     assert_eq!(hz.actual.balances.get(&rcpt), Some(&100));
     assert_eq!(hz.actual.locked.get(&alice), Some(&350), "the rest stays locked");
+}
+
+// ---------------- s12: dormant Finding C reproduction (ignored) ----------------
+
+/// EMPIRICAL REPRODUCTION (ignored, MEASURING) of the dormant
+/// tip-destruction defect — Finding C of the batch differential review,
+/// documented in this crate's docs: tips aggregate block-wide and credit
+/// only AFTER the whole tx loop succeeds, while every tx's fee debit + base
+/// burn commit PER-TX. A fee-carrying tx followed by any later failing tx
+/// therefore destroys the committed tip: the sender paid it, nobody
+/// receives it, and the global conservation identity lands off by EXACTLY
+/// the tip. (The abort happens before the coinbase step, so the height
+/// mints nothing either.)
+///
+/// Measured on this exact scenario, integer-exact (asserted below):
+///   base charge = 50 x 139 = 6_950, fee 50_000 -> destroyed tip 43_050;
+///   holdings 1_950_000 vs minted+injected-sinks 1_993_050 -> gap -43_050;
+///   the miner's balance stays 0; real-vs-shadow reconcile stays GREEN —
+///   the shadow mirrors the defect faithfully, so both implementations lose
+///   the same atoms and only the conservation gate reds. That gate is the
+///   fail-loud witness for whoever moves the tip credit.
+///
+/// WHEN FIXED (the tip credit moves into the per-tx projection, so tx1's
+/// tip lands in the miner's balance inside tx1's own commit): the miner's
+/// balance becomes the tip and the gap closes to 0. Flip EVERY site marked
+/// "WHEN FIXED" below in the same change and drop this #[ignore].
+#[test]
+#[ignore = "reproduces the dormant tip-destruction defect (Finding C); unignore and flip the assertion when the tip credit moves into the per-tx projection"]
+fn s12_tip_destroyed_when_a_later_tx_aborts_the_block() {
+    let (_sk, pk_s) = keys::keypair_from_seed(&[0x66; 32]);
+    let sender = addr_bytes_of_pk(&pk_s);
+    let rcpt = fixed_addr(0x97);
+    let miner = fixed_addr(0x98);
+    let mut hz = DiffHarness::new();
+    let funded: u64 = 2_000_000;
+    hz.inject_balance(sender, funded);
+    hz.reconcile("s12 fresh");
+    hz.check_conservation("s12 fresh");
+
+    // tx1: the fee-carrying payer (first spend with inline pk). Its weight
+    // is the documented Finding C shape: body 75 + 64 = 139.
+    let base_fee: u64 = 50;
+    let fee: u64 = 50_000;
+    let amount: u64 = 100_000;
+    let payer = send_tx_fee(sender, 0, rcpt, amount, fee, Some(pk_s.clone()));
+    let weight = shadow_tx_weight(&payer).unwrap();
+    assert_eq!(weight, tx_weight(&payer).unwrap(), "model weights agree on the payer");
+    let base_charge = base_fee * weight;
+    let tip = fee - base_charge;
+    assert_eq!(weight, 139, "the documented Finding C weight for this tx shape");
+    assert_eq!(base_charge, 6_950, "the documented base charge (50 x 139)");
+    assert_eq!(tip, 43_050, "the documented destroyed tip (fee - base charge)");
+
+    // tx2: clears every pre-check (weight, fee floor, nonce, registry, and
+    // the fee charge on the projection) and dies at its own send op —
+    // aborting the whole advance with tx1 already committed
+    let drain = send_tx_fee(sender, 1, rcpt, 9_999_999_999, 50_000, None);
+
+    // drive BOTH implementations directly — deliberately NOT
+    // DiffHarness::advance_fee, whose post-advance conservation gate would
+    // panic on this state; this repro MEASURES the gap instead of tripping
+    // the gate (the gate itself is named below as the future fix's witness)
+    let real = hz.actual.advance_block_v03(1, miner, &[payer.clone(), drain.clone()], base_fee, &[]);
+    let shadow = hz.shadow.advance_block(1, miner, &[payer, drain], base_fee, &[]);
+    assert!(real.is_err(), "the failing tx2 aborts the advance");
+    assert!(
+        real.as_ref().unwrap_err().contains("insufficient balance"),
+        "tx2 dies at its own send op, not at a pre-check: {:?}",
+        real
+    );
+    let sh_err = shadow.as_ref().unwrap_err();
+    assert_eq!(sh_err.tx_index, Some(1), "the shadow aborts at the same tx");
+    assert!(
+        sh_err.reason.contains("insufficient balance"),
+        "shadow reason: {}",
+        sh_err.reason
+    );
+
+    // the committed prefix: tx1's per-tx commit is all in — the sender paid
+    // amount + fee in full and the base charge is booked burned
+    assert_eq!(
+        hz.actual.balances.get(&sender),
+        Some(&(funded - amount - fee)),
+        "tx1's fee debit committed per-tx (the sender paid base + tip in full)"
+    );
+    assert_eq!(hz.actual.balances.get(&rcpt), Some(&amount));
+    assert_eq!(
+        hz.actual.fee_burned_total, base_charge,
+        "only tx1's base charge is booked as burned"
+    );
+    assert_eq!(hz.actual.nonces.get(&sender), Some(&1), "tx1 consumed its nonce");
+    // THE DEFECT:
+    assert_eq!(
+        hz.actual.balances.get(&miner).copied().unwrap_or(0),
+        // WHEN FIXED: flip to `tip` — the tip lands in the miner's balance
+        // inside tx1's own projection commit.
+        0,
+        "Finding C: the miner never received tx1's committed tip"
+    );
+
+    // real vs shadow still agree atom-for-atom on the defective state (this
+    // gate staying GREEN is the proof that the fix moves an ordering, not
+    // any balance the two models disagree about)
+    hz.reconcile("s12 post");
+
+    // the conservation identity, measured — the same arithmetic
+    // check_conservation asserts, kept manual here so this test reports the
+    // gap instead of panicking on it. (hz.check_conservation("s12 post") is
+    // the gate that REDS on this exact state today; when the fix lands it
+    // goes green again — the pre/post gates around the advance are already
+    // wired for whoever makes that change.)
+    let holdings: i128 = hz.actual.balances.values().map(|&v| v as i128).sum::<i128>()
+        + hz.actual.locked.values().map(|&v| v as i128).sum::<i128>()
+        + hz.actual.unlocking.iter().map(|(_, a, _)| *a as i128).sum::<i128>()
+        + hz.actual.pool as i128
+        + hz.actual
+            .escrow
+            .values()
+            .flat_map(|v| v.iter())
+            .map(|(_, a)| *a as i128)
+            .sum::<i128>();
+    let sinks: i128 =
+        (hz.actual.burned + hz.actual.escrow_burned + hz.actual.fee_burned_total) as i128;
+    let minted: i128 = (hz.actual.coinbase_miner_total + hz.actual.coinbase_stake_total) as i128;
+    let rhs: i128 = minted + hz.injected as i128 - sinks;
+    let gap = holdings - rhs;
+    println!(
+        "Finding C measured: holdings {holdings} vs minted+injected-sinks {rhs} -> gap {gap} (destroyed tip {tip})"
+    );
+    assert_eq!(
+        holdings, 1_950_000,
+        "exact committed holdings (funded - amount - fee + amount)"
+    );
+    assert_eq!(rhs, 1_993_050, "exact right-hand side (injected - base charge)");
+    // THE DEFECT, measured:
+    assert_eq!(
+        gap,
+        // WHEN FIXED: flip to `0` — conservation closes once the tip credit
+        // commits per-tx alongside the fee debit.
+        -(tip as i128),
+        "global conservation is off by EXACTLY the destroyed tip"
+    );
+
+    // the shadow loses exactly the same atoms (independent arithmetic, same
+    // identity): agreement on the defect itself, not just on the balances
+    let shadow_holdings = hz.shadow.supply_total() as i128;
+    let shadow_rhs = (hz.shadow.coinbase_miner_total + hz.shadow.coinbase_stake_total) as i128
+        + funded as i128
+        - (hz.shadow.burned + hz.shadow.escrow_burned + hz.shadow.fee_burned_total) as i128;
+    assert_eq!(
+        shadow_holdings - shadow_rhs,
+        gap,
+        "both implementations are short by exactly the same tip"
+    );
 }
