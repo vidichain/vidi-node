@@ -9,7 +9,14 @@
 //! The other F4 faces are covered by existing drills: kill-mid-append and
 //! bad-ledger-row by e1_ledger_integrity, gossip disconnect/rejoin by fc8
 //! (ordering down, degraded, authority override on reconnect) and p34
-//! (late-join backfill), follower restart by fc6 phase B.
+//! (late-join backfill), follower restart by fc6 phase B. The 2026-11-18
+//! expansion adds four dedicated drills: hostile peers on the wire (rpc +
+//! gossip garbage/oversized/malformed frames) in f4_malicious_peer, a
+//! partition with a tx in flight (ordering keeps serving, rejoined follower
+//! backfills, no mempool catch-up) in f4_partition, mempool-WAL append
+//! refusal (loud reject, recover, WAL replay) in f4_wal_refusal, and
+//! external ledger tampering while live (garbage tail -> refuse-to-start,
+//! truncation -> tail quarantine) in f4_ledger_live_tamper.
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
