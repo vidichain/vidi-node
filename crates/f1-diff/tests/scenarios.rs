@@ -22,14 +22,25 @@
 //!   release-before-txs, coinbase-after-txs
 //! - `s6_per_block_coinbase_stake_budget` — the P0 semantics with exact per-block numbers
 //! - `s7_conservation_long_mixed_run` — every-height mixed run, all counters exact
+//! - `s8_unlock_failure_paths_fail_closed` — BUG-1 fix coverage: zero-amount /
+//!   no-locked-entry / over-unlock all typed-Err on BOTH sides, state bitwise
+//!   unchanged, no nonce burn; the corrected unlock then goes through
+//! - `s9_fee_charged_not_minted` — BUG-2 fix coverage: the fee-active round
+//!   (sender pays amount+fee, base charge burns, tip is miner income, global
+//!   conservation; undercharged and unaffordable fees reject cleanly)
+//! - `s10_fee_makes_valid_send_fail` — fee+amount past the balance rejects,
+//!   state unchanged, nonce not burned; fee == base charge (tip 0) suffices
+//! - `s11_unlock_happy_schedule_after_fix` — the fixed unlock happy path:
+//!   lock h2, unlock h3, maturity h3+MATURITY, claim lands exactly there and
+//!   is spendable the same block
 
-use f1_diff::{coinbase_for, DiffHarness};
+use f1_diff::{coinbase_for, shadow_tx_weight, DiffHarness, MATURITY};
 use tnet_core::keys;
 use tnet_core::state_v03::zero_addr;
 use tnet_core::v03::{
-    addr_bytes_of_pk, merkle_root, seal_leaf, sign_seal, validate_seal, BatchOp, SealCtx,
-    SealRelease, SealV03, SealVerdict, SealedRange, TxV03, TX_KIND_BATCH, TX_KIND_LOCK,
-    TX_KIND_SEND, TX_KIND_UNLOCK,
+    addr_bytes_of_pk, merkle_root, seal_leaf, sign_seal, tx_weight, validate_seal, BatchOp,
+    SealCtx, SealRelease, SealV03, SealVerdict, SealedRange, TxV03, TX_KIND_BATCH,
+    TX_KIND_LOCK, TX_KIND_SEND, TX_KIND_UNLOCK,
 };
 
 // ---------------- helpers ----------------
@@ -58,11 +69,23 @@ fn send_tx(
     amount: u64,
     first_pk: Option<Vec<u8>>,
 ) -> TxV03 {
+    send_tx_fee(from, nonce, to, amount, 0, first_pk)
+}
+
+/// Fee-carrying send (for the fee-active scenarios).
+fn send_tx_fee(
+    from: [u8; 33],
+    nonce: u64,
+    to: [u8; 33],
+    amount: u64,
+    fee: u64,
+    first_pk: Option<Vec<u8>>,
+) -> TxV03 {
     TxV03 {
         kind: TX_KIND_SEND,
         from,
         nonce,
-        fee: 0,
+        fee,
         to,
         amount,
         ops: vec![],
@@ -847,4 +870,333 @@ fn s7_conservation_long_mixed_run() {
     );
     assert_eq!(hz.actual.burned, 0);
     assert_eq!(hz.actual.fee_burned_total, 0, "genesis fee surface burned nothing");
+}
+
+// ---------------- s8: unlock degenerate paths (BUG-1 fix coverage) ----------------
+
+/// The three unlock failure paths the batch-3 review flagged (zero amount,
+/// no locked entry, over-unlock — two of them used to PANIC, one silently
+/// created a zero entry) must now reject with typed errors on the real
+/// machine, agree verdict-class with the shadow, leave the state bitwise
+/// unchanged on BOTH implementations, and burn no nonce. The corrected exact
+/// unlock then goes through on the same nonce the failures failed to burn.
+#[test]
+fn s8_unlock_failure_paths_fail_closed() {
+    let (_sk, pk_a) = keys::keypair_from_seed(&[0x61; 32]);
+    let alice = addr_bytes_of_pk(&pk_a);
+    let bob = fixed_addr(0x81); // funded + registered, but NO locked entry
+    let miner = fixed_addr(0x80);
+    let mut hz = DiffHarness::new();
+    hz.inject_balance(alice, 1_000);
+    hz.inject_locked(alice, 300);
+    hz.inject_balance(bob, 50);
+    hz.register_pk(bob, &[0x77u8; keys::PK_LEN]);
+
+    hz.advance(1, miner, &[], &[], "s8").unwrap();
+
+    // (1) zero-amount unlock: typed Err ("positive") — with a locked entry
+    // PRESENT, pinning that amount==0 is checked before any entry lookup
+    // (the old silent path would have created a zero unlocking entry here).
+    let before = (hz.actual.clone(), hz.shadow.clone());
+    let zero = unlock_tx(alice, 0, 0, Some(pk_a.clone()));
+    let err = hz.advance(2, miner, &[zero], &[], "s8").unwrap_err();
+    assert!(err.contains("positive"), "{err}");
+    assert_eq!(
+        hz.actual, before.0,
+        "zero-amount unlock leaves the state bitwise unchanged"
+    );
+    assert_eq!(hz.shadow, before.1);
+    assert_eq!(hz.actual.nonces.get(&alice).copied().unwrap_or(0), 0, "no nonce burn");
+    assert!(hz.actual.unlocking.is_empty(), "no unlocking entry created");
+    assert_eq!(hz.actual.locked.get(&alice), Some(&300), "locked untouched");
+    assert!(
+        !hz.actual.pubkeys.contains_key(&alice),
+        "the failed first-spend registered nothing"
+    );
+
+    // (2) unlock from an address with NO locked entry: registered + funded so
+    // the nonce/registry/fee pre-checks pass and the unlock arm itself
+    // rejects with "no locked entry" (the old get_mut().unwrap() panic path).
+    let before = (hz.actual.clone(), hz.shadow.clone());
+    let no_entry = unlock_tx(bob, 0, 5, None);
+    let err = hz.advance(3, miner, &[no_entry], &[], "s8").unwrap_err();
+    assert!(err.contains("no locked entry"), "{err}");
+    assert_eq!(hz.actual, before.0, "state bitwise unchanged");
+    assert_eq!(hz.shadow, before.1);
+    assert_eq!(hz.actual.nonces.get(&bob).copied().unwrap_or(0), 0, "no nonce burn");
+
+    // (3) over-unlock: 301 > locked 300 -> "insufficient locked", unchanged.
+    let before = (hz.actual.clone(), hz.shadow.clone());
+    let over = unlock_tx(alice, 0, 301, Some(pk_a.clone()));
+    let err = hz.advance(4, miner, &[over], &[], "s8").unwrap_err();
+    assert!(err.contains("insufficient locked"), "{err}");
+    assert!(err.contains("300 < 301"), "{err}");
+    assert_eq!(hz.actual, before.0, "state bitwise unchanged");
+    assert_eq!(hz.shadow, before.1);
+
+    // closer: the corrected exact unlock goes through on the SAME nonce 0
+    // the three failures failed to burn, scheduling maturity h=5+MATURITY.
+    let unl = unlock_tx(alice, 0, 300, Some(pk_a.clone()));
+    hz.advance(5, miner, &[unl], &[], "s8").unwrap();
+    assert_eq!(
+        hz.actual.unlocking,
+        vec![(alice, 300, 5 + MATURITY)],
+        "the happy path still schedules maturity after the fixes"
+    );
+    assert_eq!(hz.shadow.unlocking, hz.actual.unlocking);
+    assert_eq!(hz.actual.nonces.get(&alice), Some(&1));
+    assert_eq!(hz.actual.locked.get(&alice), Some(&0), "fully unlocked");
+}
+
+// ---------------- s9: fee-active accounting round (BUG-2 fix coverage) ----------------
+
+/// With a non-zero base fee the sender PAYS amount + fee: the base charge
+/// burns into fee_burned_total, the tip is the miner's balance income, and
+/// the pre-funded supply splits exactly into balances + burn (no minting).
+/// The charge is computed from the FINAL tx (the weight covers the encoded
+/// fee's own varint width — the fixed point), and the shadow's arithmetic
+/// weight re-derivation must equal the real tx_weight on the exact txs.
+/// Undercharged and unaffordable fees reject cleanly, leaving no residue.
+#[test]
+fn s9_fee_charged_not_minted() {
+    let (_sk, pk_s) = keys::keypair_from_seed(&[0x62; 32]);
+    let sender = addr_bytes_of_pk(&pk_s);
+    let (_skm, pk_m) = keys::keypair_from_seed(&[0x63; 32]);
+    let miner = addr_bytes_of_pk(&pk_m);
+    let rcpt = fixed_addr(0x90);
+    let mut hz = DiffHarness::new();
+    let funded: u64 = 2_000_000;
+    hz.inject_balance(sender, funded);
+
+    hz.advance(1, miner, &[], &[], "s9").unwrap();
+
+    let base_fee: u64 = 50;
+    let fee: u64 = 50_000;
+    let amount: u64 = 100_000;
+    let tx = send_tx_fee(sender, 0, rcpt, amount, fee, Some(pk_s.clone()));
+    let weight = shadow_tx_weight(&tx).unwrap();
+    assert_eq!(
+        weight,
+        tx_weight(&tx).unwrap(),
+        "model weight (arithmetic) == real weight (byte buffer)"
+    );
+    let base_charge = base_fee * weight;
+    assert!(base_charge > 0, "precondition: a non-zero base charge");
+    assert!(base_charge < fee, "precondition: a positive tip");
+    let tip = fee - base_charge;
+
+    hz.advance_fee(2, miner, &[tx], base_fee, &[], "s9").unwrap();
+    assert_eq!(
+        hz.actual.balances.get(&sender),
+        Some(&(funded - amount - fee)),
+        "sender pays amount + fee"
+    );
+    assert_eq!(hz.actual.balances.get(&rcpt), Some(&amount));
+    assert_eq!(
+        hz.actual.balances.get(&miner).copied().unwrap_or(0),
+        tip,
+        "miner balance is the tip only (coinbase sits in escrow)"
+    );
+    assert_eq!(hz.actual.fee_burned_total, base_charge, "burn = the base charge");
+    assert_eq!(hz.actual.nonces.get(&sender), Some(&1));
+    assert_eq!(hz.actual.fee_pool, 0);
+    // global conservation on the pre-funded supply (both coinbase shares sit
+    // outside balances: escrow + pool carry): balances + burned == funded
+    let sum_balances: u128 = hz.actual.balances.values().map(|v| *v as u128).sum();
+    assert_eq!(
+        sum_balances + hz.actual.fee_burned_total as u128,
+        funded as u128,
+        "pre-funded supply == balances + burned (no minting)"
+    );
+
+    // (a) a fee below the base charge rejects at the fee floor, before the
+    // nonce/registry/balance checks — nothing changes.
+    let under = send_tx_fee(sender, 1, rcpt, 1, 1, None);
+    let before = (hz.actual.clone(), hz.shadow.clone());
+    let err = hz
+        .advance_fee(3, miner, &[under], base_fee, &[], "s9")
+        .unwrap_err();
+    assert!(err.contains("below base charge"), "{err}");
+    assert_eq!(hz.actual, before.0, "undercharged tx leaves no residue");
+    assert_eq!(hz.shadow, before.1);
+
+    // (b) a fee the balance cannot cover rejects at the fee CHARGE (weight,
+    // floor, nonce and registry pre-checks all pass first) — balance, nonce
+    // and burn all untouched.
+    let bal = hz.actual.balances.get(&sender).copied().unwrap();
+    let broke = send_tx_fee(sender, 1, rcpt, 0, bal + 1, None);
+    let err = hz
+        .advance_fee(3, miner, &[broke], base_fee, &[], "s9")
+        .unwrap_err();
+    assert!(err.contains("insufficient balance for fee"), "{err}");
+    assert_eq!(hz.actual.balances.get(&sender), Some(&bal), "balance untouched");
+    assert_eq!(hz.actual.nonces.get(&sender), Some(&1), "no nonce burn");
+    assert_eq!(hz.actual.fee_burned_total, base_charge, "no burn on the failed tx");
+
+    // the tip is spendable miner income: with base_fee still 50 the miner's
+    // own tx must clear the fee floor too — a fee of exactly the base charge
+    // (tip 0, the floor's lower boundary) suffices. The weight is iterated
+    // to its fixed point: the fee's own varint width feeds back into it.
+    let mut mcharge = shadow_tx_weight(&send_tx_fee(miner, 0, fixed_addr(0x92), 30_000, 0, Some(pk_m.clone()))).unwrap() * base_fee;
+    loop {
+        let w = shadow_tx_weight(&send_tx_fee(miner, 0, fixed_addr(0x92), 30_000, mcharge, Some(pk_m.clone()))).unwrap();
+        let next = base_fee * w;
+        if next == mcharge {
+            break;
+        }
+        mcharge = next;
+    }
+    let spend = send_tx_fee(miner, 0, fixed_addr(0x92), 30_000, mcharge, Some(pk_m.clone()));
+    assert_eq!(
+        shadow_tx_weight(&spend).unwrap(),
+        tx_weight(&spend).unwrap(),
+        "model weights agree on the miner tx"
+    );
+    hz.advance_fee(4, miner, &[spend], base_fee, &[], "s9").unwrap();
+    assert_eq!(hz.actual.balances.get(&fixed_addr(0x92)), Some(&30_000));
+    assert_eq!(
+        hz.actual.balances.get(&miner),
+        Some(&(tip - mcharge - 30_000)),
+        "tip spent minus its own exact-floor fee"
+    );
+    assert_eq!(hz.actual.fee_burned_total, base_charge + mcharge);
+}
+
+// ---------------- s10: the fee itself fails an otherwise-valid send ----------------
+
+/// amount 9_001 fits the 10_000 balance, but the required fee pushes
+/// fee+amount past it: the fee charge passes on the projection, the send op
+/// sees the POST-FEE balance and rejects, the whole tx aborts — state
+/// bitwise unchanged, no nonce burn, no burn booked, no registration. The
+/// same send at the exact fee floor (tip 0) then succeeds, isolating the
+/// fee as the cause.
+#[test]
+fn s10_fee_makes_valid_send_fail() {
+    let (_sk, pk_s) = keys::keypair_from_seed(&[0x64; 32]);
+    let sender = addr_bytes_of_pk(&pk_s);
+    let rcpt = fixed_addr(0x93);
+    let miner = fixed_addr(0x94);
+    let mut hz = DiffHarness::new();
+    let funded: u64 = 10_000;
+    hz.inject_balance(sender, funded);
+
+    hz.advance(1, miner, &[], &[], "s10").unwrap();
+
+    let base_fee: u64 = 1;
+    let fee: u64 = 1_000;
+    let amount: u64 = 9_001;
+    let tx = send_tx_fee(sender, 0, rcpt, amount, fee, Some(pk_s.clone()));
+    let weight = shadow_tx_weight(&tx).unwrap();
+    assert_eq!(weight, tx_weight(&tx).unwrap(), "model weights agree");
+    let charge = base_fee * weight;
+    assert!(fee >= charge, "precondition: the fee clears the base charge");
+    assert!(fee <= funded, "precondition: the fee alone is affordable");
+    assert!(fee + amount > funded, "precondition: the fee tips it over");
+
+    let before = (hz.actual.clone(), hz.shadow.clone());
+    let err = hz
+        .advance_fee(2, miner, &[tx], base_fee, &[], "s10")
+        .unwrap_err();
+    assert!(err.contains("insufficient balance"), "{err}");
+    assert_eq!(hz.actual, before.0, "state bitwise unchanged");
+    assert_eq!(hz.shadow, before.1);
+    assert_eq!(hz.actual.nonces.get(&sender).copied().unwrap_or(0), 0, "nonce not burned");
+    assert_eq!(hz.actual.fee_burned_total, 0, "no burn from the failed tx");
+    assert_eq!(hz.actual.balances.get(&rcpt).copied().unwrap_or(0), 0);
+    assert!(
+        !hz.actual.pubkeys.contains_key(&sender),
+        "the failed first spend registered nothing"
+    );
+
+    // the same send at the exact fee floor succeeds: fee == base charge
+    // (tip 0), weight iterated to its fixed point as in s9.
+    let mut floor = shadow_tx_weight(&send_tx_fee(sender, 0, rcpt, amount, 0, Some(pk_s.clone()))).unwrap() * base_fee;
+    loop {
+        let w = shadow_tx_weight(&send_tx_fee(sender, 0, rcpt, amount, floor, Some(pk_s.clone()))).unwrap();
+        let next = base_fee * w;
+        if next == floor {
+            break;
+        }
+        floor = next;
+    }
+    let ok = send_tx_fee(sender, 0, rcpt, amount, floor, Some(pk_s.clone()));
+    assert_eq!(shadow_tx_weight(&ok).unwrap(), tx_weight(&ok).unwrap());
+    hz.advance_fee(2, miner, &[ok], base_fee, &[], "s10").unwrap();
+    assert_eq!(hz.actual.balances.get(&rcpt), Some(&amount));
+    assert_eq!(
+        hz.actual.balances.get(&sender),
+        Some(&(funded - amount - floor)),
+        "sender pays amount + the exact-floor fee"
+    );
+    assert_eq!(hz.actual.nonces.get(&sender), Some(&1));
+    assert_eq!(
+        hz.actual.fee_burned_total, floor,
+        "tip 0: the burn is exactly the fee"
+    );
+}
+
+// ---------------- s11: unlock happy path schedule (post-fix regression) ----------------
+
+/// The fixed unlock happy path end to end: lock at h=2, unlock at h=3, the
+/// entry matures at h=3+MATURITY, nothing claims early, the balance moves
+/// exactly at the matured claim step (h=13) and the claimed atoms are
+/// spendable in that same block (claims run before txs). Exact integer
+/// arithmetic with the sole-staker income alongside.
+#[test]
+fn s11_unlock_happy_schedule_after_fix() {
+    let (_sk, pk_a) = keys::keypair_from_seed(&[0x65; 32]);
+    let alice = addr_bytes_of_pk(&pk_a);
+    let rcpt = fixed_addr(0x95);
+    let miner = fixed_addr(0x96);
+    let mut hz = DiffHarness::new();
+    hz.inject_balance(alice, 10_000);
+
+    hz.advance(1, miner, &[], &[], "s11").unwrap();
+
+    // h=2: first-spend lock 600
+    let lock = lock_tx(alice, 0, 600, Some(pk_a.clone()));
+    hz.advance(2, miner, &[lock], &[], "s11").unwrap();
+    let (_, s2) = coinbase_for(2);
+    assert_eq!(hz.actual.locked.get(&alice), Some(&600));
+    assert_eq!(hz.actual.balances.get(&alice), Some(&(10_000 - 600 + s2)));
+
+    // h=3: unlock 250 -> leaves locked immediately, schedules (alice, 250, 13)
+    let unl = unlock_tx(alice, 1, 250, None);
+    hz.advance(3, miner, &[unl], &[], "s11").unwrap();
+    let (_, s3) = coinbase_for(3);
+    assert_eq!(hz.actual.locked.get(&alice), Some(&350));
+    assert_eq!(hz.actual.unlocking, vec![(alice, 250, 3 + MATURITY)]);
+    assert_eq!(hz.shadow.unlocking, hz.actual.unlocking);
+    assert_eq!(
+        hz.actual.balances.get(&alice),
+        Some(&(10_000 - 600 + s2 + s3)),
+        "the unlock itself moves nothing; the 250 stays locked away"
+    );
+
+    // h=4..=12: nothing claims early; alice is the sole staker (locked 350)
+    // and accrues the full stake budget per advanced height
+    let mut exp_alice = 10_000 - 600 + s2 + s3;
+    for h in 4..=12u64 {
+        let (_, sh) = coinbase_for(h);
+        exp_alice += sh;
+        hz.advance(h, miner, &[], &[], "s11").unwrap();
+        assert_eq!(
+            hz.actual.unlocking,
+            vec![(alice, 250, 13)],
+            "nothing before maturity at h={h}"
+        );
+    }
+    assert_eq!(hz.actual.balances.get(&alice), Some(&exp_alice));
+
+    // h=13 = 3 + MATURITY: the claim lands exactly here and is spendable in
+    // the SAME block (claims run before txs)
+    let spend = send_tx(alice, 2, rcpt, 100, None);
+    hz.advance(13, miner, &[spend], &[], "s11").unwrap();
+    let (_, s13) = coinbase_for(13);
+    exp_alice += s13 + 250 - 100;
+    assert!(hz.actual.unlocking.is_empty(), "claimed exactly at maturity");
+    assert_eq!(hz.shadow.unlocking, hz.actual.unlocking);
+    assert_eq!(hz.actual.balances.get(&alice), Some(&exp_alice));
+    assert_eq!(hz.actual.balances.get(&rcpt), Some(&100));
+    assert_eq!(hz.actual.locked.get(&alice), Some(&350), "the rest stays locked");
 }

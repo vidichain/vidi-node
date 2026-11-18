@@ -19,22 +19,36 @@
 //! schedule ever changes, reconciliation fails loudly instead of silently
 //! agreeing with a moved baseline.
 //!
-//! Fee surface: every scenario runs on the genesis fee surface
-//! (`base_fee == 0`, `tx.fee == 0`). The harness refuses anything else. Two
-//! state-layer behaviors exist outside that surface and are deliberately NOT
-//! modeled or driven here (documented findings, unreachable while fees are
-//! fail-closed to zero at the block level):
+//! Fee surface: fully modeled, with own constant copies. The shadow
+//! re-derives the tx body weight arithmetically (varint lengths, no byte
+//! buffer) under [`shadow_tx_weight`]; scenarios cross-check it against the
+//! real `tx_weight` before driving nonzero fees. [`DiffHarness::advance`]
+//! still pins the genesis fee surface (`base_fee == 0`, `tx.fee == 0`) and
+//! refuses anything else; [`DiffHarness::advance_fee`] drives the fee-active
+//! round (`base_fee > 0`, fee-carrying txs) with the full gate around it.
 //!
-//! 1. `apply_tx` burns the base charge and credits the tip without debiting
-//!    the sender's balance — a nonzero fee would mint supply at the state
-//!    layer. Unreachable while `FEES_ACTIVE == false` (assemble_block and the
-//!    node acceptance path both reject nonzero fees).
-//! 2. `apply_single`'s UNLOCK arm panics on `amount == 0` from an address with
-//!    no `locked` entry: the sufficiency guard reads `unwrap_or(0)` so
-//!    `0 < 0` is false, then `locked.get_mut(..).unwrap()` is None. The wire
-//!    codec accepts `amount = 0` and signatures cover it, so a signed
-//!    zero-amount unlock reaches this path. Scenarios never trigger it; the
-//!    shadow model uses entry-arithmetic that cannot panic.
+//! Unlock degenerate paths are modeled too: zero-amount, no-locked-entry and
+//! over-unlock all reject with typed errors on BOTH implementations (the
+//! batch-3 findings A/B — unlock panic + fee never charged — were fixed in
+//! tnet-core commit 93bb049; this crate's second round covers the fixed
+//! semantics).
+//!
+//! Known fee-surface gaps OUTSIDE the state machine (C2 prerequisites,
+//! unreachable from this crate, reported not papered over):
+//! `fee_burned_total` is not witnessed by the state root, and the header
+//! `fee_burned` field has no sum check against it.
+//!
+//! FINDING (dormant, fee surface): tips are aggregated across the block's
+//! txs and credited to the miner only AFTER the whole tx loop succeeds,
+//! while each tx's fee charge (sender debit + base burn) commits per-tx.
+//! A block whose tx batch aborts mid-way therefore DESTROYS the earlier
+//! txs' committed tips — the sender paid them, nobody receives them, and
+//! global conservation breaks by exactly the lost tip. Unreachable while
+//! `FEES_ACTIVE == false`. The shadow mirrors this faithfully (tips credited
+//! only on a fully successful advance), so a future scenario driving
+//! fee-tx-then-failure will agree real-vs-shadow on the reconcile gate and
+//! RED the conservation gate — the fail-loud witness for whoever reorders
+//! the tip credit.
 
 #![forbid(unsafe_code)]
 
@@ -95,6 +109,87 @@ pub fn coinbase_for(height: u64) -> (u64, u64) {
     coinbase_split(reward_at(height), height)
 }
 
+// ---------------- model-side fee weight (independent copies) ----------------
+
+/// Fee weight per op (independent copy of the spec §6.2 constant
+/// `weight = body_len + 64 * op_count`).
+pub const FEE_WEIGHT_PER_OP: u64 = 64;
+
+/// Canonical varint (LEB128 shortest form) length, model side: 7 bits per
+/// byte, minimum one. If the real Writer ever deviates from shortest-form
+/// LEB128, the scenario-level cross-check against `tx_weight` fails loudly.
+fn varint_len(v: u64) -> u64 {
+    let bits: u32 = if v == 0 {
+        1
+    } else {
+        64 - v.leading_zeros()
+    };
+    u64::from((bits + 6) / 7)
+}
+
+/// Independent re-derivation of the fee weight: the body length computed
+/// ARITHMETICALLY from the field shapes (kind varint + from 33B + nonce
+/// varint + fee varint + payload; send carries out_count + 33B to + amount;
+/// batch carries op_count + per-op faces) instead of building the byte
+/// buffer. Same shape validations as the real `tx_weight`/`tx_body_bytes`.
+/// The base charge is `base_fee * weight` on the FINAL tx — the weight
+/// covers the encoded fee length, so the fee field's own width is a function
+/// of the final fee value (the fixed point).
+pub fn shadow_tx_weight(t: &TxV03) -> Result<u64, String> {
+    let op_count = match t.kind {
+        TX_KIND_LOCK | TX_KIND_UNLOCK | TX_KIND_SEND => 1,
+        TX_KIND_BATCH => t.ops.len() as u64,
+        k => return Err(format!("tx kind {k} undefined")),
+    };
+    let mut body_len: u64 =
+        varint_len(t.kind as u64) + 33 + varint_len(t.nonce) + varint_len(t.fee);
+    match t.kind {
+        TX_KIND_LOCK | TX_KIND_UNLOCK => {
+            if t.to != zero_addr() || !t.ops.is_empty() {
+                return Err("tx kind must not carry recipient/ops".into());
+            }
+            body_len += varint_len(t.amount);
+        }
+        TX_KIND_SEND => {
+            if !t.ops.is_empty() {
+                return Err("single send must not carry ops".into());
+            }
+            if t.to == zero_addr() {
+                return Err("send missing recipient".into());
+            }
+            body_len += varint_len(1) + 33 + varint_len(t.amount);
+        }
+        TX_KIND_BATCH => {
+            if t.ops.is_empty() || t.ops.len() > 256 {
+                return Err(format!(
+                    "batch ops must number 1..=256, got {}",
+                    t.ops.len()
+                ));
+            }
+            if t.to != zero_addr() {
+                return Err("batch must not carry a top-level recipient".into());
+            }
+            body_len += varint_len(t.ops.len() as u64);
+            for op in &t.ops {
+                match op {
+                    BatchOp::Send { to: _, amount } => {
+                        body_len +=
+                            varint_len(TX_KIND_SEND as u64) + 33 + varint_len(*amount);
+                    }
+                    BatchOp::Lock { amount } => {
+                        body_len += varint_len(TX_KIND_LOCK as u64) + varint_len(*amount);
+                    }
+                    BatchOp::Unlock { amount } => {
+                        body_len += varint_len(TX_KIND_UNLOCK as u64) + varint_len(*amount);
+                    }
+                }
+            }
+        }
+        k => return Err(format!("tx kind {k} undefined")),
+    }
+    Ok(body_len + FEE_WEIGHT_PER_OP * op_count)
+}
+
 // ---------------- shadow ledger (independent expectation model) ----------------
 
 /// Error from a shadow advance. `tx_index` is set when a block's tx batch
@@ -109,7 +204,7 @@ pub struct ShadowError {
 /// The independent expectation model. Field shapes mirror the real state
 /// (escrow keyed by credited height instead of a Vec — same content, since the
 /// real code pushes one entry per (miner, height) exactly once).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ShadowLedger {
     pub balances: BTreeMap<[u8; 33], u64>,
     pub locked: BTreeMap<[u8; 33], u64>,
@@ -175,16 +270,20 @@ impl ShadowLedger {
     ///    sealed range recorded; first-seal pk registration with derivation
     ///    guard);
     /// 4. txs in body order, each atomic; the first failing tx aborts the
-    ///    whole advance with every earlier tx already committed;
+    ///    whole advance with every earlier tx already committed (its fee
+    ///    charge and burn included — but its TIP dropped, see the crate-doc
+    ///    finding on aborted fee blocks);
     /// 5. coinbase: miner share -> escrow entry (h, share); stake share split
     ///    pro-rata by floor over the POST-TX locked map (a lock in this block
-    ///    earns this block's income), remainder -> pool; tips (zero on the
-    ///    genesis fee surface) would be credited directly to the miner.
+    ///    earns this block's income), remainder -> pool; after the split, the
+    ///    block's accumulated tips are credited directly to the miner — only
+    ///    when the whole tx loop succeeded.
     pub fn advance_block(
         &mut self,
         h: u64,
         miner: [u8; 33],
         txs: &[TxV03],
+        base_fee: u64,
         releases: &[SealRelease],
     ) -> Result<(), ShadowError> {
         // 0) in-block double-seal evidence
@@ -267,12 +366,16 @@ impl ShadowLedger {
             }
         }
         // 4) txs: sequential, each atomic, first failure aborts the advance
+        let mut tip_to_miner: u64 = 0;
         for (idx, t) in txs.iter().enumerate() {
-            if let Err(reason) = self.apply_tx(h, t) {
-                return Err(ShadowError {
-                    tx_index: Some(idx),
-                    reason,
-                });
+            match self.apply_tx(h, t, base_fee) {
+                Ok(tip) => tip_to_miner += tip,
+                Err(reason) => {
+                    return Err(ShadowError {
+                        tx_index: Some(idx),
+                        reason,
+                    })
+                }
             }
         }
         // 5) coinbase + P0 stake split (basis = post-tx locked) + tips
@@ -299,17 +402,32 @@ impl ShadowLedger {
         }
         let carry = s.saturating_sub(paid);
         self.pool += carry;
+        // tips are miner income outside the 350 share (direct balance credit),
+        // paid only after the FULL tx loop succeeded — an aborted advance
+        // drops the accumulated tips (faithfully mirrors the real machine;
+        // see the crate-doc finding on aborted fee blocks)
+        if tip_to_miner > 0 {
+            *self.balances.entry(miner).or_insert(0) += tip_to_miner;
+        }
         Ok(())
     }
 
-    /// One tx, shadow side. Atomic: pre-checks are read-only, then everything
-    /// (registration, ops, nonce) happens on a projection committed as a
-    /// whole; a rejected tx changes nothing and consumes no nonce.
-    fn apply_tx(&mut self, h: u64, t: &TxV03) -> Result<(), String> {
-        if t.fee != 0 {
-            return Err("nonzero fee is outside the genesis fee surface".into());
+    /// One tx, shadow side. Atomic: the pure pre-checks (weight, fee floor,
+    /// nonce, registry) are read-only, then everything (fee charge, base burn,
+    /// registration, ops, nonce) happens on a projection committed as a
+    /// whole; a rejected tx changes nothing and consumes no nonce. Returns
+    /// the miner tip, mirroring the real machine. Fee semantics (BUG-2 fix
+    /// coverage): the sender PAYS the fee on top of the transfer amounts;
+    /// sufficiency is fail-closed and the ops see the post-fee balance.
+    fn apply_tx(&mut self, h: u64, t: &TxV03, base_fee: u64) -> Result<u64, String> {
+        // pure pre-check order mirrors the real machine: weight, fee floor,
+        // nonce, registry
+        let weight = shadow_tx_weight(t)?;
+        let base_charge = base_fee.saturating_mul(weight);
+        if t.fee < base_charge {
+            return Err(format!("fee {} below base charge {}", t.fee, base_charge));
         }
-        // pre-check order mirrors the real machine: fee, nonce, registry
+        let tip = t.fee - base_charge;
         let want = self.nonces.get(&t.from).copied().unwrap_or(0);
         if t.nonce != want {
             return Err(format!("nonce mismatch: tx={} expected={}", t.nonce, want));
@@ -329,9 +447,18 @@ impl ShadowLedger {
             }
         }
         let mut proj = self.clone();
+        let bal = proj.balances.get(&t.from).copied().unwrap_or(0);
+        if bal < t.fee {
+            return Err(format!("insufficient balance for fee: {bal} < {}", t.fee));
+        }
+        *proj.balances.entry(t.from).or_insert(0) -= t.fee;
+        // registry first-spend: registration happens BEFORE this tx's ops run,
+        // inside the projection
         if let Some(pk) = &t.first_pk {
             proj.pubkeys.entry(t.from).or_insert_with(|| pk.clone());
         }
+        // fee burn inside the projection
+        proj.fee_burned_total += base_charge;
         match t.kind {
             TX_KIND_LOCK | TX_KIND_UNLOCK => {
                 if t.to != zero_addr() || !t.ops.is_empty() {
@@ -361,12 +488,13 @@ impl ShadowLedger {
         }
         proj.nonces.insert(t.from, t.nonce + 1);
         *self = proj;
-        Ok(())
+        Ok(tip)
     }
 
-    /// One balance op, shadow side. The UNLOCK arm uses entry arithmetic so
-    /// the model can never panic; the real machine's zero-amount/no-entry
-    /// panic path is excluded from scenario scope (crate docs).
+    /// One balance op, shadow side. The UNLOCK arm carries the same
+    /// fail-closed guards as the real machine, in the same order (BUG-1 fix
+    /// coverage): zero amount, no locked entry, over-unlock — typed rejects,
+    /// never a panic.
     fn apply_single(
         &mut self,
         h: u64,
@@ -385,11 +513,21 @@ impl ShadowLedger {
                 *self.locked.entry(from).or_insert(0) += amount;
             }
             TX_KIND_UNLOCK => {
+                if amount == 0 {
+                    return Err("unlock amount must be positive".into());
+                }
                 let lk = self.locked.get(&from).copied().unwrap_or(0);
+                if lk == 0 {
+                    return Err("no locked entry to unlock".into());
+                }
                 if lk < amount {
                     return Err(format!("insufficient locked: {lk} < {amount}"));
                 }
-                *self.locked.entry(from).or_insert(0) -= amount;
+                *self
+                    .locked
+                    .get_mut(&from)
+                    .ok_or_else(|| "locked entry vanished (internal)".to_string())? -=
+                    amount;
                 self.unlocking.push((from, amount, h + MATURITY));
             }
             TX_KIND_SEND => {
@@ -688,9 +826,10 @@ impl DiffHarness {
         check_conservation(&self.actual, &self.shadow, self.injected, label);
     }
 
-    /// One block advance on both implementations with the full gate around
-    /// it: reconcile + conservation BEFORE (agreed baseline), verdict match,
-    /// reconcile + conservation AFTER. Returns the real machine's verdict so
+    /// One block advance on BOTH implementations with the full gate around
+    /// it, on the genesis fee surface (`base_fee = 0`; every tx fee must be
+    /// 0 — the harness refuses anything else). For the fee-active round use
+    /// [`DiffHarness::advance_fee`]. Returns the real machine's verdict so
     /// scenarios can assert abort behavior; the post-gates pin whatever the
     /// real semantics committed.
     pub fn advance(
@@ -707,10 +846,26 @@ impl DiffHarness {
                 "[{label}] h={h}: scenarios run on the genesis fee surface (tx fee must be 0)"
             );
         }
+        self.advance_fee(h, miner, txs, 0, releases, label)
+    }
+
+    /// Fee-active variant of [`DiffHarness::advance`]: passes `base_fee` to
+    /// both implementations and allows fee-carrying txs. Everything else is
+    /// identical — reconcile + conservation BEFORE (agreed baseline), verdict
+    /// match, reconcile + conservation AFTER.
+    pub fn advance_fee(
+        &mut self,
+        h: u64,
+        miner: [u8; 33],
+        txs: &[TxV03],
+        base_fee: u64,
+        releases: &[SealRelease],
+        label: &str,
+    ) -> Result<(), String> {
         self.reconcile(&format!("{label} h={h} pre"));
         self.check_conservation(&format!("{label} h={h} pre"));
-        let a = self.actual.advance_block_v03(h, miner, txs, 0, releases);
-        let s = self.shadow.advance_block(h, miner, txs, releases);
+        let a = self.actual.advance_block_v03(h, miner, txs, base_fee, releases);
+        let s = self.shadow.advance_block(h, miner, txs, base_fee, releases);
         match (&a, &s) {
             (Ok(()), Ok(())) => {}
             (Err(_), Err(_)) => {
