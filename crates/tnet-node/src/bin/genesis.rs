@@ -2620,6 +2620,111 @@ fn degraded_accept(b: &BlockV03, face: Vec<u8>, ctx: &GossipCtx) -> serde_json::
     }
 }
 
+// ---------------- D3 cone JSON conversion (wire <-> module types) ----------------
+
+fn cone_query_from_json(v: &serde_json::Value) -> Result<cone::ConeQuery, String> {
+    let addr_hex = v["addr"].as_str().ok_or("missing addr")?;
+    let addr_raw = unhex(addr_hex).map_err(|e| format!("addr hex: {e}"))?;
+    let addr: [u8; 33] = addr_raw
+        .try_into()
+        .map_err(|_| format!("addr not 33B: {addr_hex}"))?;
+    let field = match v["field"].as_str() {
+        Some("balance") => cone::ConeField::Balance,
+        Some("locked") => cone::ConeField::Locked,
+        Some("nonce") => cone::ConeField::Nonce,
+        Some("pubkey") => cone::ConeField::Pubkey,
+        Some("unlocking") => cone::ConeField::Unlocking {
+            mature: v["mature"]
+                .as_u64()
+                .ok_or("unlocking query needs mature")?,
+        },
+        Some("escrow") => cone::ConeField::Escrow {
+            credited_height: v["credited_height"]
+                .as_u64()
+                .ok_or("escrow query needs credited_height")?,
+        },
+        other => return Err(format!("unknown cone field {other:?}")),
+    };
+    Ok(cone::ConeQuery { addr, field })
+}
+
+fn cone_claim_to_json(c: &cone::ConeClaim) -> serde_json::Value {
+    match c {
+        cone::ConeClaim::Scalar(v) => {
+            serde_json::json!({"kind": "scalar", "value": v})
+        }
+        cone::ConeClaim::Pubkey(pk) => {
+            serde_json::json!({"kind": "pubkey", "pk": hexs(pk)})
+        }
+        cone::ConeClaim::Unlocking { amount, mature } => {
+            serde_json::json!({"kind": "unlocking", "amount": amount, "mature": mature})
+        }
+        cone::ConeClaim::Escrow {
+            credited_height,
+            amount,
+        } => {
+            serde_json::json!({"kind": "escrow", "credited_height": credited_height, "amount": amount})
+        }
+    }
+}
+
+fn cone_claim_from_json(v: &serde_json::Value) -> Result<cone::ConeClaim, String> {
+    match v["kind"].as_str() {
+        Some("scalar") => Ok(cone::ConeClaim::Scalar(
+            v["value"].as_u64().ok_or("scalar claim needs value")?,
+        )),
+        Some("pubkey") => {
+            let pk = unhex(v["pk"].as_str().ok_or("pubkey claim needs pk")?)
+                .map_err(|e| format!("pk hex: {e}"))?;
+            Ok(cone::ConeClaim::Pubkey(pk))
+        }
+        Some("unlocking") => Ok(cone::ConeClaim::Unlocking {
+            amount: v["amount"].as_u64().ok_or("unlocking claim needs amount")?,
+            mature: v["mature"].as_u64().ok_or("unlocking claim needs mature")?,
+        }),
+        Some("escrow") => Ok(cone::ConeClaim::Escrow {
+            credited_height: v["credited_height"]
+                .as_u64()
+                .ok_or("escrow claim needs credited_height")?,
+            amount: v["amount"].as_u64().ok_or("escrow claim needs amount")?,
+        }),
+        other => Err(format!("unknown cone claim kind {other:?}")),
+    }
+}
+
+fn cone_proof_to_json(p: &cone::ConeProof) -> serde_json::Value {
+    serde_json::json!({
+        "claim": cone_claim_to_json(&p.claim),
+        "leaf": hexs(&p.leaf),
+        "index": p.index,
+        "path": p.path.iter().map(|x| hexs(x)).collect::<Vec<_>>(),
+    })
+}
+
+fn cone_proof_from_json(v: &serde_json::Value) -> Result<cone::ConeProof, String> {
+    let claim = cone_claim_from_json(&v["claim"])?;
+    let leaf_raw = unhex(v["leaf"].as_str().ok_or("proof missing leaf")?)
+        .map_err(|e| format!("leaf hex: {e}"))?;
+    let leaf: [u8; 32] = leaf_raw.try_into().map_err(|_| "leaf not 32B")?;
+    let index = v["index"].as_u64().ok_or("proof missing index")? as usize;
+    let path = v["path"]
+        .as_array()
+        .ok_or("proof missing path array")?
+        .iter()
+        .map(|x| {
+            let raw = unhex(x.as_str().ok_or_else(|| "path entry not hex".to_string())?)
+                .map_err(|e| format!("path hex: {e}"))?;
+            <[u8; 32]>::try_from(raw.as_slice()).map_err(|_| "path entry not 32B".to_string())
+        })
+        .collect::<Result<Vec<[u8; 32]>, _>>()?;
+    Ok(cone::ConeProof {
+        claim,
+        leaf,
+        index,
+        path,
+    })
+}
+
 /// Everything the {"status"} snapshot needs, gathered by the thin RPC shell
 /// so the projection itself stays a pure function: unit-testable without
 /// sockets, locks, a live chain or a clock.
@@ -3550,6 +3655,146 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
                                 "height": h,
                                 "state_root": root_out,
                             }}))
+                        })();
+                        match parsed {
+                            Ok(resp) | Err(resp) => resp,
+                        }
+                    }
+                    Some(k) if k == "cone" => {
+                        // D3 wiring (2026-11-19): the light-client verification
+                        // cone over the D2 state-proof surface. prove resolves
+                        // queries against the state at a CHECKPOINT height
+                        // (the same state doctrine the {"snapshot"} verb
+                        // applies — keep the two in lockstep); verify is
+                        // state-free: checkpoint + queries + proofs fold
+                        // through the merkle path to the checkpoint root.
+                        // Trust boundary = the module's own: the checkpoint
+                        // root is anchored only by the header chain.
+                        let sp = &req["cone"];
+                        let parsed = (|| -> Result<serde_json::Value, serde_json::Value> {
+                            let op = sp["op"].as_str().ok_or_else(|| {
+                                serde_json::json!({"cone": {"ok": false,
+                                    "err": "missing op (prove|verify)"}})
+                            })?;
+                            let h = sp["height"].as_u64().ok_or_else(|| {
+                                serde_json::json!({"cone": {"ok": false,
+                                    "err": "missing height"}})
+                            })?;
+                            let c = lock_ok(&ctx.chain);
+                            match op {
+                                "prove" => {
+                                    // checkpoint-state doctrine, same as the
+                                    // {"snapshot"} verb (lockstep)
+                                    let tip = c.tip_height();
+                                    if h == 0 || h % STATE_ROOT_EVERY != 0 {
+                                        return Err(serde_json::json!({"cone": {"ok": false,
+                                            "err": format!("height {h} is not a checkpoint \
+                                                (want > 0, % {STATE_ROOT_EVERY} == 0)")}}));
+                                    }
+                                    if h > tip && c.snapshot_at != Some(h) {
+                                        return Err(serde_json::json!({"cone": {"ok": false,
+                                            "err": format!("height {h} is not servable (tip {tip}, \
+                                                installed snapshot {:?})", c.snapshot_at)}}));
+                                    }
+                                    let st = if h == tip
+                                        || (c.snapshot_at == Some(h) && c.tip_height() <= h)
+                                    {
+                                        c.state.clone()
+                                    } else if c.snapshot_at.is_some() {
+                                        return Err(serde_json::json!({"cone": {"ok": false,
+                                            "err": format!("height {h} predates the rows this \
+                                                fast-sync replica holds (snapshot {:?}); prove \
+                                                at {} or fetch from a full node",
+                                                c.snapshot_at, tip)}}));
+                                    } else {
+                                        replay_rows_upto(&c.rows, h).map_err(|e| {
+                                            serde_json::json!({"cone": {"ok": false, "err": e}})
+                                        })?
+                                    };
+                                    let qjs = sp["queries"].as_array().ok_or_else(|| {
+                                        serde_json::json!({"cone": {"ok": false,
+                                            "err": "missing queries array"}})
+                                    })?;
+                                    let queries: Vec<cone::ConeQuery> = qjs
+                                        .iter()
+                                        .map(cone_query_from_json)
+                                        .collect::<Result<Vec<_>, String>>()
+                                        .map_err(|e| {
+                                            serde_json::json!({"cone": {"ok": false,
+                                                "err": format!("query: {e}")}})
+                                        })?;
+                                    let root = state_root_v03(&st);
+                                    let proofs = cone::prove_cone_batch(&st, &queries)
+                                        .map_err(|e| {
+                                            serde_json::json!({"cone": {"ok": false,
+                                                "err": format!("{e:?}")}})
+                                        })?;
+                                    Ok(serde_json::json!({"cone": {
+                                        "ok": true,
+                                        "height": h,
+                                        "state_root": hexs(&root),
+                                        "checkpoint": {"height": h, "state_root": hexs(&root)},
+                                        "proofs": proofs.iter().map(cone_proof_to_json)
+                                            .collect::<Vec<_>>(),
+                                    }}))
+                                }
+                                "verify" => {
+                                    let cpj = &sp["checkpoint"];
+                                    let cp_height = cpj["height"].as_u64().ok_or_else(|| {
+                                        serde_json::json!({"cone": {"ok": false,
+                                            "err": "checkpoint missing height"}})
+                                    })?;
+                                    let cp_root_hex = cpj["state_root"].as_str().ok_or_else(|| {
+                                        serde_json::json!({"cone": {"ok": false,
+                                            "err": "checkpoint missing state_root"}})
+                                    })?;
+                                    let cp_root_raw = unhex(cp_root_hex).map_err(|e| {
+                                        serde_json::json!({"cone": {"ok": false,
+                                            "err": format!("checkpoint root hex: {e}")}})
+                                    })?;
+                                    let cp_root: [u8; 32] =
+                                        cp_root_raw.try_into().map_err(|_| {
+                                            serde_json::json!({"cone": {"ok": false,
+                                                "err": "checkpoint root not 32B"}})
+                                        })?;
+                                    let cp = cone::ConeCheckpoint {
+                                        height: cp_height,
+                                        state_root: cp_root,
+                                    };
+                                    let qjs = sp["queries"].as_array().ok_or_else(|| {
+                                        serde_json::json!({"cone": {"ok": false,
+                                            "err": "missing queries array"}})
+                                    })?;
+                                    let queries: Vec<cone::ConeQuery> = qjs
+                                        .iter()
+                                        .map(cone_query_from_json)
+                                        .collect::<Result<Vec<_>, String>>()
+                                        .map_err(|e| {
+                                            serde_json::json!({"cone": {"ok": false,
+                                                "err": format!("query: {e}")}})
+                                        })?;
+                                    let pjs = sp["proofs"].as_array().ok_or_else(|| {
+                                        serde_json::json!({"cone": {"ok": false,
+                                            "err": "missing proofs array"}})
+                                    })?;
+                                    let proofs: Vec<cone::ConeProof> = pjs
+                                        .iter()
+                                        .map(cone_proof_from_json)
+                                        .collect::<Result<Vec<_>, String>>()
+                                        .map_err(|e| {
+                                            serde_json::json!({"cone": {"ok": false,
+                                                "err": format!("proof: {e}")}})
+                                        })?;
+                                    let verified =
+                                        cone::verify_cone_batch(&cp, &queries, &proofs);
+                                    Ok(serde_json::json!({"cone": {
+                                        "ok": true,
+                                        "verified": verified,
+                                    }}))
+                                }
+                                other => Err(serde_json::json!({"cone": {"ok": false,
+                                    "err": format!("unknown cone op {other} (want prove|verify)")}})),
+                            }
                         })();
                         match parsed {
                             Ok(resp) | Err(resp) => resp,
