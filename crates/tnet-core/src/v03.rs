@@ -1,3 +1,8 @@
+// Copyright 2026 The VIDI Project Authors
+// SPDX-License-Identifier: Apache-2.0
+// Licensed under the Apache License, Version 2.0 — see the LICENSE file
+// shipped alongside this crate. You may not use this file except in
+// compliance with the License.
 //! Block v0.3 — header/body binary face (genesis Step 1, FINAL spec 2026-11-17).
 //!
 //! Spec: mainnet genesis spec v0.3, 2026-11-17 (internal doc; v0.3 FINAL). Wire top level:

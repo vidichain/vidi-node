@@ -1,3 +1,8 @@
+// Copyright 2026 The VIDI Project Authors
+// SPDX-License-Identifier: Apache-2.0
+// Licensed under the Apache License, Version 2.0 — see the LICENSE file
+// shipped alongside this crate. You may not use this file except in
+// compliance with the License.
 //! D2: account-level state proofs over the v0.3 native state root (module-first).
 //!
 //! WIRING STATUS (2026-11-18, second batch): `prove_account` /

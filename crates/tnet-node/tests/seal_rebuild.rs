@@ -1,3 +1,8 @@
+// Copyright 2026 The VIDI Project Authors
+// SPDX-License-Identifier: Apache-2.0
+// Licensed under the Apache License, Version 2.0 — see the LICENSE file
+// shipped alongside this crate. You may not use this file except in
+// compliance with the License.
 //! C4 seal-memory surface drills: {"block":{"h":N}} and {"mine":{miner,from,to}}.
 //!
 //! The chain is authoritative for "which blocks are mine" — the miner's

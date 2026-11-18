@@ -1,3 +1,8 @@
+// Copyright 2026 The VIDI Project Authors
+// SPDX-License-Identifier: Apache-2.0
+// Licensed under the Apache License, Version 2.0 — see the LICENSE file
+// shipped alongside this crate. You may not use this file except in
+// compliance with the License.
 //! P3-4 late-join catch-up drill: a follower that starts AFTER the ordering
 //! has already produced blocks must backfill to parity over the gossip
 //! MSG_GET -> MSG_BLKS path, then keep following live blocks.

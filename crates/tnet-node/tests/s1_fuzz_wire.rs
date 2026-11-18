@@ -1,3 +1,8 @@
+// Copyright 2026 The VIDI Project Authors
+// SPDX-License-Identifier: Apache-2.0
+// Licensed under the Apache License, Version 2.0 — see the LICENSE file
+// shipped alongside this crate. You may not use this file except in
+// compliance with the License.
 //! S1 fuzz expansion: gossip wire surface (frame unframing + hello decode).
 //!
 //! Complements the three v0.3 decoder drills (tx/seal/block in

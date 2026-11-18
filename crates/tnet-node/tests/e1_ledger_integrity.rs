@@ -1,3 +1,8 @@
+// Copyright 2026 The VIDI Project Authors
+// SPDX-License-Identifier: Apache-2.0
+// Licensed under the Apache License, Version 2.0 — see the LICENSE file
+// shipped alongside this crate. You may not use this file except in
+// compliance with the License.
 //! E1 ledger-integrity drills: fsync'd appends with a height->offset index,
 //! torn-tail quarantine, mid-file fail-closed, and index self-healing.
 //!
