@@ -170,13 +170,28 @@ pub fn hex(b: &[u8]) -> String {
 }
 
 pub fn hex_to_bytes(s: &str) -> Result<Vec<u8>, String> {
+    // Same C7 hardening as tx::hex_to_bytes: even-BYTE multibyte input
+    // panicked at the byte slice below. ASCII precheck, then per-digit
+    // validation over raw bytes; acceptance of valid hex is unchanged.
+    if !s.is_ascii() {
+        return Err("hex must be ASCII".into());
+    }
     if s.len() % 2 != 0 {
         return Err("odd hex length".into());
     }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|e| e.to_string()))
-        .collect()
+    fn half(b: u8) -> Result<u8, String> {
+        match b {
+            b'0'..=b'9' => Ok(b - b'0'),
+            b'a'..=b'f' => Ok(b - b'a' + 10),
+            b'A'..=b'F' => Ok(b - b'A' + 10),
+            _ => Err(format!("invalid hex digit {:?}", b as char)),
+        }
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for pair in s.as_bytes().chunks_exact(2) {
+        out.push(half(pair[0])? << 4 | half(pair[1])?);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -186,6 +201,16 @@ mod tests {
     use crate::tx::{canonical_preimage, Tx, TxKind};
 
     const E9: u64 = 1_000_000_000;
+
+    /// C7: the stake decoder must share the multibyte hardening — even-BYTE
+    /// multibyte input panicked at the byte slice before the fix.
+    #[test]
+    fn stake_hex_to_bytes_never_panics_on_multibyte() {
+        assert!(hex_to_bytes("中中").is_err());
+        assert!(hex_to_bytes("中").is_err());
+        assert!(hex_to_bytes("abc").is_err());
+        assert_eq!(hex_to_bytes("deADbeef").unwrap(), vec![0xde, 0xad, 0xbe, 0xef]);
+    }
 
     fn mk(kind: TxKind, seed: &[u8; 32], pk: &[u8], sk: &[u8], amount: u64, nonce: u64) -> Tx {
         let mut tx = Tx {

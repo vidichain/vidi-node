@@ -77,16 +77,31 @@ pub struct Block {
 /// always fail-closed, never a panic — in-block prev/miner/seed/pk/sig all go through
 /// this path).
 fn hex_to_bytes(s: &str) -> Result<Vec<u8>, String> {
+    // Same C7 hardening as tx::hex_to_bytes: even-BYTE multibyte input
+    // panicked at the byte slice below ("byte index 2 is not a char
+    // boundary") — and every in-block prev/miner/seed/pk/sig goes through
+    // this path. ASCII precheck first, then per-digit validation over raw
+    // bytes (no str slicing at all). Odd length and invalid digits keep
+    // their existing typed Err wording.
+    if !s.is_ascii() {
+        return Err("hex must be ASCII".into());
+    }
     if s.len() % 2 != 0 {
         return Err(format!("odd hex length: len={}", s.len()));
     }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| {
-            u8::from_str_radix(&s[i..i + 2], 16)
-                .map_err(|e| format!("invalid hex char @{}: {e}", i))
-        })
-        .collect()
+    fn half(b: u8) -> Result<u8, String> {
+        match b {
+            b'0'..=b'9' => Ok(b - b'0'),
+            b'a'..=b'f' => Ok(b - b'a' + 10),
+            b'A'..=b'F' => Ok(b - b'A' + 10),
+            _ => Err(format!("invalid hex char {:?}", b as char)),
+        }
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for pair in s.as_bytes().chunks_exact(2) {
+        out.push(half(pair[0])? << 4 | half(pair[1])?);
+    }
+    Ok(out)
 }
 
 fn bytes_hex(b: &[u8]) -> String {

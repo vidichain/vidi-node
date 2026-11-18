@@ -66,6 +66,15 @@ pub fn addr_valid(a: &str) -> Result<(), String> {
             "bad address format (vidi1 + ver + 64 hex, {want} chars): {head}…"
         ));
     }
+    // C7 hardening: the byte-length + prefix gate above does NOT imply char
+    // boundaries — a 71-BYTE multibyte string passes it and the byte slices
+    // below panicked (a remote panic on the faucet /drip and vault propose
+    // faces, found by the C6 audit). ASCII precheck before any slicing:
+    // multibyte input is a typed Err, never a panic. Canonical addresses
+    // are pure ASCII, so acceptance is unchanged.
+    if !a.is_ascii() {
+        return Err(format!("address must be ASCII (vidi1 + ver + 64 hex): {head}…"));
+    }
     let ver = &a[5..7];
     if ver != crate::keys::ADDR_VER_HEX {
         return Err(format!("unknown address version: {ver}"));
@@ -144,19 +153,100 @@ pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// Input ceiling for `hex_to_bytes`: 1 MiB, matched to the node's RPC line
+/// cap — far above every legitimate face (the largest known is an
+/// ML-DSA-87 signature at ~9.3 KiB of hex), and it bounds the output
+/// allocation of a pathological input instead of echoing the caller's
+/// carelessness. A caller needing more must justify it against this bound.
+const HEX_MAX_INPUT: usize = 1_048_576;
+
 pub fn hex_to_bytes(s: &str) -> Result<Vec<u8>, String> {
+    // C7 hardening (C6 audit): the byte-indexed slicing below panicked on
+    // even-BYTE multibyte input (e.g. "中中" — byte index 2 is not a char
+    // boundary), a remote panic reachable from unauthenticated faces (vault
+    // approve, wallet args, payroll roster, invoice acta fields). ASCII
+    // precheck before any indexing; per-digit validation over bytes (no
+    // str slicing at all). Odd length and invalid digits keep their typed
+    // Errs; acceptance of valid hex — uppercase or lowercase, exactly as
+    // `from_str_radix(_, 16)` behaved — is unchanged; "" still maps to an
+    // empty vec.
+    if !s.is_ascii() {
+        return Err("hex must be ASCII".into());
+    }
+    if s.len() > HEX_MAX_INPUT {
+        return Err(format!(
+            "hex input {}B exceeds the {HEX_MAX_INPUT}B cap",
+            s.len()
+        ));
+    }
     if s.len() % 2 != 0 {
         return Err("odd hex length".into());
     }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|e| e.to_string()))
-        .collect()
+    fn half(b: u8) -> Result<u8, String> {
+        match b {
+            b'0'..=b'9' => Ok(b - b'0'),
+            b'a'..=b'f' => Ok(b - b'a' + 10),
+            b'A'..=b'F' => Ok(b - b'A' + 10),
+            _ => Err(format!("invalid hex digit {:?}", b as char)),
+        }
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for pair in s.as_bytes().chunks_exact(2) {
+        out.push(half(pair[0])? << 4 | half(pair[1])?);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn addr_valid_rejects_multibyte_with_typed_err_never_panics() {
+        // the C6 remote shape: exactly ADDR_LEN bytes, vidi1 prefix, the
+        // rest multibyte — used to panic at the &a[5..7] byte slice
+        let a = format!("vidi1{}", "中".repeat(22));
+        assert_eq!(a.len(), crate::keys::ADDR_LEN, "the trigger must pass the byte-length gate");
+        assert!(addr_valid(&a).is_err(), "multibyte address must be a typed Err");
+        // wrong-length multibyte keeps the format Err (unchanged behavior)
+        assert!(addr_valid("vidi1中").is_err());
+        assert!(addr_valid(&format!("vidi1{}", "中".repeat(23))).is_err());
+        // multibyte hiding later in the string, right length via mixed bytes
+        let mixed = format!("vidi1{}x", "中".repeat(21)); // 5 + 63 + 1 = 69B — wrong length
+        assert!(addr_valid(&mixed).is_err());
+    }
+
+    #[test]
+    fn addr_valid_still_accepts_canonical_and_keeps_hex_rules() {
+        let ok = format!("vidi1{}{}", crate::keys::ADDR_VER_HEX, "0".repeat(64));
+        assert_eq!(ok.len(), crate::keys::ADDR_LEN);
+        assert!(addr_valid(&ok).is_ok(), "canonical address must stay accepted");
+        assert!(addr_valid(&format!("vidi1{}{}", crate::keys::ADDR_VER_HEX, "g".repeat(64))).is_err());
+        assert!(addr_valid(&format!("vidi1{}{}", crate::keys::ADDR_VER_HEX, "A".repeat(64))).is_err());
+        assert!(addr_valid(&format!("vidi199{}", "0".repeat(64))).is_err(), "wrong ver");
+    }
+
+    #[test]
+    fn hex_to_bytes_never_panics_and_keeps_acceptance() {
+        assert!(hex_to_bytes("中中").is_err(), "even-BYTE multibyte: the old panic shape");
+        assert!(hex_to_bytes("中").is_err(), "multibyte, odd bytes");
+        assert!(hex_to_bytes("abc").is_err(), "odd length keeps its Err");
+        assert!(hex_to_bytes("zz").is_err(), "invalid digit keeps its Err");
+        assert_eq!(hex_to_bytes("de").unwrap(), vec![0xde]);
+        assert_eq!(hex_to_bytes("DE").unwrap(), vec![0xde], "uppercase acceptance unchanged");
+        assert_eq!(hex_to_bytes("").unwrap(), Vec::<u8>::new(), "empty acceptance unchanged");
+        assert_eq!(hex_to_bytes("00ff10").unwrap(), vec![0x00, 0xff, 0x10]);
+    }
+
+    #[test]
+    fn hex_to_bytes_caps_pathological_input() {
+        let big = "ab".repeat(600_000); // 1.2 MB, over the 1 MiB input cap
+        let err = hex_to_bytes(&big);
+        assert!(err.is_err());
+        // just under the cap still decodes
+        let ok = "ab".repeat(500_000); // 1.0 MB <= cap
+        assert_eq!(hex_to_bytes(&ok).unwrap().len(), 500_000);
+    }
 
     #[test]
     fn tx_sig_roundtrip() {
