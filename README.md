@@ -4,7 +4,8 @@ The node side of the VIDI fair-launch project: the `vidid-test` testnet node,
 the `tnet-core` consensus library, and the `vidi-wallet` CLI. The kernel/GPU
 stack lives in the sibling [`vidi-kernels/`](../vidi-kernels/) workspace.
 
-Proven on a live public testnet: multi-peer gossip relay, submit-confirm
+Proven on the live public testnet (v0.3 is the current chain; the earlier
+v0.2 fleet is paused): multi-peer gossip relay, submit-confirm
 block settlement (miners never commit locally; race losers are dropped
 naturally), light client sync (cheap-layer batches anchored by the block
 hash chain), per-request panic isolation, poisoned-lock recovery, binary
