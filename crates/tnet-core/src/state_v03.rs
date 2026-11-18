@@ -21,7 +21,7 @@
 //! Conservation (SPEC-2, full identity incl. outstanding):
 //! `escrow_claimed + escrow_outstanding + escrow_burned == coinbase_miner_total`.
 
-use crate::stake::{MATURITY, STAKE_PER_BLOCK};
+use crate::stake::MATURITY;
 use crate::v03::{
     coinbase_for, merkle_root, tx_weight, BatchOp, SealRelease, DOMAIN_STATE_LEAF, ESCROW_WINDOW,
     TX_KIND_BATCH, TX_KIND_LOCK, TX_KIND_SEND, TX_KIND_UNLOCK,
@@ -314,7 +314,15 @@ impl StateV03 {
             tip_to_miner += self.apply_tx(h, t, base_fee)?;
         }
         // 5) coinbase (emission option D): miner share to escrow; stake share split
-        //    pro-rata with pool carry (v0.2 split mechanics, STAKE_PER_BLOCK basis)
+        //    pro-rata with pool carry. The split basis is THIS BLOCK's
+        //    coinbase_stake — the 30% budget actually minted at h — never a
+        //    constant: a constant basis credits `paid` into balances with no
+        //    source, minting supply out of nothing the moment locked > 0 (P0,
+        //    2026-11-18, found by the F1 second-implementation differential
+        //    review). Floor division keeps paid <= coinbase_stake by
+        //    construction and carry = budget - paid keeps the budget exactly
+        //    conserved; with locked = 0 this block is a no-op, so recorded
+        //    history replays bit-identically.
         let (coinbase_miner, coinbase_stake) = coinbase_for(h);
         if coinbase_miner > 0 {
             self.escrow
@@ -330,7 +338,7 @@ impl StateV03 {
             let mut distributed: BTreeMap<[u8; 33], u64> = BTreeMap::new();
             for (addr, amt) in &self.locked {
                 let share =
-                    ((STAKE_PER_BLOCK as u128) * (*amt as u128) / (total_locked as u128)) as u64;
+                    ((coinbase_stake as u128) * (*amt as u128) / (total_locked as u128)) as u64;
                 if share > 0 {
                     *distributed.entry(*addr).or_insert(0) += share;
                     paid += share;
@@ -845,11 +853,56 @@ mod tests {
         st.advance_block_v03(2 + crate::stake::MATURITY, miner, &[], 0, &[])
             .unwrap();
         assert_eq!(st.unlocking.len(), 0);
-        // +300e9 staking income: alice is the sole staker over the maturation advances
+        // staking income: alice is the sole staker over the maturation
+        // advances — the basis is each block's coinbase_stake (P0 fix,
+        // 2026-11-18; the old constant STAKE_PER_BLOCK basis minted supply
+        // out of nothing the moment locked > 0).
+        let staking_income = crate::v03::coinbase_for(2 + crate::stake::MATURITY - 1).1
+            + crate::v03::coinbase_for(2 + crate::stake::MATURITY).1;
         assert_eq!(
             st.balances.get(&alice).copied(),
-            Some(1_000 - 256 - 200 + 50 + 300_000_000_000)
+            Some(1_000 - 256 - 200 + 50 + staking_income)
         );
+    }
+
+    /// P0 regression (2026-11-18): the staking split's basis is THIS BLOCK's
+    /// coinbase_stake. With locked > 0, stakers' balance increase plus the
+    /// pool carry must equal the 30% budget exactly — never a mint.
+    #[test]
+    fn stake_split_conserves_the_block_budget() {
+        let alice = fixed_addr(0x31);
+        let bob = fixed_addr(0x33);
+        let miner = fixed_addr(0x32);
+        let mut st = StateV03::default();
+        st.balances.insert(alice, 1_000);
+        st.locked.insert(alice, 700);
+        let (before_bal, before_pool) = (st.balances[&alice], st.pool);
+        let h = 100;
+        let (_, budget) = crate::v03::coinbase_for(h);
+        st.advance_block_v03(h, miner, &[], 0, &[]).unwrap();
+        let paid = st.balances[&alice] - before_bal;
+        let carry = st.pool - before_pool;
+        assert!(
+            paid <= budget,
+            "paid {paid} exceeds this block's stake budget {budget}"
+        );
+        assert_eq!(
+            paid + carry,
+            budget,
+            "the 30% budget must be exactly conserved (paid {paid} + carry {carry} != {budget})"
+        );
+
+        // two stakers: the floor split still conserves (remainder -> pool)
+        st.balances.insert(bob, 1);
+        st.locked.insert(bob, 3);
+        let b_before = (st.balances[&alice], st.balances[&bob], st.pool);
+        let h2 = h + 1;
+        let (_, budget2) = crate::v03::coinbase_for(h2);
+        st.advance_block_v03(h2, miner, &[], 0, &[]).unwrap();
+        let paid2 = (st.balances[&alice] - b_before.0) + (st.balances[&bob] - b_before.1);
+        let carry2 = st.pool - b_before.2;
+        assert!(paid2 <= budget2, "paid {paid2} over budget {budget2}");
+        assert_eq!(paid2 + carry2, budget2, "two-staker floor split must conserve");
     }
 
     /// SPEC-12 port: state root determinism + full-bucket sensitivity (native type).
