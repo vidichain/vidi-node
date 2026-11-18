@@ -1,0 +1,13 @@
+[package]
+name = "tnet-second-impl"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "F1 second implementation: an independently derived naive fold of the v0.3 state machine, cross-checked against tnet-core by differential testing"
+
+[dependencies]
+tnet-core = { path = "../tnet-core" }
+
+# standalone crate: NOT a member of the vidi-node workspace (F1 second-implementation
+# discipline — builds from its own directory with its own target/)
+[workspace]
