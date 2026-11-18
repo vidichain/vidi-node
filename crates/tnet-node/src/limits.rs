@@ -6,6 +6,15 @@
 
 //! E7: resource limits and clock-skew verdicts for the node faces.
 //!
+//! WIRING STATUS (2026-11-18, second batch): wired — conn_admit (rpc accept),
+//! size_admit (rpc line cap + tx face pre-gate), RateLimiter::admit (submit
+//! verb, per peer IP), clock_verdict (hit header ts observation). Remaining
+//! items are reference constants / introspection accessors kept for the next
+//! wiring slice (gossip frame cap shares wire_bin::MAX_FRAME's value today).
+
+#![allow(dead_code)]
+
+//!
 //! Pure-function library — every function takes its time as a parameter, so
 //! nothing here reads a clock, opens a socket, takes a lock or touches disk.
 //! `tnet-node` has no lib target, so the unit face compiles through

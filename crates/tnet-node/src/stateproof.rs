@@ -1,5 +1,13 @@
 //! D2: account-level state proofs over the v0.3 native state root (module-first).
 //!
+//! WIRING STATUS (2026-11-18, second batch): `prove_account` /
+//! `prove_unlocking_entry` / `prove_escrow_entry` are wired into genesis.rs's
+//! read-only `{"stateproof"}` verb. `verify_account_proof` / `verify_proof`
+//! are the EXTERNAL verifier's face (offline root+path check by a third
+//! party) — intentionally unreferenced by the node, hence dead_code-allowed.
+
+#![allow(dead_code)]
+//!
 //! The v0.3 state root (`tnet_core::state_v03::state_root_v03`) flattens eleven
 //! components, in pinned tag order, into one leaf sequence folded by the shared
 //! domain-separated Merkle (`tnet_core::v03::merkle_root`). This module exposes

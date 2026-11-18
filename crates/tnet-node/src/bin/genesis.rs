@@ -26,13 +26,26 @@
 
 // Copyright 2026 The VIDI Project Authors
 // SPDX-License-Identifier: Apache-2.0
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+// D2/E7 (second batch, 2026-11-18): module-first files wired into the bin.
+// stateproof: read-only per-account state proofs ({"stateproof"} verb);
+// limits: pure resource-limit primitives (rpc accept cap, line size, submit
+// rate, hit clock-skew observation). Both live one level up from src/bin/.
+#[path = "../stateproof.rs"]
+mod stateproof;
+#[path = "../limits.rs"]
+mod limits;
+
+/// E7: submit-verb rate limiter, per peer IP (120/min — a spam backstop,
+/// generous against honest use).
+static SUBMIT_RATE: std::sync::OnceLock<Mutex<limits::RateLimiter>> = std::sync::OnceLock::new();
 
 use tnet_core::fork_choice::{
     chain_work, plan_reorg, plan_rollback, requeue_txs, PlanError, MAX_REORG_DEPTH,
@@ -2176,6 +2189,8 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
     let listener = TcpListener::bind(&addr).expect("bind node rpc");
     println!("node rpc listening on {addr}");
     let conns = Arc::new(AtomicUsize::new(0));
+    // E7: per-peer-ip live connection counts (admission + drop bookkeeping)
+    let rpc_conns_per_addr = Arc::new(Mutex::new(HashMap::<IpAddr, usize>::new()));
     for st in listener.incoming() {
         let Ok(s) = st else { continue };
         if conns.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
@@ -2183,19 +2198,65 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
             drop(s);
             continue;
         }
+        // E7 wiring (2026-11-18): per-address admission on top of the total
+        // cap. No per-address entry -> 0 current; unmappable peer (rare on a
+        // bound TCP stream) -> 0, total cap still applies.
+        let peer_ip: Option<IpAddr> = s.peer_addr().ok().map(|a| a.ip());
+        let admit = {
+            let per = rpc_conns_per_addr.lock().expect("rpc per-addr table");
+            let from = peer_ip
+                .map(|ip| per.get(&ip).copied().unwrap_or(0))
+                .unwrap_or(0);
+            limits::conn_admit(
+                conns.load(Ordering::SeqCst),
+                from,
+                &limits::ConnectionLimits::new(
+                    MAX_CONNECTIONS,
+                    limits::DEFAULT_MAX_CONNECTIONS_PER_ADDR,
+                ),
+            )
+        };
+        if let Err(reason) = admit {
+            eprintln!("rpc: connection refused ({reason})");
+            drop(s);
+            continue;
+        }
         conns.fetch_add(1, Ordering::SeqCst);
+        if let Some(ip) = peer_ip {
+            rpc_conns_per_addr
+                .lock()
+                .expect("rpc per-addr table")
+                .entry(ip)
+                .and_modify(|c| *c += 1)
+                .or_insert(1);
+        }
         let conns = conns.clone();
+        let per_conns = rpc_conns_per_addr.clone();
         let ctx = ctx.clone();
         // per-connection clone: the spawned thread must own its copy ('static)
         let rpc_addr = addr.clone();
         std::thread::spawn(move || {
-            struct G<'a>(&'a AtomicUsize);
-            impl Drop for G<'_> {
+            struct G(
+                Arc<AtomicUsize>,
+                Option<IpAddr>,
+                Arc<Mutex<HashMap<IpAddr, usize>>>,
+            );
+            impl Drop for G {
                 fn drop(&mut self) {
                     self.0.fetch_sub(1, Ordering::SeqCst);
+                    if let Some(ip) = self.1.take() {
+                        if let Ok(mut per) = self.2.lock() {
+                            if let Some(c) = per.get_mut(&ip) {
+                                *c -= 1;
+                                if *c == 0 {
+                                    per.remove(&ip);
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            let _g = G(&conns);
+            let _g = G(conns, peer_ip, per_conns);
             let _ = s.set_read_timeout(Some(CONN_READ_TIMEOUT));
             let mut w = match s.try_clone() {
                 Ok(w) => w,
@@ -2208,7 +2269,9 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {}
                 }
-                if line.len() > 1_048_576 {
+                // E7 wiring (2026-11-18): the rpc line cap as a named limit
+                // (strictly-greater boundary preserved — 1 MiB max passes).
+                if limits::size_admit(line.len(), limits::RPC_LINE_MAX_BYTES).is_err() {
                     eprintln!("rpc: oversized request line dropped");
                     break;
                 }
@@ -2275,6 +2338,31 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
                                     serde_json::json!({"hitr": {"ok": false, "err": format!("decode: {e}")}})
                                 }
                                 Ok(b) => {
+                                    // E7 wiring (2026-11-18): clock-skew
+                                    // OBSERVATION only — a reject here would
+                                    // be a consensus-behavior change (own
+                                    // charter); an honest-but-drifting miner
+                                    // must never lose hits over it.
+                                    {
+                                        let now = SystemTime::now()
+                                            .duration_since(UNIX_EPOCH)
+                                            .map(|d| d.as_secs())
+                                            .unwrap_or(0);
+                                        if !limits::clock_verdict(
+                                            now,
+                                            b.header.ts,
+                                            limits::DEFAULT_MAX_SKEW_SECS,
+                                        )
+                                        .accepted()
+                                            && b.header.ts > now
+                                        {
+                                            eprintln!(
+                                                "hit: header ts ahead of local clock beyond {}s (h={})",
+                                                limits::DEFAULT_MAX_SKEW_SECS,
+                                                b.header.height
+                                            );
+                                        }
+                                    }
                                     // L2 verify delegation: the hitting miner
                                     // advertises its own verify RPC so the
                                     // ordering recomputes THIS block on the
@@ -2396,39 +2484,75 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
                         // on reject. A fresh insert relays the tx (ordering
                         // fans it out over gossip; a follower forwards it to
                         // its ordering uplink so the authority pools it too).
-                        let tx_hex = req["submit"]["tx"].as_str().unwrap_or("");
-                        let resp = if tx_hex.is_empty() {
-                            serde_json::json!({"err": "missing tx hex"})
-                        } else {
-                            match unhex(tx_hex) {
-                                Err(e) => serde_json::json!({"err": format!("bad tx hex: {e}")}),
-                                Ok(face) => {
-                                    let outcome = {
-                                        let mut c = lock_ok(&ctx.chain);
-                                        admit_tx_locked(&mut c, &ctx.wal, &face)
-                                    };
-                                    match outcome {
-                                        Ok(Some(id)) => {
-                                            if ctx.mode == Mode::Follower {
-                                                let relayed = uplink_send(&ctx, MSG_TXS, &face);
-                                                println!("tx {id} pooled; uplink relay={relayed}");
-                                            } else {
-                                                broadcast_tx(&ctx, &face);
-                                                println!("tx {id} pooled; fanned out");
+                        // E7 wiring (2026-11-18): per-peer-ip submit rate
+                        // limit (120/min — a spam backstop, generous against
+                        // honest use; hits stay unlimited, their rate is
+                        // bounded by the mining economics).
+                        {
+                            let now = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            let key = peer_ip
+                                .map(|ip| ip.to_string())
+                                .unwrap_or_else(|| "unknown".to_string());
+                            let admit = SUBMIT_RATE
+                                .get_or_init(|| {
+                                    Mutex::new(limits::RateLimiter::new(120, 60))
+                                })
+                                .lock()
+                                .expect("submit rate limiter")
+                                .admit(now, key.as_bytes());
+                            if !admit {
+                                serde_json::json!({"err": "submit rate limited"})
+                            } else {
+                                // tx entry (T1-node): hex -> decode -> fee gate
+                                // -> tx_id dedupe -> mempool (MEMPOOL_CAP).
+                                let tx_hex = req["submit"]["tx"].as_str().unwrap_or("");
+                                let resp = if tx_hex.is_empty() {
+                                    serde_json::json!({"err": "missing tx hex"})
+                                } else {
+                                    match unhex(tx_hex) {
+                                        Err(e) => serde_json::json!({"err": format!("bad tx hex: {e}")}),
+                                        Ok(ref face) if face.len() > limits::TX_MAX_BYTES => {
+                                            // E7 wiring: cheap pre-gate over the
+                                            // fact-based tx face cap (the chain
+                                            // layer would reject later anyway).
+                                            serde_json::json!({"err": format!(
+                                                "tx face {}B exceeds the {}B cap",
+                                                face.len(),
+                                                limits::TX_MAX_BYTES
+                                            )})
+                                        }
+                                        Ok(face) => {
+                                            let outcome = {
+                                                let mut c = lock_ok(&ctx.chain);
+                                                admit_tx_locked(&mut c, &ctx.wal, &face)
+                                            };
+                                            match outcome {
+                                                Ok(Some(id)) => {
+                                                    if ctx.mode == Mode::Follower {
+                                                        let relayed = uplink_send(&ctx, MSG_TXS, &face);
+                                                        println!("tx {id} pooled; uplink relay={relayed}");
+                                                    } else {
+                                                        broadcast_tx(&ctx, &face);
+                                                        println!("tx {id} pooled; fanned out");
+                                                    }
+                                                    serde_json::json!({"ok": true, "tx_id": id})
+                                                }
+                                                Ok(None) => {
+                                                    serde_json::json!({
+                                                        "err": "duplicate: tx_id already in mempool"
+                                                    })
+                                                }
+                                                Err(e) => serde_json::json!({"err": e}),
                                             }
-                                            serde_json::json!({"ok": true, "tx_id": id})
                                         }
-                                        Ok(None) => {
-                                            serde_json::json!({
-                                                "err": "duplicate: tx_id already in mempool"
-                                            })
-                                        }
-                                        Err(e) => serde_json::json!({"err": e}),
                                     }
-                                }
+                                };
+                                resp
                             }
-                        };
-                        resp
+                        }
                     }
                     Some(k) if k == "template" => {
                         // Miner block template (T1-node; C1: seals supported).
@@ -2613,6 +2737,57 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
                             gossip_addr: ctx.gossip_addr.as_deref(),
                             miner_rpc: &ctx.miner_rpc,
                         })
+                    }
+                    Some(k) if k == "stateproof" => {
+                        // D2 wiring (2026-11-18): read-only per-account
+                        // inclusion proof over the CURRENT tip's state.
+                        // Zero-trust shape: {height, state_root, leaf, index,
+                        // path} — any holder of the block re-derives the root
+                        // and checks the path offline. Missing account =
+                        // explicit error (never silence).
+                        let sp = &req["stateproof"];
+                        let addr_hex = sp["a"].as_str().unwrap_or("");
+                        let field_s = sp["field"].as_str().unwrap_or("balance");
+                        let parsed = (|| -> Result<serde_json::Value, serde_json::Value> {
+                            let a = unhex(addr_hex).and_then(|b| {
+                                <[u8; 33]>::try_from(b).map_err(|_| "not 33B".to_string())
+                            });
+                            let a = a.map_err(|e| {
+                                serde_json::json!({"stateproof": {"ok": false, "err": e}})
+                            })?;
+                            let c = lock_ok(&ctx.chain);
+                            let proof = if let Some(mature) = sp["entry"]["mature"].as_u64() {
+                                stateproof::prove_unlocking_entry(&c.state, &a, mature)
+                            } else if let Some(credited) = sp["entry"]["credited"].as_u64() {
+                                stateproof::prove_escrow_entry(&c.state, &a, credited)
+                            } else {
+                                let field = match field_s {
+                                    "balance" => stateproof::AccountField::Balance,
+                                    "locked" => stateproof::AccountField::Locked,
+                                    "nonce" => stateproof::AccountField::Nonce,
+                                    "pubkey" => stateproof::AccountField::Pubkey,
+                                    other => {
+                                        return Err(serde_json::json!({"stateproof": {"ok": false,
+                                            "err": format!("unknown field {other:?} (want balance|locked|nonce|pubkey)")}}));
+                                    }
+                                };
+                                stateproof::prove_account(&c.state, field, &a)
+                            };
+                            match proof {
+                                Ok(p) => Ok(serde_json::json!({"stateproof": {
+                                    "ok": true,
+                                    "height": c.tip_height(),
+                                    "state_root": hexs(&state_root_v03(&c.state)),
+                                    "leaf": hexs(&p.leaf),
+                                    "index": p.index,
+                                    "path": p.path.iter().map(|x| hexs(x)).collect::<Vec<_>>(),
+                                }})),
+                                Err(e) => Err(serde_json::json!({"stateproof": {"ok": false, "err": e}})),
+                            }
+                        })();
+                        match parsed {
+                            Ok(resp) | Err(resp) => resp,
+                        }
                     }
                     _ => serde_json::json!({"err": "unknown rpc"}),
                 };
