@@ -391,3 +391,329 @@ fn unknown_peer_is_neutral_and_queries_fail_soft() {
     assert!(ps.is_empty());
     assert_eq!(ps.peer_count(), 0);
 }
+
+// ---------------- boundary reinforcement ----------------
+
+#[test]
+fn ban_boundary_exact_at_threshold_bans_one_tick_above_does_not() {
+    let mut ps = PeerScore::new();
+    // All documented weights are multiples of 5, so the nearest reachable
+    // score above the -100 ban threshold is -95 (LinkageBreak -50 plus
+    // BodyRootMismatch -45). Exactly AT -100 must ban; one tick above must
+    // not arm a ban.
+    let a = PeerId(1);
+    assert_eq!(
+        ps.apply(a, bad(BadBlockReason::LinkageBreak), T0),
+        Ok(Verdict::Throttle)
+    );
+    assert_eq!(
+        ps.apply(a, bad(BadBlockReason::BodyRootMismatch), T0),
+        Ok(Verdict::Throttle)
+    );
+    assert_eq!(ps.score_at(a, T0), Some(-95));
+    assert_eq!(
+        ps.ban_until_at(a, T0),
+        None,
+        "-95 is above the threshold: no ban armed"
+    );
+    // One more cheap fault (-5) lands EXACTLY on the threshold: -100 <= -100
+    // counts as crossed ("at or below").
+    assert_eq!(
+        ps.apply(a, ScoreEvent::StaleTip, T0),
+        Ok(Verdict::Ban {
+            until_s: T0 + 3_600
+        })
+    );
+    assert_eq!(ps.score_at(a, T0), Some(-100));
+    assert_eq!(ps.ban_until_at(a, T0), Some(T0 + 3_600));
+
+    // Same boundary from the cheap-fault side: 19 stale tips reach exactly
+    // -95 (throttle band, no ban); the 20th lands on -100 and bans.
+    let b = PeerId(2);
+    for _ in 0..18 {
+        ps.apply(b, ScoreEvent::StaleTip, T0).expect("ok");
+    }
+    assert_eq!(
+        ps.apply(b, ScoreEvent::StaleTip, T0),
+        Ok(Verdict::Throttle),
+        "19th cheap fault is one tick above the ban threshold"
+    );
+    assert_eq!(ps.score_at(b, T0), Some(-95));
+    assert_eq!(ps.ban_until_at(b, T0), None);
+    assert_eq!(
+        ps.apply(b, ScoreEvent::StaleTip, T0),
+        Ok(Verdict::Ban {
+            until_s: T0 + 3_600
+        })
+    );
+    assert_eq!(ps.score_at(b, T0), Some(-100));
+}
+
+#[test]
+fn decayed_score_survives_ban_expiry_and_rebans_faster_than_fresh() {
+    let mut ps = PeerScore::new();
+    let old = PeerId(1);
+    let fresh = PeerId(2);
+    // The old peer banned itself with two heavy faults at T0 (-100).
+    ps.apply(old, bad(BadBlockReason::LinkageBreak), T0).expect("ok");
+    assert_eq!(
+        ps.apply(old, bad(BadBlockReason::LinkageBreak), T0),
+        Ok(Verdict::Ban {
+            until_s: T0 + 3_600
+        })
+    );
+    // At the expiry instant the ban lifts but the score is NOT reset: 3600 s
+    // is exactly 4 half-lives, so the debt is -100 / 16 = -6.
+    let t_open = T0 + 3_600;
+    assert_eq!(ps.ban_until_at(old, t_open), None);
+    assert_eq!(ps.score_at(old, t_open), Some(-6));
+    assert_eq!(
+        ps.verdict_at(old, t_open),
+        Verdict::Accept,
+        "-6 is above the throttle band once the ban is gone"
+    );
+    // Both peers now commit identical cheap faults (stale tip, -5) with no
+    // elapsed time between them (no decay during the burst). The old peer
+    // keeps its decayed head start and re-bans on an EARLIER fault.
+    // Old: -6 - 5*18 = -96 after 18 faults (throttle), the 19th hits -101.
+    for _ in 0..18 {
+        ps.apply(old, ScoreEvent::StaleTip, t_open).expect("ok");
+    }
+    assert_eq!(ps.score_at(old, t_open), Some(-96));
+    assert_eq!(ps.verdict_at(old, t_open), Verdict::Throttle);
+    assert_eq!(
+        ps.apply(old, ScoreEvent::StaleTip, t_open),
+        Ok(Verdict::Ban {
+            until_s: t_open + 3_600
+        })
+    );
+    // Fresh: 19 identical faults only reach -95 — still no ban.
+    for _ in 0..19 {
+        ps.apply(fresh, ScoreEvent::StaleTip, t_open).expect("ok");
+    }
+    assert_eq!(ps.score_at(fresh, t_open), Some(-95));
+    assert_eq!(ps.verdict_at(fresh, t_open), Verdict::Throttle);
+    assert_eq!(ps.ban_until_at(fresh, t_open), None);
+    // Its 20th fault is the crossing one — one fault LATER than the old peer.
+    assert_eq!(
+        ps.apply(fresh, ScoreEvent::StaleTip, t_open),
+        Ok(Verdict::Ban {
+            until_s: t_open + 3_600
+        })
+    );
+}
+
+#[test]
+fn decay_clamps_and_never_flips_sign_under_long_elapsed() {
+    let mut ps = PeerScore::new();
+    let debt = PeerId(1);
+    let credit = PeerId(2);
+    // Debt raw-sums to -250 but the clamp floor stops it at exactly -200.
+    for _ in 0..5 {
+        ps.apply(debt, bad(BadBlockReason::LinkageBreak), T0).expect("ok");
+    }
+    assert_eq!(ps.score_at(debt, T0), Some(-200), "floor clamp");
+    // Credit raw-sums to +150 but the clamp ceiling stops it at exactly +100.
+    for _ in 0..30 {
+        ps.apply(credit, ScoreEvent::GoodBlock, T0).expect("ok");
+    }
+    assert_eq!(ps.score_at(credit, T0), Some(100), "ceiling clamp");
+    // Decay is exact power-of-two division truncating toward zero, so under
+    // ANY elapsed time a negative score never turns positive and a positive
+    // one never turns negative. Hand-computed endpoints near neutral:
+    // -200 / 2^7 = -1 and -200 / 2^8 = 0; +100 / 2^6 = 1 and +100 / 2^7 = 0.
+    assert_eq!(ps.score_at(debt, T0 + 7 * 900), Some(-1));
+    assert_eq!(ps.score_at(debt, T0 + 8 * 900), Some(0));
+    assert_eq!(ps.score_at(credit, T0 + 6 * 900), Some(1));
+    assert_eq!(ps.score_at(credit, T0 + 7 * 900), Some(0));
+    // Sign sweep across every representable half-life count.
+    for k in 0..=62u32 {
+        let t = T0 + k as u64 * 900;
+        assert!(ps.score_at(debt, t).expect("tracked") <= 0, "k={k}");
+        assert!(ps.score_at(credit, t).expect("tracked") >= 0, "k={k}");
+    }
+    // An absurd elapsed time caps at 62 half-lives: no overflow, no panic,
+    // and any clamped score has decayed to exactly neutral.
+    let far = u64::MAX;
+    assert_eq!(ps.score_at(debt, far), Some(0));
+    assert_eq!(ps.score_at(credit, far), Some(0));
+}
+
+#[test]
+fn throttle_band_edges_exact() {
+    let mut ps = PeerScore::new();
+    // One tick ABOVE the throttle bound accepts: -45 (BodyRootMismatch) is
+    // above -50, so the verdict is Accept.
+    let a = PeerId(1);
+    assert_eq!(
+        ps.apply(a, bad(BadBlockReason::BodyRootMismatch), T0),
+        Ok(Verdict::Accept)
+    );
+    assert_eq!(ps.score_at(a, T0), Some(-45));
+    // Exactly AT the bound throttles: one more cheap fault reaches -50.
+    assert_eq!(
+        ps.apply(a, ScoreEvent::StaleTip, T0),
+        Ok(Verdict::Throttle)
+    );
+    assert_eq!(ps.score_at(a, T0), Some(-50));
+    assert_eq!(ps.verdict_at(a, T0), Verdict::Throttle);
+    // Decay lifts out of the band with no new event: one half-life later
+    // -50 / 2 = -25.
+    assert_eq!(ps.score_at(a, T0 + 900), Some(-25));
+    assert_eq!(ps.verdict_at(a, T0 + 900), Verdict::Accept);
+
+    // A deeper peer crosses the bound purely by decay: -90 (LinkageBreak
+    // -50 + PowTargetMiss -40, no ban since -90 > -100) throttles; after
+    // exactly one half-life it is -45 — one tick above the bound — accepts.
+    let b = PeerId(2);
+    ps.apply(b, bad(BadBlockReason::LinkageBreak), T0).expect("ok");
+    ps.apply(b, bad(BadBlockReason::PowTargetMiss), T0).expect("ok");
+    assert_eq!(ps.score_at(b, T0), Some(-90));
+    assert_eq!(ps.verdict_at(b, T0), Verdict::Throttle);
+    assert_eq!(
+        ps.verdict_at(b, T0 + 899),
+        Verdict::Throttle,
+        "elapsed 899 < 900: still zero whole half-lives"
+    );
+    assert_eq!(ps.score_at(b, T0 + 900), Some(-45));
+    assert_eq!(ps.verdict_at(b, T0 + 900), Verdict::Accept);
+}
+
+#[test]
+fn banned_record_survives_recency_evictions_then_unshields_after_expiry() {
+    let mut ps = PeerScore::with_policy(policy(3, 16));
+    // Fill the table; peer 1 becomes its oldest entry.
+    ps.touch(PeerId(1), 100).expect("ok");
+    ps.touch(PeerId(2), 200).expect("ok");
+    ps.touch(PeerId(3), 300).expect("ok");
+    // Peer 1 bans itself at t=110: banned until 3710 AND least-recently-seen.
+    ps.apply(PeerId(1), bad(BadBlockReason::LinkageBreak), 110).expect("ok");
+    ps.apply(PeerId(1), bad(BadBlockReason::LinkageBreak), 110).expect("ok");
+    assert_eq!(ps.score_at(PeerId(1), 110), Some(-100));
+    // A new arrival would hit peer 1 first by recency (110 < 200 < 300), but
+    // banned entries are never evicted: peer 2 must be the victim instead.
+    ps.touch(PeerId(4), 400).expect("ok");
+    assert_eq!(
+        ps.score_at(PeerId(1), 400),
+        Some(-100),
+        "banned record survives the eviction that recency would have picked"
+    );
+    assert_eq!(ps.score_at(PeerId(2), 400), None, "unbanned LRU victim");
+    assert_eq!(ps.score_at(PeerId(3), 400), Some(0));
+    // Churn under an active ban walks the UNBANNED LRU order (3, 4, 5) and
+    // never touches the banned record. Stored -100 decays lazily; elapsed
+    // stays under one half-life here, so the score is still exactly -100.
+    ps.touch(PeerId(5), 500).expect("ok");
+    assert_eq!(ps.score_at(PeerId(3), 500), None);
+    assert_eq!(ps.score_at(PeerId(1), 500), Some(-100));
+    ps.touch(PeerId(6), 600).expect("ok");
+    assert_eq!(ps.score_at(PeerId(4), 600), None);
+    ps.touch(PeerId(7), 700).expect("ok");
+    assert_eq!(ps.score_at(PeerId(5), 700), None);
+    assert_eq!(ps.score_at(PeerId(1), 700), Some(-100));
+    // Right before expiry the ban still dominates the verdict; at the expiry
+    // timestamp it is gone (strict `until > now`) and the decayed -6 shows.
+    assert_eq!(
+        ps.verdict_at(PeerId(1), 3_709),
+        Verdict::Ban {
+            until_s: 3_710
+        }
+    );
+    assert_eq!(ps.score_at(PeerId(1), 3_710), Some(-6));
+    assert_eq!(ps.ban_until_at(PeerId(1), 3_710), None);
+    // With the ban expired the shield is lifted: peer 1 is now by far the
+    // least-recently-seen unbanned entry and the next arrival evicts it.
+    ps.touch(PeerId(8), 3_711).expect("ok");
+    assert_eq!(
+        ps.score_at(PeerId(1), 3_711),
+        None,
+        "expired ban no longer shields the record"
+    );
+}
+
+#[test]
+fn contradicted_announcements_stack_to_a_ban() {
+    let mut ps = PeerScore::new();
+    let p = PeerId(9);
+    // Each contradiction is near-zero cost for the liar but moves the score
+    // by the documented -35: one is accepted, two reach the throttle band
+    // (-70), three cross the ban threshold (-105).
+    assert_eq!(
+        ps.apply(p, ScoreEvent::ContradictedAnnouncements, T0),
+        Ok(Verdict::Accept)
+    );
+    assert_eq!(ps.score_at(p, T0), Some(WEIGHT_CONTRADICTION));
+    assert_eq!(
+        ps.apply(p, ScoreEvent::ContradictedAnnouncements, T0),
+        Ok(Verdict::Throttle)
+    );
+    assert_eq!(ps.score_at(p, T0), Some(2 * WEIGHT_CONTRADICTION));
+    assert_eq!(ps.ban_until_at(p, T0), None);
+    assert_eq!(
+        ps.apply(p, ScoreEvent::ContradictedAnnouncements, T0),
+        Ok(Verdict::Ban {
+            until_s: T0 + 3_600
+        })
+    );
+    assert_eq!(ps.score_at(p, T0), Some(3 * WEIGHT_CONTRADICTION));
+    assert_eq!(ps.ban_until_at(p, T0), Some(T0 + 3_600));
+    // The bounded ring keeps all three misleads for the post-hoc audit even
+    // though the score kept falling past the threshold.
+    assert_eq!(
+        ps.recent_events(p),
+        Some(vec![(ScoreEvent::ContradictedAnnouncements, T0); 3])
+    );
+}
+
+#[test]
+fn good_block_credit_clamps_at_ceiling_and_cannot_outrun_faults() {
+    let mut ps = PeerScore::new();
+    let p = PeerId(1);
+    // 30 good blocks raw-sum to +150; the clamp ceiling stops credit at
+    // exactly +100, and more credit never drifts past it.
+    for _ in 0..30 {
+        ps.apply(p, ScoreEvent::GoodBlock, T0).expect("ok");
+    }
+    assert_eq!(ps.score_at(p, T0), Some(100));
+    for _ in 0..10 {
+        ps.apply(p, ScoreEvent::GoodBlock, T0).expect("ok");
+    }
+    assert_eq!(
+        ps.score_at(p, T0),
+        Some(100),
+        "ceiling clamp holds under further credit"
+    );
+    // Maximum banked credit is bounded protection: from the clamped +100,
+    // heavy faults walk the exact ladder Accept (+50) -> Accept (0) ->
+    // Throttle (-50) -> Ban (-100). Credit cannot buy back a sustained
+    // fault stream.
+    assert_eq!(
+        ps.apply(p, bad(BadBlockReason::LinkageBreak), T0),
+        Ok(Verdict::Accept)
+    );
+    assert_eq!(ps.score_at(p, T0), Some(50));
+    assert_eq!(
+        ps.apply(p, bad(BadBlockReason::LinkageBreak), T0),
+        Ok(Verdict::Accept)
+    );
+    assert_eq!(ps.score_at(p, T0), Some(0));
+    assert_eq!(
+        ps.apply(p, bad(BadBlockReason::LinkageBreak), T0),
+        Ok(Verdict::Throttle)
+    );
+    assert_eq!(ps.score_at(p, T0), Some(-50));
+    assert_eq!(
+        ps.apply(p, bad(BadBlockReason::LinkageBreak), T0),
+        Ok(Verdict::Ban {
+            until_s: T0 + 3_600
+        })
+    );
+    assert_eq!(ps.score_at(p, T0), Some(-100));
+    // The per-peer ring remembers only the last 16 of the 44 applied events.
+    let ring = ps.recent_events(p).expect("tracked");
+    assert_eq!(ring.len(), 16);
+    assert_eq!(
+        ring.last(),
+        Some(&(bad(BadBlockReason::LinkageBreak), T0))
+    );
+}

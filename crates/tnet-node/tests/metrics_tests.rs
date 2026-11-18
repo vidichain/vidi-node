@@ -373,3 +373,210 @@ fn mixed_sequence_ends_at_exact_numbers() {
     });
     assert_eq!(m.snapshot(), expected, "report must match exactly");
 }
+
+// ---------------------------------------------------------------------------
+// Boundary reinforcement
+// ---------------------------------------------------------------------------
+
+#[test]
+fn histogram_first_and_last_bucket_edges_exact() {
+    let last = VERIFY_BOUNDS_MS[VERIFY_BOUNDS_MS.len() - 1]; // 1024
+    // First edge: bucket 0 is [0, bounds[0]) and the left-closed rule puts a
+    // value exactly AT bounds[0] into bucket 1, never bucket 0.
+    assert_eq!(VerifyHistogram::bucket_of(0), 0);
+    assert_eq!(
+        VerifyHistogram::bucket_of(VERIFY_BOUNDS_MS[0]),
+        1,
+        "exactly {} ms must open bucket 1 (left-closed buckets)",
+        VERIFY_BOUNDS_MS[0]
+    );
+    // Last edge: bounds[last] - 1 closes the last finite bucket; everything
+    // at or above bounds[last] overflows.
+    assert_eq!(
+        VerifyHistogram::bucket_of(last - 1),
+        VERIFY_BOUNDS_MS.len() - 1
+    );
+    assert_eq!(VerifyHistogram::bucket_of(last), VERIFY_OVERFLOW_BUCKET);
+    assert_eq!(VerifyHistogram::bucket_of(u64::MAX), VERIFY_OVERFLOW_BUCKET);
+
+    // The same edges through observe() on a standalone histogram: exactly one
+    // count in bucket 0, one in bucket 1, one in the last finite bucket, and
+    // two overflows (overflow is counted, never lost, never an error).
+    let mut h = VerifyHistogram::new();
+    h.observe(0);
+    h.observe(VERIFY_BOUNDS_MS[0]);
+    h.observe(last - 1);
+    h.observe(last);
+    h.observe(u64::MAX);
+    let counts = h.counts();
+    assert_eq!(counts[0], 1, "0 ms alone occupies bucket 0");
+    assert_eq!(counts[1], 1, "exactly bounds[0] ms lands in bucket 1");
+    for i in 2..VERIFY_BOUNDS_MS.len() - 1 {
+        assert_eq!(counts[i], 0, "untouched finite bucket {i}");
+    }
+    assert_eq!(
+        counts[VERIFY_BOUNDS_MS.len() - 1],
+        1,
+        "bounds[last]-1 ms occupies the last finite bucket"
+    );
+    assert_eq!(h.overflow(), 2);
+    assert_eq!(h.total(), 5);
+}
+
+#[test]
+fn reject_by_reason_lockstep_every_variant_touched() {
+    let mut m = NodeMetrics::new();
+
+    // Touch EVERY variant of both reject enums with a count equal to its
+    // array position + 1, so a counter array shifted against the enum
+    // (index off by one) fails the reads below.
+    for (i, reason) in BlockRejectReason::ALL.iter().enumerate() {
+        for _ in 0..(i + 1) {
+            m.block_reject(*reason);
+        }
+    }
+    for (i, reason) in TxRejectReason::ALL.iter().enumerate() {
+        for _ in 0..(i + 1) {
+            m.tx_reject(*reason);
+        }
+    }
+
+    // Typed per-reason reads match position + 1 exactly.
+    for (i, reason) in BlockRejectReason::ALL.iter().enumerate() {
+        assert_eq!(
+            m.block_reject_count(*reason),
+            (i + 1) as u64,
+            "block reason {} must carry exactly {}",
+            reason.key(),
+            i + 1
+        );
+    }
+    for (i, reason) in TxRejectReason::ALL.iter().enumerate() {
+        assert_eq!(m.tx_reject_count(*reason), (i + 1) as u64);
+    }
+
+    // Totals are the exact arithmetic sums in the unsaturated range.
+    let block_sum: u64 = (1..=BlockRejectReason::COUNT as u64).sum();
+    let tx_sum: u64 = (1..=TxRejectReason::COUNT as u64).sum();
+    assert_eq!(m.block_reject_total(), block_sum);
+    assert_eq!(m.tx_reject_total(), tx_sum);
+
+    // The snapshot carries every touched key with its exact value and the
+    // matching totals — no dropped, renamed or shifted reasons.
+    let r = m.snapshot();
+    assert_eq!(r["blocks"]["reject_total"], json!(block_sum));
+    assert_eq!(r["txs"]["reject_total"], json!(tx_sum));
+    let by = r["blocks"]["reject_by_reason"].as_object().expect("object");
+    assert_eq!(by.len(), BlockRejectReason::COUNT);
+    for (i, reason) in BlockRejectReason::ALL.iter().enumerate() {
+        assert_eq!(
+            by.get(reason.key()),
+            Some(&json!((i + 1) as u64)),
+            "block key {} must map to its own counter",
+            reason.key()
+        );
+    }
+    let by = r["txs"]["reject_by_reason"].as_object().expect("object");
+    assert_eq!(by.len(), TxRejectReason::COUNT);
+    for (i, reason) in TxRejectReason::ALL.iter().enumerate() {
+        assert_eq!(by.get(reason.key()), Some(&json!((i + 1) as u64)));
+    }
+}
+
+#[test]
+fn watermark_survives_full_gauge_resets() {
+    let mut m = NodeMetrics::new();
+    // Peak load: pool at 500 with full peer/connection gauges alongside.
+    m.set_mempool_size(500);
+    m.set_peer_count(32);
+    m.set_live_connections(64);
+    assert_eq!(m.mempool_watermark(), 500);
+
+    // Everything drains to zero — gauges reset wholesale.
+    m.set_peer_count(0);
+    m.set_live_connections(0);
+    m.set_mempool_size(0);
+    assert_eq!(m.peer_count(), 0);
+    assert_eq!(m.live_connections(), 0);
+    assert_eq!(m.mempool_size(), 0);
+    assert_eq!(
+        m.mempool_watermark(),
+        500,
+        "a full gauge reset must not erase the observed peak"
+    );
+
+    // The reset survives into the rendered report: size 0, watermark 500.
+    let r = m.snapshot();
+    assert_eq!(r["gauges"]["mempool_size"], json!(0));
+    assert_eq!(r["gauges"]["mempool_watermark"], json!(500));
+
+    // The watermark only moves upward: a post-reset peak of 501 raises it,
+    // and draining again keeps the new peak.
+    m.set_mempool_size(501);
+    assert_eq!(m.mempool_watermark(), 501);
+    m.set_mempool_size(0);
+    assert_eq!(m.mempool_watermark(), 501);
+
+    // Gauge writes never bleed into the mempool pair, even at the u64::MAX
+    // edge of the other gauges.
+    m.set_peer_count(u64::MAX);
+    m.set_live_connections(u64::MAX);
+    assert_eq!(m.mempool_size(), 0);
+    assert_eq!(m.mempool_watermark(), 501);
+}
+
+#[test]
+fn saturated_totals_match_saturating_fold_not_wrapped_sum() {
+    let mut m = NodeMetrics::new();
+    m.test_fill_all_counters();
+
+    // Further increments at every reject site stay pinned at u64::MAX.
+    for reason in BlockRejectReason::ALL {
+        m.block_reject(reason);
+    }
+    for reason in TxRejectReason::ALL {
+        m.tx_reject(reason);
+    }
+    for reason in BlockRejectReason::ALL {
+        assert_eq!(m.block_reject_count(reason), u64::MAX);
+    }
+    for reason in TxRejectReason::ALL {
+        assert_eq!(m.tx_reject_count(reason), u64::MAX);
+    }
+
+    // DOCUMENTED BEHAVIOR: `reject_total` is the SATURATING fold over the
+    // per-reason counters, so at saturation it reads u64::MAX — the same
+    // value as each individual counter. The true arithmetic total (19x and
+    // 5x u64::MAX) is not representable in u64; a WRAPPING fold would
+    // silently report u64::MAX - 18 and u64::MAX - 4, i.e. numbers that look
+    // like a healthy almost-complete count. The module must never do that,
+    // and this test pins the saturating choice.
+    assert_eq!(m.block_reject_total(), u64::MAX);
+    assert_eq!(m.tx_reject_total(), u64::MAX);
+    assert_ne!(
+        m.block_reject_total(),
+        19u64.wrapping_mul(u64::MAX),
+        "a wrapping fold would report u64::MAX - 18"
+    );
+    assert_ne!(
+        m.tx_reject_total(),
+        5u64.wrapping_mul(u64::MAX),
+        "a wrapping fold would report u64::MAX - 4"
+    );
+
+    // The recomputation from the public per-reason reads agrees with the
+    // totals under the same saturating fold semantics.
+    let fold: u64 = BlockRejectReason::ALL
+        .iter()
+        .fold(0u64, |acc, r| acc.saturating_add(m.block_reject_count(*r)));
+    assert_eq!(m.block_reject_total(), fold);
+    let fold: u64 = TxRejectReason::ALL
+        .iter()
+        .fold(0u64, |acc, r| acc.saturating_add(m.tx_reject_count(*r)));
+    assert_eq!(m.tx_reject_total(), fold);
+
+    // The report carries the saturated totals unchanged.
+    let r = m.snapshot();
+    assert_eq!(r["blocks"]["reject_total"], json!(u64::MAX));
+    assert_eq!(r["txs"]["reject_total"], json!(u64::MAX));
+}
