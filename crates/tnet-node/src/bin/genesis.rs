@@ -1417,11 +1417,15 @@ impl Drop for FanGuard {
 /// 1..=n, so rows[h-1] is the block at h — but a fast-sync replica holds
 /// only the tail (its rows start at the snapshot checkpoint + 1), where
 /// absolute indexing both panics past the vec and silently mis-answers
-/// inside it. Always verify the header's own height; None means this node
-/// does not hold height h, whatever its tip says.
+/// inside it. The tip is always the last row on any chain shape; every
+/// other height must verify its own header. None means this node does not
+/// hold height h, whatever its tip says.
 fn row_at<'a>(c: &'a Chain, h: u64) -> Option<&'a Row> {
     if h == 0 {
         return None;
+    }
+    if h == c.tip_height() {
+        return c.rows.last().filter(|r| r.block.header.height == h);
     }
     c.rows
         .get((h - 1) as usize)
@@ -3386,10 +3390,21 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
                                         "err": "range cap 256 heights per query — page it"
                                     })
                                 } else {
-                                    let pairs: Vec<serde_json::Value> = c.rows
-                                        [(from - 1) as usize..to as usize]
+                                    // GEN-3 (audit follow-up): the requested range is
+                                    // clamped to the TIP, but a fast-sync replica's
+                                    // rows are tail-relative — absolute slicing
+                                    // panicked past its vec. Filter by the header's
+                                    // own height: only heights this node actually
+                                    // holds are answered, everything else is a
+                                    // typed miss.
+                                    let pairs: Vec<serde_json::Value> = c
+                                        .rows
                                         .iter()
-                                        .filter(|r| r.block.header.miner == addr)
+                                        .filter(|r| {
+                                            r.block.header.height >= from
+                                                && r.block.header.height <= to
+                                                && r.block.header.miner == addr
+                                        })
                                         .map(|r| {
                                             serde_json::json!([
                                                 r.block.header.height,
