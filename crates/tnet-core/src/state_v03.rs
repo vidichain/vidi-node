@@ -107,10 +107,10 @@ fn state_leaf(comp: StateLeafComp, key: &[u8], value: u64) -> [u8; 32] {
 }
 
 /// state_root over the NATIVE v0.3 state (spec §2.5 / SPEC-12). Deterministic:
-/// components in tag order; BTreeMap byte-key order; unlocking sorted
-/// (addr, mature, amount); escrow by (addr, credited height); slashing evidence
-/// under one tag with distinct keys. Scale assumption <= 10^6 accounts (<2s per
-/// checkpoint) — spec §10.
+/// components in tag order; BTreeMap byte-key order; unlocking sorted by the
+/// raw tuple order (addr, amount, mature_height); escrow by (addr, credited
+/// height); slashing evidence under one tag with distinct keys. Scale
+/// assumption <= 10^6 accounts (<2s per checkpoint) — spec §10.
 pub fn state_root_v03(st: &StateV03) -> [u8; 32] {
     let mut leaves: Vec<[u8; 32]> = Vec::new();
     for (addr, bal) in &st.balances {
