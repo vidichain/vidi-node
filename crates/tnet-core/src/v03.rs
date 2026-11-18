@@ -1428,29 +1428,14 @@ pub fn validate_seal(s: &SealV03, ctx: &SealCtx) -> SealVerdict {
     if addr_bytes_of_pk(&pk) != s.miner {
         return rej("seal pk does not match the miner identity".into());
     }
-    // duplicate vs double-seal against existing sealed ranges (acceptance table)
-    for (first, last, root) in (ctx.sealed_of)(&s.miner) {
-        if s.first_height <= last && first <= s.last_height {
-            if root == s.block_root {
-                return rej("duplicate seal (same root overlaps an existing sealed range)".into());
-            }
-            let prior = SealV03 {
-                carries_pk: false,
-                miner: s.miner,
-                first_height: first,
-                last_height: last,
-                count: 0,
-                block_root: root,
-                pk: None,
-                sig: Vec::new(),
-            };
-            return SealVerdict::DoubleSeal {
-                evidence: (s.clone(), prior),
-                against: (first, last, root),
-                reason: "overlapping ranges with different roots".into(),
-            };
-        }
-    }
+    // HOT FIX (2026-11-18 DoubleSeal incident): the pk/root/count/signature
+    // checks below MUST all pass before the overlap judgment — otherwise a
+    // FORGED seal (bad signature, junk count) overlapping a real range is
+    // judged DoubleSeal on unverified evidence and slashes the honest miner
+    // (framing). Only a FULLY VALID overlapping seal with a DIFFERENT root
+    // is a double-seal. NOTE: the synthesized prior carries count=0/no sig
+    // (the stored range keeps first/last/root only) — completing the prior
+    // face is the second slice of this fix.
     let mut leaves: Vec<[u8; 32]> = Vec::new();
     for hh in s.first_height..=s.last_height {
         if let Some(bh) = (ctx.mined_by)(hh, &s.miner) {
@@ -1473,6 +1458,29 @@ pub fn validate_seal(s: &SealV03, ctx: &SealCtx) -> SealVerdict {
     };
     if s.sig.len() != keys::SIG_LEN || !keys::verify(&pk, &msg, &s.sig) {
         return rej("seal signature invalid".into());
+    }
+    // duplicate vs double-seal against existing sealed ranges (acceptance table)
+    for (first, last, root) in (ctx.sealed_of)(&s.miner) {
+        if s.first_height <= last && first <= s.last_height {
+            if root == s.block_root {
+                return rej("duplicate seal (same root overlaps an existing sealed range)".into());
+            }
+            let prior = SealV03 {
+                carries_pk: false,
+                miner: s.miner,
+                first_height: first,
+                last_height: last,
+                count: 0,
+                block_root: root,
+                pk: None,
+                sig: Vec::new(),
+            };
+            return SealVerdict::DoubleSeal {
+                evidence: (s.clone(), prior),
+                against: (first, last, root),
+                reason: "overlapping ranges with different roots".into(),
+            };
+        }
     }
     SealVerdict::Valid(SealRelease {
         miner_addr: s.miner,
@@ -2457,7 +2465,10 @@ mod tests {
         }
 
         // acceptance table: duplicate (same root overlapping) -> reject;
-        // double-seal (different root overlapping) -> DoubleSeal evidence
+        // double-seal (different root overlapping, FULLY VALID seal) ->
+        // DoubleSeal evidence. HOT FIX (2026-11-18): full validation runs
+        // BEFORE the overlap judgment — a forged overlapping seal (bad
+        // root/count/sig) rejects and can never slash an honest miner.
         let sealed_same = |_a: &[u8; 33]| vec![(3u64, 10u64, root)];
         let ctx_dup = |cur: u64| SealCtx {
             current_height: cur,
@@ -2471,20 +2482,34 @@ mod tests {
             validate_seal(&sd, &ctx_dup(13)),
             SealVerdict::Reject(_)
         ));
-        let other_root = merkle_root(&[seal_leaf(3, &fake_hash(3))]);
-        let sx = signed_seal(&sk, &pk, 4, 12, 2, other_root, true);
+        // forged overlapping seal: root/count do not verify -> Reject (never
+        // DoubleSeal — the pre-hot-fix order slashed on unverified evidence)
+        let sx_bad = signed_seal(&sk, &pk, 4, 12, 2, fake_hash(777), true);
+        assert!(
+            matches!(validate_seal(&sx_bad, &ctx_dup(13)), SealVerdict::Reject(_)),
+            "forged overlapping seal must reject, never DoubleSeal"
+        );
+        // fully VALID overlapping seal with a different root -> DoubleSeal
+        // (the fixture's mined heights inside [4..=12] are {5, 9})
+        let chain_leaves: Vec<[u8; 32]> = [5u64, 9]
+            .iter()
+            .map(|&h| seal_leaf(h, &fake_hash(h)))
+            .collect();
+        let valid_other = merkle_root(&chain_leaves);
+        let sx = signed_seal(&sk, &pk, 4, 12, 2, valid_other, true);
         match validate_seal(&sx, &ctx_dup(13)) {
             SealVerdict::DoubleSeal {
                 evidence, against, ..
             } => {
                 assert_eq!(against, (3, 10, root));
-                assert_eq!(evidence.0.block_root, other_root);
+                assert_eq!(evidence.0.block_root, valid_other);
             }
             other => panic!("overlapping different-root must be DoubleSeal, got {other:?}"),
         }
 
         // disjoint different-root is NOT a conflict (predicate level)
         let a = signed_seal(&sk, &pk, 3, 10, 3, root, true);
+        let other_root = merkle_root(&[seal_leaf(3, &fake_hash(3))]);
         let b2 = SealV03 {
             carries_pk: true,
             miner,
