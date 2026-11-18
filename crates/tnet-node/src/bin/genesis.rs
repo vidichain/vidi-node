@@ -84,6 +84,14 @@ use tnet_core::wire_bin::{
 #[path = "../logrotate.rs"]
 mod logrotate;
 
+// E4/E5 module surface (batch 6): peer scoring + node metrics. Same pattern
+// as logrotate: src/-level files anchored by an explicit path attribute
+// (autobins=false keeps them from ever being discovered as targets).
+#[path = "../peer_score.rs"]
+mod peer_score;
+#[path = "../metrics.rs"]
+mod metrics;
+
 const MAX_LEDGER_TXS: usize = MAX_TXS;
 const CONN_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -1384,6 +1392,18 @@ struct GossipCtx {
     /// E5 {"status"} only: the gossip bind address when this mode binds one
     /// (solo/follower never do -> None). Read-only projection, never mutated.
     gossip_addr: Option<String>,
+    /// E4: per-peer behavior scores, bans and throttle verdicts (peer_score).
+    /// Keyed by a per-IP PeerId (FNV-1a of the peer IP string, port excluded);
+    /// consulted at gossip connection admission, broadcast fan-out and the
+    /// follower's reconnect gate. Lock-order leaf: never held while taking
+    /// another lock.
+    scores: Arc<Mutex<peer_score::PeerScore>>,
+    /// E5: node metrics (counters, verify histogram, gauges) surfaced through
+    /// {"status"}. Same leaf discipline as `scores`.
+    metrics: Arc<Mutex<metrics::NodeMetrics>>,
+    /// E4: the follower's current ordering uplink scoring identity (None when
+    /// no uplink is connected or its address is not parseable).
+    uplink_peer: Arc<Mutex<Option<peer_score::PeerId>>>,
 }
 
 /// RAII fan registration (GEN-8): the slot exists exactly as long as the
@@ -1468,7 +1488,17 @@ fn recv_frame(r: &mut BufReader<TcpStream>) -> Result<Option<(u8, Vec<u8>)>, Str
 
 /// Gossip handshake: both sides send Hello first; chain_id / wire-version
 /// mismatch disconnects (contract §4, never a silent downgrade).
-fn gossip_handshake(sock: &mut TcpStream, my_role: u8) -> Result<(u64, u8, u8), String> {
+///
+/// Returns the BUFFERED READER the hello was consumed from, not just the
+/// verdict: a pipelining peer may have sent hello AND its next frame in one
+/// TCP segment, in which case the next frame already sits in this reader's
+/// internal buffer. The connection loop reads from this same reader, so the
+/// pipelined frame survives; a locally-dropped BufReader would silently
+/// swallow it (the batch-6 handshake-pipelining fix, regression-tested).
+fn gossip_handshake(
+    sock: &mut TcpStream,
+    my_role: u8,
+) -> Result<(BufReader<TcpStream>, u64, u8, u8), String> {
     send_frame(
         sock,
         MSG_HELLO,
@@ -1488,7 +1518,7 @@ fn gossip_handshake(sock: &mut TcpStream, my_role: u8) -> Result<(u64, u8, u8), 
             "hello mismatch: their chain_id={cid} wire_version={ver} (want {CHAIN_ID_TESTNET}/{PROTOCOL_VERSION})"
         ));
     }
-    Ok((cid, ver, role))
+    Ok((r, cid, ver, role))
 }
 
 fn tip_payload(c: &Chain) -> Vec<u8> {
@@ -1499,7 +1529,8 @@ fn tip_payload(c: &Chain) -> Vec<u8> {
 }
 
 /// Ordering-side: push a freshly accepted block to every live follower; dead
-/// writers are dropped as a side effect of the broadcast.
+/// writers are dropped as a side effect of the broadcast (E4: throttled peers
+/// are skipped by push_to_accept_peers).
 fn broadcast_block(ctx: &GossipCtx, b: &BlockV03) {
     let face = match encode_block_v03(b) {
         Ok(f) => f,
@@ -1509,23 +1540,15 @@ fn broadcast_block(ctx: &GossipCtx, b: &BlockV03) {
         }
     };
     let f = frame(MSG_BLOCK, &face);
-    let mut fans = lock_ok(&ctx.fans);
-    fans.retain(|(_, w)| {
-        let mut w = lock_ok(w);
-        w.write_all(&f).is_ok()
-    });
+    push_to_accept_peers(ctx, &f);
 }
 
 /// Ordering-side: push one tx (standalone canonical wire form) to every live
 /// fan. Receivers dedupe by tx_id, so replays and loops die at the first
-/// pooled copy.
+/// pooled copy (E4: throttled peers are skipped by push_to_accept_peers).
 fn broadcast_tx(ctx: &GossipCtx, face: &[u8]) {
     let f = frame(MSG_TXS, face);
-    let mut fans = lock_ok(&ctx.fans);
-    fans.retain(|(_, w)| {
-        let mut w = lock_ok(w);
-        w.write_all(&f).is_ok()
-    });
+    push_to_accept_peers(ctx, &f);
 }
 
 /// The single mempool-admission gate for txs (RPC submit and gossip MSG_TXS
@@ -1788,12 +1811,11 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
 /// HIT -> full acceptance (then Blk broadcast on success, NAK on failure);
 /// everything else ignored loudly. Followers never process Hits and never
 /// originate Blocks — Hit/Blk separation is the h=15 fork root-cause fix.
-fn ordering_conn_loop(sock: TcpStream, peer: SocketAddr, ctx: GossipCtx) {
-    let _ = sock.set_read_timeout(Some(GOSSIP_IDLE_TIMEOUT));
-    let mut r = match sock.try_clone() {
-        Ok(s) => BufReader::new(s),
-        Err(_) => return,
-    };
+fn ordering_conn_loop(mut r: BufReader<TcpStream>, peer: SocketAddr, ctx: GossipCtx) {
+    // The reader arrives from gossip_handshake (batch-6 pipelining fix: it may
+    // already hold frames sent inside the handshake's TCP segment). The idle
+    // timeout lives on the socket both faces share.
+    let _ = r.get_ref().set_read_timeout(Some(GOSSIP_IDLE_TIMEOUT));
     // replies go through the shared fan writer so they cannot tear with broadcasts
     let my_writer = {
         let fans = lock_ok(&ctx.fans);
@@ -1869,27 +1891,43 @@ fn ordering_conn_loop(sock: TcpStream, peer: SocketAddr, ctx: GossipCtx) {
                 }
             }
             MSG_HIT => match decode_block_v03(&payload) {
-                Ok(b) => match accept_block(
-                    &b,
-                    &ctx.chain,
-                    &ctx.data,
-                    &ctx.wal,
-                    &ctx.miner_rpc,
-                    // gossip-relayed hits carry no verifier address; the frame
-                    // is face-only, so this path keeps the configured fallback
-                    None,
-                    &ctx.verify_pool,
-                    ctx.mode,
-                ) {
-                    Ok(_) => broadcast_block(&ctx, &b),
-                    Err(e) => {
-                        println!("hit relay rejected h={} err={e}", b.header.height);
-                        let mut w = lock_ok(&my_writer);
-                        let _ =
-                            send_frame(&mut w, MSG_NAK, format!("accept failed: {e}").as_bytes());
+                Ok(b) =>
+                // gossip-relayed hits carry no verifier address; the frame
+                // is face-only, so this path keeps the configured fallback
+                {
+                    match accept_and_measure(&ctx, None, &b) {
+                        Ok(_) => {
+                            broadcast_block(&ctx, &b);
+                            // E4: a relayed hit that survives the full
+                            // acceptance chain is a verified contribution.
+                            score_event(&ctx, peer, peer_score::ScoreEvent::GoodBlock);
+                        }
+                        Err(e) => {
+                            println!("hit relay rejected h={} err={e}", b.header.height);
+                            let mut w = lock_ok(&my_writer);
+                            let _ = send_frame(
+                                &mut w,
+                                MSG_NAK,
+                                format!("accept failed: {e}").as_bytes(),
+                            );
+                        }
                     }
-                },
+                }
                 Err(e) => {
+                    // E4/E5: an undecodable hit is unambiguously the peer's
+                    // payload fault (cheapest scored class); the metric lands
+                    // under decode_failed.
+                    {
+                        let mut m = lock_ok(&ctx.metrics);
+                        m.block_reject(metrics::BlockRejectReason::DecodeFailed);
+                    }
+                    score_event(
+                        &ctx,
+                        peer,
+                        peer_score::ScoreEvent::BadBlock {
+                            reason: peer_score::BadBlockReason::MalformedHeader,
+                        },
+                    );
                     let mut w = lock_ok(&my_writer);
                     let _ = send_frame(&mut w, MSG_NAK, format!("decode failed: {e}").as_bytes());
                 }
@@ -1906,7 +1944,7 @@ fn ordering_conn_loop(sock: TcpStream, peer: SocketAddr, ctx: GossipCtx) {
                 // silent so a broadcast can never loop; rejects only log.
                 let outcome = {
                     let mut c = lock_ok(&ctx.chain);
-                    admit_tx_locked(&mut c, &ctx.wal, &payload)
+                    admit_and_measure(&mut c, &ctx, &payload)
                 };
                 match outcome {
                     Ok(Some(id)) => {
@@ -1941,13 +1979,23 @@ fn run_gossip_listener(ctx: GossipCtx, addr: String) {
             Err(_) => continue,
         };
         let mut sock = sock;
+        // E4: a currently-banned peer is refused at accept, before any
+        // handshake work. The ban is per-IP, so a fresh source port does not
+        // re-admit; unknown peers are neutral (Accept) and pass.
+        if matches!(
+            lock_ok(&ctx.scores).verdict_at(peer_id_of(peer), unix_now_s()),
+            peer_score::Verdict::Ban { .. }
+        ) {
+            eprintln!("peer-score: refusing connection from banned peer {peer}");
+            continue;
+        }
         let ctx = ctx.clone();
         match gossip_handshake(&mut sock, ctx.mode.role()) {
             Err(e) => {
                 eprintln!("gossip: {e}");
                 continue;
             }
-            Ok((_, _, peer_role)) => {
+            Ok((r, _, _, peer_role)) => {
                 println!("gossip: peer {peer} connected role={peer_role}");
                 let writer = Arc::new(Mutex::new(sock.try_clone().expect("clone fan writer")));
                 // GEN-8: registration rides a RAII guard owned by the
@@ -1956,9 +2004,10 @@ fn run_gossip_listener(ctx: GossipCtx, addr: String) {
                 // Without it, every panic permanently leaks a slot and 16
                 // dead peers weld the gossip listener shut.
                 let guard = FanGuard::register(&ctx, peer, writer.clone());
+                refresh_gauges(&ctx);
                 std::thread::spawn(move || {
                     let _guard = guard;
-                    ordering_conn_loop(sock, peer, ctx);
+                    ordering_conn_loop(r, peer, ctx);
                 });
             }
         }
@@ -2002,6 +2051,259 @@ fn unix_now_s() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+// ---------------- E4/E5 wiring (batch 6) ----------------
+
+/// E4: stable per-IP scoring identity — FNV-1a over the peer IP string, port
+/// excluded (a ban must survive the client picking a fresh source port). A
+/// hash collision at testnet scale fails benign: two colliding IPs would
+/// share one score floor, never bypass one.
+fn peer_id_of(a: SocketAddr) -> peer_score::PeerId {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in a.ip().to_string().as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    peer_score::PeerId(h)
+}
+
+/// E4: record one scored event for a gossip peer; loud on every verdict
+/// transition (throttle/ban) so enforcement is observable in the logs.
+fn score_event(ctx: &GossipCtx, peer: SocketAddr, event: peer_score::ScoreEvent) {
+    let verdict = lock_ok(&ctx.scores).apply(peer_id_of(peer), event, unix_now_s());
+    match verdict {
+        Ok(peer_score::Verdict::Ban { until_s }) => {
+            eprintln!("peer-score: {peer} BANNED until {until_s} (score crossed the ban threshold)");
+        }
+        Ok(peer_score::Verdict::Throttle) => {
+            eprintln!("peer-score: {peer} throttled (no broadcast push; its pull path stays open)");
+        }
+        _ => {}
+    }
+}
+
+/// E4: same, against the follower's current ordering uplink (a no-op when the
+/// uplink has no parseable scoring identity). A banned uplink keeps serving
+/// the live connection until it dies naturally — the enforcement point is the
+/// connector's reconnect gate below it.
+fn score_uplink_event(ctx: &GossipCtx, event: peer_score::ScoreEvent) {
+    let id = match *lock_ok(&ctx.uplink_peer) {
+        Some(i) => i,
+        None => return,
+    };
+    let verdict = lock_ok(&ctx.scores).apply(id, event, unix_now_s());
+    match verdict {
+        Ok(peer_score::Verdict::Ban { until_s }) => {
+            eprintln!("peer-score: uplink BANNED until {until_s} (connector will refuse reconnection)");
+        }
+        Ok(peer_score::Verdict::Throttle) => {
+            eprintln!("peer-score: uplink throttled (kept: it is this node's only ordering link)");
+        }
+        _ => {}
+    }
+}
+
+/// E4: map a relay-gate refusal to its peer-fault class. Structural header
+/// lies score malformed; binding lies (anchor/parent) are the heaviest class;
+/// false-work claims their own classes. Claim/transport shapes with NO block
+/// evidence (fetch failures, over/short responses, absurd gaps, tip-behind,
+/// and BitsMismatch — which never reaches the refuse branch anyway) score
+/// NOTHING: honest congestion or the documented blind spot can produce them,
+/// and scoring those would punish peers for our own limitations.
+fn relay_error_event(e: &header_relay::RelayError) -> Option<peer_score::ScoreEvent> {
+    use header_relay::RelayError as E;
+    let reason = match e {
+        E::BadAnchorBinding { .. } | E::ParentMismatch { .. } => {
+            peer_score::BadBlockReason::LinkageBreak
+        }
+        E::SeedBinding { .. } => peer_score::BadBlockReason::SeedBindingMiss,
+        E::ZeroPowDigest { .. } | E::TargetMiss { .. } => {
+            peer_score::BadBlockReason::PowTargetMiss
+        }
+        E::HeightDiscontinuity { .. }
+        | E::TsRegression { .. }
+        | E::FutureTs { .. }
+        | E::StateRootRule { .. }
+        | E::Malformed { .. } => peer_score::BadBlockReason::MalformedHeader,
+        E::FetchFailed(_)
+        | E::OversizeResponse { .. }
+        | E::ShortResponse { .. }
+        | E::TipBehindAnchor { .. }
+        | E::AbsurdGap { .. }
+        | E::BitsMismatch { .. } => return None,
+    };
+    Some(peer_score::ScoreEvent::BadBlock { reason })
+}
+
+/// E4: fan a frame out to every live fan whose verdict is Accept. Throttled
+/// peers stay REGISTERED (their GET/TIP pull path keeps working — a follower
+/// on push-withhold still converges via its own TIP cadence) but get no free
+/// push bandwidth; banned peers can never be in the list (refused at accept).
+/// The write doubles as the liveness probe: write failures drop the fan.
+fn push_to_accept_peers(ctx: &GossipCtx, f: &[u8]) {
+    let now = unix_now_s();
+    let mut fans = lock_ok(&ctx.fans);
+    fans.retain(|(a, w)| {
+        if !matches!(
+            lock_ok(&ctx.scores).verdict_at(peer_id_of(*a), now),
+            peer_score::Verdict::Accept
+        ) {
+            return true;
+        }
+        let mut w = lock_ok(w);
+        w.write_all(f).is_ok()
+    });
+}
+
+/// E5 gauges, pulled at their natural mutation points: live gossip fans and
+/// mempool depth (the watermark inside NodeMetrics survives drains).
+fn refresh_gauges(ctx: &GossipCtx) {
+    let fans = lock_ok(&ctx.fans).len() as u64;
+    let pool = lock_ok(&ctx.chain).mempool.len() as u64;
+    let mut m = lock_ok(&ctx.metrics);
+    m.set_peer_count(fans);
+    // gossip face only: the rpc face keeps its own per-verb admission counters
+    m.set_live_connections(fans);
+    m.set_mempool_size(pool);
+}
+
+/// E5-measured wrapper around the acceptance choke point (batch 6): every
+/// acceptance attempt from any face records its wall-clock duration into the
+/// verify-latency histogram and its outcome into the accept/reject counters.
+/// Rejection classification is string-based ON PURPOSE: the choke point's
+/// contract is a human-facing Err(String); the classifier pins its rules to
+/// the stable error texts (unit-tested below) and lands anything unforeseen
+/// in "other" rather than guessing a specific reason.
+fn accept_and_measure(
+    ctx: &GossipCtx,
+    hit_verify_rpc: Option<&str>,
+    b: &BlockV03,
+) -> Result<[u8; 32], String> {
+    let t0 = Instant::now();
+    let r = accept_block(
+        b,
+        &ctx.chain,
+        &ctx.data,
+        &ctx.wal,
+        &ctx.miner_rpc,
+        hit_verify_rpc,
+        &ctx.verify_pool,
+        ctx.mode,
+    );
+    {
+        let mut m = lock_ok(&ctx.metrics);
+        m.observe_verify_ms(t0.elapsed().as_millis() as u64);
+        match &r {
+            Ok(_) => m.block_accept(),
+            Err(e) => m.block_reject(classify_block_reject(e)),
+        }
+    }
+    refresh_gauges(ctx);
+    r
+}
+
+/// E5-measured admission gate (batch 6): the identical contract as
+/// admit_tx_locked (caller holds the chain lock), plus the tx counters and
+/// the mempool gauge on a fresh insert. An Ok(None) duplicate is counted
+/// under tx "duplicate" — the pool keeps its first copy, but the submission
+/// itself was not accepted.
+fn admit_and_measure(
+    c: &mut Chain,
+    ctx: &GossipCtx,
+    face: &[u8],
+) -> Result<Option<String>, String> {
+    let r = admit_tx_locked(c, &ctx.wal, face);
+    {
+        let mut m = lock_ok(&ctx.metrics);
+        match &r {
+            Ok(Some(_)) => {
+                m.tx_accept();
+                m.set_mempool_size(c.mempool.len() as u64);
+            }
+            Ok(None) => m.tx_reject(metrics::TxRejectReason::Duplicate),
+            Err(e) => m.tx_reject(classify_tx_reject(e)),
+        }
+    }
+    r
+}
+
+/// E5: map the choke point's Err(String) onto the typed reject vocabulary.
+/// Rules pin to the stable texts of accept_phase1 / state_transition /
+/// gpu_recompute / commit_row (those strings are consensus-relevant and
+/// change deliberately, never casually). Order matters: "state_root mismatch"
+/// must be tested before the generic "_root mismatch" body-root rule.
+/// Signature and advance_block abort texts are too diverse to pin — the
+/// honest bucket for an unclassified rejection is Other, never a guessed
+/// specific reason.
+fn classify_block_reject(err: &str) -> metrics::BlockRejectReason {
+    use metrics::BlockRejectReason as R;
+    let e = err;
+    if e.contains("snapshot fast-sync state installed") {
+        R::SnapshotGuard
+    } else if e.contains("height mismatch") {
+        R::HeightMismatch
+    } else if e.contains("prev != tip hash") {
+        R::PrevMismatch
+    } else if e.contains("ts regression") || e.contains("ts too far in the future") {
+        R::TsRule
+    } else if e.contains("bits mismatch") {
+        R::BitsMismatch
+    } else if e.contains("requires state_root") || e.contains("must not carry state_root") {
+        R::StateRootRule
+    } else if e.contains("state_root mismatch") {
+        // the claimed-vs-actual value check inside the state transition
+        R::StateFailure
+    } else if e.contains("_root mismatch") {
+        // tx_root / seals_root / vouches_root (body vs header)
+        R::BodyRootMismatch
+    } else if e.contains("count mismatch")
+        || e.contains("exceeds MAX_TXS")
+        || e.contains("zero tx_root")
+    {
+        R::ShapeCap
+    } else if e.contains("pow_digest below target") {
+        R::TargetMiss
+    } else if e.contains("does not recompute from the envelope") {
+        R::SeedBinding
+    } else if e.contains("duplicate tx_id") {
+        // checked BEFORE the generic fail-closed rule: this error text ends
+        // in "(fail-closed)" too, and the specific reason wins
+        R::DuplicateTx
+    } else if e.contains("fail-closed") {
+        // the fee/vouch genesis surfaces (and any future fail-closed gate)
+        R::FailClosedSurface
+    } else if e.contains("chain advanced during verification") {
+        R::ChainAdvanced
+    } else if e.contains("GPU verify rejected") || e.contains("divergence") {
+        R::GpuVerifyReject
+    } else if e.contains("GPU verify delegation failed") {
+        R::GpuTransport
+    } else if e.contains("seal rejected") {
+        // validate_body_seals (unverifiable seals riding along)
+        R::SealFailure
+    } else {
+        R::Other
+    }
+}
+
+/// E5: the tx-admission vocabulary. Decode shapes (size cap, truncation,
+/// varint faults) are DecodeFailed; the pool cap is PoolCap; everything else
+/// (fee fail-closed, WAL refusals — our disk, not the peer's fault) is Other.
+fn classify_tx_reject(err: &str) -> metrics::TxRejectReason {
+    use metrics::TxRejectReason as R;
+    if err.contains("exceeds TX_MAX_BYTES")
+        || err.contains("tx decode")
+        || err.contains("tx wire")
+        || err.contains("truncat")
+        || err.contains("varint")
+    {
+        R::DecodeFailed
+    } else if err.contains("mempool at cap") {
+        R::PoolCap
+    } else {
+        R::Other
+    }
 }
 
 /// D4 header gate for gossip batches: bind at the local tip header and run
@@ -2217,6 +2519,8 @@ fn catchup_apply(ctx: &GossipCtx, blocks: &[BlockV03]) {
         }
         last = h;
     }
+    // E4: a validated catch-up batch is the uplink serving verified blocks
+    score_uplink_event(ctx, peer_score::ScoreEvent::GoodBlock);
     println!(
         "gossip: catch-up applied h={first}..={last} (replica tip block {last}); live blocks \
          continue through this seeded path — ledger-anchored boot is deferred, \
@@ -2311,25 +2615,29 @@ fn follower_on_blks(ctx: &GossipCtx, blocks: Vec<BlockV03>) {
                 } else {
                     eprintln!("gossip: header-first gate rejected batch h={}..={}: {e:?} — refusing (fail-closed)",
                         blocks[0].header.height, blocks.last().unwrap().header.height);
+                    // E4: the gate's typed refusal carries the fault class;
+                    // E5 books the batch under "other" (it never entered the
+                    // per-block accept path, so no per-block reason exists).
+                    if let Some(ev) = relay_error_event(&e) {
+                        score_uplink_event(ctx, ev);
+                    }
+                    {
+                        let mut m = lock_ok(&ctx.metrics);
+                        m.block_reject(metrics::BlockRejectReason::Other);
+                    }
                     send_tip(ctx);
                     return;
                 }
             }
         }
         for b in &blocks {
-            if let Err(e) = accept_block(
-                b,
-                &ctx.chain,
-                &ctx.data,
-                &ctx.wal,
-                &ctx.miner_rpc,
-                None,
-                &ctx.verify_pool,
-                ctx.mode,
-            ) {
-                eprintln!("gossip: BLKS apply failed at h={}: {e}", b.header.height);
-                send_tip(ctx);
-                return;
+            match accept_and_measure(ctx, None, b) {
+                Ok(_) => score_uplink_event(ctx, peer_score::ScoreEvent::GoodBlock),
+                Err(e) => {
+                    eprintln!("gossip: BLKS apply failed at h={}: {e}", b.header.height);
+                    send_tip(ctx);
+                    return;
+                }
             }
         }
         return;
@@ -2544,12 +2852,12 @@ fn execute_reorg(
 
 /// Follower gossip read loop: immediate TIP after handshake, then TIP on every
 /// idle timeout (cadence + keepalive), plus frame handling per contract §4.1.
-fn follower_conn_loop(sock: TcpStream, ctx: GossipCtx) -> String {
-    let _ = sock.set_read_timeout(Some(Duration::from_secs(TIP_CADENCE_S)));
-    let mut r = match sock.try_clone() {
-        Ok(s) => BufReader::new(s),
-        Err(e) => return format!("clone: {e}"),
-    };
+fn follower_conn_loop(mut r: BufReader<TcpStream>, ctx: GossipCtx) -> String {
+    // Same handshake-carried reader as the ordering loop (pipelining fix);
+    // the TIP cadence timeout lives on the shared socket.
+    let _ = r
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(TIP_CADENCE_S)));
     send_tip(&ctx);
     loop {
         match recv_frame(&mut r) {
@@ -2581,18 +2889,18 @@ fn follower_conn_loop(sock: TcpStream, ctx: GossipCtx) -> String {
                             // seeded catch-up path (the acceptance guard stays on)
                             catchup_apply(&ctx, &[b]);
                         } else if b.header.height == my_h + 1 && b.header.prev == my_hash {
-                            if let Err(e) = accept_block(
-                                &b,
-                                &ctx.chain,
-                                &ctx.data,
-                                &ctx.wal,
-                                &ctx.miner_rpc,
-                                None,
-                                &ctx.verify_pool,
-                                ctx.mode,
-                            ) {
-                                eprintln!("gossip: BLOCK apply failed h={}: {e}", b.header.height);
-                                send_tip(&ctx);
+                            match accept_and_measure(&ctx, None, &b) {
+                                Ok(_) => {
+                                    // E4: the uplink served a verified block.
+                                    score_uplink_event(&ctx, peer_score::ScoreEvent::GoodBlock);
+                                }
+                                Err(e) => {
+                                    eprintln!(
+                                        "gossip: BLOCK apply failed h={}: {e}",
+                                        b.header.height
+                                    );
+                                    send_tip(&ctx);
+                                }
                             }
                         } else {
                             // missed a broadcast -> re-sync via TIP
@@ -2603,7 +2911,22 @@ fn follower_conn_loop(sock: TcpStream, ctx: GossipCtx) -> String {
                             send_tip(&ctx);
                         }
                     }
-                    Err(e) => eprintln!("gossip: BLOCK decode failed: {e}"),
+                    Err(e) => {
+                        // E4/E5: the uplink served undecodable bytes (its
+                        // fault, cheapest scored class) — score and count,
+                        // stay connected.
+                        {
+                            let mut m = lock_ok(&ctx.metrics);
+                            m.block_reject(metrics::BlockRejectReason::DecodeFailed);
+                        }
+                        score_uplink_event(
+                            &ctx,
+                            peer_score::ScoreEvent::BadBlock {
+                                reason: peer_score::BadBlockReason::MalformedHeader,
+                            },
+                        );
+                        eprintln!("gossip: BLOCK decode failed: {e}");
+                    }
                 },
                 MSG_BLKS => {
                     let mut pos = 0usize;
@@ -2633,7 +2956,21 @@ fn follower_conn_loop(sock: TcpStream, ctx: GossipCtx) -> String {
                         });
                     match parsed {
                         Some(Some(blocks)) => follower_on_blks(&ctx, blocks),
-                        _ => eprintln!("gossip: malformed BLKS ignored"),
+                        _ => {
+                            // E4/E5: a malformed batch frame is the uplink's
+                            // payload fault (cheapest scored class).
+                            {
+                                let mut m = lock_ok(&ctx.metrics);
+                                m.block_reject(metrics::BlockRejectReason::DecodeFailed);
+                            }
+                            score_uplink_event(
+                                &ctx,
+                                peer_score::ScoreEvent::BadBlock {
+                                    reason: peer_score::BadBlockReason::MalformedHeader,
+                                },
+                            );
+                            eprintln!("gossip: malformed BLKS ignored");
+                        }
                     }
                 }
                 MSG_NAK => {
@@ -2647,7 +2984,7 @@ fn follower_conn_loop(sock: TcpStream, ctx: GossipCtx) -> String {
                     // fans), so the chain of relays always ends here.
                     let outcome = {
                         let mut c = lock_ok(&ctx.chain);
-                        admit_tx_locked(&mut c, &ctx.wal, &payload)
+                        admit_and_measure(&mut c, &ctx, &payload)
                     };
                     match outcome {
                         Ok(Some(id)) => println!("gossip: tx {id} pooled from ordering"),
@@ -2667,7 +3004,21 @@ fn follower_conn_loop(sock: TcpStream, ctx: GossipCtx) -> String {
 /// Follower connector: handshake, register the uplink, run the read loop,
 /// clear the uplink, back off, repeat forever.
 fn run_follower_connector(ctx: GossipCtx, peer: String) {
+    // E4: the uplink's scoring identity (per-IP). Unparseable addresses are
+    // connected as before but never scored.
+    let uplink_id = peer.parse::<SocketAddr>().ok().map(peer_id_of);
     loop {
+        // E4: a banned ordering endpoint is not reconnected while its ban
+        // lasts; the backoff keeps ticking so an expired ban resumes service.
+        if let Some(id) = uplink_id {
+            if let peer_score::Verdict::Ban { until_s } =
+                lock_ok(&ctx.scores).verdict_at(id, unix_now_s())
+            {
+                eprintln!("peer-score: uplink {peer} banned until {until_s}; backing off");
+                std::thread::sleep(Duration::from_secs(RECONNECT_BACKOFF_S));
+                continue;
+            }
+        }
         match TcpStream::connect(&peer) {
             Err(_) => std::thread::sleep(Duration::from_secs(RECONNECT_BACKOFF_S)),
             Ok(sock) => {
@@ -2677,12 +3028,14 @@ fn run_follower_connector(ctx: GossipCtx, peer: String) {
                         eprintln!("gossip: {e}");
                         std::thread::sleep(Duration::from_secs(RECONNECT_BACKOFF_S));
                     }
-                    Ok((_, _, role)) => {
+                    Ok((r, _, _, role)) => {
                         println!("gossip: connected to ordering {peer} role={role}");
+                        *lock_ok(&ctx.uplink_peer) = uplink_id;
                         let writer = sock.try_clone().ok().map(|w| Arc::new(Mutex::new(w)));
                         *lock_ok(&ctx.uplink) = writer.clone();
-                        let err = follower_conn_loop(sock, ctx.clone());
+                        let err = follower_conn_loop(r, ctx.clone());
                         *lock_ok(&ctx.uplink) = None;
+                        *lock_ok(&ctx.uplink_peer) = None;
                         eprintln!("gossip: ordering link lost ({err}); retrying in {RECONNECT_BACKOFF_S}s");
                     }
                 }
@@ -2695,16 +3048,7 @@ fn run_follower_connector(ctx: GossipCtx, peer: String) {
 /// Follower degraded local acceptance (charter §4): full acceptance chain via
 /// the shared choke point, no GPU recompute, loud stderr, honest gpu=false.
 fn degraded_accept(b: &BlockV03, face: Vec<u8>, ctx: &GossipCtx) -> serde_json::Value {
-    match accept_block(
-        b,
-        &ctx.chain,
-        &ctx.data,
-        &ctx.wal,
-        &ctx.miner_rpc,
-        None,
-        &ctx.verify_pool,
-        ctx.mode,
-    ) {
+    match accept_and_measure(ctx, None, b) {
         Ok(h) => {
             eprintln!(
                 "DEGRADED local acceptance h={} (ordering unreachable); fork-choice will reconcile",
@@ -2835,6 +3179,9 @@ struct StatusInputs<'a> {
     rpc_addr: &'a str,
     gossip_addr: Option<&'a str>,
     miner_rpc: &'a str,
+    /// E5 (batch 6): the metrics snapshot, rendered by the caller under the
+    /// metrics lock; the projection embeds it verbatim and stays pure.
+    metrics: serde_json::Value,
 }
 
 /// {"status"} read-only snapshot (E5, 2026-11-18). Pure projection of
@@ -2857,6 +3204,7 @@ fn status_snapshot(i: &StatusInputs<'_>) -> serde_json::Value {
                 "gossip": i.gossip_addr,
                 "miner_rpc": i.miner_rpc,
             },
+            "metrics": i.metrics,
         }
     })
 }
@@ -3081,15 +3429,10 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
                                             }
                                         });
                                     if ctx.mode.is_ordering_family() {
-                                        match accept_block(
-                                            &b,
-                                            &ctx.chain,
-                                            &ctx.data,
-                                            &ctx.wal,
-                                            &ctx.miner_rpc,
+                                        match accept_and_measure(
+                                            &ctx,
                                             hit_verify_rpc.as_deref(),
-                                            &ctx.verify_pool,
-                                            ctx.mode,
+                                            &b,
                                         ) {
                                             Ok(h) => {
                                                 broadcast_block(&ctx, &b);
@@ -3216,7 +3559,7 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
                                         Ok(face) => {
                                             let outcome = {
                                                 let mut c = lock_ok(&ctx.chain);
-                                                admit_tx_locked(&mut c, &ctx.wal, &face)
+                                                admit_and_measure(&mut c, &ctx, &face)
                                             };
                                             match outcome {
                                                 Ok(Some(id)) => {
@@ -3435,6 +3778,10 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
                         } else {
                             lock_ok(&ctx.fans).len()
                         };
+                        // E5 (batch 6): the metrics snapshot rides the status
+                        // answer (rendered under the metrics lock here, so the
+                        // projection itself stays pure).
+                        let metrics_snapshot = lock_ok(&ctx.metrics).snapshot();
                         status_snapshot(&StatusInputs {
                             mode: ctx.mode,
                             tip_height,
@@ -3446,6 +3793,7 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
                             rpc_addr: &rpc_addr,
                             gossip_addr: ctx.gossip_addr.as_deref(),
                             miner_rpc: &ctx.miner_rpc,
+                            metrics: metrics_snapshot,
                         })
                     }
                     Some(k) if k == "stateproof" => {
@@ -4024,6 +4372,9 @@ fn main() {
         uplink: Arc::new(Mutex::new(None)),
         fans: Arc::new(Mutex::new(Vec::new())),
         gossip_addr: mode.binds_gossip().then(|| gossip_addr.clone()),
+        scores: Arc::new(Mutex::new(peer_score::PeerScore::new())),
+        metrics: Arc::new(Mutex::new(metrics::NodeMetrics::new())),
+        uplink_peer: Arc::new(Mutex::new(None)),
     };
     // gossip threads per mode (contract §1 binding rules)
     if mode.binds_gossip() {
@@ -4413,6 +4764,7 @@ mod e5_status_tests {
             rpc_addr: "127.0.0.1:9211",
             gossip_addr: Some("127.0.0.1:9212"),
             miner_rpc: "127.0.0.1:9222",
+            metrics: serde_json::json!({"blocks": {"accept_total": 0}}),
         }
     }
 
@@ -4477,6 +4829,209 @@ mod e5_status_tests {
         assert_eq!(v["status"]["gpu"]["test_skip_gpu"], true);
         assert!(v["status"]["listeners"]["gossip"].is_null());
         assert_eq!(v["status"]["peers"], 1);
+    }
+
+    #[test]
+    fn status_carries_the_metrics_snapshot_verbatim() {
+        // E5 (batch 6): the caller-rendered metrics snapshot must pass
+        // through the projection untouched — no reshaping, no key churn.
+        let m = serde_json::json!({
+            "blocks": {"accept_total": 3, "reject_total": 1},
+            "txs": {"accept_total": 7, "reject_total": 0},
+            "verify_latency_ms": {"bounds_ms": [1, 2, 4], "buckets": [3, 0, 0], "overflow": 0, "total": 3},
+            "gauges": {"peer_count": 2, "live_connections": 2, "mempool_size": 5, "mempool_watermark": 9},
+        });
+        let mut i = synthetic(Mode::Ordering);
+        i.metrics = m.clone();
+        let v = status_snapshot(&i);
+        assert_eq!(
+            v["status"]["metrics"], m,
+            "metrics snapshot projects verbatim"
+        );
+    }
+}
+
+#[cfg(test)]
+mod e4_e5_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn peer_id_is_port_blind_and_stable() {
+        let a: SocketAddr = "203.0.113.7:40001".parse().unwrap();
+        let b: SocketAddr = "203.0.113.7:65535".parse().unwrap();
+        let c: SocketAddr = "203.0.113.8:40001".parse().unwrap();
+        assert_eq!(
+            peer_id_of(a),
+            peer_id_of(b),
+            "same IP at any source port -> one scoring identity"
+        );
+        assert_ne!(
+            peer_id_of(a),
+            peer_id_of(c),
+            "different IPs -> different identities"
+        );
+    }
+
+    #[test]
+    fn classify_block_reject_pins_the_choke_point_vocabulary() {
+        use metrics::BlockRejectReason as R;
+        // one representative per rule, pinned to the choke point's exact
+        // stable texts (accept_phase1 / state_transition / gpu_recompute /
+        // commit_row)
+        assert_eq!(
+            classify_block_reject(
+                "snapshot fast-sync state installed at h=50; block acceptance is disabled"
+            ),
+            R::SnapshotGuard
+        );
+        assert_eq!(classify_block_reject("height mismatch: got 9 want 8"), R::HeightMismatch);
+        assert_eq!(classify_block_reject("prev != tip hash"), R::PrevMismatch);
+        assert_eq!(classify_block_reject("ts regression: 5 <= 9"), R::TsRule);
+        assert_eq!(
+            classify_block_reject("ts too far in the future: 99 > 9+3"),
+            R::TsRule
+        );
+        assert_eq!(classify_block_reject("bits mismatch: got 1 want 2"), R::BitsMismatch);
+        assert_eq!(
+            classify_block_reject("height 50 requires state_root (every 50 blocks)"),
+            R::StateRootRule
+        );
+        assert_eq!(
+            classify_block_reject("height 51 must not carry state_root"),
+            R::StateRootRule
+        );
+        assert_eq!(
+            classify_block_reject("state_root mismatch: claimed aa actual bb"),
+            R::StateFailure,
+            "the value check is a state-class failure, not a body-root one"
+        );
+        assert_eq!(
+            classify_block_reject("tx_root mismatch (body vs header)"),
+            R::BodyRootMismatch
+        );
+        assert_eq!(
+            classify_block_reject("seals_root mismatch (body vs header)"),
+            R::BodyRootMismatch
+        );
+        assert_eq!(
+            classify_block_reject("vouches_root mismatch (body vs header)"),
+            R::BodyRootMismatch
+        );
+        assert_eq!(classify_block_reject("body/header count mismatch"), R::ShapeCap);
+        assert_eq!(classify_block_reject("tx_count 99999 exceeds MAX_TXS"), R::ShapeCap);
+        assert_eq!(
+            classify_block_reject("empty body must carry the zero tx_root"),
+            R::ShapeCap
+        );
+        assert_eq!(
+            classify_block_reject("pow_digest below target (cheap layer)"),
+            R::TargetMiss
+        );
+        assert_eq!(
+            classify_block_reject(
+                "unit.seed does not recompute from the envelope (binding failure)"
+            ),
+            R::SeedBinding
+        );
+        assert_eq!(
+            classify_block_reject("fee surfaces are fail-closed to zero until fees activate"),
+            R::FailClosedSurface
+        );
+        assert_eq!(
+            classify_block_reject("vouches are fail-closed to zero until vouches activate"),
+            R::FailClosedSurface
+        );
+        assert_eq!(
+            classify_block_reject("duplicate tx_id in block (fail-closed)"),
+            R::DuplicateTx
+        );
+        assert_eq!(
+            classify_block_reject("chain advanced during verification"),
+            R::ChainAdvanced
+        );
+        assert_eq!(classify_block_reject("GPU verify rejected: toks differ"), R::GpuVerifyReject);
+        assert_eq!(
+            classify_block_reject("GPU recompute toks divergence: []"),
+            R::GpuVerifyReject
+        );
+        assert_eq!(
+            classify_block_reject(
+                "GPU verify delegation failed on every endpoint; last: connect refused"
+            ),
+            R::GpuTransport
+        );
+        assert_eq!(classify_block_reject("seal rejected: bad seal"), R::SealFailure);
+        // the catch-all: signature failures and advance_block aborts name no
+        // cheap-layer keyword, so they land in Other (never a guessed reason)
+        assert_eq!(classify_block_reject("sig verify failed for tx 0"), R::Other);
+        assert_eq!(classify_block_reject("unlock amount must be positive"), R::Other);
+        assert_eq!(classify_block_reject("completely unforeseen text"), R::Other);
+    }
+
+    #[test]
+    fn classify_tx_reject_pins_the_admission_vocabulary() {
+        use metrics::TxRejectReason as R;
+        assert_eq!(
+            classify_tx_reject("tx wire 99999B exceeds TX_MAX_BYTES=32768"),
+            R::DecodeFailed
+        );
+        assert_eq!(classify_tx_reject("tx decode: truncated body"), R::DecodeFailed);
+        assert_eq!(classify_tx_reject("kind varint ran past the buffer"), R::DecodeFailed);
+        assert_eq!(
+            classify_tx_reject("mempool at cap (4096); tx rejected"),
+            R::PoolCap
+        );
+        // fee fail-closed and WAL refusals are honest Others
+        assert_eq!(
+            classify_tx_reject("fee surfaces are fail-closed to zero until fees activate"),
+            R::Other
+        );
+        assert_eq!(classify_tx_reject("WAL append failed: disk full"), R::Other);
+    }
+
+    #[test]
+    fn relay_error_event_scores_only_block_evidence() {
+        use header_relay::RelayError as E;
+        // binding/work lies score their typed classes
+        match relay_error_event(&E::BadAnchorBinding {
+            got_height: 51,
+            expected_height: 51,
+            prev_hash_matches: false,
+        }) {
+            Some(peer_score::ScoreEvent::BadBlock {
+                reason: peer_score::BadBlockReason::LinkageBreak,
+            }) => {}
+            other => panic!("BadAnchorBinding must score LinkageBreak, got {other:?}"),
+        }
+        match relay_error_event(&E::TargetMiss { at_height: 7, bits: 8 }) {
+            Some(peer_score::ScoreEvent::BadBlock {
+                reason: peer_score::BadBlockReason::PowTargetMiss,
+            }) => {}
+            other => panic!("TargetMiss must score PowTargetMiss, got {other:?}"),
+        }
+        // no-evidence shapes score NOTHING (documented no-score classes)
+        assert_eq!(
+            relay_error_event(&E::FetchFailed("connect refused".into())),
+            None,
+            "transport shapes carry no block evidence"
+        );
+        assert_eq!(
+            relay_error_event(&E::AbsurdGap {
+                anchor_height: 50,
+                tip_height: 9_999_999,
+                max_gap: 100_000,
+            }),
+            None
+        );
+        assert_eq!(
+            relay_error_event(&E::BitsMismatch {
+                at_height: 61,
+                expected: 1,
+                got: 2,
+            }),
+            None,
+            "BitsMismatch is the documented blind-spot fallback, never a refusal"
+        );
     }
 }
 
