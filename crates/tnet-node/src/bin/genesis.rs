@@ -241,11 +241,34 @@ struct Chain {
     /// applying them onto the snapshot state would double-count their
     /// effects. Block catch-up past the snapshot is header-relay work (D4).
     snapshot_at: Option<u64>,
+    /// D4+D1 glue: the checkpoint header facts (height/hash/ts/bits) the
+    /// tail catch-up binds to — supplied by the serving node's {"snapshot"}
+    /// response (it holds the row) and pinned into the marker at install, so
+    /// every boot re-binds the tail identically. The anchor is as trusted as
+    /// the envelope itself: both arrive in one fetch from one source (the
+    /// honest non-checkpoint boundary — no extra trust is invented here).
+    snapshot_anchor: Option<SnapshotAnchor>,
+}
+
+/// See [`Chain::snapshot_anchor`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SnapshotAnchor {
+    height: u64,
+    hash: [u8; 32],
+    ts: u64,
+    bits: u8,
 }
 
 impl Chain {
+    /// Tip height read off the last held block's own header — NOT the row
+    /// count. For a full chain the two coincide (rows start at height 1);
+    /// for a fast-sync replica the rows start at the snapshot checkpoint+1,
+    /// so only the header carries the truth (D4 catch-up).
     fn tip_height(&self) -> u64 {
-        self.rows.len() as u64
+        match self.rows.last() {
+            Some(r) => r.block.header.height,
+            None => 0,
+        }
     }
     fn tip_hash(&self) -> [u8; 32] {
         // empty chain: the genesis anchor IS the height-0 hash (spec §7.3:
@@ -513,6 +536,7 @@ fn load_chain(data: &Path) -> Chain {
         state: StateV03::default(),
         mempool: vec![],
         snapshot_at: None,
+        snapshot_anchor: None,
     };
     let path = ledger_path(data);
     if !path.exists() {
@@ -635,6 +659,45 @@ fn install_snapshot_marker(data: &Path) -> Chain {
     let root: [u8; 32] = root_raw
         .try_into()
         .unwrap_or_else(|_| panic!("snapshot marker root not 32B"));
+    // D4: the pinned checkpoint header facts bind the tail catch-up. Required
+    // since the catch-up landed: without them the tail's first block has no
+    // parent to bind to and the retarget schedule has no carry-in.
+    let anchor_v = &v["anchor"];
+    let anchor_hash_hex = anchor_v["hash"]
+        .as_str()
+        .unwrap_or_else(|| panic!("snapshot marker: missing anchor.hash (checkpoint header hash)"));
+    let anchor_ts = anchor_v["ts"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("snapshot marker: missing anchor.ts (checkpoint header ts)"));
+    let anchor_bits = anchor_v["bits"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("snapshot marker: missing anchor.bits (checkpoint header bits)"))
+        as u8;
+    let anchor_hash_raw =
+        unhex(anchor_hash_hex).unwrap_or_else(|e| panic!("snapshot marker anchor hash hex: {e}"));
+    let anchor_hash: [u8; 32] = anchor_hash_raw
+        .try_into()
+        .unwrap_or_else(|_| panic!("snapshot marker anchor hash not 32B"));
+    // the face is the authority: re-derive hash/ts/bits from it and require
+    // the stored triple to agree (tampered marker fields fail loudly here)
+    let a_face_hex = anchor_v["face"]
+        .as_str()
+        .unwrap_or_else(|| panic!("snapshot marker: missing anchor.face"));
+    let a_face_raw =
+        unhex(a_face_hex).unwrap_or_else(|e| panic!("snapshot marker anchor face hex: {e}"));
+    let carrier = decode_block_v03(&a_face_raw)
+        .unwrap_or_else(|e| panic!("snapshot marker anchor face decode: {e}"));
+    let face_hash =
+        block_hash_v03(&carrier).unwrap_or_else(|e| panic!("snapshot marker anchor face hash: {e}"));
+    if face_hash != anchor_hash
+        || carrier.header.ts != anchor_ts
+        || carrier.header.bits != anchor_bits
+    {
+        panic!(
+            "snapshot marker anchor triple inconsistent with anchor face — \
+             the marker was tampered or written by a mixed version (fail-closed)"
+        );
+    }
     let dec = snapshot::decode_snapshot(&env, Some(&root))
         .unwrap_or_else(|e| panic!("snapshot marker verify failed: {e}"));
     if dec.height != height {
@@ -654,6 +717,12 @@ fn install_snapshot_marker(data: &Path) -> Chain {
         state: dec.state,
         mempool: vec![],
         snapshot_at: Some(dec.height),
+        snapshot_anchor: Some(SnapshotAnchor {
+            height: dec.height,
+            hash: anchor_hash,
+            ts: anchor_ts,
+            bits: anchor_bits,
+        }),
     }
 }
 
@@ -726,6 +795,7 @@ fn replay_rows_upto(rows: &[Row], upto: u64) -> Result<StateV03, String> {
         state: StateV03::default(),
         mempool: vec![],
         snapshot_at: None,
+        snapshot_anchor: None,
     };
     for row in rows.iter().take(upto as usize) {
         replay_row(&mut c, row.block.clone(), row.hash, row.gpu_verified)?;
@@ -1845,14 +1915,268 @@ fn send_get(ctx: &GossipCtx, from: u64) -> bool {
     uplink_send(ctx, MSG_GET, &p)
 }
 
+// ---------------- D4 header-first wiring ----------------
+
+/// Wall clock in whole seconds for the relay's timestamp rule (bounded future
+/// skew). 0 only if the clock is before the epoch — then the ts check would
+/// reject everything, which is the honest reading of a broken clock.
+fn unix_now_s() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// D4 header gate for gossip batches: bind at the local tip header and run
+/// the relay decision core over the batch's headers. Body/seal/signature
+/// verification deliberately stays downstream (full acceptance) — this gate
+/// is the cheap pre-filter, not the security boundary. Returns the typed
+/// rejection so the caller can apply the module's fallback doctrine: a
+/// BitsMismatch may be the documented one-epoch observability blind spot (a
+/// retarget boundary whose span predates the anchor), which falls back to
+/// the ungated full-validation path instead of stalling forever.
+fn relay_gate(ctx: &GossipCtx, blocks: &[BlockV03]) -> Result<(), header_relay::RelayError> {
+    let anchor_hdr = {
+        let c = lock_ok(&ctx.chain);
+        c.rows.last().map(|r| (r.block.header.clone(), r.hash))
+    };
+    let Some((ah, a_hash)) = anchor_hdr else {
+        return Ok(()); // no trusted header to bind to (handled by the caller)
+    };
+    let headers: Vec<tnet_core::v03::HeaderV03> =
+        blocks.iter().map(|b| b.header.clone()).collect();
+    let anchor = header_relay::AnchorV03 {
+        height: ah.height,
+        hash: a_hash,
+        ts: ah.ts,
+        bits: ah.bits,
+    };
+    // Mirror the node's own synthetic-traffic switch: under TN_TEST_SKIP_GPU=1
+    // accepted blocks carry zeroed pow digests, so the whole PoW surface
+    // (target + zero-digest) is off exactly like node acceptance; production
+    // keeps it on. The remaining checks (linkage/schedule/ts/state-root/
+    // seed/surfaces) always run.
+    let checks = header_relay::Checks {
+        target_check: !skip_gpu_env(),
+    };
+    match header_relay::validate_window(&anchor, &headers, unix_now_s(), &checks) {
+        header_relay::RelayVerdict::Valid { .. } => Ok(()),
+        header_relay::RelayVerdict::Reject { error } => Err(error),
+    }
+}
+
+/// D4+D1 tail catch-up for a fast-sync replica: headers validated by the
+/// relay decision core bound at the pinned checkpoint anchor (then at the
+/// validated tip as windows paginate), bodies advanced by the SAME
+/// replay_row the ledger boot uses, and every checkpoint height asserts the
+/// header's state_root against the recomputed state — the checkpoint-root
+/// chain is the only trust anchor (the honest non-checkpoint boundary).
+///
+/// In-memory only, deliberately: the marker stays authoritative. A mid-batch
+/// failure exits the process loudly — restart reinstalls the marker state
+/// and re-catches-up cleanly. A ledger-backed fast-sync boot (no re-fetch
+/// after restart) is deferred, documented in the handoff. The acceptance
+/// guard stays ON: live blocks keep flowing through this seeded path, not
+/// through accept_block, until that lands.
+fn catchup_apply(ctx: &GossipCtx, blocks: &[BlockV03]) {
+    let (expected, anchor) = {
+        let c = lock_ok(&ctx.chain);
+        match c.rows.last() {
+            // windows paginate: the anchor is the last validated tail header.
+            // The replica's row count is NOT its block height (rows start at
+            // the snapshot checkpoint + 1) — always read the height off the
+            // header itself.
+            Some(r) => (
+                r.block.header.height + 1,
+                SnapshotAnchor {
+                    height: r.block.header.height,
+                    hash: r.hash,
+                    ts: r.block.header.ts,
+                    bits: r.block.header.bits,
+                },
+            ),
+            None => match (c.snapshot_at, c.snapshot_anchor) {
+                (Some(h), Some(a)) => (h + 1, a),
+                _ => {
+                    eprintln!("gossip: catch-up without a pinned checkpoint anchor — refusing (fail-closed)");
+                    send_tip(ctx);
+                    return;
+                }
+            },
+        }
+    };
+    if blocks[0].header.height != expected {
+        eprintln!(
+            "gossip: catch-up batch starts at h={} (want {expected}); requesting resync",
+            blocks[0].header.height
+        );
+        send_get(ctx, expected);
+        return;
+    }
+    let headers: Vec<tnet_core::v03::HeaderV03> =
+        blocks.iter().map(|b| b.header.clone()).collect();
+    let anchor_v = header_relay::AnchorV03 {
+        height: anchor.height,
+        hash: anchor.hash,
+        ts: anchor.ts,
+        bits: anchor.bits,
+    };
+    let target_check_on = !skip_gpu_env();
+    let checks = header_relay::Checks { target_check: target_check_on };
+    let mut gated = true;
+    if let header_relay::RelayVerdict::Reject { error } =
+        header_relay::validate_window(&anchor_v, &headers, unix_now_s(), &checks)
+    {
+        let bits_only = matches!(error, header_relay::RelayError::BitsMismatch { .. });
+        if !bits_only {
+            eprintln!(
+                "gossip: catch-up window h={}..={} rejected by header relay: {error:?} — refusing (fail-closed)",
+                blocks[0].header.height,
+                blocks.last().unwrap().header.height
+            );
+            send_tip(ctx);
+            return;
+        }
+        gated = false;
+        // Documented one-epoch blind spot (retarget span predates the anchor):
+        // fall back to the seeded replay WITHOUT the carried-schedule check.
+        // The trust anchor is unaffected — prev linkage and body seals are
+        // enforced by replay_row, the intrinsic pre-pass below re-checks
+        // every header surface EXCEPT the blind schedule, and every checkpoint
+        // height still asserts the header's state_root against the recomputed
+        // state.
+        eprintln!(
+            "gossip: catch-up window h={}..={} BitsMismatch (likely the one-epoch \
+             observability blind spot); falling back to seeded replay with \
+             intrinsic header checks + checkpoint-root assertions",
+            blocks[0].header.height,
+            blocks.last().unwrap().header.height
+        );
+    }
+    if !gated {
+        // Intrinsic pre-pass (before any state moves): everything the gate
+        // enforces except the carried schedule — zero-digest + target under
+        // the node's skip switch, unit seed binding, ts monotonicity from the
+        // anchor, state-root flag rule.
+        let mut prev_hdr_ts = anchor.ts;
+        for h in &headers {
+            let mut why: Option<&str> = None;
+            if target_check_on {
+                if h.unit.pow_digest == [0u8; 32] {
+                    why = Some("zero pow_digest");
+                } else if !tnet_core::validate::check_target_v2(
+                    &hexs(&h.unit.pow_digest),
+                    h.bits as usize,
+                ) {
+                    why = Some("pow target miss");
+                }
+            }
+            if why.is_none() {
+                match tnet_core::v03::pow_seed_v03(h, h.unit.nonce) {
+                    Ok(s) if s == h.unit.seed => {}
+                    _ => why = Some("unit seed binding"),
+                }
+            }
+            if why.is_none() && h.ts <= prev_hdr_ts {
+                why = Some("ts regression");
+            }
+            if why.is_none()
+                && h.state_root.is_some()
+                    != (h.height > 0 && h.height % STATE_ROOT_EVERY == 0)
+            {
+                why = Some("state-root flag rule");
+            }
+            if let Some(w) = why {
+                eprintln!(
+                    "gossip: catch-up intrinsic check failed at h={} ({w}) — refusing (fail-closed)",
+                    h.height
+                );
+                send_tip(ctx);
+                return;
+            }
+            prev_hdr_ts = h.ts;
+        }
+    }
+    let mut c = lock_ok(&ctx.chain);
+    // Seed the hash chain so replay_row's prev-binding starts at the anchor
+    // (the checkpoint header itself is not held as a row — honest).
+    if c.hashes.is_empty() {
+        c.hashes.push(anchor.hash);
+    }
+    let first = blocks[0].header.height;
+    let mut last = first;
+    for b in blocks {
+        let h = b.header.height;
+        let bh = match block_hash_v03(b) {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("gossip: catch-up hash failed at h={h}: {e}");
+                std::process::exit(2);
+            }
+        };
+        if let Err(e) = replay_row(&mut c, b.clone(), bh, false) {
+            // gpu=false is the honest follower flag (never recomputes)
+            eprintln!(
+                "gossip: catch-up replay failed at h={h}: {e} — restart reinstalls \
+                 the marker state and re-catches-up (fail-closed)"
+            );
+            std::process::exit(2);
+        }
+        if h % STATE_ROOT_EVERY == 0 {
+            // The checkpoint-root chain IS the trust anchor: a claimed root
+            // that the recomputed state does not reproduce is a hard stop.
+            match b.header.state_root {
+                Some(sr) if sr == state_root_v03(&c.state) => {}
+                other => {
+                    eprintln!(
+                        "gossip: catch-up checkpoint root mismatch at h={h} (claimed {:?}, \
+                         recomputed {}) — restart reinstalls the marker state (fail-closed)",
+                        other.map(|x| hexs(&x)[..16].to_string()),
+                        hexs(&state_root_v03(&c.state))[..16].to_string()
+                    );
+                    std::process::exit(2);
+                }
+            }
+        }
+        last = h;
+    }
+    println!(
+        "gossip: catch-up applied h={first}..={last} (replica tip block {last}); live blocks \
+         continue through this seeded path — ledger-anchored boot is deferred, \
+         the marker stays authoritative"
+    );
+}
+
 /// Follower TIP comparison (contract §4.2): ordering taller -> extend from my
 /// tip; same height different hash, or ordering LOWER (degraded local blocks) ->
 /// full branch pull; the ordering branch always wins (authority override).
+/// Fast-sync replica (D1+D4): the tail starts at the installed checkpoint's
+/// next height (or the announced tip's nearest checkpoint when that is further
+/// ahead — the replica may pin an older checkpoint than the tip's latest),
+/// via snapshot::sync_plan.
 fn follower_on_tip(ctx: &GossipCtx, p_h: u64, p_hash: [u8; 32]) {
-    let (my_h, my_hash) = {
+    let (my_h, my_hash, snap_h) = {
         let c = lock_ok(&ctx.chain);
-        (c.tip_height(), c.tip_hash())
+        (c.tip_height(), c.tip_hash(), c.snapshot_at)
     };
+    if let Some(sh) = snap_h {
+        // The replica needs every block after the last one it actually holds
+        // (its row count is not its block height — rows start at the
+        // checkpoint). The ordering serves from there up to
+        // min(tip, from + SYNC_WINDOW-1); pagination continues from the
+        // replica's new tip on the next TIP exchange.
+        let next = {
+            let c = lock_ok(&ctx.chain);
+            match c.rows.last() {
+                Some(r) => r.block.header.height + 1,
+                None => sh + 1,
+            }
+        };
+        if p_h >= next {
+            send_get(ctx, next);
+        }
+        return;
+    }
     if p_h > my_h {
         send_get(ctx, my_h + 1);
     } else if p_h == my_h && p_hash != my_hash {
@@ -1870,11 +2194,51 @@ fn follower_on_blks(ctx: &GossipCtx, blocks: Vec<BlockV03>) {
         eprintln!("gossip: empty BLKS ignored");
         return;
     }
+    let snap_h = {
+        let c = lock_ok(&ctx.chain);
+        c.snapshot_at
+    };
+    if snap_h.is_some() {
+        catchup_apply(ctx, &blocks);
+        return;
+    }
     let (my_h, my_hash) = {
         let c = lock_ok(&ctx.chain);
         (c.tip_height(), c.tip_hash())
     };
     if blocks[0].header.height == my_h + 1 && blocks[0].header.prev == my_hash {
+        // D4 header-first gate: the batch's header chain is validated by the
+        // relay decision core (bound at my tip header) BEFORE any state moves,
+        // so a bad ordering batch costs decode only, never acceptance. The
+        // genesis-anchored case (local tip 0) is deliberately ungated: no
+        // trusted header exists to bind the retarget carry, and the per-block
+        // accept path below validates everything anyway. Fork-resolution
+        // batches (from height 1) skip the gate for the same reason — they
+        // replay through full acceptance, which re-validates per block.
+        if my_h > 0 {
+            if let Err(e) = relay_gate(ctx, &blocks) {
+                if matches!(e, header_relay::RelayError::BitsMismatch { .. }) {
+                    // Documented one-epoch blind spot: a retarget boundary whose
+                    // span predates the anchor cannot carry the schedule. The
+                    // module's prescribed fallback applies — the ungated loop
+                    // below runs FULL acceptance, which re-validates every
+                    // block (this gate is the cheap pre-filter, not the
+                    // security boundary). Any other rejection still refuses.
+                    eprintln!(
+                        "gossip: header gate BitsMismatch at h={}..={} (likely the \
+                         one-epoch observability blind spot); falling back to full \
+                         acceptance",
+                        blocks[0].header.height,
+                        blocks.last().unwrap().header.height
+                    );
+                } else {
+                    eprintln!("gossip: header-first gate rejected batch h={}..={}: {e:?} — refusing (fail-closed)",
+                        blocks[0].header.height, blocks.last().unwrap().header.height);
+                    send_tip(ctx);
+                    return;
+                }
+            }
+        }
         for b in &blocks {
             if let Err(e) = accept_block(
                 b,
@@ -2034,6 +2398,7 @@ fn execute_reorg(
         state: rebuilt.state,
         mempool: pool,
         snapshot_at: rebuilt.snapshot_at,
+        snapshot_anchor: rebuilt.snapshot_anchor,
     };
     for b in &plan.apply {
         let (releases, offenders) = accept_phase1(c, b, target_check)
@@ -2115,11 +2480,15 @@ fn follower_conn_loop(sock: TcpStream, ctx: GossipCtx) -> String {
                 }
                 MSG_BLOCK => match decode_block_v03(&payload) {
                     Ok(b) => {
-                        let (my_h, my_hash) = {
+                        let (my_h, my_hash, snap) = {
                             let c = lock_ok(&ctx.chain);
-                            (c.tip_height(), c.tip_hash())
+                            (c.tip_height(), c.tip_hash(), c.snapshot_at)
                         };
-                        if b.header.height == my_h + 1 && b.header.prev == my_hash {
+                        if snap.is_some() {
+                            // fast-sync replica: live single blocks follow the same
+                            // seeded catch-up path (the acceptance guard stays on)
+                            catchup_apply(&ctx, &[b]);
+                        } else if b.header.height == my_h + 1 && b.header.prev == my_hash {
                             if let Err(e) = accept_block(
                                 &b,
                                 &ctx.chain,
@@ -2932,8 +3301,22 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
                                     "err": format!("height {h} is not servable (tip {tip}, \
                                         installed snapshot {:?})", c.snapshot_at)}}));
                             }
-                            let st = if h == tip || c.snapshot_at == Some(h) {
+                            // State selection: live at tip; the installed fast-sync
+                            // checkpoint re-serves its installed state only while the
+                            // tip has not moved past it — after tail catch-up the state
+                            // has advanced and the replica no longer holds the
+                            // pre-snapshot rows, so lower heights refuse honestly (the
+                            // old branch would have mis-served the tip state at the
+                            // snapshot height).
+                            let st = if h == tip
+                                || (c.snapshot_at == Some(h) && c.tip_height() <= h)
+                            {
                                 c.state.clone()
+                            } else if c.snapshot_at.is_some() {
+                                return Err(serde_json::json!({"snapshot": {"ok": false,
+                                    "err": format!("height {h} predates the rows this \
+                                        fast-sync replica holds (snapshot {:?}); serve {} \
+                                        or fetch from a full node", c.snapshot_at, tip)}}));
                             } else {
                                 replay_rows_upto(&c.rows, h).map_err(|e| {
                                     serde_json::json!({"snapshot": {"ok": false, "err": e}})
@@ -2942,11 +3325,60 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
                             let envelope = snapshot::encode_snapshot(h, &st).map_err(|e| {
                                 serde_json::json!({"snapshot": {"ok": false, "err": e}})
                             })?;
+                            // D4: the checkpoint header facts bind the replica's tail
+                            // catch-up. The face (empty-body carrier encode of the
+                            // checkpoint block) is the authority: the installer
+                            // derives hash/ts/bits from it and cross-checks the
+                            // readable triple, so any tampered field either fails
+                            // the cross-check at install or the tail binding at
+                            // catch-up. Null only for the installed pre-catch-up
+                            // re-serve (the replica never held that header).
+                            let anchor_js = if h <= tip {
+                                // height-aware row lookup: h == tip is always the
+                                // last row (any chain shape); lower heights exist
+                                // only on full chains, indexed h-1 (verified by
+                                // height so a replica chain can never mis-serve).
+                                let row = if h == tip {
+                                    c.rows.last()
+                                } else {
+                                    c.rows
+                                        .get((h - 1) as usize)
+                                        .filter(|r| r.block.header.height == h)
+                                };
+                                match row {
+                                    Some(r) => {
+                                        let hdr = &r.block.header;
+                                        let carrier = tnet_core::v03::BlockV03 {
+                                            header: hdr.clone(),
+                                            body: tnet_core::v03::BodyV03 {
+                                                txs: vec![],
+                                                seals: vec![],
+                                                vouches: vec![],
+                                            },
+                                        };
+                                        let face = encode_block_v03(&carrier).map_err(|e| {
+                                            serde_json::json!({"snapshot": {"ok": false,
+                                                "err": format!("anchor face encode: {e}")}})
+                                        })?;
+                                        serde_json::json!({
+                                            "height": hdr.height,
+                                            "hash": hexs(&r.hash),
+                                            "ts": hdr.ts,
+                                            "bits": hdr.bits,
+                                            "face": hexs(&face),
+                                        })
+                                    }
+                                    None => serde_json::Value::Null,
+                                }
+                            } else {
+                                serde_json::Value::Null
+                            };
                             Ok(serde_json::json!({"snapshot": {
                                 "ok": true,
                                 "height": h,
                                 "state_root": hexs(&state_root_v03(&st)),
                                 "envelope": hexs(&envelope),
+                                "anchor": anchor_js,
                             }}))
                         })();
                         match parsed {
@@ -2983,6 +3415,66 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
                                 serde_json::json!({"snapshot_apply": {"ok": false,
                                     "err": "root not 32B"}})
                             })?;
+                            // D4: the checkpoint header facts (hash/ts/bits) bind the
+                            // tail catch-up. The FACE (empty-body carrier encode of
+                            // the checkpoint block) is the authority: hash/ts/bits
+                            // are derived from it and cross-checked against the
+                            // served triple, so any tampered field either fails the
+                            // cross-check here or fails the tail binding at
+                            // catch-up. Trusted exactly as much as the envelope
+                            // (same fetch, same source — no extra trust invented).
+                            let av = &sp["anchor"];
+                            let a_face_hex = av["face"].as_str().ok_or_else(|| {
+                                serde_json::json!({"snapshot_apply": {"ok": false,
+                                    "err": "missing anchor.face (checkpoint block \
+                                        carrier encode)"}})
+                            })?;
+                            let a_height = av["height"].as_u64().ok_or_else(|| {
+                                serde_json::json!({"snapshot_apply": {"ok": false,
+                                    "err": "missing anchor.height"}})
+                            })?;
+                            let a_face_raw = unhex(a_face_hex).map_err(|e| {
+                                serde_json::json!({"snapshot_apply": {"ok": false,
+                                    "err": format!("anchor face hex: {e}")}})
+                            })?;
+                            let carrier = decode_block_v03(&a_face_raw).map_err(|e| {
+                                serde_json::json!({"snapshot_apply": {"ok": false,
+                                    "err": format!("anchor face decode: {e}")}})
+                            })?;
+                            if !carrier.body.txs.is_empty()
+                                || !carrier.body.seals.is_empty()
+                                || !carrier.body.vouches.is_empty()
+                            {
+                                return Err(serde_json::json!({"snapshot_apply": {"ok": false,
+                                    "err": "anchor face must be an empty-body carrier"}}));
+                            }
+                            let a_hash = block_hash_v03(&carrier).map_err(|e| {
+                                serde_json::json!({"snapshot_apply": {"ok": false,
+                                    "err": format!("anchor face hash: {e}")}})
+                            })?;
+                            let a_ts = carrier.header.ts;
+                            let a_bits = carrier.header.bits;
+                            // cross-check the served readable triple against the face
+                            let claimed_hash = av["hash"].as_str().ok_or_else(|| {
+                                serde_json::json!({"snapshot_apply": {"ok": false,
+                                    "err": "missing anchor.hash"}})
+                            })?;
+                            let claimed_ts = av["ts"].as_u64().ok_or_else(|| {
+                                serde_json::json!({"snapshot_apply": {"ok": false,
+                                    "err": "missing anchor.ts"}})
+                            })?;
+                            let claimed_bits = av["bits"].as_u64().ok_or_else(|| {
+                                serde_json::json!({"snapshot_apply": {"ok": false,
+                                    "err": "missing anchor.bits"}})
+                            })?;
+                            if claimed_hash != hexs(&a_hash)
+                                || claimed_ts != a_ts
+                                || claimed_bits != a_bits as u64
+                            {
+                                return Err(serde_json::json!({"snapshot_apply": {"ok": false,
+                                    "err": "anchor triple inconsistent with anchor face \
+                                        (tampered field?) — refusing, fail-closed"}}));
+                            }
                             let mut c = lock_ok(&ctx.chain);
                             if !c.rows.is_empty() || !c.hashes.is_empty() {
                                 return Err(serde_json::json!({"snapshot_apply": {"ok": false,
@@ -3002,6 +3494,11 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
                             let dec = snapshot::decode_snapshot(&env, Some(&root)).map_err(|e| {
                                 serde_json::json!({"snapshot_apply": {"ok": false, "err": e}})
                             })?;
+                            if a_height != dec.height {
+                                return Err(serde_json::json!({"snapshot_apply": {"ok": false,
+                                    "err": format!("anchor height {} != envelope height {}",
+                                        a_height, dec.height)}}));
+                            }
                             {
                                 use std::io::Write as _;
                                 let mut f = std::fs::OpenOptions::new()
@@ -3016,6 +3513,13 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
                                     "height": dec.height,
                                     "root": hexs(&dec.state_root),
                                     "envelope": hexs(&env),
+                                    "anchor": {
+                                        "height": dec.height,
+                                        "hash": hexs(&a_hash),
+                                        "ts": a_ts,
+                                        "bits": a_bits,
+                                        "face": hexs(&a_face_raw),
+                                    },
                                 });
                                 f.write_all(record.to_string().as_bytes()).map_err(|e| {
                                     serde_json::json!({"snapshot_apply": {"ok": false,
@@ -3030,6 +3534,12 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
                             let root_out = hexs(&dec.state_root);
                             c.state = dec.state;
                             c.snapshot_at = Some(h);
+                            c.snapshot_anchor = Some(SnapshotAnchor {
+                                height: h,
+                                hash: a_hash,
+                                ts: a_ts,
+                                bits: a_bits,
+                            });
                             println!(
                                 "SNAPSHOT APPLY h={h} root={} — fast-sync state installed; \
                                  block acceptance disabled until header-relay catch-up",

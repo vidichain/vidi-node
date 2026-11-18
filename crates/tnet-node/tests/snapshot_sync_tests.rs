@@ -334,6 +334,12 @@ fn snapshot_sync_replica_drill() {
         "live serve and replay serve must be byte-identical (canonical encoding)"
     );
     let env = env_at_50.clone();
+    // D4: the served anchor (checkpoint header facts + carrier face) rides
+    // with the envelope — the installer derives the triple from the face and
+    // cross-checks, so installs forward the served anchor verbatim.
+    let anchor = resp["snapshot"]["anchor"].clone();
+    assert_eq!(anchor["height"].as_u64(), Some(50));
+    assert!(anchor["face"].as_str().is_some(), "serve must carry the anchor face");
     let resp = rpc_raw(&addr_a, r#"{"snapshot":{"height":100}}"#);
     assert_eq!(
         resp["snapshot"]["ok"].as_bool(),
@@ -382,9 +388,10 @@ fn snapshot_sync_replica_drill() {
     let r = rpc_raw(
         &addr_b,
         &format!(
-            r#"{{"snapshot_apply":{{"envelope":"{}","root":"{}"}}}}"#,
+            r#"{{"snapshot_apply":{{"envelope":"{}","root":"{}","anchor":{}}}}}"#,
             to_hex(&env_bytes),
-            to_hex(&sr50)
+            to_hex(&sr50),
+            anchor
         ),
     );
     assert_eq!(
@@ -399,7 +406,7 @@ fn snapshot_sync_replica_drill() {
     let r = rpc_raw(
         &addr_b,
         &format!(
-            r#"{{"snapshot_apply":{{"envelope":"{env}","root":"{}"}}}}"#,
+            r#"{{"snapshot_apply":{{"envelope":"{env}","root":"{}","anchor":{anchor}}}}}"#,
             to_hex(&wrong_root)
         ),
     );
@@ -413,7 +420,7 @@ fn snapshot_sync_replica_drill() {
     let apply = rpc_raw(
         &addr_b,
         &format!(
-            r#"{{"snapshot_apply":{{"envelope":"{env}","root":"{}"}}}}"#,
+            r#"{{"snapshot_apply":{{"envelope":"{env}","root":"{}","anchor":{anchor}}}}}"#,
             to_hex(&sr50)
         ),
     );

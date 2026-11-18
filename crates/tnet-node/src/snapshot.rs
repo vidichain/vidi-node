@@ -346,32 +346,6 @@ pub fn decode_snapshot(
     })
 }
 
-// ---------------- sync plan ----------------
-
-/// The latest checkpoint height at or below `tip` (0 when tip is below the
-/// first checkpoint — no snapshot exists yet, a replica replays everything).
-pub fn choose_checkpoint(tip: u64) -> u64 {
-    tip - tip % STATE_ROOT_EVERY
-}
-
-/// How a replica at 0 reaches `tip`: load a snapshot at `checkpoint_height`
-/// (skip when 0), then replay blocks `tail_start..=tip`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SyncPlan {
-    pub checkpoint_height: u64,
-    pub tail_start: u64,
-    pub tip: u64,
-}
-
-pub fn sync_plan(tip: u64) -> SyncPlan {
-    let checkpoint_height = choose_checkpoint(tip);
-    SyncPlan {
-        checkpoint_height,
-        tail_start: if tip == 0 { 0 } else { checkpoint_height + 1 },
-        tip,
-    }
-}
-
 // ---------------- tests ----------------
 
 #[cfg(test)]
@@ -502,39 +476,6 @@ mod tests {
         assert!(
             err.contains("canonical") || err.contains("parse"),
             "got: {err}"
-        );
-    }
-
-    #[test]
-    fn sync_plan_table() {
-        assert_eq!(choose_checkpoint(0), 0);
-        assert_eq!(choose_checkpoint(49), 0);
-        assert_eq!(choose_checkpoint(50), 50);
-        assert_eq!(choose_checkpoint(231), 200);
-        assert_eq!(
-            sync_plan(231),
-            SyncPlan {
-                checkpoint_height: 200,
-                tail_start: 201,
-                tip: 231
-            }
-        );
-        // below the first checkpoint: full replay, no snapshot
-        assert_eq!(
-            sync_plan(49),
-            SyncPlan {
-                checkpoint_height: 0,
-                tail_start: 1,
-                tip: 49
-            }
-        );
-        assert_eq!(
-            sync_plan(0),
-            SyncPlan {
-                checkpoint_height: 0,
-                tail_start: 0,
-                tip: 0
-            }
         );
     }
 }
