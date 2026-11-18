@@ -221,3 +221,45 @@ fn mismatched_first_pk_registers_nothing() {
         "state machine error: {err}"
     );
 }
+
+
+/// P-4 (batch 7, user ruling): the parallel precheck keeps both fail-closed
+/// semantics — one bad signature anywhere in a full block still rejects the
+/// whole block, and the discovery order (parallel chunks) never turns a
+/// bad block good.
+#[test]
+fn parallel_path_rejects_one_bad_signature_in_a_full_block() {
+    let mut txs = Vec::new();
+    for i in 0..32u8 {
+        let k = key_from_seed(0xB0u8.wrapping_add(i));
+        txs.push(signed_send(&k, 0, plain_addr(i), 1, Some(k.pk.clone())));
+    }
+    // tamper exactly one signature among 32 good ones
+    let victim = 17;
+    assert!(!txs[victim].sig.is_empty());
+    txs[victim].sig[0] ^= 0x01;
+    let err = verify_block_tx_signatures(&BTreeMap::new(), &txs)
+        .expect_err("one invalid signature must reject the whole block under parallelism");
+    assert!(err.contains("signature invalid"), "typed reason: {err}");
+    // the all-good twin block accepts through the same parallel path
+    let mut good = Vec::new();
+    for i in 0..32u8 {
+        let k = key_from_seed(0xB0u8.wrapping_add(i));
+        good.push(signed_send(&k, 0, plain_addr(i), 1, Some(k.pk.clone())));
+    }
+    verify_block_tx_signatures(&BTreeMap::new(), &good)
+        .unwrap_or_else(|e| panic!("the all-good 32-tx block must accept under parallelism: {e}"));
+}
+
+/// P-4 edge shapes: the empty block (zero chunks) and the single-tx block
+/// must stay trivially correct on the parallel path.
+#[test]
+fn parallel_path_handles_the_empty_and_single_tx_blocks() {
+    assert!(
+        verify_block_tx_signatures(&BTreeMap::new(), &[]).is_ok(),
+        "empty block: trivial Ok, no chunk-size panic"
+    );
+    let k = key_from_seed(0xB1);
+    let txs = vec![signed_send(&k, 0, plain_addr(0xD1), 1, Some(k.pk.clone()))];
+    assert!(verify_block_tx_signatures(&BTreeMap::new(), &txs).is_ok());
+}

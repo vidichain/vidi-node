@@ -31,6 +31,15 @@ use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::time::Instant;
 
+// P-4 (batch 7, user ruling): measure THE node's parallel block-signature
+// precheck — the same function the bin's state_transition calls — included
+// by path because tnet-node has no lib target (the module-first pattern its
+// own tests use; first_spend.rs depends only on tnet_core + std).
+#[path = "../../tnet-node/src/first_spend.rs"]
+mod first_spend;
+
+use first_spend::verify_block_tx_signatures;
+
 use tnet_core::keys;
 use tnet_core::state_v03::{state_root_v03, StateV03};
 use tnet_core::validate::{check_target_v2, pow_digest_of};
@@ -179,33 +188,10 @@ fn hex_decode_32(s: &str) -> [u8; 32] {
     out
 }
 
-/// Mirror of first_spend::verify_block_tx_signatures (tnet-node) — the same
-/// per-tx sequential registry view the node's state_transition runs before
-/// advance_block_v03.
-fn verify_block_tx_signatures(
-    registered: &BTreeMap<[u8; 33], Vec<u8>>,
-    txs: &[TxV03],
-) -> Result<(), String> {
-    let mut in_block: BTreeMap<[u8; 33], Vec<u8>> = BTreeMap::new();
-    for t in txs {
-        let pk = t
-            .first_pk
-            .clone()
-            .or_else(|| in_block.get(&t.from).cloned())
-            .or_else(|| registered.get(&t.from).cloned())
-            .ok_or("tx spend from an unregistered address (no pk)")?;
-        let msg = tx_sign_msg(t)?;
-        if !keys::verify(&pk, &msg, &t.sig) {
-            return Err("tx signature invalid".into());
-        }
-        if let Some(pk) = &t.first_pk {
-            if addr_bytes_of_pk(pk) == t.from {
-                in_block.entry(t.from).or_insert_with(|| pk.clone());
-            }
-        }
-    }
-    Ok(())
-}
+// P-4 (batch 7): the local mirror of first_spend::verify_block_tx_signatures
+// was replaced by the REAL node function, included by path above — the bench
+// now measures what the node actually runs (parallel, scoped threads), not a
+// serial re-implementation of it.
 
 // ---------------- fixture: block-verify chain (tip h=149, block under test h=150) ----------------
 
@@ -755,25 +741,52 @@ fn sc_block_verify(fx: &BvFixture) -> Stats {
 }
 
 fn sc_sig_verify_32() -> Stats {
-    eprintln!("[bench] running sig_verify_32 ...");
-    let mut pairs = Vec::with_capacity(32);
+    eprintln!("[bench] running sig_verify_32 (the node's P-4 parallel path) ...");
+    // The node's REAL precheck shape: 32 distinct-key signed sends, each
+    // carrying its first_pk (pk resolution is then trivial bookkeeping and
+    // the wall clock is dominated by the parallel signature checks).
+    let mut txs = Vec::with_capacity(32);
     for i in 0..32u8 {
         let (sk, pk) = keys::keypair_from_seed(&seed_bytes(0xC0u8.wrapping_add(i)));
-        let mut msg = format!("bench/sig/msg/{i}/").into_bytes();
-        msg.resize(176, b'x'); // ~tx preimage size
-        let sig = keys::sign(&sk, &msg).expect("fixture sign");
-        pairs.push((pk, msg, sig));
-    }
-    let samples = run_iters(20, 300, || {
-        for (pk, msg, sig) in &pairs {
-            black_box(keys::verify(pk, msg, sig));
+        let from = addr_bytes_of_pk(&pk);
+        let mut to = [0u8; 33];
+        to[0] = 0x01;
+        for b in to.iter_mut().skip(1) {
+            *b = i.wrapping_add(1);
         }
+        let mut t = TxV03 {
+            kind: TX_KIND_SEND,
+            from,
+            nonce: 0,
+            fee: 0,
+            to,
+            amount: 1,
+            ops: Vec::new(),
+            first_pk: Some(pk.clone()),
+            sig: Vec::new(),
+        };
+        let msg = tx_sign_msg(&t).expect("fixture sign msg");
+        t.sig = keys::sign(&sk, &msg).expect("fixture sign");
+        txs.push(t);
+    }
+    // The thread count is the node's own P-4 formula; reported so the
+    // budget is never read as a serial number (user ruling, batch 7).
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8)
+        .max(1);
+    let registered: BTreeMap<[u8; 33], Vec<u8>> = BTreeMap::new();
+    let samples = run_iters(20, 300, || {
+        black_box(verify_block_tx_signatures(&registered, &txs).is_ok());
     });
     summarize(
         "sig_verify_32",
         Some(5_000),
-        "<=5ms",
-        "32 ML-DSA-87 verifies, distinct synthetic keys/messages".to_string(),
+        "<=5ms (parallel wall clock)",
+        format!(
+            "the node's P-4 parallel block-signature precheck over 32 distinct-key signed sends; scoped threads at min(available_parallelism,8) = {threads} on this machine; includes the sequential pk-resolution preface"
+        ),
         samples,
     )
 }
