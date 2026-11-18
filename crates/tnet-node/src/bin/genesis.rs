@@ -56,7 +56,8 @@ use tnet_core::v03::{
     decode_tx_v03, encode_block_v03, encode_seal_v03, encode_tx_v03, genesis_anchor, merkle_root,
     pow_seed_v03, seal_id_v03, tx_id_v03, tx_root_of_body, tx_sign_msg, validate_seal,
     validate_state_root_rule, validate_ts_v03, vouch_id_v03, AssembleParams, BlockV03, BodyV03,
-    SealCtx, SealRelease, SealV03, SealVerdict, TxV03, CHAIN_ID_TESTNET, FEES_ACTIVE, MAX_SEALS,
+    SealCtx, SealRelease, SealV03, SealVerdict, SealedRange, TxV03, CHAIN_ID_TESTNET,
+    FEES_ACTIVE, MAX_SEALS,
     MAX_TXS, STATE_ROOT_EVERY, VOUCHES_ACTIVE,
 };
 use tnet_core::wire_bin::{
@@ -253,7 +254,7 @@ struct ChainView<'a> {
     hashes: &'a [[u8; 32]],
     rows: &'a [Row],
     pubkeys: &'a BTreeMap<[u8; 33], Vec<u8>>,
-    sealed_ranges: &'a BTreeMap<[u8; 33], Vec<(u64, u64, [u8; 32])>>,
+    sealed_ranges: &'a BTreeMap<[u8; 33], Vec<SealedRange>>,
 }
 
 /// A3 interim ledger: one JSON object per line — hash hex, hex-encoded v0.3 face,
@@ -724,7 +725,7 @@ fn validate_body_seals(
             }
         };
         let pk_of = |a: &[u8; 33]| -> Option<Vec<u8>> { view.pubkeys.get(a).cloned() };
-        let sealed_of = |a: &[u8; 33]| -> Vec<(u64, u64, [u8; 32])> {
+        let sealed_of = |a: &[u8; 33]| {
             view.sealed_ranges.get(a).cloned().unwrap_or_default()
         };
         let ctx = SealCtx {

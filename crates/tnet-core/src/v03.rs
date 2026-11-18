@@ -1357,11 +1357,32 @@ pub struct SealCtx<'a> {
     pub mined_by: &'a dyn Fn(u64, &[u8; 33]) -> Option<[u8; 32]>,
     /// registry: currently registered pk for an address (None = unregistered)
     pub pk_of: &'a dyn Fn(&[u8; 33]) -> Option<Vec<u8>>,
-    /// existing sealed ranges for an address — duplicate/double-seal detection
-    pub sealed_of: &'a dyn Fn(&[u8; 33]) -> Vec<(u64, u64, [u8; 32])>,
+    /// existing sealed ranges for an address — duplicate/double-seal detection;
+    /// each entry carries the FULL prior seal face for §4.3 evidence (slice b)
+    pub sealed_of: &'a dyn Fn(&[u8; 33]) -> Vec<SealedRange>,
 }
 
-/// Validated seal verdict for the state layer.
+/// A sealed range as recorded in consensus state (§4.2): the range + root that
+/// the state tree witnesses, PLUS the full prior seal face (count/sig/pk) so a
+/// later DoubleSeal can present both complete faces as §4.3 evidence
+/// (2026-11-18 incident, hot-fix slice b). The extra fields never enter the
+/// state tree — the leaf stays (addr, first, last, sha(root)[..8]), so
+/// `state_root` is bit-identical to the pre-slice-b layout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealedRange {
+    pub first: u64,
+    pub last: u64,
+    pub block_root: [u8; 32],
+    /// covered block count of the original seal
+    pub count: u32,
+    /// original seal signature (opaque ML-DSA-87 bytes)
+    pub sig: Vec<u8>,
+    /// inline pk iff the original seal carried one (carries_pk)
+    pub pk: Option<Vec<u8>>,
+}
+
+/// Validated seal verdict for the state layer. `count`/`sig` ride along so the
+/// state can record the complete face in `sealed_ranges` (see `SealedRange`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SealRelease {
     pub miner_addr: [u8; 33],
@@ -1369,6 +1390,8 @@ pub struct SealRelease {
     pub last: u64,
     pub block_root: [u8; 32],
     pub registered_pk: Option<Vec<u8>>,
+    pub count: u32,
+    pub sig: Vec<u8>,
 }
 
 /// Full aggregation-seal validation (§4.2 acceptance table). Any failure rejects
@@ -1433,9 +1456,9 @@ pub fn validate_seal(s: &SealV03, ctx: &SealCtx) -> SealVerdict {
     // FORGED seal (bad signature, junk count) overlapping a real range is
     // judged DoubleSeal on unverified evidence and slashes the honest miner
     // (framing). Only a FULLY VALID overlapping seal with a DIFFERENT root
-    // is a double-seal. NOTE: the synthesized prior carries count=0/no sig
-    // (the stored range keeps first/last/root only) — completing the prior
-    // face is the second slice of this fix.
+    // is a double-seal. Slice b: the stored SealedRange keeps the full prior
+    // face (count/sig/pk), so the evidence below presents two COMPLETE seal
+    // faces (§4.3) instead of the old count=0/no-sig placeholder.
     let mut leaves: Vec<[u8; 32]> = Vec::new();
     for hh in s.first_height..=s.last_height {
         if let Some(bh) = (ctx.mined_by)(hh, &s.miner) {
@@ -1460,24 +1483,26 @@ pub fn validate_seal(s: &SealV03, ctx: &SealCtx) -> SealVerdict {
         return rej("seal signature invalid".into());
     }
     // duplicate vs double-seal against existing sealed ranges (acceptance table)
-    for (first, last, root) in (ctx.sealed_of)(&s.miner) {
-        if s.first_height <= last && first <= s.last_height {
-            if root == s.block_root {
+    for r in (ctx.sealed_of)(&s.miner) {
+        if s.first_height <= r.last && r.first <= s.last_height {
+            if r.block_root == s.block_root {
                 return rej("duplicate seal (same root overlaps an existing sealed range)".into());
             }
+            // Slice b: the prior face is the seal AS IT WAS ORIGINALLY SEALED —
+            // real count/sig/pk recorded in state, no placeholders.
             let prior = SealV03 {
-                carries_pk: false,
+                carries_pk: r.pk.is_some(),
                 miner: s.miner,
-                first_height: first,
-                last_height: last,
-                count: 0,
-                block_root: root,
-                pk: None,
-                sig: Vec::new(),
+                first_height: r.first,
+                last_height: r.last,
+                count: r.count,
+                block_root: r.block_root,
+                pk: r.pk.clone(),
+                sig: r.sig.clone(),
             };
             return SealVerdict::DoubleSeal {
                 evidence: (s.clone(), prior),
-                against: (first, last, root),
+                against: (r.first, r.last, r.block_root),
                 reason: "overlapping ranges with different roots".into(),
             };
         }
@@ -1488,6 +1513,8 @@ pub fn validate_seal(s: &SealV03, ctx: &SealCtx) -> SealVerdict {
         last: s.last_height,
         block_root: s.block_root,
         registered_pk: if s.carries_pk { Some(pk) } else { None },
+        count: s.count,
+        sig: s.sig.clone(),
     })
 }
 
@@ -2469,7 +2496,17 @@ mod tests {
         // DoubleSeal evidence. HOT FIX (2026-11-18): full validation runs
         // BEFORE the overlap judgment — a forged overlapping seal (bad
         // root/count/sig) rejects and can never slash an honest miner.
-        let sealed_same = |_a: &[u8; 33]| vec![(3u64, 10u64, root)];
+        // Slice b: the prior entry carries the full original face.
+        let sealed_same = |_a: &[u8; 33]| {
+            vec![SealedRange {
+                first: 3,
+                last: 10,
+                block_root: root,
+                count: 3,
+                sig: vec![0x5Au8; keys::SIG_LEN],
+                pk: None,
+            }]
+        };
         let ctx_dup = |cur: u64| SealCtx {
             current_height: cur,
             hash_of: &hash_of,
@@ -2503,6 +2540,21 @@ mod tests {
             } => {
                 assert_eq!(against, (3, 10, root));
                 assert_eq!(evidence.0.block_root, valid_other);
+                // slice b: the prior face is COMPLETE — the real count/sig as
+                // originally sealed, not count=0/no-sig placeholders
+                assert_eq!(evidence.1.first_height, 3);
+                assert_eq!(evidence.1.last_height, 10);
+                assert_eq!(evidence.1.block_root, root);
+                assert_eq!(evidence.1.count, 3, "prior face carries the real count");
+                assert_eq!(
+                    evidence.1.sig,
+                    vec![0x5Au8; keys::SIG_LEN],
+                    "prior face carries the real signature"
+                );
+                assert!(
+                    !evidence.1.carries_pk && evidence.1.pk.is_none(),
+                    "prior face stays faithful: the original did not carry a pk"
+                );
             }
             other => panic!("overlapping different-root must be DoubleSeal, got {other:?}"),
         }

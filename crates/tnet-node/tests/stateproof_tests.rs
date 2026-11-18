@@ -20,7 +20,7 @@ use stateproof::{
 };
 use tnet_core::keys;
 use tnet_core::state_v03::{state_root_v03, StateLeafComp, StateV03};
-use tnet_core::v03::merkle_root;
+use tnet_core::v03::{merkle_root, SealedRange};
 
 fn fixed_addr(tag: u8) -> [u8; 33] {
     let mut a = [0u8; 33];
@@ -69,10 +69,40 @@ fn synthetic_state() -> StateV03 {
     // tag 8: pubkeys
     st.pubkeys.insert(a1, vec![9u8; keys::PK_LEN]);
     st.pubkeys.insert(a2, vec![7u8; keys::PK_LEN]);
-    // tag 9: sealed ranges
-    st.sealed_ranges
-        .insert(a1, vec![(1, 2, fake_root(11)), (3, 4, fake_root(12))]);
-    st.sealed_ranges.insert(a4, vec![(2, 3, fake_root(13))]);
+    // tag 9: sealed ranges (slice b: full prior face rides along, tree inputs
+    // stay first/last/root)
+    st.sealed_ranges.insert(
+        a1,
+        vec![
+            SealedRange {
+                first: 1,
+                last: 2,
+                block_root: fake_root(11),
+                count: 2,
+                sig: Vec::new(),
+                pk: None,
+            },
+            SealedRange {
+                first: 3,
+                last: 4,
+                block_root: fake_root(12),
+                count: 2,
+                sig: Vec::new(),
+                pk: None,
+            },
+        ],
+    );
+    st.sealed_ranges.insert(
+        a4,
+        vec![SealedRange {
+            first: 2,
+            last: 3,
+            block_root: fake_root(13),
+            count: 2,
+            sig: Vec::new(),
+            pk: None,
+        }],
+    );
     // tag 10: slashing (0x01) + double-seal confiscation (0x02)
     st.slashed.insert(a2, (12_000, 70));
     st.slashed_double_seal.insert(a3, (5_000, 71));

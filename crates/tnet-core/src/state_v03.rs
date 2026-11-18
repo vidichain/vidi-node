@@ -23,8 +23,8 @@
 
 use crate::stake::MATURITY;
 use crate::v03::{
-    coinbase_for, merkle_root, tx_weight, BatchOp, SealRelease, DOMAIN_STATE_LEAF, ESCROW_WINDOW,
-    TX_KIND_BATCH, TX_KIND_LOCK, TX_KIND_SEND, TX_KIND_UNLOCK,
+    coinbase_for, merkle_root, tx_weight, BatchOp, SealRelease, SealedRange, DOMAIN_STATE_LEAF,
+    ESCROW_WINDOW, TX_KIND_BATCH, TX_KIND_LOCK, TX_KIND_SEND, TX_KIND_UNLOCK,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -78,8 +78,11 @@ pub struct StateV03 {
     pub coinbase_stake_total: u64,
     /// pk registry (first-spend registration)
     pub pubkeys: BTreeMap<[u8; 33], Vec<u8>>,
-    /// sealed ranges: addr -> [(first, last, block_root)]
-    pub sealed_ranges: BTreeMap<[u8; 33], Vec<(u64, u64, [u8; 32])>>,
+    /// sealed ranges: addr -> [SealedRange]. The state tree witnesses only
+    /// (first, last, root); count/sig/pk ride along for §4.3 DoubleSeal
+    /// evidence (complete prior face, slice b 2026-11-18) and stay OUT of the
+    /// tree, so the state_root is bit-identical to the pre-slice-b layout.
+    pub sealed_ranges: BTreeMap<[u8; 33], Vec<SealedRange>>,
     pub slashed: BTreeMap<[u8; 33], (u64, u64)>,
     pub slashed_double_seal: BTreeMap<[u8; 33], (u64, u64)>,
     /// spec §6.2: constant-zero placeholder until fees activate
@@ -141,11 +144,13 @@ pub fn state_root_v03(st: &StateV03) -> [u8; 32] {
         ));
     }
     for (addr, ranges) in &st.sealed_ranges {
-        for (first, last, root) in ranges {
+        for r in ranges {
+            // leaf inputs FROZEN (slice b): (addr, first, last, sha(root)[..8])
+            // — count/sig/pk must never enter the tree
             let mut key = addr.to_vec();
-            key.extend_from_slice(&first.to_le_bytes());
-            key.extend_from_slice(&last.to_le_bytes());
-            let d = sha(root);
+            key.extend_from_slice(&r.first.to_le_bytes());
+            key.extend_from_slice(&r.last.to_le_bytes());
+            let d = sha(&r.block_root);
             let mut v = [0u8; 8];
             v.copy_from_slice(&d[..8]);
             leaves.push(state_leaf(
@@ -286,11 +291,14 @@ impl StateV03 {
             }
             *self.balances.entry(r.miner_addr).or_insert(0) += released;
             self.escrow_claimed += released;
-            self.sealed_ranges.entry(r.miner_addr).or_default().push((
-                r.first,
-                r.last,
-                r.block_root,
-            ));
+            self.sealed_ranges.entry(r.miner_addr).or_default().push(SealedRange {
+                first: r.first,
+                last: r.last,
+                block_root: r.block_root,
+                count: r.count,
+                sig: r.sig.clone(),
+                pk: r.registered_pk.clone(),
+            });
             // C3 (2026-11-18, scheduler-approved): first-seal registration.
             // The registry's admission paths widen from "tx first-spend" to
             // "tx first-spend + first seal" — cryptographically equivalent,
@@ -483,6 +491,7 @@ mod tests {
     use crate::keys;
     use crate::v03::{
         addr_bytes_of_pk, merkle_root, seal_leaf, sign_seal, validate_seal, SealCtx, SealV03,
+        SealedRange,
     };
 
     fn fake_hash(i: u64) -> [u8; 32] {
@@ -650,8 +659,15 @@ mod tests {
         assert_eq!(st.escrow.get(&miner).unwrap().len(), 2);
         assert_eq!(
             st.sealed_ranges.get(&miner).unwrap(),
-            &vec![(1u64, 2u64, root)],
-            "sealed range recorded for duplicate/double-seal detection"
+            &vec![SealedRange {
+                first: 1,
+                last: 2,
+                block_root: root,
+                count: 2,
+                sig: seal.sig.clone(),
+                pk: None,
+            }],
+            "sealed range recorded (full face) for duplicate/double-seal detection"
         );
 
         // burn at age > W; boundary survives
@@ -927,8 +943,17 @@ mod tests {
         );
         st.pubkeys
             .insert(fixed_addr(0x24), vec![9u8; crate::keys::PK_LEN]);
-        st.sealed_ranges
-            .insert(fixed_addr(0x25), vec![(1, 4, fake_hash(9))]);
+        st.sealed_ranges.insert(
+            fixed_addr(0x25),
+            vec![SealedRange {
+                first: 1,
+                last: 4,
+                block_root: fake_hash(9),
+                count: 4,
+                sig: Vec::new(),
+                pk: None,
+            }],
+        );
         st.slashed.insert(fixed_addr(0x26), (12_000, 70));
         st.slashed_double_seal.insert(fixed_addr(0x27), (5_000, 71));
         st.fee_burned_total = 3;
@@ -1103,6 +1128,8 @@ mod tests {
             last: 2,
             block_root: root,
             registered_pk: None,
+            count: 2,
+            sig: Vec::new(),
         };
         let a = mk(r_a);
         let b = mk(r_b);
@@ -1201,6 +1228,8 @@ mod tests {
             last: 3,
             block_root: root,
             registered_pk: Some(pk2.clone()),
+            count: 3,
+            sig: Vec::new(),
         };
         // miner already registered here, so clear and retry to hit the guard
         let mut st2 = StateV03::default();
@@ -1290,5 +1319,144 @@ mod tests {
             ),
             "inline pk mismatching the miner address must be rejected"
         );
+    }
+
+    /// Slice b (2026-11-18 DoubleSeal incident): storing count/sig/pk in
+    /// SealedRange must NOT touch the state-tree leaf — inputs stay
+    /// (addr || first || last, sha(root)[..8]).
+    #[test]
+    fn sealed_range_leaf_inputs_frozen() {
+        let mut st = StateV03::default();
+        let miner = fixed_addr(0x51);
+        st.sealed_ranges.insert(
+            miner,
+            vec![SealedRange {
+                first: 3,
+                last: 7,
+                block_root: fake_hash(9),
+                count: 5,
+                sig: vec![1u8; 4627],
+                pk: Some(vec![2u8; 2592]),
+            }],
+        );
+        let root = state_root_v03(&st);
+        {
+            let r = &mut st.sealed_ranges.get_mut(&miner).unwrap()[0];
+            r.count = 99;
+            r.sig = vec![9u8; 10];
+            r.pk = None;
+        }
+        assert_eq!(
+            state_root_v03(&st),
+            root,
+            "count/sig/pk must stay out of the state leaf"
+        );
+        // absolute freeze of the sealed leaf inputs (slice-b gate 1); any
+        // change to the leaf formula must trip this pin
+        assert_eq!(
+            hexs(&root),
+            "da735a66b6d642dff191d00d213316aa22f288f92f4f75f3d8ea4113932e25fc"
+        );
+    }
+
+    /// Slice b: DoubleSeal evidence presents the prior face COMPLETELY — the
+    /// real count/sig/pk recorded when the range was sealed, not placeholders.
+    #[test]
+    fn double_seal_prior_face_is_complete() {
+        let (sk, pk) = keys::keypair_from_seed(&[0xdbu8; 32]);
+        let miner = addr_bytes_of_pk(&pk);
+        let mut st = StateV03::default();
+        for h in 1..=4u64 {
+            st.advance_block_v03(h, miner, &[], 0, &[]).unwrap();
+        }
+        let hash_of = |hh: u64| {
+            if (1..=40).contains(&hh) {
+                Some(fake_hash(hh))
+            } else {
+                None
+            }
+        };
+        let mined_by = |hh: u64, m: &[u8; 33]| {
+            if *m == miner && (1..=40).contains(&hh) {
+                Some(fake_hash(hh))
+            } else {
+                None
+            }
+        };
+        // first seal [1..=3] with inline pk; applies at h=4
+        let leaves: Vec<[u8; 32]> = (1..=3u64).map(|h| seal_leaf(h, &fake_hash(h))).collect();
+        let root = merkle_root(&leaves);
+        let mut s1 = SealV03 {
+            carries_pk: true,
+            miner,
+            first_height: 1,
+            last_height: 3,
+            count: 3,
+            block_root: root,
+            pk: Some(pk.clone()),
+            sig: Vec::new(),
+        };
+        sign_seal(&sk, &pk, &mut s1).unwrap();
+        let no_reg = |_a: &[u8; 33]| -> Option<Vec<u8>> { None };
+        let sealed_empty = |_a: &[u8; 33]| Vec::new();
+        let rel = match validate_seal(
+            &s1,
+            &SealCtx {
+                current_height: 4,
+                hash_of: &hash_of,
+                mined_by: &mined_by,
+                pk_of: &no_reg,
+                sealed_of: &sealed_empty,
+            },
+        ) {
+            crate::v03::SealVerdict::Valid(r) => r,
+            other => panic!("first seal must validate, got {other:?}"),
+        };
+        st.advance_block_v03(4, miner, &[], 0, &[rel]).unwrap();
+        // the stored range carries the full face (slice-b recording)
+        let stored = &st.sealed_ranges.get(&miner).unwrap()[0];
+        assert_eq!((stored.first, stored.last), (1, 3));
+        assert_eq!(stored.count, 3);
+        assert_eq!(stored.sig, s1.sig);
+        assert_eq!(stored.pk.as_deref(), Some(pk.as_slice()));
+
+        // a fully valid overlapping seal ([2..=4], mined {2,3,4}, different
+        // root) -> DoubleSeal whose PRIOR face is the complete original
+        let leaves_b: Vec<[u8; 32]> = [2u64, 3, 4]
+            .iter()
+            .map(|&h| seal_leaf(h, &fake_hash(h)))
+            .collect();
+        let root_b = merkle_root(&leaves_b);
+        let s2 = signed_seal(&sk, &pk, 2, 4, 3, root_b, false);
+        {
+            let sealed_of = |a: &[u8; 33]| -> Vec<SealedRange> {
+                st.sealed_ranges.get(a).cloned().unwrap_or_default()
+            };
+            let reg = st.pubkeys.clone();
+            let pk_of = move |a: &[u8; 33]| reg.get(a).cloned();
+            let ctx = SealCtx {
+                current_height: 5,
+                hash_of: &hash_of,
+                mined_by: &mined_by,
+                pk_of: &pk_of,
+                sealed_of: &sealed_of,
+            };
+            match validate_seal(&s2, &ctx) {
+                crate::v03::SealVerdict::DoubleSeal { evidence, against, .. } => {
+                    assert_eq!(against, (1, 3, root));
+                    let prior = &evidence.1;
+                    assert_eq!((prior.first_height, prior.last_height), (1, 3));
+                    assert_eq!(prior.block_root, root);
+                    assert_eq!(prior.count, 3, "prior face carries the real count");
+                    assert_eq!(prior.sig, s1.sig, "prior face carries the real signature");
+                    assert!(
+                        prior.carries_pk && prior.pk.as_deref() == Some(pk.as_slice()),
+                        "prior face carries the real pk"
+                    );
+                    assert_eq!(evidence.0.block_root, root_b);
+                }
+                other => panic!("overlapping different-root must be DoubleSeal, got {other:?}"),
+            }
+        }
     }
 }

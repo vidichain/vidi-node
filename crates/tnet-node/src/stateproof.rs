@@ -188,8 +188,9 @@ pub fn state_leaves(st: &StateV03) -> Vec<[u8; 32]> {
         leaves.push(pubkey_leaf(addr, pk));
     }
     for (addr, ranges) in &st.sealed_ranges {
-        for (first, last, root) in ranges {
-            leaves.push(sealed_leaf(addr, *first, *last, root));
+        for r in ranges {
+            // leaf inputs FROZEN (slice b): count/sig/pk stay out of the tree
+            leaves.push(sealed_leaf(addr, r.first, r.last, &r.block_root));
         }
     }
     for (addr, (total, height)) in &st.slashed {
