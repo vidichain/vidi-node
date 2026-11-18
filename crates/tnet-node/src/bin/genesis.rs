@@ -2839,6 +2839,12 @@ mod s2_wal_tests {
     /// tx is mined into a real accepted block -> restart again -> exactly the
     /// other 2 remain (WAL convergence). Ports 19810/19811 are the dedicated
     /// drill segment; artifacts stay on disk for postmortem.
+    ///
+    /// Prerequisite (non-hermetic by design): the test spawns the run artifact
+    /// from `<target>/<profile>/vidid-genesis.exe`, resolved off current_exe().
+    /// A clean `cargo test -p tnet-node --bin vidid-genesis` may not build that
+    /// artifact — run `cargo build -p tnet-node` first (2026-11-18 lane-B
+    /// review record: fresh per-lane target went red until the build ran).
     #[test]
     fn s2_gate_kill9_restart_restores_pool_and_converges() {
         let exe = std::env::current_exe().expect("current_exe");
