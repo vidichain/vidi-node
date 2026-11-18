@@ -66,14 +66,15 @@
 //!    adjudicate it against the reference.
 //! 9. **Coinbase & staking income** — the miner share is escrowed, NOT paid to
 //!    the balance (escrow face is out of scope below); the stake share funds a
-//!    pro-rata distribution over locked balances on the `stake::STAKE_PER_BLOCK`
-//!    basis with integer floor division; unpaid remainder (incl. the block's
-//!    own stake share shortfall vs. the basis) saturates into the pool. Basis:
-//!    state_v03 module header step 6 ("stake share split pro-rata with pool
-//!    carry (v0.2 split mechanics)"), public const `stake::STAKE_PER_BLOCK`
-//!    (= 150e9), `spec4`'s "+300e9 staking income: alice is the sole staker"
-//!    assertion pinning the basis, `spec2`'s "miner share is escrowed, not
-//!    paid" assertion.
+//!    pro-rata distribution over locked balances on the basis of THIS BLOCK's
+//!    `coinbase_stake` (the 30% budget actually minted at h) with integer
+//!    floor division; the unpaid remainder (budget − paid) carries into the
+//!    pool. Basis: state_v03 module header step 6, as corrected by the P0 fix
+//!    (2026-11-18): the old `stake::STAKE_PER_BLOCK` constant basis credited
+//!    `paid` with no source and minted supply out of nothing the moment
+//!    locked > 0; the differential review surfaced it and the reference was
+//!    fixed to the per-block budget (floor division keeps paid ≤ budget by
+//!    construction, `spec4` now pins the per-block values).
 //! 10. **Zero-amount ops never panic** — a 0-amount send/lock from an address
 //!     with no balance entry succeeds (and registers on first spend); a
 //!     nonzero amount without funds still fails closed. Basis: public test
@@ -101,7 +102,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use tnet_core::state_v03::StateV03;
-use tnet_core::stake::{MATURITY, STAKE_PER_BLOCK};
+use tnet_core::stake::MATURITY;
 use tnet_core::v03::{
     addr_bytes_of_pk, addr_str, coinbase_for, tx_weight, BatchOp, TxV03, TX_KIND_BATCH,
     TX_KIND_LOCK, TX_KIND_SEND, TX_KIND_UNLOCK,
@@ -165,7 +166,8 @@ pub fn fold_block(
     for t in txs {
         tips += apply_tx(st, h, t, base_fee)?;
     }
-    // step 5: coinbase + staking income + tips (rule 9)
+    // step 5: coinbase + staking income + tips (rule 9) — the split basis is
+    // THIS BLOCK's coinbase_stake (P0 mirror, 2026-11-18), not a constant.
     let (_coinbase_miner, coinbase_stake) = coinbase_for(h);
     let total_locked: u64 = st.accounts.values().map(|a| a.locked).sum();
     let mut paid: u64 = 0;
@@ -178,7 +180,7 @@ pub fn fold_block(
             .map(|(addr, a)| {
                 (
                     *addr,
-                    ((STAKE_PER_BLOCK as u128) * (a.locked as u128) / (total_locked as u128))
+                    ((coinbase_stake as u128) * (a.locked as u128) / (total_locked as u128))
                         as u64,
                 )
             })
@@ -499,12 +501,13 @@ mod tests {
         assert_eq!(st.accounts.get(&alice).unwrap().unlocking.len(), 1);
         let bal_before_claim = st.accounts.get(&alice).unwrap().balance;
         // h = mature: claim (+150 back to balance) AND staking income for this
-        // block (alice is still the sole staker over locked 250 -> full basis)
+        // block (alice is still the sole staker over locked 250 -> this
+        // block's whole stake budget)
         fold_block(&mut st, 2 + MATURITY, miner, &[], 0).unwrap();
         assert!(st.accounts.get(&alice).unwrap().unlocking.is_empty());
         assert_eq!(
             st.accounts.get(&alice).unwrap().balance,
-            bal_before_claim + 150 + STAKE_PER_BLOCK
+            bal_before_claim + 150 + coinbase_for(2 + MATURITY).1
         );
     }
 
@@ -549,9 +552,9 @@ mod tests {
             .contains("insufficient balance"));
     }
 
-    /// Rule 9 floor arithmetic: stakers 150 and 33 over basis 150e9 give
-    /// 122_950_819_672 and 27_049_180_327 (sum 149_999_999_999, 1-atom floor
-    /// remainder unpaid), computed with integer division.
+    /// Rule 9 floor arithmetic (P0 mirror, 2026-11-18): stakers 150 and 33
+    /// split THIS block's coinbase_stake pro-rata with floor division; paid +
+    /// pool carry must conserve the block's 30% budget exactly.
     #[test]
     fn staking_pro_rata_floor() {
         let mut st = FoldState::default();
@@ -560,6 +563,8 @@ mod tests {
         let miner = kp(0xe3).2;
         st.fund(alice, 1_000);
         st.fund(bob, 1_000);
+        let a0 = st.accounts.get(&alice).unwrap().balance;
+        let b0 = st.accounts.get(&bob).unwrap().balance;
         // fund both, then register via first-spend inline-pk locks in one block;
         // the block-tail staking step already pays shares for this lock set
         let mk_lock = |who: [u8; 33], tag: u8, amount: u64, nonce: u64| TxV03 {
@@ -586,21 +591,40 @@ mod tests {
         .unwrap();
         assert_eq!(st.accounts.get(&alice).unwrap().locked, 150);
         assert_eq!(st.accounts.get(&bob).unwrap().locked, 33);
-        // staking income for this block: shares over basis 150e9
-        let a_share = ((STAKE_PER_BLOCK as u128) * 150 / 183) as u64;
-        let b_share = ((STAKE_PER_BLOCK as u128) * 33 / 183) as u64;
-        assert_eq!(a_share, 122_950_819_672);
-        assert_eq!(b_share, 27_049_180_327);
-        assert_eq!(a_share + b_share, STAKE_PER_BLOCK - 1);
+        // h=1 block-tail paid floor shares over THIS block's budget (P0 mirror);
+        // the lock ops themselves debited balance->locked, so add those back to
+        // isolate the staking income.
+        let base1 = coinbase_for(1).1;
+        let a_paid1 = st.accounts.get(&alice).unwrap().balance - (a0 - 150);
+        let b_paid1 = st.accounts.get(&bob).unwrap().balance - (b0 - 33);
+        assert_eq!(a_paid1, ((base1 as u128) * 150 / 183) as u64);
+        assert_eq!(b_paid1, ((base1 as u128) * 33 / 183) as u64);
+        assert!(
+            a_paid1 + b_paid1 <= base1,
+            "paid {} over budget {}",
+            a_paid1 + b_paid1,
+            base1
+        );
+        assert_eq!(
+            a_paid1 + b_paid1 + st.pool,
+            base1,
+            "h=1 stake budget must be exactly conserved"
+        );
         let a_before = st.accounts.get(&alice).unwrap().balance;
         let b_before = st.accounts.get(&bob).unwrap().balance;
-        // advance an empty block: both staked accounts earn their floor share
+        let pool_before = st.pool;
+        // advance an empty block: floor shares over h=2's own budget
         fold_block(&mut st, 2, miner, &[], 0).unwrap();
+        let base2 = coinbase_for(2).1;
+        let a_paid2 = st.accounts.get(&alice).unwrap().balance - a_before;
+        let b_paid2 = st.accounts.get(&bob).unwrap().balance - b_before;
+        assert_eq!(a_paid2, ((base2 as u128) * 150 / 183) as u64);
+        assert_eq!(b_paid2, ((base2 as u128) * 33 / 183) as u64);
         assert_eq!(
-            st.accounts.get(&alice).unwrap().balance,
-            a_before + a_share
+            a_paid2 + b_paid2 + (st.pool - pool_before),
+            base2,
+            "h=2 stake budget must be exactly conserved"
         );
-        assert_eq!(st.accounts.get(&bob).unwrap().balance, b_before + b_share);
     }
 
     /// Rule 7 fee wiring: fee below base charge rejects with no burn; fee ==
