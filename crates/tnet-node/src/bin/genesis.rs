@@ -879,20 +879,30 @@ fn validate_body_seals(
     let mut releases = Vec::new();
     let mut offenders = Vec::new();
     for sl in &b.body.seals {
+        // GEN-3: rows/hashes are TAIL-relative on a fast-sync replica (they
+        // start at the snapshot checkpoint + 1), so a height never indexes
+        // directly — verify the row's own header height and answer None for
+        // anything this chain view does not actually hold.
         let hash_of = |hh: u64| -> Option<[u8; 32]> {
             if hh == 0 {
-                Some(view.anchor)
-            } else if hh >= 1 && hh <= view.hashes.len() as u64 {
+                return Some(view.anchor);
+            }
+            let row_ok = view
+                .rows
+                .get(hh.checked_sub(1)? as usize)
+                .is_some_and(|r| r.block.header.height == hh);
+            if row_ok {
                 Some(view.hashes[(hh - 1) as usize])
             } else {
                 None
             }
         };
         let mined_by = |hh: u64, m: &[u8; 33]| -> Option<[u8; 32]> {
-            if hh >= 1
-                && hh <= view.rows.len() as u64
-                && view.rows[(hh - 1) as usize].block.header.miner == *m
-            {
+            let mined_here = view
+                .rows
+                .get(hh.checked_sub(1)? as usize)
+                .is_some_and(|r| r.block.header.height == hh && r.block.header.miner == *m);
+            if mined_here {
                 hash_of(hh)
             } else {
                 None
@@ -951,11 +961,10 @@ fn accept_phase1(
     let prev_ts = c.rows.last().map(|r| r.block.header.ts).unwrap_or(0);
     validate_ts_v03(&b.header, prev_ts, now_s())?;
     let exp_bits = bits_for_height_v03(b.header.height, |hh| {
-        if hh == 0 || hh > c.tip_height() {
-            0
-        } else {
-            c.rows[(hh - 1) as usize].block.header.ts
-        }
+        // GEN-3: height-checked — a full chain answers every hh ≤ tip; a
+        // fast-sync replica answers only its held tail (it never validates
+        // against history it does not hold)
+        row_at(&c, hh).map(|r| r.block.header.ts).unwrap_or(0)
     });
     if b.header.bits as u32 != exp_bits {
         return Err(format!(
@@ -1377,6 +1386,48 @@ struct GossipCtx {
     gossip_addr: Option<String>,
 }
 
+/// RAII fan registration (GEN-8): the slot exists exactly as long as the
+/// connection thread — clean exit and panic unwind both release it.
+struct FanGuard {
+    fans: Arc<Mutex<Vec<(SocketAddr, Arc<Mutex<TcpStream>>)>>>,
+    peer: SocketAddr,
+}
+
+impl FanGuard {
+    fn register(
+        ctx: &GossipCtx,
+        peer: SocketAddr,
+        writer: Arc<Mutex<TcpStream>>,
+    ) -> Self {
+        lock_ok(&ctx.fans).push((peer, writer));
+        Self {
+            fans: ctx.fans.clone(),
+            peer,
+        }
+    }
+}
+
+impl Drop for FanGuard {
+    fn drop(&mut self) {
+        lock_ok(&self.fans).retain(|(a, _)| *a != self.peer);
+    }
+}
+
+/// Height-checked row lookup (GEN-3): a full chain holds rows at heights
+/// 1..=n, so rows[h-1] is the block at h — but a fast-sync replica holds
+/// only the tail (its rows start at the snapshot checkpoint + 1), where
+/// absolute indexing both panics past the vec and silently mis-answers
+/// inside it. Always verify the header's own height; None means this node
+/// does not hold height h, whatever its tip says.
+fn row_at<'a>(c: &'a Chain, h: u64) -> Option<&'a Row> {
+    if h == 0 {
+        return None;
+    }
+    c.rows
+        .get((h - 1) as usize)
+        .filter(|r| r.block.header.height == h)
+}
+
 fn send_frame(w: &mut TcpStream, mtype: u8, payload: &[u8]) -> Result<(), String> {
     let f = frame(mtype, payload);
     w.write_all(&f).map_err(|e| format!("frame send: {e}"))
@@ -1627,13 +1678,17 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
     let h = c.tip_height() + 1;
     let prev = c.tip_hash();
     let prev_ts = c.rows.last().map(|r| r.block.header.ts).unwrap_or(0);
+    // GEN-3: a fast-sync replica holds only the tail — the retarget closure
+    // below would read pre-checkpoint timestamps it does not have. Mining
+    // needs the full chain; refuse loudly instead of fabricating a schedule
+    // (or panicking on the absolute index).
+    if c.snapshot_at.is_some() {
+        return serde_json::json!({"err": "mining template unavailable on a fast-sync \
+            replica (pre-checkpoint history not held)"});
+    }
     // node-side retarget: the exact closure shape accept_phase1 enforces
     let bits = bits_for_height_v03(h, |hh| {
-        if hh == 0 || hh > c.tip_height() {
-            0
-        } else {
-            c.rows[(hh - 1) as usize].block.header.ts
-        }
+        row_at(&c, hh).map(|r| r.block.header.ts).unwrap_or(0)
     });
     // shared immutable view for seal validation (same shape accept_phase1 and
     // the ledger replay build)
@@ -1770,7 +1825,17 @@ fn ordering_conn_loop(sock: TcpStream, peer: SocketAddr, ctx: GossipCtx) {
                         write_varint(&mut buf, end - from + 1);
                         let mut bad = false;
                         for h in from..=end {
-                            match encode_block_v03(&c.rows[(h - 1) as usize].block) {
+                            // GEN-3: height-checked — this node answers only the
+                            // heights it actually holds (a fast-sync replica's
+                            // tail never mis-answers by index; it NAKs honestly)
+                            let Some(row) = row_at(&c, h) else {
+                                eprintln!(
+                                    "gossip: GET asked for h={h} which this node does not hold"
+                                );
+                                bad = true;
+                                break;
+                            };
+                            match encode_block_v03(&row.block) {
                                 Ok(face) => {
                                     write_varint(&mut buf, face.len() as u64);
                                     buf.extend_from_slice(&face);
@@ -1881,8 +1946,16 @@ fn run_gossip_listener(ctx: GossipCtx, addr: String) {
             Ok((_, _, peer_role)) => {
                 println!("gossip: peer {peer} connected role={peer_role}");
                 let writer = Arc::new(Mutex::new(sock.try_clone().expect("clone fan writer")));
-                lock_ok(&ctx.fans).push((peer, writer));
-                std::thread::spawn(move || ordering_conn_loop(sock, peer, ctx));
+                // GEN-8: registration rides a RAII guard owned by the
+                // connection thread — a panic in the loop (or anywhere below)
+                // unwinds through the guard and the fan slot is released.
+                // Without it, every panic permanently leaks a slot and 16
+                // dead peers weld the gossip listener shut.
+                let guard = FanGuard::register(&ctx, peer, writer.clone());
+                std::thread::spawn(move || {
+                    let _guard = guard;
+                    ordering_conn_loop(sock, peer, ctx);
+                });
             }
         }
     }
@@ -2272,7 +2345,22 @@ fn follower_on_blks(ctx: &GossipCtx, blocks: Vec<BlockV03>) {
             }
         }
     }
-    // fork point = last height where the local and ordering hashes agree
+    // fork point = last height where the local and ordering hashes agree.
+    // GEN-2 precondition: a fork batch claims to be the whole branch from
+    // height 1, so its heights must be exactly 1..=n — anything else would
+    // index the hash vecs past their end (a peer claiming heights
+    // [1, 999999] panics the naive scan). Height-monotonic or refused.
+    for (i, b) in blocks.iter().enumerate() {
+        if b.header.height != i as u64 + 1 {
+            eprintln!(
+                "gossip: fork batch height {} at position {} (want {}) — malformed, ignored",
+                b.header.height,
+                i + 1,
+                i as u64 + 1
+            );
+            return;
+        }
+    }
     enum Outcome {
         Plan(
             tnet_core::fork_choice::ReorgPlan,
@@ -2524,14 +2612,18 @@ fn follower_conn_loop(sock: TcpStream, ctx: GossipCtx) -> String {
                                 else {
                                     return None;
                                 };
-                                if pos + (len as usize) > payload.len() {
+                                // GEN-1: a wire-supplied u64 length can wrap a naive
+                                // `pos + len` past usize — the wrap defeats the bounds
+                                // check and the slice panics. checked_add, fail-closed.
+                                let end = pos.checked_add(len as usize)?;
+                                if end > payload.len() {
                                     return None;
                                 }
-                                match decode_block_v03(&payload[pos..pos + len as usize]) {
+                                match decode_block_v03(&payload[pos..end]) {
                                     Ok(b) => blocks.push(b),
                                     Err(_) => return None,
                                 }
-                                pos += len as usize;
+                                pos = end;
                             }
                             Some(blocks)
                         });
@@ -2864,7 +2956,13 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
                 }
                 let req: serde_json::Value = match serde_json::from_str(line.trim()) {
                     Ok(v) => v,
-                    Err(_) => continue,
+                    // GEN-4: a malformed line must still get one written reply —
+                    // silence breaks the one-line-request/one-line-answer contract
+                    // and hangs a client waiting for its answer.
+                    Err(_) => {
+                        let _ = writeln!(&mut w, r#"{{"err":"bad json"}}"#);
+                        continue;
+                    }
                 };
                 let resp = match req.as_object().map(|o| o.keys().next().cloned()).flatten() {
                     Some(k) if k == "tip" => {
@@ -3246,12 +3344,22 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
                                 "err": format!("no block at h={h} (tip={})", c.tip_height())
                             })
                         } else {
-                            match tnet_core::v03::encode_block_v03(&c.rows[(h - 1) as usize].block)
-                            {
-                                Ok(face) => {
-                                    serde_json::json!({"block": {"h": h, "face": hexs(&face)}})
+                            match row_at(&c, h) {
+                                Some(row) => {
+                                    match tnet_core::v03::encode_block_v03(&row.block) {
+                                        Ok(face) => {
+                                            serde_json::json!({"block": {"h": h, "face": hexs(&face)}})
+                                        }
+                                        Err(e) => {
+                                            serde_json::json!({"err": format!("encode: {e}")})
+                                        }
+                                    }
                                 }
-                                Err(e) => serde_json::json!({"err": format!("encode: {e}")}),
+                                None => serde_json::json!({"err": format!(
+                                    "block h={h} is not held by this node (tip={}; fast-sync \
+                                        replicas answer only their held tail)",
+                                    c.tip_height()
+                                )}),
                             }
                         }
                     }

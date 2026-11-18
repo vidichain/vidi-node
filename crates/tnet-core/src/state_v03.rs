@@ -256,7 +256,12 @@ impl StateV03 {
         while i < self.unlocking.len() {
             if self.unlocking[i].2 <= h {
                 let (addr, amt, _) = self.unlocking[i].clone();
-                *self.balances.entry(addr).or_insert(0) += amt;
+                // GEN-5: consensus-path credits are checked — an overflow is a
+                // typed abort, never a silent wrap
+                let cur = self.balances.entry(addr).or_insert(0);
+                *cur = cur
+                    .checked_add(amt)
+                    .ok_or_else(|| "balance overflow (matured unlock claim)".to_string())?;
                 self.unlocking.remove(i);
             } else {
                 i += 1;
@@ -267,7 +272,9 @@ impl StateV03 {
         for entries in self.escrow.values_mut() {
             entries.retain(|(eh, amt)| {
                 if h.saturating_sub(*eh) > ESCROW_WINDOW {
-                    burned_now += *amt;
+                    // local accumulator only (window-bounded); the global
+                    // counter below is the checked boundary
+                    burned_now = burned_now.saturating_add(*amt);
                     false
                 } else {
                     true
@@ -275,7 +282,10 @@ impl StateV03 {
             });
         }
         self.escrow.retain(|_, v| !v.is_empty());
-        self.escrow_burned += burned_now;
+        self.escrow_burned = self
+            .escrow_burned
+            .checked_add(burned_now)
+            .ok_or_else(|| "escrow_burned counter overflow".to_string())?;
         // 3) releases + sealed-range recording
         for r in &releases {
             let mut released: u64 = 0;
@@ -283,7 +293,8 @@ impl StateV03 {
             if let Some(entries) = self.escrow.get_mut(&r.miner_addr) {
                 entries.retain(|(eh, amt)| {
                     if *eh >= r.first && *eh <= r.last {
-                        released += *amt;
+                        // local accumulator only; checked at the two counters below
+                        released = released.saturating_add(*amt);
                         false
                     } else {
                         true
@@ -294,8 +305,14 @@ impl StateV03 {
             if now_empty {
                 self.escrow.remove(&r.miner_addr);
             }
-            *self.balances.entry(r.miner_addr).or_insert(0) += released;
-            self.escrow_claimed += released;
+            let cur = self.balances.entry(r.miner_addr).or_insert(0);
+            *cur = cur
+                .checked_add(released)
+                .ok_or_else(|| "balance overflow (release claim)".to_string())?;
+            self.escrow_claimed = self
+                .escrow_claimed
+                .checked_add(released)
+                .ok_or_else(|| "escrow_claimed counter overflow".to_string())?;
             self.sealed_ranges.entry(r.miner_addr).or_default().push(SealedRange {
                 first: r.first,
                 last: r.last,
@@ -353,19 +370,30 @@ impl StateV03 {
                 let share =
                     ((coinbase_stake as u128) * (*amt as u128) / (total_locked as u128)) as u64;
                 if share > 0 {
-                    *distributed.entry(*addr).or_insert(0) += share;
-                    paid += share;
+                    let cur = distributed.entry(*addr).or_insert(0);
+                    *cur = cur
+                        .checked_add(share)
+                        .ok_or_else(|| "stake share overflow (distributed)".to_string())?;
+                    paid = paid
+                        .checked_add(share)
+                        .ok_or_else(|| "stake share overflow (paid)".to_string())?;
                 }
             }
             for (addr, share) in distributed {
-                *self.balances.entry(addr).or_insert(0) += share;
+                let cur = self.balances.entry(addr).or_insert(0);
+                *cur = cur
+                    .checked_add(share)
+                    .ok_or_else(|| "balance overflow (stake share)".to_string())?;
             }
         }
         let carry = coinbase_stake.saturating_sub(paid);
         self.pool += carry;
         // tips are miner income outside the 350 share (direct balance credit)
         if tip_to_miner > 0 {
-            *self.balances.entry(miner).or_insert(0) += tip_to_miner;
+            let cur = self.balances.entry(miner).or_insert(0);
+            *cur = cur
+                .checked_add(tip_to_miner)
+                .ok_or_else(|| "balance overflow (miner tip)".to_string())?;
         }
         Ok(())
     }
@@ -475,7 +503,11 @@ impl StateV03 {
                 // balance entry must not panic on unwrap (fail-closed reject,
                 // never a torn rpc thread)
                 *self.balances.entry(from).or_insert(0) -= amount;
-                *self.locked.entry(from).or_insert(0) += amount;
+                // GEN-5: credits are checked like the debits are guarded
+                let cur = self.locked.entry(from).or_insert(0);
+                *cur = cur
+                    .checked_add(amount)
+                    .ok_or_else(|| "locked overflow (lock op)".to_string())?;
             }
             TX_KIND_UNLOCK => {
                 // fail-closed on every degenerate path (BUG-1 fix): a signed
@@ -507,7 +539,11 @@ impl StateV03 {
                     return Err(format!("insufficient balance: {bal} < {amount}"));
                 }
                 *self.balances.entry(from).or_insert(0) -= amount;
-                *self.balances.entry(to).or_insert(0) += amount;
+                // GEN-5: credits are checked like the debits are guarded
+                let cur = self.balances.entry(to).or_insert(0);
+                *cur = cur
+                    .checked_add(amount)
+                    .ok_or_else(|| "balance overflow (send)".to_string())?;
             }
             k => return Err(format!("op kind {k} undefined")),
         }

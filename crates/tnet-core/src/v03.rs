@@ -668,7 +668,8 @@ fn decode_seal(r: &mut Reader) -> Result<SealV03, String> {
     }
     let first_height = r.varint("seal first").map_err(b2s)?;
     let last_height = r.varint("seal last").map_err(b2s)?;
-    let count = r.varint("seal count").map_err(b2s)? as u32;
+    let count = u32::try_from(r.varint("seal count").map_err(b2s)?)
+        .map_err(|_| "seal count exceeds u32".to_string())?;
     let block_root: [u8; 32] = r
         .take(32, "seal block_root")
         .map_err(b2s)?
@@ -884,7 +885,8 @@ fn decode_header(r: &mut Reader) -> Result<HeaderV03, String> {
     if miner[0] != 0x01 {
         return Err("miner address ver byte != 0x01 (fail-closed)".into());
     }
-    let tx_count = r.varint("tx_count").map_err(b2s)? as u32;
+    let tx_count = u32::try_from(r.varint("tx_count").map_err(b2s)?)
+        .map_err(|_| "tx_count exceeds u32".to_string())?;
     if tx_count as usize > MAX_TXS {
         return Err(format!("tx_count {tx_count} exceeds MAX_TXS={MAX_TXS}"));
     }
@@ -977,7 +979,8 @@ fn encode_body(w: &mut Writer, b: &BodyV03) -> Result<(), String> {
 fn decode_body(r: &mut Reader, hdr_counts: (u32, u32, u32)) -> Result<BodyV03, String> {
     let (tx_count, seals_count, vouches_count) = hdr_counts;
     // the body segment carries its own count; it must match the header's
-    let body_tx_count = r.varint("body tx_count").map_err(b2s)? as u32;
+    let body_tx_count = u32::try_from(r.varint("body tx_count").map_err(b2s)?)
+        .map_err(|_| "body tx_count exceeds u32".to_string())?;
     if body_tx_count != tx_count {
         return Err(format!(
             "tx count mismatch header={tx_count} body={body_tx_count}"
