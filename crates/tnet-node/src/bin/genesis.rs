@@ -42,6 +42,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod stateproof;
 #[path = "../limits.rs"]
 mod limits;
+// Lane B (2026-11-18): the tx-signature precheck with same-block first-spend
+// registration — pure, shared with the integration tests via this wiring.
+#[path = "../first_spend.rs"]
+mod first_spend;
 
 /// E7: submit-verb rate limiter, per peer IP (120/min — a spam backstop,
 /// generous against honest use).
@@ -54,7 +58,7 @@ use tnet_core::state_v03::{state_root_v03, StateV03};
 use tnet_core::v03::{
     assemble_block, bits_for_height_v03, block_hash_v03, decode_block_v03, decode_seal_v03,
     decode_tx_v03, encode_block_v03, encode_seal_v03, encode_tx_v03, genesis_anchor, merkle_root,
-    pow_seed_v03, seal_id_v03, tx_id_v03, tx_root_of_body, tx_sign_msg, validate_seal,
+    pow_seed_v03, seal_id_v03, tx_id_v03, tx_root_of_body, validate_seal,
     validate_state_root_rule, validate_ts_v03, vouch_id_v03, AssembleParams, BlockV03, BodyV03,
     SealCtx, SealRelease, SealV03, SealVerdict, SealedRange, TxV03, CHAIN_ID_TESTNET,
     FEES_ACTIVE, MAX_SEALS,
@@ -872,17 +876,12 @@ fn state_transition(
     releases: &[SealRelease],
     offenders: &[[u8; 33]],
 ) -> Result<(), String> {
-    for t in &b.body.txs {
-        let pk = t
-            .first_pk
-            .clone()
-            .or_else(|| proj.pubkeys.get(&t.from).cloned())
-            .ok_or("tx spend from an unregistered address (no pk)")?;
-        let msg = tx_sign_msg(t)?;
-        if !tnet_core::keys::verify(&pk, &msg, &t.sig) {
-            return Err("tx signature invalid".into());
-        }
-    }
+    // Lane B (2026-11-18): same-block first-spend registration — the precheck
+    // mirrors apply_tx's per-tx sequential registry (see first_spend.rs): a
+    // registering tx makes `from` spendable WITHOUT a pk for the txs after it
+    // in this same block. The old snapshot-only resolution rejected blocks the
+    // state machine accepts (liveness bug).
+    first_spend::verify_block_tx_signatures(&proj.pubkeys, &b.body.txs)?;
     // §4.3: slash offenders BEFORE advancing (zeroed balances are then credited
     // only by surviving releases — deterministic for every implementation)
     for off in offenders {
@@ -2941,7 +2940,7 @@ mod s2_wal_tests {
     use std::collections::BTreeSet;
     use tnet_core::keys;
     use tnet_core::state_v03::zero_addr;
-    use tnet_core::v03::{addr_bytes_of_pk, TX_KIND_LOCK};
+    use tnet_core::v03::{addr_bytes_of_pk, tx_sign_msg, TX_KIND_LOCK};
     use tnet_core::START_BITS;
 
     /// Deterministic test key + a real ML-DSA-87-signed zero-amount lock tx
