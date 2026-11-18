@@ -15,7 +15,7 @@
 //! - `--mode pruned`: ACCEPTED BUT NOT IMPLEMENTED — runs with full retention and
 //!   a loud startup warning; body pruning lands with A4's block index.
 //!
-//! Wire face (frozen contract, `.local` ops doc 2026-11-17):
+//! Wire face (frozen contract, ops doc 2026-11-17):
 //! frames `[u32 LE payload+2][u8 ver=1][u8 mtype][payload]`, mtypes
 //! HELLO=1/TIP=2/BLOCK=3/TXS=4/HIT=5/NAK=6/GET=7/BLKS=8,
 //! Hello = varint(chain_id)+u8(wire ver)+u8(role), chain_id/wire mismatch
