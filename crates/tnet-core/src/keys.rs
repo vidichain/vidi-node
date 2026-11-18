@@ -255,7 +255,7 @@ mod tests {
     /// Frozen deterministic-signing KAT (v0.2, rnd=0). If any fips204 upgrade
     /// changes signature output, this test explodes BEFORE anything ships.
     /// These values are cross-checked against the M5 cross-machine probe
-    /// (same seed formula -> identical pk fingerprint on win-221).
+    /// (same seed formula -> identical pk fingerprint across machines).
     #[test]
     fn kat_frozen_deterministic_signing() {
         const KAT_SIG_SHA256: &str =

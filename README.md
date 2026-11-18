@@ -18,6 +18,7 @@ height-gated).
 |---|---|
 | `crates/tnet-core/` | block format + canonical KV-LF serialization + cheap validation + coinbase (70/30 staking split) + staking state machine (lock/unlock/slashing) + difficulty retarget v1/v2 + text KATs (`vectors/tnet-core/`, compile-time `include_str!` dependencies) |
 | `crates/tnet-node/` | `vidid-test` node binary (gossip / ledger / RPC / miner GPU-verify service) + `vidi-wallet` CLI |
+| `crates/tnet-second-impl/` | independent second implementation of the state folds — a published audit asset, differentially cross-checked against `tnet-core` (it caught the constant-basis staking-split bug fixed in 2026-11-18) |
 
 ## Build and test
 
@@ -29,7 +30,8 @@ The workspace builds from a fresh clone — the text KATs are committed and no
 model weights or generated vectors are needed.
 
 Cross-workspace note: `tnet-core` depends on `pow2-pcg64` from the sibling
-`vidi-kernels` workspace via a relative path (valid within this monorepo).
+`vidi-kernels` workspace — a relative path inside the development monorepo,
+a git dependency pinned by tag in the published standalone repos.
 
 Testnet tokens have no value.
 

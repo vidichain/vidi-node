@@ -850,7 +850,7 @@ fn vdel_t6_recompute_divergence_rejects() {
 }
 
 /// T7 (V2-3, the 2026-11-18 live fleet scenario): the hit-carried primary AND
-/// the configured `--miner-rpc` are dead (the lab tunnel carried both), but a
+/// the configured `--miner-rpc` are dead (the secondary tunnel carried both), but a
 /// `--verify-pool` third endpoint is alive -> the chain walks two transport
 /// failures and the pool endpoint accepts the block.
 #[test]
