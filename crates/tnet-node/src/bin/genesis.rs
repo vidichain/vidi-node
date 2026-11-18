@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -62,6 +62,24 @@ mod logrotate;
 
 const MAX_LEDGER_TXS: usize = MAX_TXS;
 const CONN_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// V2-1/V2-2 (2026-11-18): the hit channel emits `{"hitp":...}` progress
+/// lines while the acceptance chain (GPU verify delegation) runs, so the
+/// miner's reply wait can tell "verifying" from "connection lost". Off by
+/// default (`TN_HIT_HEARTBEAT=1` at the deploy window) — an old miner reads
+/// ONE line and would see the heartbeat as a decode failure; same-window
+/// miner upgrade consumes it and re-arms its quiet deadline.
+const HIT_HEARTBEAT_SECS: Duration = Duration::from_secs(5);
+
+/// V2-2/V2-3 (2026-11-18): the verify-delegation answer is read as a LINE
+/// LOOP — `{"vrb":...}` heartbeats re-arm the quiet deadline, the `{"vr":...}`
+/// answer returns, silence longer than TN_VERIFY_QUIET_SECS (default below)
+/// is a Transport error and walks the endpoint chain. The default must cover
+/// the slowest honest SILENT verify (cuda 56.6s) so pre-heartbeat miners are
+/// never cut mid-recompute; heartbeat-enabled miners re-arm continuously, so
+/// the deadline then only fires on a genuinely dead session (the h=116 wedge:
+/// a 600s blind stall).
+const VERIFY_QUIET_SECS: u64 = 90;
 const GOSSIP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONNECTIONS: usize = 16;
@@ -958,6 +976,7 @@ fn accept_block(
     wal: &MempoolWal,
     miner_rpc: &str,
     hit_verify_rpc: Option<&str>,
+    verify_pool: &[String],
     mode: Mode,
 ) -> Result<[u8; 32], String> {
     let skip_gpu = skip_gpu_env();
@@ -968,7 +987,7 @@ fn accept_block(
     };
     state_transition(&mut proj, b, &releases, &offenders)?;
     let gpu_flag = if !skip_gpu && mode.is_ordering_family() {
-        gpu_recompute(b, miner_rpc, hit_verify_rpc)?;
+        gpu_recompute(b, miner_rpc, hit_verify_rpc, verify_pool)?;
         true
     } else {
         false
@@ -988,9 +1007,13 @@ fn skip_gpu_env() -> bool {
 ///
 /// Error classes are explicit at this boundary and are never string-matched
 /// downstream:
-/// - **Transport**: `rpc_call` returned `Err` (connect failure / read timeout /
-///   response decode). For the hit-carried primary this triggers exactly one
-///   fallback attempt on the ordering's own `--miner-rpc` verifier.
+/// - **Transport**: the endpoint call returned `Err` (connect failure / read
+///   timeout / response decode / heartbeat-quiet window). The endpoint CHAIN
+///   is walked in order (V2-3, 2026-11-18): hit-carried primary, then the
+///   configured `--miner-rpc`, then the extra `--verify-pool` endpoints,
+///   deduped. Before the pool this had exactly one fallback that in the live
+///   fleet pointed at the SAME lab tunnel as the primary — a tunnel break
+///   killed the hit twice (3× 10061 at h=181).
 /// - **Semantic**: `Ok(resp)` body checks below (`vr.ok` / toks / logits_digest /
 ///   prompt_sha divergence). Never falls back — the hitting miner is the honest
 ///   recomputer of its own block, so a semantic reject is final (recorded
@@ -999,6 +1022,7 @@ fn gpu_recompute(
     b: &BlockV03,
     miner_rpc: &str,
     hit_verify_rpc: Option<&str>,
+    verify_pool: &[String],
 ) -> Result<(), String> {
     let req = serde_json::json!({
         "verify": {
@@ -1008,25 +1032,41 @@ fn gpu_recompute(
             "miner": hexs(&b.header.miner),
         }
     });
-    let resp: serde_json::Value = match hit_verify_rpc {
-        Some(primary) => {
-            println!("verify delegate: primary {primary} h={}", b.header.height);
-            match rpc_call(primary, &req, Duration::from_secs(600)) {
-                Ok(r) => r,
-                Err(e) => {
-                    println!(
-                        "verify delegate: primary {primary} transport failure ({e}); falling back to {miner_rpc}"
-                    );
-                    rpc_call(miner_rpc, &req, Duration::from_secs(600))?
+    let endpoints = verify_endpoints(hit_verify_rpc, miner_rpc, verify_pool);
+    let mut last_err = String::new();
+    let mut resp: Option<serde_json::Value> = None;
+    for (i, ep) in endpoints.iter().enumerate() {
+        let role = if i == 0 && hit_verify_rpc.is_some() {
+            "primary"
+        } else {
+            "endpoint"
+        };
+        println!("verify delegate: {role} {ep} h={}", b.header.height);
+        match rpc_call_verify(ep, &req) {
+            Ok(r) => {
+                resp = Some(r);
+                break;
+            }
+            Err(e) => {
+                last_err = e.clone();
+                match endpoints.get(i + 1) {
+                    Some(next) => println!(
+                        "verify delegate: {ep} transport failure ({e}); falling back to {next}"
+                    ),
+                    None => println!(
+                        "verify delegate: {ep} transport failure ({e}); no endpoint left in the chain"
+                    ),
                 }
             }
         }
+    }
+    let resp = match resp {
+        Some(r) => r,
         None => {
-            println!(
-                "verify delegate: fallback {miner_rpc} (no hit-carried verifier) h={}",
-                b.header.height
-            );
-            rpc_call(miner_rpc, &req, Duration::from_secs(600))?
+            return Err(format!(
+                "GPU verify delegation failed on every endpoint; last: {last_err}",
+                last_err = last_err
+            ))
         }
     };
     let ok = resp["vr"]["ok"].as_bool().unwrap_or(false);
@@ -1051,21 +1091,68 @@ fn gpu_recompute(
     Ok(())
 }
 
-fn rpc_call<T: serde::de::DeserializeOwned>(
-    addr: &str,
-    req: &serde_json::Value,
-    timeout: Duration,
-) -> Result<T, String> {
+/// V2-3 endpoint chain (pure, unit-tested): hit-carried primary, the
+/// configured fallback, then the pool extras — deduped in first-occurrence
+/// order (an endpoint that is both primary and fallback gets tried once).
+fn verify_endpoints(
+    hit_verify_rpc: Option<&str>,
+    miner_rpc: &str,
+    pool: &[String],
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(p) = hit_verify_rpc {
+        out.push(p.to_string());
+    }
+    out.push(miner_rpc.to_string());
+    for e in pool {
+        if !out.contains(e) {
+            out.push(e.clone());
+        }
+    }
+    out
+}
+
+/// V2-2/V2-3 verify-delegation call: reads a LINE LOOP instead of one line.
+/// `{"vrb":...}` heartbeats re-arm the quiet deadline (the endpoint is alive
+/// and recomputing); the `{"vr":...}` answer returns; unrelated lines are
+/// ignored (wire-forward tolerant). Silence longer than TN_VERIFY_QUIET_SECS
+/// is a Transport error — a dead session can no longer hold the acceptance
+/// for the full 600s budget (the h=116 wedge), while the default (90s)
+/// still covers the slowest honest silent verify (cuda 56.6s) so
+/// pre-heartbeat miners are never cut mid-recompute.
+fn rpc_call_verify(addr: &str, req: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let quiet: u64 = std::env::var("TN_VERIFY_QUIET_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(VERIFY_QUIET_SECS);
     let s = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
-    s.set_read_timeout(Some(timeout)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(quiet)))
+        .map_err(|e| format!("rpc {addr}: set read timeout: {e}"))?;
     let line = serde_json::to_string(req).unwrap();
     let mut w = &s;
     writeln!(w, "{line}").map_err(|e| format!("rpc send: {e}"))?;
     let mut r = BufReader::new(s);
-    let mut resp = String::new();
-    r.read_line(&mut resp)
-        .map_err(|e| format!("rpc read: {e}"))?;
-    serde_json::from_str(resp.trim()).map_err(|e| format!("rpc decode: {e}"))
+    loop {
+        let mut resp = String::new();
+        let n = r.read_line(&mut resp).map_err(|e| format!("rpc read: {e}"))?;
+        if n == 0 {
+            return Err(format!("rpc read: {addr} closed the connection"));
+        }
+        let v: serde_json::Value = match serde_json::from_str(resp.trim()) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if v.get("vr").is_some() {
+            return Ok(v);
+        }
+        if v.get("vrb").is_some() {
+            println!("verify heartbeat: {addr} {}", resp.trim());
+            r.get_ref()
+                .set_read_timeout(Some(Duration::from_secs(quiet)))
+                .map_err(|e| format!("rpc {addr}: re-arm read timeout: {e}"))?;
+            continue;
+        }
+    }
 }
 
 // ---------------- gossip transport (framed) ----------------
@@ -1079,6 +1166,10 @@ struct GossipCtx {
     data: PathBuf,
     mode: Mode,
     miner_rpc: String,
+    /// V2-3: extra verify endpoints (--verify-pool, comma-separated) walked
+    /// after the primary/--miner-rpc when the transport fails. Empty = the
+    /// pre-V2 two-endpoint behavior.
+    verify_pool: Vec<String>,
     /// S2 mempool WAL: every pool mutation fsyncs a record before memory;
     /// startup replay restores the pool (see MempoolWal).
     wal: Arc<MempoolWal>,
@@ -1523,6 +1614,7 @@ fn ordering_conn_loop(sock: TcpStream, peer: SocketAddr, ctx: GossipCtx) {
                     // gossip-relayed hits carry no verifier address; the frame
                     // is face-only, so this path keeps the configured fallback
                     None,
+                    &ctx.verify_pool,
                     ctx.mode,
                 ) {
                     Ok(_) => broadcast_block(&ctx, &b),
@@ -1666,6 +1758,7 @@ fn follower_on_blks(ctx: &GossipCtx, blocks: Vec<BlockV03>) {
                 &ctx.wal,
                 &ctx.miner_rpc,
                 None,
+                &ctx.verify_pool,
                 ctx.mode,
             ) {
                 eprintln!("gossip: BLKS apply failed at h={}: {e}", b.header.height);
@@ -1908,6 +2001,7 @@ fn follower_conn_loop(sock: TcpStream, ctx: GossipCtx) -> String {
                                 &ctx.wal,
                                 &ctx.miner_rpc,
                                 None,
+                                &ctx.verify_pool,
                                 ctx.mode,
                             ) {
                                 eprintln!("gossip: BLOCK apply failed h={}: {e}", b.header.height);
@@ -2017,6 +2111,7 @@ fn degraded_accept(b: &BlockV03, face: Vec<u8>, ctx: &GossipCtx) -> serde_json::
         &ctx.wal,
         &ctx.miner_rpc,
         None,
+        &ctx.verify_pool,
         ctx.mode,
     ) {
         Ok(h) => {
@@ -2132,6 +2227,39 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
                         })
                     }
                     Some(k) if k == "hit" => {
+                        // V2-2: while the acceptance chain (GPU verify
+                        // delegation) runs, emit `{"hitp":...}` progress lines
+                        // so the miner's reply wait can tell "verifying" from
+                        // "connection lost". Env-gated OFF by default: an old
+                        // miner reads ONE line and would see the heartbeat as
+                        // a decode failure (same-window deploy turns it on).
+                        // The thread stops (joined) before the final hitr line
+                        // is written by the loop below — no write interleave.
+                        let hb_done = Arc::new(AtomicBool::new(false));
+                        let hb_thread = if std::env::var("TN_HIT_HEARTBEAT").is_ok() {
+                            w.try_clone().ok().map(|mut hw| {
+                                let done = hb_done.clone();
+                                std::thread::spawn(move || {
+                                    while !done.load(Ordering::SeqCst) {
+                                        std::thread::sleep(HIT_HEARTBEAT_SECS);
+                                        if done.load(Ordering::SeqCst) {
+                                            break;
+                                        }
+                                        if writeln!(
+                                            hw,
+                                            "{{\"hitp\":{{\"phase\":\"verify\"}}}}"
+                                        )
+                                        .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                })
+                            })
+                        } else {
+                            None
+                        };
+                        let resp = (|| {
                         let face_hex = req["hit"]["face"].as_str().unwrap_or("");
                         let face = match unhex(face_hex) {
                             Ok(f) => f,
@@ -2183,6 +2311,7 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
                                             &ctx.wal,
                                             &ctx.miner_rpc,
                                             hit_verify_rpc.as_deref(),
+                                            &ctx.verify_pool,
                                             ctx.mode,
                                         ) {
                                             Ok(h) => {
@@ -2221,6 +2350,12 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
                                 }
                             }
                         }
+                        })();
+                        hb_done.store(true, Ordering::SeqCst);
+                        if let Some(t) = hb_thread {
+                            let _ = t.join();
+                        }
+                        resp
                     }
                     Some(k) if k == "acct" => {
                         let a_hex = req["acct"]["a"].as_str().unwrap_or("");
@@ -2495,6 +2630,7 @@ fn main() {
     let mut rpc_addr = "127.0.0.1:9211".to_string();
     let mut gossip_addr = "127.0.0.1:9212".to_string();
     let mut miner_rpc = "127.0.0.1:9222".to_string();
+    let mut verify_pool: Vec<String> = Vec::new();
     let mut peers: Vec<String> = vec![];
     let mut mode: Option<Mode> = None;
     let mut selftest = false;
@@ -2506,6 +2642,18 @@ fn main() {
             "--rpc" => rpc_addr = args.next().unwrap(),
             "--gossip" => gossip_addr = args.next().unwrap(),
             "--miner-rpc" => miner_rpc = args.next().unwrap(),
+            // V2-3: extra verify endpoints, comma-separated, walked in order
+            // after the primary/--miner-rpc on transport failures. Optional —
+            // absent means today's two-endpoint behavior (wire compat).
+            "--verify-pool" => {
+                verify_pool = args
+                    .next()
+                    .unwrap_or_default()
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
             "--mode" => mode = Mode::parse(&args.next().unwrap_or_default()),
             "--selftest" => selftest = true,
             x => panic!("unknown arg {x}"),
@@ -2562,6 +2710,7 @@ fn main() {
         data: data.clone(),
         mode,
         miner_rpc: miner_rpc.clone(),
+        verify_pool: verify_pool.clone(),
         wal,
         uplink: Arc::new(Mutex::new(None)),
         fans: Arc::new(Mutex::new(Vec::new())),
@@ -3019,5 +3168,39 @@ mod e5_status_tests {
         assert_eq!(v["status"]["gpu"]["test_skip_gpu"], true);
         assert!(v["status"]["listeners"]["gossip"].is_null());
         assert_eq!(v["status"]["peers"], 1);
+    }
+}
+
+#[cfg(test)]
+mod v2_verify_chain_tests {
+    use super::*;
+
+    #[test]
+    fn verify_endpoint_chain_dedupes_in_order() {
+        let pool = vec![
+            "127.0.0.1:1".to_string(),
+            "127.0.0.1:2".to_string(),
+            "127.0.0.1:1".to_string(),
+        ];
+        // primary duplicating a pool entry: tried once, in first position
+        assert_eq!(
+            verify_endpoints(Some("127.0.0.1:1"), "127.0.0.1:9", &pool),
+            vec!["127.0.0.1:1", "127.0.0.1:9", "127.0.0.1:2"]
+        );
+        // no primary: fallback first, pool after, dedupe keeps the first
+        // occurrence (miner_rpc == pool[0] collapses to one entry)
+        assert_eq!(
+            verify_endpoints(None, "127.0.0.1:2", &pool),
+            vec!["127.0.0.1:2", "127.0.0.1:1"]
+        );
+        // empty pool: today's pre-V2 two-endpoint behavior (fallback only)
+        assert_eq!(
+            verify_endpoints(Some("127.0.0.1:7"), "127.0.0.1:9", &[]),
+            vec!["127.0.0.1:7", "127.0.0.1:9"]
+        );
+        assert_eq!(
+            verify_endpoints(None, "127.0.0.1:9", &[]),
+            vec!["127.0.0.1:9"]
+        );
     }
 }

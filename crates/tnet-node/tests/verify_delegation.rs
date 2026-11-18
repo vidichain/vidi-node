@@ -263,6 +263,17 @@ fn spawn_fake_miner(
     cfg: Arc<Mutex<FakeCfg>>,
     park: bool,
 ) -> FakeMiner {
+    spawn_fake_miner_hb(port_r, cfg, park, 0)
+}
+
+/// V2-2 variant: stream `heartbeats` `{"vrb":...}` progress lines before the
+/// canned answer — exercises the ordering's line-loop reader.
+fn spawn_fake_miner_hb(
+    port_r: common::ReservedPort,
+    cfg: Arc<Mutex<FakeCfg>>,
+    park: bool,
+    heartbeats: u32,
+) -> FakeMiner {
     let port = port_r.port();
     drop(port_r);
     let listener = TcpListener::bind(("127.0.0.1", port))
@@ -276,7 +287,7 @@ fn spawn_fake_miner(
     let cfg_t = cfg.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
-            let Ok(stream) = stream else { break };
+            let Ok(mut stream) = stream else { break };
             if req_c.fetch_add(1, Ordering::SeqCst) == usize::MAX {
                 break;
             }
@@ -289,6 +300,13 @@ fn spawn_fake_miner(
             // rpc_call waits up to 600s, the drill releases in ~seconds.
             if let Some(rx) = gate.lock().expect("vdel: gate lock").take() {
                 let _ = rx.recv();
+            }
+            // V2-2: stream heartbeats before the answer when configured.
+            for _ in 0..heartbeats {
+                let _ = stream
+                    .write_all(b"{\"vrb\":{\"phase\":\"recompute\"}}\n");
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_millis(150));
             }
             let cfg = cfg_t.lock().expect("vdel: cfg lock").clone();
             let resp = serde_json::json!({"vr": {
@@ -448,6 +466,11 @@ struct Rig {
 
 /// One fresh ordering node (GPU path active) + optional fallback miner.
 fn rig(exe: &str, fallback: Option<&FakeMiner>) -> Rig {
+    rig_with(exe, fallback, &[])
+}
+
+/// Rig variant with extra CLI args (V2 drills: `--verify-pool`, env gates).
+fn rig_with(exe: &str, fallback: Option<&FakeMiner>, extra: &[String]) -> Rig {
     let dir = unique_temp_dir("ordering");
     let rpc_r = common::reserve_port();
     let gossip_r = common::reserve_port();
@@ -475,6 +498,7 @@ fn rig(exe: &str, fallback: Option<&FakeMiner>) -> Rig {
             args.push(dead_port());
         }
     }
+    args.extend_from_slice(extra);
     let (node, stdout_log) = spawn_ordering(exe, &args, &dir, "ordering");
     wait_rpc_ready(&rpc);
     let log = wait_file_contains(&stdout_log, "vidid-genesis v0.3 mode=ordering", 15);
@@ -815,6 +839,116 @@ fn vdel_t6_recompute_divergence_rejects() {
     assert!(
         err.contains("toks divergence"),
         "vdel t6: error must name the divergence (got {err:?})"
+    );
+    rig.node = None;
+    std::fs::remove_dir_all(&rig.dir).ok();
+}
+
+/// T7 (V2-3, the 2026-11-18 live fleet scenario): the hit-carried primary AND
+/// the configured `--miner-rpc` are dead (the lab tunnel carried both), but a
+/// `--verify-pool` third endpoint is alive -> the chain walks two transport
+/// failures and the pool endpoint accepts the block.
+#[test]
+fn vdel_t7_pool_endpoint_recovers_dead_primary_and_fallback() {
+    let _fleet = common::FleetLock::acquire("vdel");
+    let exe = env!("CARGO_BIN_EXE_vidid-genesis");
+
+    let pool_cfg = FakeCfg::honest(Vec::new(), String::new(), String::new());
+    let pool = spawn_fake_miner(common::reserve_port(), pool_cfg.clone(), false);
+    let extra = vec!["--verify-pool".to_string(), pool.addr.clone()];
+    let mut rig = rig_with(exe, None, &extra); // --miner-rpc: dead port
+
+    let (tip_height, tip_hash) =
+        get_tip(&rig.ordering_rpc).unwrap_or_else(|e| panic!("vdel t7: initial tip: {e}"));
+    let (face, _hash, ld_hex, ps_hex, toks_v) =
+        build_hit_block(tip_height + 1, &tip_hash, drill_miner(), base_toks());
+    {
+        let mut c = pool_cfg.lock().unwrap();
+        c.toks = toks_v;
+        c.ld = ld_hex;
+        c.ps = ps_hex;
+    }
+
+    let hitr = submit_hit(
+        &rig.ordering_rpc,
+        &face,
+        Some(&dead_port()),
+        Duration::from_secs(120),
+    )
+    .unwrap_or_else(|e| panic!("vdel t7: hit rpc: {e}"));
+    assert_eq!(
+        hitr["hitr"]["ok"].as_bool(),
+        Some(true),
+        "vdel t7: the pool endpoint must rescue a dead primary+fallback chain: {hitr}"
+    );
+    assert_eq!(
+        pool.requests.load(Ordering::SeqCst),
+        1,
+        "vdel t7: the pool endpoint must serve exactly one verify"
+    );
+    let log = read_file_to_string(&rig.stdout_log);
+    assert_eq!(
+        log.matches("falling back").count(),
+        2,
+        "vdel t7: exactly two transport-failure hops (primary -> miner_rpc -> pool); log:\n{log}"
+    );
+    assert!(
+        !log.contains("no endpoint left"),
+        "vdel t7: the chain must not run dry; log:\n{log}"
+    );
+    rig.node = None;
+    std::fs::remove_dir_all(&rig.dir).ok();
+}
+
+/// T8 (V2-2): a primary that streams `{"vrb":...}` heartbeats and then answers
+/// ok — the line-loop reader treats progress as liveness and accepts via the
+/// primary; no fallback fires.
+#[test]
+fn vdel_t8_heartbeating_primary_accepts_without_fallback() {
+    let _fleet = common::FleetLock::acquire("vdel");
+    let exe = env!("CARGO_BIN_EXE_vidid-genesis");
+    let toks = base_toks();
+
+    let primary_cfg = FakeCfg::honest(Vec::new(), String::new(), String::new());
+    let primary = spawn_fake_miner_hb(common::reserve_port(), primary_cfg.clone(), false, 3);
+    let mut rig = rig(exe, None); // fallback: dead port — must never be hit
+
+    let (tip_height, tip_hash) =
+        get_tip(&rig.ordering_rpc).unwrap_or_else(|e| panic!("vdel t8: initial tip: {e}"));
+    let (face, _hash, ld_hex, ps_hex, toks_v) =
+        build_hit_block(tip_height + 1, &tip_hash, drill_miner(), toks);
+    {
+        let mut c = primary_cfg.lock().unwrap();
+        c.toks = toks_v;
+        c.ld = ld_hex;
+        c.ps = ps_hex;
+    }
+
+    let hitr = submit_hit(
+        &rig.ordering_rpc,
+        &face,
+        Some(&primary.addr),
+        Duration::from_secs(60),
+    )
+    .unwrap_or_else(|e| panic!("vdel t8: hit rpc: {e}"));
+    assert_eq!(
+        hitr["hitr"]["ok"].as_bool(),
+        Some(true),
+        "vdel t8: heartbeats must keep the primary alive to its answer: {hitr}"
+    );
+    assert_eq!(
+        primary.requests.load(Ordering::SeqCst),
+        1,
+        "vdel t8: primary serves exactly the one verify"
+    );
+    let log = read_file_to_string(&rig.stdout_log);
+    assert!(
+        log.contains("verify heartbeat"),
+        "vdel t8: the ordering must log the received heartbeats; log:\n{log}"
+    );
+    assert!(
+        !log.contains("falling back"),
+        "vdel t8: heartbeats must NOT trigger a fallback; log:\n{log}"
     );
     rig.node = None;
     std::fs::remove_dir_all(&rig.dir).ok();
