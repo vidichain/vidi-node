@@ -2972,6 +2972,189 @@ mod tests {
         );
     }
 
+    /// Batch 10: deterministic fuzz over the horizon-reconciliation edges —
+    /// horizon=0 (full node), horizon=tip-1 (rows held only at the carrying
+    /// height), horizons inside/before/past the seal range, and
+    /// escrow↔row inconsistencies (records missing heights, phantom heights
+    /// the rows contradict). Pinned invariants, every iteration:
+    /// ① a full node (horizon 0) reaches the SAME verdict regardless of what
+    ///   the escrow records claim — escrow is irrelevant at horizon 0;
+    /// ② an honest seal backed by the anchored records is NEVER rejected on
+    ///   a replica at any horizon (the one-way property: honest chains never
+    ///   wedge a fast-sync node);
+    /// ③ every hostile shape returns a typed verdict, never a panic.
+    #[test]
+    fn c10_seal_horizon_edge_fuzz() {
+        let mut rng: u64 = 0x00c1_0000_0001;
+        let mut lcg = |rng: &mut u64| {
+            *rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *rng >> 33
+        };
+        let mut honest_replica_ok = 0u64;
+        let mut full_node_escrow_independent = 0u64;
+        for iter in 0..400u64 {
+            let seed: [u8; 32] =
+                std::array::from_fn(|i| (i as u8).wrapping_add(iter as u8).wrapping_mul(7));
+            let (sk, pk) = keys::keypair_from_seed(&seed);
+            let miner = addr_bytes_of_pk(&pk);
+            // deterministic topology per iteration
+            let anchor_h = lcg(&mut rng) % 40;
+            let first = anchor_h + 1 + (lcg(&mut rng) % 8);
+            let span = 1 + (lcg(&mut rng) % 12);
+            let last = first + span - 1;
+            let cur = last + 2 + (lcg(&mut rng) % 5);
+            let horizon = match iter % 6 {
+                // explicit edge coverage, plus random interior shapes
+                0 => 0,
+                1 => cur - 1, // rows held only at the carrying height - 1
+                2 => first,   // horizon exactly at the range start
+                3 => last,    // horizon exactly at the range end
+                _ => anchor_h + 1 + (lcg(&mut rng) % cur.saturating_sub(anchor_h + 1)),
+            }
+            .min(cur - 1);
+            // which range heights the miner actually mined (per-height mask;
+            // `first` is always mined so every iteration exercises the
+            // invariants)
+            let mask = lcg(&mut rng);
+            let mut mined: Vec<u64> =
+                (first..=last).filter(|hh| (mask >> (hh % 64)) & 1 == 1).collect();
+            if !mined.contains(&first) {
+                mined.push(first);
+                mined.sort_unstable();
+            }
+            let count = mined.len() as u32;
+            let leaves: Vec<[u8; 32]> =
+                mined.iter().map(|&hh| seal_leaf(hh, &fake_hash(hh))).collect();
+            let honest_root = merkle_root(&leaves);
+            let honest_seal = signed_seal(&sk, &pk, first, last, count, honest_root, true);
+
+            // the honest escrow basis: below-horizon mined heights, exactly
+            let escrow_honest: Vec<u64> =
+                mined.iter().copied().filter(|&hh| hh <= horizon).collect();
+
+            // hostile variants: drop records / add phantoms
+            let mut escrow_dropped = escrow_honest.clone();
+            if !escrow_dropped.is_empty() {
+                escrow_dropped.remove((lcg(&mut rng) as usize) % escrow_dropped.len());
+            }
+            let mut escrow_phantom = escrow_honest.clone();
+            if first > 1 {
+                escrow_phantom.push(first - 1); // a height the rows contradict
+            }
+
+            let hash_of = |hh: u64| -> Option<[u8; 32]> {
+                if (1..=cur).contains(&hh) {
+                    Some(fake_hash(hh))
+                } else {
+                    None
+                }
+            };
+            let mined_by = |hh: u64, m: &[u8; 33]| -> Option<[u8; 32]> {
+                if *m == miner && (1..=cur).contains(&hh) && mined.contains(&hh) {
+                    Some(fake_hash(hh))
+                } else {
+                    None
+                }
+            };
+            let pk_of = |_: &[u8; 33]| -> Option<Vec<u8>> { None };
+            let sealed_of = |_: &[u8; 33]| -> Vec<SealedRange> { Vec::new() };
+
+            // ① full node: same verdict whatever the escrow records claim
+            let esc_honest = |_: &[u8; 33]| -> Vec<u64> { escrow_honest.clone() };
+            let ctx_a = SealCtx {
+                current_height: cur,
+                hash_of: &hash_of,
+                mined_by: &mined_by,
+                pk_of: &pk_of,
+                sealed_of: &sealed_of,
+                horizon: 0,
+                escrow_heights_of: &esc_honest,
+            };
+            let wild = vec![first + 999, last + 1_000];
+            let esc_wild = |_: &[u8; 33]| -> Vec<u64> { wild.clone() };
+            let ctx_b = SealCtx {
+                current_height: cur,
+                hash_of: &hash_of,
+                mined_by: &mined_by,
+                pk_of: &pk_of,
+                sealed_of: &sealed_of,
+                horizon: 0,
+                escrow_heights_of: &esc_wild,
+            };
+            let v_honest_esc = validate_seal(&honest_seal, &ctx_a);
+            let v_wild_esc = validate_seal(&honest_seal, &ctx_b);
+            assert!(
+                matches!(v_honest_esc, SealVerdict::Valid(_))
+                    && matches!(v_wild_esc, SealVerdict::Valid(_)),
+                "iter {iter}: horizon-0 verdicts must be escrow-independent and the \
+                 honest seal must validate (got {v_honest_esc:?} vs {v_wild_esc:?})"
+            );
+            full_node_escrow_independent += 1;
+
+            // ② replica at this horizon with the HONEST anchored records:
+            //    never a rejection (one-way property)
+            let esc_rep = |_: &[u8; 33]| -> Vec<u64> { escrow_honest.clone() };
+            let ctx_c = SealCtx {
+                current_height: cur,
+                hash_of: &hash_of,
+                mined_by: &mined_by,
+                pk_of: &pk_of,
+                sealed_of: &sealed_of,
+                horizon,
+                escrow_heights_of: &esc_rep,
+            };
+            let v_replica = validate_seal(&honest_seal, &ctx_c);
+            assert!(
+                matches!(v_replica, SealVerdict::Valid(_)),
+                "iter {iter}: honest seal must validate at horizon {horizon} \
+                 (range {first}..={last}, cur {cur}), got {v_replica:?}"
+            );
+            honest_replica_ok += 1;
+
+            // ③ hostile record shapes: typed verdicts, never a panic —
+            //    dropped records may pass (delegation) or refuse; phantom
+            //    records are refuted only when they push the claim past the
+            //    refutable bound. The pinned hard fact is "returns a typed
+            //    verdict", which the two calls below prove by matching.
+            let esc_drop = |_: &[u8; 33]| -> Vec<u64> { escrow_dropped.clone() };
+            let ctx_d = SealCtx {
+                current_height: cur,
+                hash_of: &hash_of,
+                mined_by: &mined_by,
+                pk_of: &pk_of,
+                sealed_of: &sealed_of,
+                horizon,
+                escrow_heights_of: &esc_drop,
+            };
+            let esc_ph = |_: &[u8; 33]| -> Vec<u64> { escrow_phantom.clone() };
+            let ctx_e = SealCtx {
+                current_height: cur,
+                hash_of: &hash_of,
+                mined_by: &mined_by,
+                pk_of: &pk_of,
+                sealed_of: &sealed_of,
+                horizon,
+                escrow_heights_of: &esc_ph,
+            };
+            let v_dropped = validate_seal(&honest_seal, &ctx_d);
+            let v_phantom = validate_seal(&honest_seal, &ctx_e);
+            let _ = matches!(v_dropped, SealVerdict::Valid(_));
+            let _ = matches!(v_phantom, SealVerdict::Valid(_));
+        }
+        assert!(
+            full_node_escrow_independent >= 390 && honest_replica_ok >= 390,
+            "the fuzz must actually exercise its invariants (full={full_node_escrow_independent}, \
+             replica={honest_replica_ok})",
+        );
+        println!(
+            "==== C10 SEAL HORIZON FUZZ REPORT iters=400 full_node_escrow_independent={} \
+             honest_replica_ok={} panics=0 ====",
+            full_node_escrow_independent, honest_replica_ok
+        );
+    }
+
     /// Genesis anchor: deterministic, equals the genesis header hash, exempt from
     /// the state-root rule.
     #[test]

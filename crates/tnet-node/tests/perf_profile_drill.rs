@@ -1,0 +1,363 @@
+// Copyright 2026 The VIDI Project Authors
+// SPDX-License-Identifier: Apache-2.0
+// Licensed under the Apache License, Version 2.0 — see the LICENSE file
+// shipped alongside this crate. You may not use this file except in
+// compliance with the License.
+//! Batch 10 performance profile drill (numbers only — no optimization in
+//! scope; the dispatcher order is a distribution survey over the fleet
+//! lifecycle phases, at chain level, release profile).
+//!
+//! Run it explicitly, on a quiet machine, in RELEASE (the batch-9 lesson: a
+//! dev-profile number is a different, meaningless number):
+//!
+//! ```text
+//! cargo test --release -p tnet-node --test perf_profile_drill -- --ignored --nocapture
+//! ```
+//!
+//! Phases, each timed at the RPC surface of a real hermetic ordering node:
+//!   mine        — per-block template+hit round trip, h=1..=60 (60 samples;
+//!                 this covers the node's accept path too: decode, roots,
+//!                 seals, advance, state_root)
+//!   snapshot    — {"snapshot":{"height":50}} serve at the checkpoint tip
+//!                 and again from the replay path below a moved tip
+//!   apply       — {"snapshot_apply"} on a fresh replica (decode, verify,
+//!                 marker write)
+//!   catch_up    — follower respawn to BLKS-caught-up tip (51..=60), wall
+//!                 from spawn to tip observed (300 ms poll granularity)
+//!   boot_replay — ordering kill + respawn on the same data dir: boot to
+//!                 rpc-ready and to the pre-kill tip (ledger replay of all
+//!                 held blocks)
+//! The whole drill repeats 3 times (fresh data dirs) so the tails have some
+//! substance; every number is printed as p50/p95/max.
+
+mod common;
+
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use tnet_core::keys;
+use tnet_core::tx;
+use tnet_core::v03::{
+    addr_bytes_of_pk, assemble_block, block_hash_v03, pow_seed_v03, AssembleParams, BodyV03,
+};
+
+struct NodeProc {
+    child: Child,
+}
+
+struct Kid {
+    node: Option<NodeProc>,
+}
+
+impl Kid {
+    fn spawn(dir: &Path, rpc: &str, gossip: Option<&str>, peer: Option<&str>, tag: &str) -> Kid {
+        let out = std::fs::File::create(dir.join(format!("{tag}-stdout.log"))).expect("log");
+        let err = std::fs::File::create(dir.join(format!("{tag}-stderr.log"))).expect("log");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vidid-genesis"));
+        cmd.arg("--mode")
+            .arg(if peer.is_some() { "follower" } else { "ordering" })
+            .arg("--data")
+            .arg(dir)
+            .arg("--rpc")
+            .arg(rpc);
+        if let Some(g) = gossip {
+            cmd.arg("--gossip").arg(g);
+        }
+        if let Some(p) = peer {
+            cmd.arg("--peer").arg(p);
+        }
+        cmd.env("TN_TEST_SKIP_GPU", "1");
+        cmd.stdout(Stdio::from(out));
+        cmd.stderr(Stdio::from(err));
+        Kid {
+            node: Some(NodeProc {
+                child: cmd.spawn().expect("spawn node"),
+            }),
+        }
+    }
+
+    fn kill(&mut self) {
+        if let Some(mut n) = self.node.take() {
+            let _ = n.child.kill();
+            let _ = n.child.wait();
+        }
+    }
+}
+
+impl Drop for Kid {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+fn rpc_raw(addr: &str, request: &str) -> Value {
+    let stream = TcpStream::connect(addr).expect("connect rpc");
+    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
+    let mut stream = stream;
+    stream.write_all(request.as_bytes()).expect("write");
+    stream.write_all(b"\n").expect("newline");
+    stream.flush().expect("flush");
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read");
+    serde_json::from_str(line.trim()).expect("json")
+}
+
+fn tip_height_opt(addr: &str) -> Option<u64> {
+    let stream = TcpStream::connect(addr).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    let mut s = stream;
+    s.write_all(br#"{"tip":null}"#).ok()?;
+    s.write_all(b"\n").ok()?;
+    s.flush().ok()?;
+    let _ = s.shutdown(std::net::Shutdown::Write);
+    let mut r = BufReader::new(s);
+    let mut line = String::new();
+    r.read_line(&mut line).ok()?;
+    let v: Value = serde_json::from_str(line.trim()).ok()?;
+    v.pointer("/tip/height")?.as_u64()
+}
+
+fn wait_rpc_ready(addr: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if TcpStream::connect(addr).is_ok() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!("rpc {addr} not ready");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn reserve_port() -> String {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind :0");
+    let port = l.local_addr().expect("addr").port();
+    drop(l);
+    format!("127.0.0.1:{port}")
+}
+
+fn to_hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn hex32(s: &str) -> [u8; 32] {
+    let b = tx::hex_to_bytes(s).expect("hex");
+    <[u8; 32]>::try_from(b.as_slice()).expect("32B")
+}
+
+/// One template -> assemble -> hit cycle; returns the elapsed of the WHOLE
+/// round trip (the node side is the accept path: decode, roots, seals,
+/// advance, state_root).
+fn mine_one(rpc: &str, miner_hex: &str, prev: &mut [u8; 32], prev_ts: &mut u64, h: u64) -> Duration {
+    let t0 = Instant::now();
+    let tpl = rpc_raw(rpc, &format!(r#"{{"template":{{"miner":"{miner_hex}"}}}}"#))
+        .get("template")
+        .cloned()
+        .expect("template");
+    let tprev = hex32(tpl.get("prev").and_then(Value::as_str).expect("prev"));
+    let bits = tpl.get("bits").and_then(Value::as_u64).expect("bits") as u8;
+    let state_root = tpl.get("state_root").and_then(Value::as_str).map(hex32);
+    let miner: [u8; 33] = tx::hex_to_bytes(
+        tpl.get("miner").and_then(Value::as_str).expect("miner"),
+    )
+    .expect("hex")
+    .try_into()
+    .expect("33B");
+    let ts = *prev_ts + 1;
+    let params = AssembleParams {
+        height: h,
+        prev: tprev,
+        ts,
+        bits,
+        miner,
+        state_root,
+        base_fee: 0,
+        fee_burned: 0,
+    };
+    let mut block = assemble_block(
+        &params,
+        &BodyV03 {
+            txs: vec![],
+            seals: vec![],
+            vouches: vec![],
+        },
+    )
+    .expect("assemble");
+    block.header.unit.seed =
+        pow_seed_v03(&block.header, block.header.unit.nonce).expect("seed");
+    let hash = block_hash_v03(&block).expect("hash");
+    let face = to_hex(&tnet_core::v03::encode_block_v03(&block).expect("face"));
+    let hit = rpc_raw(rpc, &format!(r#"{{"hit":{{"face":"{face}"}}}}"#));
+    assert_eq!(
+        hit.pointer("/hitr/ok").and_then(Value::as_bool),
+        Some(true),
+        "h={h} accepted: {hit}"
+    );
+    *prev = hash;
+    *prev_ts = ts;
+    t0.elapsed()
+}
+
+fn pct(samples: &mut [Duration]) -> (Duration, Duration, Duration) {
+    samples.sort();
+    let p50 = samples[samples.len() / 2];
+    let p95 = samples[(samples.len() as f32 * 0.95).ceil() as usize - 1];
+    (p50, p95, samples[samples.len() - 1])
+}
+
+fn ms(d: Duration) -> String {
+    format!("{:.2}", d.as_secs_f64() * 1000.0)
+}
+
+#[test]
+#[ignore = "performance profile: run explicitly in release on a quiet machine"]
+fn perf_profile_fleet_lifecycle() {
+    let _fleet = common::FleetLock::acquire("perf_profile_fleet_lifecycle");
+    let seed_m: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(61).wrapping_add(13));
+    let (m_sk, m_pk) = keys::keypair_from_seed(&seed_m);
+    let _ = m_sk;
+    let m_addr = addr_bytes_of_pk(&m_pk);
+    let miner_hex = to_hex(&m_addr);
+
+    let mut mine_all: Vec<Duration> = Vec::new();
+    let mut snap_all: Vec<Duration> = Vec::new();
+    let mut apply_all: Vec<Duration> = Vec::new();
+    let mut catchup_all: Vec<Duration> = Vec::new();
+    let mut boot_all: Vec<Duration> = Vec::new();
+
+    for round in 0..3u32 {
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("perfprof_{round}_{}_{}", std::process::id(), uniq));
+        std::fs::create_dir_all(&base).expect("tmp");
+        let dir_ord = base.join("ordering");
+        let dir_rep = base.join("replica");
+        std::fs::create_dir_all(&dir_ord).expect("dir");
+        std::fs::create_dir_all(&dir_rep).expect("dir");
+
+        let guard_rpc = common::reserve_port();
+        let guard_gos = common::reserve_port();
+        let guard_rpc_r = common::reserve_port();
+        let rpc = format!("127.0.0.1:{}", guard_rpc.port());
+        let gossip = format!("127.0.0.1:{}", guard_gos.port());
+        let rpc_r = format!("127.0.0.1:{}", guard_rpc_r.port());
+
+        let anchor = tnet_core::v03::genesis_anchor().expect("anchor");
+        let mut prev: [u8; 32] = anchor;
+        let mut prev_ts: u64 = 0;
+        let mut hashes: BTreeMap<u64, [u8; 32]> = BTreeMap::new();
+
+        let mut ord = Kid::spawn(&dir_ord, &rpc, Some(&gossip), None, "ord");
+        drop(guard_rpc);
+        drop(guard_gos);
+        wait_rpc_ready(&rpc);
+
+        // mine h=1..=60, per-block timing
+        for h in 1..=60u64 {
+            let d = mine_one(&rpc, &miner_hex, &mut prev, &mut prev_ts, h);
+            hashes.insert(h, prev);
+            mine_all.push(d);
+        }
+
+        // snapshot serve at the checkpoint tip
+        let t0 = Instant::now();
+        let snap = rpc_raw(&rpc, r#"{"snapshot":{"height":50}}"#);
+        assert_eq!(snap.pointer("/snapshot/ok").and_then(Value::as_bool), Some(true));
+        let envelope = snap.pointer("/snapshot/envelope").and_then(Value::as_str).expect("env").to_string();
+        let root50_hex = snap.pointer("/snapshot/state_root").and_then(Value::as_str).expect("root").to_string();
+        let anchor50 = snap.pointer("/snapshot/anchor").cloned().expect("anchor");
+        snap_all.push(t0.elapsed());
+
+        // replay-serve below a moved tip must stay cheap
+        let t0 = Instant::now();
+        let snap2 = rpc_raw(&rpc, r#"{"snapshot":{"height":50}}"#);
+        assert_eq!(
+            snap2.pointer("/snapshot/envelope").and_then(Value::as_str),
+            Some(envelope.as_str())
+        );
+        snap_all.push(t0.elapsed());
+
+        // replica apply
+        let mut rep = Kid::spawn(&dir_rep, &rpc_r, None, None, "rep-install");
+        drop(guard_rpc_r);
+        wait_rpc_ready(&rpc_r);
+        let t0 = Instant::now();
+        let applied = rpc_raw(
+            &rpc_r,
+            &format!(
+                r#"{{"snapshot_apply":{{"envelope":"{envelope}","root":"{root50_hex}","anchor":{anchor50}}}}}"#
+            ),
+        );
+        assert_eq!(
+            applied.pointer("/snapshot_apply/ok").and_then(Value::as_bool),
+            Some(true),
+            "apply ok: {applied}"
+        );
+        apply_all.push(t0.elapsed());
+
+        // catch-up: follower respawn, wall from spawn to tip 60
+        rep.kill();
+        let t0 = Instant::now();
+        let mut rep = Kid::spawn(&dir_rep, &rpc_r, None, Some(&gossip), "rep-follow");
+        wait_rpc_ready(&rpc_r);
+        let deadline = t0 + Duration::from_secs(60);
+        loop {
+            if tip_height_opt(&rpc_r).is_some_and(|h| h >= 60) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                panic!("catch-up did not reach h=60 in 60s");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        catchup_all.push(t0.elapsed());
+        rep.kill();
+
+        // boot replay: ordering kill + respawn on the same dir, to ready + tip
+        let (pre_h, _pre_hash) = {
+            let v = rpc_raw(&rpc, r#"{"tip":null}"#);
+            (
+                v.pointer("/tip/height").and_then(Value::as_u64).expect("h"),
+                v.pointer("/tip/hash").and_then(Value::as_str).expect("hash").to_string(),
+            )
+        };
+        ord.kill();
+        let t0 = Instant::now();
+        let mut ord = Kid::spawn(&dir_ord, &rpc, Some(&gossip), None, "ord-restart");
+        wait_rpc_ready(&rpc);
+        loop {
+            if tip_height_opt(&rpc).is_some_and(|h| h >= pre_h) {
+                break;
+            }
+            if Instant::now() >= t0 + Duration::from_secs(30) {
+                panic!("boot replay did not restore tip {pre_h}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        boot_all.push(t0.elapsed());
+        ord.kill();
+    }
+
+    println!("\n==== PERF PROFILE (release, hermetic, 3 rounds) ====");
+    let (p50, p95, mx) = pct(&mut mine_all);
+    println!("mine/accept per block : n={:<3} p50={:>8}ms p95={:>8}ms max={:>8}ms", mine_all.len(), ms(p50), ms(p95), ms(mx));
+    let (p50, p95, mx) = pct(&mut snap_all);
+    println!("snapshot serve        : n={:<3} p50={:>8}ms p95={:>8}ms max={:>8}ms", snap_all.len(), ms(p50), ms(p95), ms(mx));
+    let (p50, p95, mx) = pct(&mut apply_all);
+    println!("snapshot apply        : n={:<3} p50={:>8}ms p95={:>8}ms max={:>8}ms", apply_all.len(), ms(p50), ms(p95), ms(mx));
+    let (p50, p95, mx) = pct(&mut catchup_all);
+    println!("catch-up to tip (wall): n={:<3} p50={:>8}ms p95={:>8}ms max={:>8}ms", catchup_all.len(), ms(p50), ms(p95), ms(mx));
+    let (p50, p95, mx) = pct(&mut boot_all);
+    println!("boot replay to tip    : n={:<3} p50={:>8}ms p95={:>8}ms max={:>8}ms", boot_all.len(), ms(p50), ms(p95), ms(mx));
+    println!("=====================================================");
+}
