@@ -2921,6 +2921,10 @@ fn execute_reorg(
     backlog: Vec<TxV03>,
     target_check: bool,
 ) -> Result<(), String> {
+    // N-6 (batch 12, charter FC-7): the apply wall clock — truncate + full
+    // rebuild + branch apply + requeue, timed end to end and reported in the
+    // completion line. Numbers only, no budget line.
+    let reorg_t0 = std::time::Instant::now();
     let path = ledger_path(data);
     let all = std::fs::read_to_string(&path).map_err(|e| format!("ledger read: {e}"))?;
     let kept: Vec<&str> = all.lines().take(plan.fork_height as usize).collect();
@@ -2982,8 +2986,11 @@ fn execute_reorg(
         }
     }
     println!(
-        "REORG apply: fork={} rolled_back={} applied={} requeued={queued} dropped={dropped} pool={}",
+        "REORG apply: fork={} depth={} blocks={} wall={:.1}ms rolled_back={} applied={} requeued={queued} dropped={dropped} pool={}",
         plan.fork_height,
+        plan.rollback_count,
+        plan.apply.len(),
+        reorg_t0.elapsed().as_secs_f64() * 1000.0,
         plan.rollback_count,
         plan.apply.len(),
         c.mempool.len(),

@@ -411,3 +411,79 @@ fn spawn_ordering_with_gossip(data_dir: &Path, rpc_addr: &str, gossip: &str) -> 
         stderr_path,
     }
 }
+
+// ---------------- N-6 (batch 12, charter FC-7): the depth == D boundary ----------------
+
+/// The mirror of the refusal above at the boundary: a degraded chain of
+/// EXACTLY D = 20 blocks is inside MAX_REORG_DEPTH, so the same shape that
+/// fc4 refuses at 25 must APPLY here — and (N-6) the completion line now
+/// carries the apply wall clock, recorded (no budget line, numbers only).
+#[test]
+fn fc4_depth20_boundary_reorg_applies_with_wall_clock() {
+    let _fleet = common::FleetLock::acquire("fc4_depth20_apply");
+    const DEGRADED: u64 = 20; // == MAX_REORG_DEPTH: allowed, applied
+
+    let rpc_f_r = common::reserve_port();
+    let rpc_o_r = common::reserve_port();
+    let gossip_o_r = common::reserve_port();
+    let rpc_f = format!("127.0.0.1:{}", rpc_f_r.port());
+    let rpc_o = format!("127.0.0.1:{}", rpc_o_r.port());
+    let gossip_o = format!("127.0.0.1:{}", gossip_o_r.port());
+
+    let dir_f = unique_dir("d20-follower");
+    let dir_o = unique_dir("d20-ordering");
+
+    let follower_args_peer = gossip_o.clone();
+    drop(rpc_f_r);
+    let mut follower = spawn_node("follower", &dir_f, &rpc_f, Some(&follower_args_peer));
+    wait_rpc_ready(&rpc_f);
+
+    // degraded-mine h1..h20 on the follower (offline, peer not listening yet)
+    let anchor = genesis_anchor().expect("genesis anchor");
+    let miner = miner_with_body(0xD1);
+    let mut ts = now_unix();
+    let mut prev = anchor;
+    for h in 1..=DEGRADED {
+        ts += 2;
+        let face = build_empty_face(h, prev, ts, miner);
+        let hitr = submit_hit_expect_degraded(&rpc_f, &face, &format!("d{h}"));
+        assert_eq!(hitr.get("height").and_then(Value::as_u64), Some(h));
+        let (th, thash) = tip_of(&rpc_f);
+        prev.copy_from_slice(&tx::hex_to_bytes(&thash).expect("hex"));
+        let _ = th;
+    }
+    let (f_h, f_hash) = tip_of(&rpc_f);
+    assert_eq!(f_h, DEGRADED);
+
+    // ordering: one honest block on the same anchor
+    drop(rpc_o_r);
+    drop(gossip_o_r);
+    let mut ordering = spawn_ordering_with_gossip(&dir_o, &rpc_o, &gossip_o);
+    wait_rpc_ready(&rpc_o);
+    ts += 2;
+    let o1 = build_empty_face(1, anchor, ts, miner_with_body(0xD2));
+    submit_hit_ok(&rpc_o, &o1, "o1");
+    let (o_h, o_hash) = tip_of(&rpc_o);
+    assert_eq!(o_h, 1);
+
+    // on reconnect: authority override, fork at 0, depth EXACTLY 20 <= 20 —
+    // the reorg must APPLY and the completion line must carry the wall clock
+    let f_out = wait_file_contains(
+        &follower.stdout_path,
+        &format!("REORG apply: fork=0 depth={DEGRADED} blocks=1 wall="),
+        90,
+    );
+    let line = f_out
+        .lines()
+        .find(|l| l.contains("REORG apply: fork=0 depth=20"))
+        .expect("the REORG apply line");
+    println!("fc4d20: {line}");
+
+    // the follower now holds the ordering's branch: tip == (1, o1 hash)
+    thread::sleep(Duration::from_secs(2));
+    let (f_h2, f_hash2) = tip_of(&rpc_f);
+    assert_eq!(f_h2, 1, "the depth-20 reorg must have applied");
+    assert_eq!(f_hash2, o_hash, "follower tip must be the ordering's h1");
+    let _ = f_hash;
+    println!("fc4d20: applied — follower now at the ordering branch ({})", &o_hash[..16.min(o_hash.len())]);
+}
