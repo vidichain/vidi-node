@@ -175,3 +175,68 @@ fn missing_gossip_flag_warns_exactly_once_and_runs() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn explicit_gossip_flag_never_warns() {
+    // batch 19 M2: the negative half of the batch-17 pin. With an explicit
+    // --gossip on free ports the fallback warning must not appear at all —
+    // the warning is printed before the listeners bind on the main thread
+    // (batch 15 shape), so by the time rpc accepts a connection its presence
+    // or absence in stderr is already settled.
+    let dir = std::env::temp_dir().join(format!(
+        "bindconflict_nowarn_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("tmp dir");
+    let rpc_guard = common::reserve_port();
+    let rpc = format!("127.0.0.1:{}", rpc_guard.port());
+    drop(rpc_guard); // release: the node binds this rpc
+    let gossip_guard = common::reserve_port();
+    let gossip = format!("127.0.0.1:{}", gossip_guard.port());
+    drop(gossip_guard); // release: the node binds this gossip too
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vidid-genesis"))
+        .arg("--mode")
+        .arg("ordering")
+        .arg("--data")
+        .arg(&dir)
+        .arg("--rpc")
+        .arg(&rpc)
+        .arg("--gossip")
+        .arg(&gossip)
+        .env("TN_TEST_SKIP_GPU", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn node");
+    // the node must come UP on both explicit ports (no fail-fast refusal)
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if std::net::TcpStream::connect(&rpc).is_ok() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("node with an explicit --gossip did not come up on free ports");
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let mut err = String::new();
+    child
+        .stderr
+        .take()
+        .expect("stderr pipe")
+        .read_to_string(&mut err)
+        .expect("read stderr");
+    assert!(
+        !err.contains("no --gossip given"),
+        "explicit --gossip must never print the fallback warning, got: {err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
