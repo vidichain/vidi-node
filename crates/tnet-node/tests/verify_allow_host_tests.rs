@@ -29,6 +29,10 @@
 //! - row 10 (regression, no drill here): verify_delegation + fuzz_c8_live
 //!   stay green in the FULL gate — their fixtures nominate 127.0.0.1
 //!   endpoints, naturally inside the default set.
+//! - row 11 (batch 23): the E5 status counter counts dropped nominees —
+//!   {"status"}.metrics.verify_delegation.nominee_dropped_total == 2 after
+//!   two foreign-nominee hits (exactly two loud lines), unchanged by a
+//!   third hit with an in-set nominee; every hit is adjudicated end to end.
 //!
 //! Pure-logic unit tests (host extraction, allow-set seed, host-level
 //! matching) live beside `v2_verify_chain_tests` in genesis.rs. Helper shapes
@@ -987,6 +991,115 @@ fn vah_row9_foreign_nominee_block_still_adjudicated_and_rejected() {
         loud_count(&rig.dir),
         1,
         "vah r9: one drop line for the foreign nominee"
+    );
+    cleanup(rig);
+}
+
+/// Row 11 (batch 23): the status counter counts dropped nominees. Two
+/// foreign-nominee hits -> {"status"}.metrics.verify_delegation.
+/// nominee_dropped_total == 2 (exactly two loud lines); a third hit with an
+/// IN-SET nominee leaves the counter at 2 (an admitted nominee is never
+/// counted). Every hit is adjudicated end to end: all three accepted, the
+/// fake serves all three verifies.
+#[test]
+fn vah_row11_status_counter_counts_dropped_nominees() {
+    let _fleet = common::FleetLock::acquire("vah");
+    let exe = env!("CARGO_BIN_EXE_vidid-genesis");
+    let cfg = honest_slot();
+    let fallback = spawn_fake_miner(common::reserve_port(), cfg.clone());
+    let rig = rig(exe, Some(&fallback)); // allow set = {127.0.0.1}
+
+    let counter = |rig: &Rig| -> u64 {
+        let resp = rpc_call_to(
+            &rig.ordering_rpc,
+            "{\"status\":null}",
+            Duration::from_secs(10),
+        )
+        .unwrap_or_else(|e| panic!("vah r11: status rpc: {e}"));
+        resp["status"]["metrics"]["verify_delegation"]["nominee_dropped_total"]
+            .as_u64()
+            .unwrap_or_else(|| {
+                panic!(
+                    "vah r11: verify_delegation.nominee_dropped_total missing/not u64: {resp}"
+                )
+            })
+    };
+
+    // Fresh node: the segment is always present, starting at zero.
+    assert_eq!(
+        counter(&rig),
+        0,
+        "vah r11: nominee_dropped_total must start at zero"
+    );
+
+    // Two foreign-nominee hits: each drops the nominee (one loud line, one
+    // counter bump) and still lands via the configured fallback.
+    for i in 1..=2u64 {
+        let (tip_height, tip_hash) = get_tip(&rig.ordering_rpc)
+            .unwrap_or_else(|e| panic!("vah r11: tip before hit {i}: {e}"));
+        let block = build_hit_block(tip_height + 1, &tip_hash, drill_miner(), base_toks());
+        arm_honest(&cfg, &block);
+        let hitr = submit_hit(
+            &rig.ordering_rpc,
+            &block.0,
+            Some("localhost:59999"),
+            Duration::from_secs(120),
+        )
+        .unwrap_or_else(|e| panic!("vah r11: hit {i} rpc: {e}"));
+        assert_eq!(
+            hitr["hitr"]["ok"].as_bool(),
+            Some(true),
+            "vah r11: foreign-nominee hit {i} must still be accepted: {hitr}"
+        );
+        assert_eq!(
+            counter(&rig),
+            i,
+            "vah r11: counter must read {i} after foreign-nominee hit {i}"
+        );
+        assert_eq!(
+            loud_count(&rig.dir),
+            i as usize,
+            "vah r11: exactly {i} loud drop line(s) after hit {i}"
+        );
+    }
+    assert_eq!(
+        fallback.requests.load(Ordering::SeqCst),
+        2,
+        "vah r11: the configured fallback must serve both dropped-nominee verifies"
+    );
+
+    // Third hit, IN-SET nominee (the fallback itself, host 127.0.0.1):
+    // admitted — the counter stays at 2 and no new loud line appears.
+    let (tip_height, tip_hash) =
+        get_tip(&rig.ordering_rpc).unwrap_or_else(|e| panic!("vah r11: tip before hit 3: {e}"));
+    let block = build_hit_block(tip_height + 1, &tip_hash, drill_miner(), base_toks());
+    arm_honest(&cfg, &block);
+    let hitr = submit_hit(
+        &rig.ordering_rpc,
+        &block.0,
+        Some(&fallback.addr),
+        Duration::from_secs(120),
+    )
+    .unwrap_or_else(|e| panic!("vah r11: hit 3 rpc: {e}"));
+    assert_eq!(
+        hitr["hitr"]["ok"].as_bool(),
+        Some(true),
+        "vah r11: in-set-nominee hit 3 must be accepted: {hitr}"
+    );
+    assert_eq!(
+        counter(&rig),
+        2,
+        "vah r11: an admitted nominee must NOT move the counter"
+    );
+    assert_eq!(
+        loud_count(&rig.dir),
+        2,
+        "vah r11: no drop line may fire for an admitted nominee"
+    );
+    assert_eq!(
+        fallback.requests.load(Ordering::SeqCst),
+        3,
+        "vah r11: the admitted nominee must serve the third verify"
     );
     cleanup(rig);
 }

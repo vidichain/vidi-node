@@ -305,6 +305,9 @@ pub struct NodeMetrics {
     block_rejects: [u64; BlockRejectReason::COUNT],
     tx_accept_total: u64,
     tx_rejects: [u64; TxRejectReason::COUNT],
+    /// Batch 23: hit-carried verify nominees dropped by the self-nomination
+    /// allowlist gate (V2-3b observability — status-readable, no stderr grep).
+    verify_nominee_dropped_total: u64,
     verify: VerifyHistogram,
     peer_count: u64,
     live_connections: u64,
@@ -332,6 +335,7 @@ impl NodeMetrics {
             block_rejects: [0u64; BlockRejectReason::COUNT],
             tx_accept_total: 0,
             tx_rejects: [0u64; TxRejectReason::COUNT],
+            verify_nominee_dropped_total: 0,
             verify: VerifyHistogram::new(),
             peer_count: 0,
             live_connections: 0,
@@ -370,6 +374,13 @@ impl NodeMetrics {
         self.verify.observe(ms);
     }
 
+    /// One hit-carried verify nominee dropped by the self-nomination
+    /// allowlist gate (batch 23, V2-3b observability). Saturates like every
+    /// counter here via `bump` — the policy is not bypassable at a call site.
+    pub fn verify_nominee_dropped(&mut self) {
+        bump(&mut self.verify_nominee_dropped_total);
+    }
+
     // -- counters: reads ----------------------------------------------------
 
     pub fn block_accept_total(&self) -> u64 {
@@ -404,6 +415,12 @@ impl NodeMetrics {
 
     pub fn tx_reject_count(&self, reason: TxRejectReason) -> u64 {
         self.tx_rejects[reason.index()]
+    }
+
+    /// Total hit-carried verify nominees dropped by the allowlist gate
+    /// (batch 23). Zero is the healthy baseline.
+    pub fn verify_nominee_dropped_total(&self) -> u64 {
+        self.verify_nominee_dropped_total
     }
 
     // -- histogram reads ----------------------------------------------------
@@ -474,12 +491,16 @@ impl NodeMetrics {
     ///   "txs":     { "accept_total", "reject_total", "reject_by_reason": {...} },
     ///   "verify_latency_ms": { "bounds_ms", "buckets", "overflow", "total" },
     ///   "gauges":  { "peer_count", "live_connections", "mempool_size",
-    ///                "mempool_watermark" }
+    ///                "mempool_watermark" },
+    ///   "verify_delegation": { "nominee_dropped_total" }
     /// }
     /// ```
     ///
     /// `reject_by_reason` always carries EVERY reason key (zeros included),
-    /// so consumers can diff reports without key-set churn.
+    /// and the `verify_delegation` segment (batch 23) is ALWAYS present —
+    /// zero rendered, never omitted — so consumers can diff reports without
+    /// key-set churn. The segment exists at top level so future delegation
+    /// counters extend it in place without reshaping the report.
     pub fn snapshot(&self) -> Value {
         let mut block_rejects = Map::new();
         for r in BlockRejectReason::ALL {
@@ -523,6 +544,11 @@ impl NodeMetrics {
                 "mempool_size": self.mempool_size,
                 "mempool_watermark": self.mempool_watermark,
             },
+            // Batch 23: always present, even at zero (zero = healthy
+            // baseline for the allowlist gate).
+            "verify_delegation": {
+                "nominee_dropped_total": self.verify_nominee_dropped_total,
+            },
         })
     }
 
@@ -537,6 +563,7 @@ impl NodeMetrics {
         self.block_rejects = [u64::MAX; BlockRejectReason::COUNT];
         self.tx_accept_total = u64::MAX;
         self.tx_rejects = [u64::MAX; TxRejectReason::COUNT];
+        self.verify_nominee_dropped_total = u64::MAX;
         self.verify = VerifyHistogram {
             counts: [u64::MAX; VERIFY_BUCKETS],
         };

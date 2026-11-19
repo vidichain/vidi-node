@@ -99,6 +99,7 @@ fn counters_saturate_at_u64_max_never_panic_or_wrap() {
     for b in VERIFY_BOUNDS_MS {
         m.observe_verify_ms(b); // buckets 1..=10 finite, 1024 -> overflow
     }
+    m.verify_nominee_dropped(); // batch 23 site: saturates like the rest
 
     assert_eq!(m.block_accept_total(), u64::MAX);
     for reason in BlockRejectReason::ALL {
@@ -120,6 +121,11 @@ fn counters_saturate_at_u64_max_never_panic_or_wrap() {
         );
     }
     assert_eq!(m.tx_reject_total(), u64::MAX);
+    assert_eq!(
+        m.verify_nominee_dropped_total(),
+        u64::MAX,
+        "the allowlist drop counter must saturate"
+    );
     for &c in m.verify_counts() {
         assert_eq!(c, u64::MAX);
     }
@@ -133,6 +139,11 @@ fn counters_saturate_at_u64_max_never_panic_or_wrap() {
     assert_eq!(r["txs"]["reject_total"], json!(u64::MAX));
     assert_eq!(r["verify_latency_ms"]["overflow"], json!(u64::MAX));
     assert_eq!(r["verify_latency_ms"]["total"], json!(u64::MAX));
+    assert_eq!(
+        r["verify_delegation"]["nominee_dropped_total"],
+        json!(u64::MAX),
+        "the saturated drop counter renders unchanged"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -257,6 +268,19 @@ fn report_is_complete_and_keys_are_stable() {
     for k in ["peer_count", "live_connections", "mempool_size", "mempool_watermark"] {
         assert_eq!(r["gauges"][k], json!(0), "gauge {} missing", k);
     }
+
+    // Verify delegation (batch 23): the top-level segment is ALWAYS present,
+    // even at zero, with exactly one key — zero is rendered, never omitted,
+    // so consumers can diff reports without key-set churn.
+    let vd = r["verify_delegation"]
+        .as_object()
+        .expect("verify_delegation segment must always be present");
+    assert_eq!(vd.len(), 1, "verify_delegation carries exactly one key");
+    assert_eq!(
+        vd.get("nominee_dropped_total"),
+        Some(&json!(0)),
+        "fresh node: nominee_dropped_total present at zero"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -286,6 +310,11 @@ fn mixed_sequence_ends_at_exact_numbers() {
     m.block_reject(BlockRejectReason::SealFailure); // bad seal in a shaped block
     m.tx_reject(TxRejectReason::Duplicate); // tx_id already pooled
     m.tx_reject(TxRejectReason::PoolCap); // pool at cap
+    // Batch 23: two hits arrive with foreign-nominee verify_rpc strings; the
+    // allowlist gate drops both (the blocks themselves are adjudicated
+    // normally — the drop is not a rejection).
+    m.verify_nominee_dropped();
+    m.verify_nominee_dropped();
 
     // Block 2: sub-millisecond re-verify, accepted.
     m.observe_verify_ms(0); // bucket 0
@@ -311,6 +340,7 @@ fn mixed_sequence_ends_at_exact_numbers() {
     assert_eq!(m.tx_accept_total(), 2);
     assert_eq!(m.tx_reject_total(), 2);
     assert_eq!(m.tx_reject_count(TxRejectReason::PoolCap), 1);
+    assert_eq!(m.verify_nominee_dropped_total(), 2);
     assert_eq!(m.verify_total(), 3);
     assert_eq!(m.verify_counts()[0], 1);
     assert_eq!(m.verify_counts()[6], 1);
@@ -369,9 +399,66 @@ fn mixed_sequence_ends_at_exact_numbers() {
             "live_connections": 4,
             "mempool_size": 4,
             "mempool_watermark": 12
+        },
+        "verify_delegation": {
+            "nominee_dropped_total": 2
         }
     });
     assert_eq!(m.snapshot(), expected, "report must match exactly");
+}
+
+// ---------------------------------------------------------------------------
+// Verify delegation counter (batch 23): presence, isolation, saturation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn verify_delegation_segment_always_present_and_bump_is_isolated() {
+    // (1) Fresh node: the top-level segment is present with exactly one key
+    // at zero — zero is rendered, never omitted (key-set stability for
+    // report diffing).
+    let fresh = NodeMetrics::new().snapshot();
+    let vd = fresh["verify_delegation"]
+        .as_object()
+        .expect("verify_delegation segment must always be present");
+    assert_eq!(vd.len(), 1, "verify_delegation carries exactly one key");
+    assert_eq!(vd.get("nominee_dropped_total"), Some(&json!(0)));
+
+    // (2) One increment moves ONLY the new key: every pre-existing segment
+    // is unchanged, the new segment moves 0 -> 1.
+    let mut m = NodeMetrics::new();
+    let before = m.snapshot();
+    m.verify_nominee_dropped();
+    assert_eq!(m.verify_nominee_dropped_total(), 1);
+    let after = m.snapshot();
+    assert_eq!(after["blocks"], before["blocks"], "blocks untouched");
+    assert_eq!(after["txs"], before["txs"], "txs untouched");
+    assert_eq!(
+        after["verify_latency_ms"], before["verify_latency_ms"],
+        "histogram untouched"
+    );
+    assert_eq!(after["gauges"], before["gauges"], "gauges untouched");
+    assert_eq!(
+        after["verify_delegation"]["nominee_dropped_total"],
+        json!(1),
+        "only the new key moved"
+    );
+
+    // (3) After test_fill_all_counters the increment site still reads
+    // u64::MAX — the fill helper covers EVERY increment site, so a bump on
+    // a saturated counter stays pinned instead of wrapping or panicking.
+    let mut s = NodeMetrics::new();
+    s.test_fill_all_counters();
+    s.verify_nominee_dropped();
+    assert_eq!(
+        s.verify_nominee_dropped_total(),
+        u64::MAX,
+        "saturated bump stays at u64::MAX"
+    );
+    assert_eq!(
+        s.snapshot()["verify_delegation"]["nominee_dropped_total"],
+        json!(u64::MAX),
+        "the saturated value renders unchanged"
+    );
 }
 
 // ---------------------------------------------------------------------------

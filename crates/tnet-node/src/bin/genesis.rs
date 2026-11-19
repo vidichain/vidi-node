@@ -4029,6 +4029,16 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                                                 eprintln!(
                                                     "verify nominee dropped: {s} not in the allow set (miner_rpc/verify_pool/--verify-allow-host)"
                                                 );
+                                                // Batch 23: status-observable
+                                                // counter (E5). At this point NO
+                                                // chain lock is held —
+                                                // accept_and_measure takes it
+                                                // later — so the metrics lock is
+                                                // taken alone and released at the
+                                                // end of this statement; no
+                                                // lock-order inversion.
+                                                lock_ok(&ctx.metrics)
+                                                    .verify_nominee_dropped();
                                                 return None;
                                             }
                                             Some(s.to_string())
