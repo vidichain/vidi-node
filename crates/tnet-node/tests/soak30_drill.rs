@@ -487,6 +487,8 @@ fn soak(role_rotation: u32) {
     let mining_started = Instant::now();
     let mut h: u64 = 1;
     let mut last_report = Instant::now();
+    let mut rss_peak = (0u64, 0usize);
+    let mut rss_last = (0u64, 0usize);
     while mining_started.elapsed() < Duration::from_secs(MINE_SECONDS) {
         h += 1;
         std::thread::sleep(Duration::from_millis(PACE_MS));
@@ -610,10 +612,17 @@ fn soak(role_rotation: u32) {
         }
         if last_report.elapsed() > Duration::from_secs(120) {
             last_report = Instant::now();
+            if let Some((k, n)) = tasklist_rss_sum() {
+                if k > rss_peak.0 {
+                    rss_peak = (k, n);
+                }
+                rss_last = (k, n);
+            }
             println!(
-                "soak{}: … h={h} elapsed={}s seals={seals_done} txs={nonce_m}",
+                "soak{}: … h={h} elapsed={}s seals={seals_done} txs={nonce_m} rss={}",
                 role_rotation,
-                mining_started.elapsed().as_secs()
+                mining_started.elapsed().as_secs(),
+                rss_last.0,
             );
         }
     }
@@ -796,9 +805,16 @@ fn soak(role_rotation: u32) {
         );
     }
 
-    let mem = memory_note();
+    if let Some((k, n)) = tasklist_rss_sum() {
+        if k > rss_peak.0 {
+            rss_peak = (k, n);
+        }
+        rss_last = (k, n);
+    }
+    let (rss_last_k, rss_last_n) = rss_last;
+    let (rss_peak_k, rss_peak_n) = rss_peak;
     println!(
-        "==== SOAK30 [{}] COMPLETE ====\n  blocks mined: {mined_blocks}\n  seals released: {seals_done}\n  txs: {nonce_m}\n  mine wall: {}s (pace {PACE_MS}ms)\n  total wall: {}s\n  rough rss note: {mem}\n  invariants: tips 3-way, accounts x3 byte-identical, conservation atom-exact, log hygiene clean",
+        "==== SOAK30 [{}] COMPLETE ====\n  blocks mined: {mined_blocks}\n  seals released: {seals_done}\n  txs: {nonce_m}\n  mine wall: {}s (pace {PACE_MS}ms)\n  total wall: {}s\n  rss (tasklist workingset sum, all vidid-genesis.exe on machine): last={rss_last_k}K x{rss_last_n} procs, peak={rss_peak_k}K x{rss_peak_n} procs\n  invariants: tips 3-way, accounts x3 byte-identical, conservation atom-exact, log hygiene clean",
         role_rotation,
         mine_wall.as_secs(),
         t_start.elapsed().as_secs(),
@@ -822,16 +838,33 @@ fn wait_rpc_ready(addr: &str) -> bool {
     }
 }
 
-fn memory_note() -> String {
-    // rough working-set of our own process tree (best-effort, informational)
-    match std::fs::read_to_string("/proc/self/status") {
-        Ok(s) => s
-            .lines()
-            .find(|l| l.starts_with("VmRSS"))
-            .unwrap_or("")
-            .to_string(),
-        Err(_) => "windows: see tasklist workingset".to_string(),
+/// Batch 15 sub-A: real workingset sampling on Windows — `tasklist` CSV rows
+/// for every vidid-genesis.exe on the machine, summed. Both soak runs execute
+/// in parallel in one process, so the number is machine-level (both fleets
+/// interleaved); recorded as such in the COMPLETE block.
+fn tasklist_rss_sum() -> Option<(u64, usize)> {
+    let out = std::process::Command::new("tasklist")
+        .args(["/FI", "IMAGENAME eq vidid-genesis.exe", "/FO", "CSV", "/NH"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut sum: u64 = 0;
+    let mut n = 0usize;
+    for line in text.lines() {
+        // "vidid-genesis.exe","30232","Console","1","5,656 K"
+        let cols: Vec<&str> = line.split("\",\"").collect();
+        if cols.len() >= 5 && cols[0].contains("vidid-genesis") {
+            let k = cols[4]
+                .trim_end_matches('"')
+                .trim_end_matches(" K")
+                .replace(',', "");
+            if let Ok(v) = k.parse::<u64>() {
+                sum += v;
+                n += 1;
+            }
+        }
     }
+    if n == 0 { None } else { Some((sum, n)) }
 }
 
 fn now_unix() -> u64 {
