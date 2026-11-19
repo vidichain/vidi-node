@@ -2878,6 +2878,100 @@ mod tests {
         );
     }
 
+    /// Batch 10 F-2: the KNOWN, one-directional divergence between a full
+    /// node and a fast-sync replica, pinned as a reproducible fact instead of
+    /// folklore. A FORGED-root crossing seal (valid face, honest count, wrong
+    /// merkle root over the below-horizon leaves) is REJECTED by a full node
+    /// (horizon 0 rebuilds every leaf and compares the root) and ACCEPTED by
+    /// a fast-sync replica (horizon 50 cannot rebuild below-horizon leaves;
+    /// the face is still signature-checked and the count bounded by the
+    /// anchored escrow records). The divergence is strictly one-directional:
+    /// a replica only ever OVER-accepts, never rejects an honest chain, so it
+    /// cannot wedge on honest traffic — but its seal verdict does NOT
+    /// constitute consensus. Only a full node's acceptance is final, and a
+    /// fast-sync replica must not present itself as a verification witness
+    /// for seal claims (PROTOCOL §3.2, SECURITY §3.2).
+    #[test]
+    fn forged_root_crossing_seal_diverges_replica_accepts_full_node_rejects() {
+        let (sk, pk) = keys::keypair_from_seed(&[0x71u8; 32]);
+        let miner = addr_bytes_of_pk(&pk);
+        // full-node view: every height 1..=60 held as rows
+        let mined_by_full = |hh: u64, m: &[u8; 33]| -> Option<[u8; 32]> {
+            if *m == miner && (1..=60).contains(&hh) {
+                Some(fake_hash(hh))
+            } else {
+                None
+            }
+        };
+        // replica view: rows start at 51 — nothing at or below the horizon
+        let mined_by_replica = |hh: u64, m: &[u8; 33]| -> Option<[u8; 32]> {
+            if *m == miner && hh > 50 && (1..=60).contains(&hh) {
+                Some(fake_hash(hh))
+            } else {
+                None
+            }
+        };
+        let hash_of_full = |hh: u64| -> Option<[u8; 32]> {
+            if (1..=60).contains(&hh) {
+                Some(fake_hash(hh))
+            } else {
+                None
+            }
+        };
+        let hash_of_replica = |hh: u64| -> Option<[u8; 32]> {
+            if hh > 50 && (1..=60).contains(&hh) {
+                Some(fake_hash(hh))
+            } else {
+                None
+            }
+        };
+        let pk_of = |_: &[u8; 33]| -> Option<Vec<u8>> { None };
+        let sealed_of = |_: &[u8; 33]| -> Vec<SealedRange> { Vec::new() };
+        let escrow: Vec<u64> = (1..=52).collect();
+        let escrow_heights_of = move |_: &[u8; 33]| -> Vec<u64> { escrow.clone() };
+        let ctx_full = |cur: u64| SealCtx {
+            current_height: cur,
+            hash_of: &hash_of_full,
+            mined_by: &mined_by_full,
+            pk_of: &pk_of,
+            sealed_of: &sealed_of,
+            horizon: 0,
+            escrow_heights_of: &escrow_heights_of,
+        };
+        let ctx_replica = |cur: u64| SealCtx {
+            current_height: cur,
+            hash_of: &hash_of_replica,
+            mined_by: &mined_by_replica,
+            pk_of: &pk_of,
+            sealed_of: &sealed_of,
+            horizon: 50,
+            escrow_heights_of: &escrow_heights_of,
+        };
+
+        // the forged crossing seal: honest face, honest count, WRONG root —
+        // the below-horizon leaves hash to something else entirely
+        let forged = signed_seal(&sk, &pk, 1, 32, 32, fake_hash(424242), true);
+
+        // full node: recounts all 32 leaves from rows, root mismatch -> typed
+        // rejection
+        match validate_seal(&forged, &ctx_full(53)) {
+            SealVerdict::Reject(e) => {
+                assert!(
+                    e.contains("block_root mismatch"),
+                    "the full node must name the root mismatch: {e}"
+                );
+            }
+            other => panic!("a full node must reject a forged root, got {other:?}"),
+        }
+        // replica: cannot rebuild below-horizon leaves -> the known
+        // over-acceptance, now a pinned reproducible fact
+        assert!(
+            matches!(validate_seal(&forged, &ctx_replica(53)), SealVerdict::Valid(_)),
+            "the replica's one-directional over-acceptance of a forged-root \
+             crossing seal is the documented divergence"
+        );
+    }
+
     /// Genesis anchor: deterministic, equals the genesis header hash, exempt from
     /// the state-root rule.
     #[test]

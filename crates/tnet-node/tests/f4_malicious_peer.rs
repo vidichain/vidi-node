@@ -328,9 +328,23 @@ fn f4_malicious_peers_cannot_disrupt_a_live_node() {
         w.flush().unwrap();
         let mut r = BufReader::new(stream);
         let mut line = String::new();
+        // GEN-4 (1415654) contract, batch-10 F-1: a bad-JSON line gets ONE
+        // written reply on the SAME connection — {"err":"bad json"} — instead
+        // of the old silence this test pinned before. Line 1 is that typed
+        // refusal; line 2 is the tip answer; the session must survive both.
         r.read_line(&mut line)
-            .expect("f4mp: read after garbage");
-        let resp: serde_json::Value = serde_json::from_str(line.trim())
+            .expect("f4mp: read the bad-json refusal");
+        let refusal: serde_json::Value = serde_json::from_str(line.trim())
+            .expect("f4mp: the bad-json refusal must be valid JSON");
+        assert_eq!(
+            refusal["err"].as_str(),
+            Some("bad json"),
+            "f4mp: the garbage line must come back as the typed GEN-4 refusal: {refusal}"
+        );
+        let mut line2 = String::new();
+        r.read_line(&mut line2)
+            .expect("f4mp: read the tip answer after the refusal");
+        let resp: serde_json::Value = serde_json::from_str(line2.trim())
             .expect("f4mp: the tip answer after a garbage line must be valid JSON");
         assert_eq!(
             resp["tip"]["height"].as_u64(),
