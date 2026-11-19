@@ -51,6 +51,14 @@ impl Kid {
             .arg(dir)
             .arg("--rpc")
             .arg(rpc);
+        // batch 16 M3: the last ordering spawn in the tree without an explicit
+        // --gossip — reserve an ephemeral port (the dispatcher's census: this
+        // was the single remaining no-gossip spawn; production never relies
+        // on the 9212 default).
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve gossip port");
+        let gossip = format!("127.0.0.1:{}", l.local_addr().expect("gossip addr").port());
+        drop(l);
+        cmd.arg("--gossip").arg(gossip);
         cmd.env("TN_TEST_SKIP_GPU", "1");
         cmd.stdout(Stdio::from(out));
         cmd.stderr(Stdio::from(err));
