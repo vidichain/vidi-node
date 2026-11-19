@@ -362,7 +362,18 @@ fn build_hit_block(
         assemble_block(&params, &body).unwrap_or_else(|e| panic!("assemble h{height}: {e}"));
     block.header.unit.seed = pow_seed_v03(&block.header, block.header.unit.nonce)
         .unwrap_or_else(|e| panic!("seed h{height}: {e}"));
-    let ps_hex = to_hex(&block.header.unit.prompt_sha);
+    // batch 13 M1: the unit's prompt_sha is bound to the seed — the fixture
+    // DERIVES it and puts it in the unit (pre-M1 it echoed the zero field).
+    let ps_bytes: [u8; 32] = {
+        let v = tnet_core::validate::prompt_sha_of(&to_hex(&block.header.unit.seed))
+            .unwrap_or_else(|e| panic!("prompt_sha_of h{height}: {e}"));
+        let raw = hex_to_bytes(&v).expect("ps hex");
+        let mut a = [0u8; 32];
+        a.copy_from_slice(&raw);
+        a
+    };
+    block.header.unit.prompt_sha = ps_bytes;
+    let ps_hex = to_hex(&ps_bytes);
     // logits_digest derives from a salted hash so the pow digest can be
     // re-mined cheaply until it meets START_BITS
     let ld_base = format!("c8-ld-{height}");
@@ -508,7 +519,7 @@ fn c8_verify_chain_walks_hostile_endpoints_to_honest_tail() {
     let (tip_height, tip_hash) = get_tip(&rpc);
     assert_eq!(tip_height, 0, "the chain must start empty");
     let (face, _hash, ld_hex, ps_hex, toks_v) =
-        build_hit_block(tip_height + 1, &tip_hash, drill_miner(), [11, -22, 33, -44]);
+        build_hit_block(tip_height + 1, &tip_hash, drill_miner(), [11, 22, 33, 44]);
     *honest_cell.lock().expect("cell") =
         Some(Answer { toks: toks_v, ld: ld_hex, ps: ps_hex });
 

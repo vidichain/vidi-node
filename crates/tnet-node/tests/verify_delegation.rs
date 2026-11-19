@@ -385,7 +385,18 @@ fn build_hit_block(
     // honest envelope binding (unit fields do not feed the envelope hash)
     block.header.unit.seed = pow_seed_v03(&block.header, block.header.unit.nonce)
         .unwrap_or_else(|e| panic!("vdel: seed h{height}: {e}"));
-    let ps_hex = to_hex(&block.header.unit.prompt_sha);
+    // batch 13 M1: the unit's prompt_sha is bound to the seed — the fixture
+    // DERIVES it and puts it in the unit (pre-M1 it echoed the zero field).
+    let ps_bytes: [u8; 32] = {
+        let v = tnet_core::validate::prompt_sha_of(&to_hex(&block.header.unit.seed))
+            .unwrap_or_else(|e| panic!("vdel: prompt_sha_of h{height}: {e}"));
+        let raw = hex_to_bytes(&v).expect("vdel: ps hex");
+        let mut a = [0u8; 32];
+        a.copy_from_slice(&raw);
+        a
+    };
+    block.header.unit.prompt_sha = ps_bytes;
+    let ps_hex = to_hex(&ps_bytes);
 
     // GPU layer, chosen by the test. logits_digest derives from a salted hash
     // so the pow digest can be re-mined cheaply until it meets START_BITS.
@@ -520,7 +531,8 @@ fn rig_with(exe: &str, fallback: Option<&FakeMiner>, extra: &[String]) -> Rig {
 }
 
 fn base_toks() -> [i64; 4] {
-    [11, -22, 33, -44]
+    // batch 13 M1: toks are vocabulary-range token ids now (was [11, -22, 33, -44])
+    [11, 22, 33, 44]
 }
 
 /// T1: primary answers ok -> accepted; fallback never contacted.
