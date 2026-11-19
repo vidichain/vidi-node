@@ -2334,9 +2334,15 @@ fn ordering_conn_loop(mut r: BufReader<TcpStream>, peer: SocketAddr, ctx: Gossip
     println!("gossip: peer {peer} disconnected");
 }
 
-/// Ordering-family gossip listener.
-fn run_gossip_listener(ctx: GossipCtx, addr: String) {
-    let listener = TcpListener::bind(&addr).expect("bind gossip listener");
+/// Ordering-family gossip listener. The listener is bound by main BEFORE
+/// this thread spawns (batch 15 M2): a bind failure kills the process with a
+/// typed line, it can no longer leave a live-but-deaf node (batch 14 soak:
+/// in-thread bind expect panicked only the thread on WSAEADDRINUSE).
+fn run_gossip_listener(ctx: GossipCtx, listener: TcpListener) {
+    let addr = listener
+        .local_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
     println!("gossip listening on {addr}");
     for st in listener.incoming() {
         let Ok(sock) = st else { continue };
@@ -3722,8 +3728,13 @@ fn status_snapshot(i: &StatusInputs<'_>) -> serde_json::Value {
 /// handling: ordering-family accepts through the choke point (then
 /// broadcasts); a follower forwards to its ordering peer when connected, and
 /// only degrades to a local acceptance when the uplink is dead.
-fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
-    let listener = TcpListener::bind(&addr).expect("bind node rpc");
+/// Node RPC accept loop. The listener is bound by main BEFORE this call
+/// (batch 15 M2, same fail-fast face as the gossip listener).
+fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
+    let addr = listener
+        .local_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
     println!("node rpc listening on {addr}");
     let conns = Arc::new(AtomicUsize::new(0));
     // E7: per-peer-ip live connection counts (admission + drop bookkeeping)
@@ -4928,6 +4939,7 @@ fn main() {
     let mut data = PathBuf::from(".");
     let mut rpc_addr = "127.0.0.1:9211".to_string();
     let mut gossip_addr = "127.0.0.1:9212".to_string();
+    let mut gossip_given = false;
     let mut miner_rpc = "127.0.0.1:9222".to_string();
     let mut verify_pool: Vec<String> = Vec::new();
     let mut peers: Vec<String> = vec![];
@@ -4939,7 +4951,10 @@ fn main() {
             "--data" => data = PathBuf::from(args.next().unwrap()),
             "--peer" => peers.push(args.next().unwrap()),
             "--rpc" => rpc_addr = args.next().unwrap(),
-            "--gossip" => gossip_addr = args.next().unwrap(),
+            "--gossip" => {
+                gossip_addr = args.next().unwrap();
+                gossip_given = true;
+            }
             "--miner-rpc" => miner_rpc = args.next().unwrap(),
             // V2-3: extra verify endpoints, comma-separated, walked in order
             // after the primary/--miner-rpc on transport failures. Optional —
@@ -5025,9 +5040,25 @@ fn main() {
     };
     // gossip threads per mode (contract §1 binding rules)
     if mode.binds_gossip() {
+        // Batch 15 M2: fail-fast bind on the MAIN thread. The old shape bound
+        // inside the spawned thread (`expect` at the listener top) — an
+        // occupied port panicked only the thread and left a live-but-deaf
+        // node (measured batch 14: WSAEADDRINUSE in rep-install-err.log while
+        // the process kept serving). A bind failure must kill the process.
+        if !gossip_given {
+            eprintln!(
+                "gossip: no --gossip given — falling back to default 127.0.0.1:9212 (single-machine setups only; production must pass an explicit address)"
+            );
+        }
+        let listener = match TcpListener::bind(&gossip_addr) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("gossip: bind {gossip_addr} failed: {e} — refusing to start deaf (exit 2)");
+                std::process::exit(2);
+            }
+        };
         let ctx2 = ctx.clone();
-        let addr = gossip_addr.clone();
-        std::thread::spawn(move || run_gossip_listener(ctx2, addr));
+        std::thread::spawn(move || run_gossip_listener(ctx2, listener));
     }
     if mode == Mode::Follower {
         let ctx2 = ctx.clone();
@@ -5051,7 +5082,17 @@ fn main() {
             );
         });
     }
-    run_node_rpc(rpc_addr, ctx, started);
+    // Batch 15 M2: fail-fast bind on the main thread — typed line + exit(2)
+    // on an occupied rpc port (the old in-function expect panicked with an
+    // untyped exit 101; same crippled-deaf family as the gossip face).
+    let rpc_listener = match TcpListener::bind(&rpc_addr) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("node rpc: bind {rpc_addr} failed: {e} — refusing to start deaf (exit 2)");
+            std::process::exit(2);
+        }
+    };
+    run_node_rpc(rpc_listener, ctx, started);
 }
 
 fn run_selftest() {
