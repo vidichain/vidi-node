@@ -1,15 +1,18 @@
-# vidi-node — node, consensus, and wallet
+# vidi-node — node and consensus
 
-The node side of the VIDI fair-launch project: the `vidid-test` testnet node,
-the `tnet-core` consensus library, and the `vidi-wallet` CLI. The kernel/GPU
-stack lives in the sibling [`vidi-kernels/`](../vidi-kernels/) workspace.
+The node side of the VIDI fair-launch project: the `vidid-test` testnet node
+(the paused v0.x fleet binary, kept as the rollback path), the `vidid-genesis`
+v0.3 testnet node, and the `tnet-core` consensus library. The wallet CLI lives
+in the sibling [`vidi-wallet/`](../vidi-wallet/) repo; the kernel/GPU stack
+lives in [`vidi-kernels/`](../vidi-kernels/).
 
 Proven on the live public testnet (v0.3 is the current chain; the earlier
 v0.2 fleet is paused): multi-peer gossip relay, submit-confirm
 block settlement (miners never commit locally; race losers are dropped
-naturally), light client sync (cheap-layer batches anchored by the block
-hash chain), per-request panic isolation, poisoned-lock recovery, binary
-build fingerprints, and a bit-granular difficulty retarget (v2,
+naturally), light client sync (v0.2 fleet: cheap-layer batches anchored by
+the block hash chain; v0.3 serves light clients through state proofs and the
+verification cone), per-request panic isolation, poisoned-lock recovery,
+binary build fingerprints, and a bit-granular difficulty retarget (v2,
 height-gated).
 
 ## Layout
@@ -17,7 +20,7 @@ height-gated).
 | path | contents |
 |---|---|
 | `crates/tnet-core/` | block format + canonical KV-LF serialization + cheap validation + coinbase (70/30 staking split) + staking state machine (lock/unlock/slashing) + difficulty retarget v1/v2 + text KATs (`vectors/tnet-core/`, compile-time `include_str!` dependencies) |
-| `crates/tnet-node/` | `vidid-test` node binary (gossip / ledger / RPC / miner GPU-verify service) + `vidi-wallet` CLI |
+| `crates/tnet-node/` | `vidid-test` (paused v0.x fleet binary, rollback path) + `vidid-genesis` (the v0.3 testnet node: gossip / ledger / RPC / miner GPU-verify service / snapshot & state-proof serving) |
 | `crates/tnet-second-impl/` | independent second implementation of the state folds — a published audit asset, differentially cross-checked against `tnet-core` (it caught the constant-basis staking-split bug fixed in 2026-11-18) |
 
 ## Build and test
