@@ -162,7 +162,7 @@ const HEX_MAX_INPUT: usize = 1_048_576;
 
 pub fn hex_to_bytes(s: &str) -> Result<Vec<u8>, String> {
     // C7 hardening (C6 audit): the byte-indexed slicing below panicked on
-    // even-BYTE multibyte input (e.g. "中中" — byte index 2 is not a char
+    // even-BYTE multibyte input (e.g. "\u{4E2D}\u{4E2D}" — byte index 2 is not a char
     // boundary), a remote panic reachable from unauthenticated faces (vault
     // approve, wallet args, payroll roster, invoice acta fields). ASCII
     // precheck before any indexing; per-digit validation over bytes (no

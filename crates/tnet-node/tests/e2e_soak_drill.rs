@@ -94,7 +94,7 @@ use tnet_core::v03::{
     TxV03, TX_KIND_SEND,
 };
 
-/// Exact-integer SEND amounts (wallet口径: u64 atoms, no floats anywhere).
+/// Exact-integer SEND amounts (wallet accounting: u64 atoms, no floats anywhere).
 const A1: u64 = 1_000_000;
 const A2: u64 = 2_500_000;
 const A3: u64 = 750_000;
@@ -344,7 +344,7 @@ fn synth_addr(tag: u8) -> [u8; 33] {
 // ---------------- tx / seal / block construction (honest miner flow) ----------------
 
 /// Exact-integer signed SEND (fee 0: fail-closed until fees activate). The
-/// wallet口径 is u64 atoms — nothing here goes near a float.
+/// wallet accounting is u64 atoms — nothing here goes near a float.
 fn signed_send(sk: &[u8], pk: &[u8], nonce: u64, to: [u8; 33], amount: u64, first: bool) -> TxV03 {
     let mut t = TxV03 {
         kind: TX_KIND_SEND,
