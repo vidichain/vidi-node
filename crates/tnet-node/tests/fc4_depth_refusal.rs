@@ -1,0 +1,413 @@
+//! FC-4 node-level negative drill: a candidate branch whose rollback depth
+//! exceeds D = MAX_REORG_DEPTH (charter §3, gate FC-4 "reorg 深度 > D 拒绝")
+//! must be REFUSED by a real follower process, keeping its own (deeper) chain.
+//!
+//! G4 method (temp dirs + ephemeral ports + TN_TEST_SKIP_GPU=1; no remote
+//! machine is ever touched):
+//!   1. Follower spawned FIRST, --peer pointed at an ordering gossip address
+//!      that is not listening yet (fc7 pattern) -> degraded local acceptance.
+//!   2. 25 empty blocks are degraded-mined locally on the follower (h1..h25;
+//!      heights <= 30 so bits stays START_BITS; STATE_ROOT_EVERY=50 keeps
+//!      state_root None legal).
+//!   3. The ordering node comes up and builds a one-block branch (o1) on the
+//!      same genesis anchor.
+//!   4. On reconnect the ordering's TIP makes the follower GET height 1; the
+//!      served BLKS branch (fork at 0) demands rolling back 25 local blocks —
+//!      25 > 20 — and the follower must log the exact refusal line
+//!      `reorg refused: depth 25 > 20 (keeping local chain)` (genesis.rs
+//!      PlanError::TooDeep -> Outcome::Keep) on stderr, keeping its own tip.
+//!   5. Both tips re-asserted unchanged: the follower still holds h25 with its
+//!      degraded hash; the ordering still holds h1 (the ordering point never
+//!      pulls peer branches).
+//!
+//! Unit-level FC-4 lives in tnet-core `fork_choice::tests::fc4_reorg_guards`
+//! (plan_reorg TooDeep); this drill pins the NODE wiring of the same refusal
+//! (the log line, the keep, and the tips) end to end.
+
+// Copyright 2026 The VIDI Project Authors
+// SPDX-License-Identifier: Apache-2.0
+// Licensed under the Apache License, Version 2.0 — see the LICENSE file
+// shipped alongside this crate. You may not use this file except in
+// compliance with the License.
+use serde_json::Value;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tnet_core::tx;
+use tnet_core::v03::{genesis_anchor, AssembleParams, BodyV03};
+use tnet_core::START_BITS;
+
+// shared fleet-drill helpers (reserve_port / FleetLock): tests/common/mod.rs
+mod common;
+
+const DEGRADED_HEIGHT: u64 = 25; // must exceed MAX_REORG_DEPTH (= 20) and stay <= 30
+
+// ---------------- small utilities ----------------
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock before unix epoch")
+        .as_secs()
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unique_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock before unix epoch")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "fc4depth_{}_{}_{}",
+        label,
+        std::process::id(),
+        nanos
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp data dir");
+    dir
+}
+
+fn read_file_to_string(path: &Path) -> String {
+    std::fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("failed to read log file {:?}: {}", path, e))
+}
+
+// ---------------- node process handling ----------------
+
+struct NodeProc {
+    child: Child,
+    stdout_path: PathBuf,
+    stderr_path: PathBuf,
+}
+
+impl Drop for NodeProc {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn spawn_node(mode: &str, data_dir: &Path, rpc_addr: &str, peer: Option<&str>) -> NodeProc {
+    let stdout_path = data_dir.join(format!("{mode}.out.log"));
+    let stderr_path = data_dir.join(format!("{mode}.err.log"));
+    let out_file = std::fs::File::create(&stdout_path)
+        .unwrap_or_else(|e| panic!("create stdout log {:?}: {}", stdout_path, e));
+    let err_file = std::fs::File::create(&stderr_path)
+        .unwrap_or_else(|e| panic!("create stderr log {:?}: {}", stderr_path, e));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_vidid-genesis"));
+    cmd.arg("--mode")
+        .arg(mode)
+        .arg("--data")
+        .arg(data_dir)
+        .arg("--rpc")
+        .arg(rpc_addr);
+    if let Some(p) = peer {
+        cmd.arg("--peer").arg(p);
+    }
+    cmd.env("TN_TEST_SKIP_GPU", "1");
+    cmd.stdout(Stdio::from(out_file));
+    cmd.stderr(Stdio::from(err_file));
+    let child = cmd
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn vidid-genesis (mode {}): {}", mode, e));
+    NodeProc {
+        child,
+        stdout_path,
+        stderr_path,
+    }
+}
+
+/// Poll a log file until it contains `needle`; returns the full text.
+fn wait_file_contains(path: &Path, needle: &str, secs: u64) -> String {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if text.contains(needle) {
+                return text;
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "log file {} never contained {needle:?} within {secs}s; content:\n{}",
+                path.display(),
+                read_file_to_string(path)
+            );
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+// ---------------- rpc helpers ----------------
+
+fn rpc_call(addr: &str, request: &str) -> Value {
+    let stream =
+        TcpStream::connect(addr).unwrap_or_else(|e| panic!("connect node rpc {}: {}", addr, e));
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .ok();
+    let mut stream = stream;
+    stream.write_all(request.as_bytes()).expect("write rpc request");
+    stream.write_all(b"\n").expect("write rpc newline");
+    stream.flush().expect("flush rpc request");
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .unwrap_or_else(|e| panic!("read rpc response from {}: {}", addr, e));
+    let line = line.trim();
+    if line.is_empty() {
+        panic!("empty rpc response from {}", addr);
+    }
+    serde_json::from_str(line)
+        .unwrap_or_else(|e| panic!("bad rpc json from {}: {} ({})", addr, line, e))
+}
+
+fn tip_of(addr: &str) -> (u64, String) {
+    let resp = rpc_call(addr, r#"{"tip":null}"#);
+    let tip = resp
+        .get("tip")
+        .unwrap_or_else(|| panic!("rpc {} returned no tip field: {}", addr, resp));
+    let height = tip
+        .get("height")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| panic!("rpc {} tip has no height: {}", addr, resp));
+    let hash = tip
+        .get("hash")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("rpc {} tip has no hash: {}", addr, resp))
+        .to_string();
+    (height, hash)
+}
+
+fn wait_rpc_ready(addr: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if TcpStream::connect(addr).is_ok() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!("rpc {} not ready within 30s", addr);
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+// ---------------- block construction (fc8 pattern) ----------------
+
+fn miner_with_body(body: u8) -> [u8; 33] {
+    let mut m = [body; 33];
+    m[0] = 0x01;
+    m
+}
+
+/// Build an empty v0.3 block, return the full block wire as lowercase hex.
+fn build_empty_face(height: u64, prev: [u8; 32], ts: u64, miner: [u8; 33]) -> String {
+    let params = AssembleParams {
+        height,
+        prev,
+        ts,
+        // heights stay <= 30, so the retarget schedule still yields START_BITS
+        bits: START_BITS as u8,
+        miner,
+        // heights stay < STATE_ROOT_EVERY (= 50), so no state root is required
+        state_root: None,
+        base_fee: 0,
+        fee_burned: 0,
+    };
+    let body = BodyV03 {
+        txs: Vec::new(),
+        seals: Vec::new(),
+        vouches: Vec::new(),
+    };
+    let mut block = assemble_empty(&params, &body);
+    // honest envelope->seed binding (the node recomputes it from the header)
+    block.header.unit.seed =
+        tnet_core::v03::pow_seed_v03(&block.header, block.header.unit.nonce).expect("seed");
+    let wire = tnet_core::v03::encode_block_v03(&block).expect("encode v0.3 block wire");
+    to_hex(&wire)
+}
+
+fn assemble_empty(
+    params: &AssembleParams,
+    body: &BodyV03,
+) -> tnet_core::v03::BlockV03 {
+    tnet_core::v03::assemble_block(params, body).expect("assemble empty v0.3 block")
+}
+
+/// Submit a degraded hit to the follower rpc; bounded retry absorbs any
+/// residual connection window (fc8 pattern). Returns hitr.
+fn submit_hit_expect_degraded(addr: &str, face: &str, label: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let resp = rpc_call(addr, &format!(r#"{{"hit":{{"face":"{face}"}}}}"#));
+        let hitr = resp
+            .get("hitr")
+            .unwrap_or_else(|| panic!("{} hit response has no hitr field: {}", label, resp));
+        let ok = hitr.get("ok").and_then(Value::as_bool);
+        let degraded = hitr.get("degraded").and_then(Value::as_bool);
+        if ok == Some(true) && degraded == Some(true) {
+            return hitr.clone();
+        }
+        if ok == Some(false) {
+            panic!("{} degraded hit rejected: {}", label, resp);
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "{} hit never accepted in degraded mode within 20s (last response: {})",
+                label, resp
+            );
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Submit a plain (non-degraded) hit to the ordering rpc; must be ok:true.
+fn submit_hit_ok(addr: &str, face: &str, label: &str) {
+    let resp = rpc_call(addr, &format!(r#"{{"hit":{{"face":"{face}"}}}}"#));
+    let hitr = resp
+        .get("hitr")
+        .unwrap_or_else(|| panic!("{} hit response has no hitr field: {}", label, resp));
+    assert_eq!(
+        hitr.get("ok").and_then(Value::as_bool),
+        Some(true),
+        "{} ordering hit must be ok:true (response: {})",
+        label,
+        resp
+    );
+    assert_ne!(
+        hitr.get("degraded"),
+        Some(&Value::Bool(true)),
+        "{} ordering hit must NOT be degraded",
+        label
+    );
+}
+
+// ---------------- the drill ----------------
+
+#[test]
+fn fc4_depth_refusal_keeps_the_local_chain() {
+    // Loud, patient arbitration against a concurrent cargo-test invocation
+    // running another fleet drill (see common::FleetLock).
+    let _fleet = common::FleetLock::acquire("fc4_depth_refusal");
+
+    // ---- phase 0: ports + dirs; follower FIRST (peer not yet listening) ----
+    let rpc_f_r = common::reserve_port();
+    let rpc_o_r = common::reserve_port();
+    let gossip_o_r = common::reserve_port();
+    let rpc_f = format!("127.0.0.1:{}", rpc_f_r.port());
+    let rpc_o = format!("127.0.0.1:{}", rpc_o_r.port());
+    let gossip_o = format!("127.0.0.1:{}", gossip_o_r.port());
+
+    let dir_f = unique_dir("follower");
+    let dir_o = unique_dir("ordering");
+    println!("fc4depth: follower rpc {rpc_f}, ordering rpc {rpc_o} gossip {gossip_o}");
+
+    let follower_args_peer = gossip_o.clone();
+    drop(rpc_f_r);
+    let mut follower = spawn_node("follower", &dir_f, &rpc_f, Some(&follower_args_peer));
+    // From here on the follower is guarded (Drop kills it on panic).
+    wait_rpc_ready(&rpc_f);
+    wait_file_contains(&follower.stderr_path, "TEST MODE", 10);
+    wait_file_contains(&follower.stderr_path, "NEVER deploy", 10);
+    println!("fc4depth: follower up in degraded-ready state (peer {gossip_o} not listening)");
+
+    // ---- phase 1: degraded-mine h1..h25 on the follower ----
+    let anchor = genesis_anchor().expect("genesis anchor");
+    let miner = miner_with_body(0xE1);
+    let mut ts = now_unix();
+    let mut prev = anchor;
+    for h in 1..=DEGRADED_HEIGHT {
+        ts += 2; // strictly increasing, inside the future-skew allowance
+        let face = build_empty_face(h, prev, ts, miner);
+        let hitr = submit_hit_expect_degraded(&rpc_f, &face, &format!("d{h}"));
+        assert_eq!(hitr.get("height").and_then(Value::as_u64), Some(h));
+        let (th, thash) = tip_of(&rpc_f);
+        assert_eq!(th, h, "follower tip must advance one per degraded hit");
+        let prev_vec = tx::hex_to_bytes(&thash).expect("tip hash hex");
+        assert_eq!(prev_vec.len(), 32, "tip hash must decode to 32 bytes");
+        prev.copy_from_slice(&prev_vec);
+    }
+    let (f_h, f_hash) = tip_of(&rpc_f);
+    assert_eq!(f_h, DEGRADED_HEIGHT, "follower must hold the full degraded chain");
+    println!("fc4depth: degraded chain h{f_h} mined (tip {})", &f_hash[..16.min(f_hash.len())]);
+
+    // ---- phase 2: ordering comes up and builds a one-block branch ----
+    drop(rpc_o_r);
+    drop(gossip_o_r);
+    let mut ordering = spawn_ordering_with_gossip(&dir_o, &rpc_o, &gossip_o);
+    wait_rpc_ready(&rpc_o);
+    wait_file_contains(&ordering.stderr_path, "TEST MODE", 10);
+    ts += 2;
+    let o1 = build_empty_face(1, anchor, ts, miner_with_body(0xE2));
+    submit_hit_ok(&rpc_o, &o1, "o1");
+    let (o_h, o_hash) = tip_of(&rpc_o);
+    assert_eq!(o_h, 1, "ordering must hold exactly its own height-1 block");
+    println!("fc4depth: ordering up at h1 ({})", &o_hash[..16.min(o_hash.len())]);
+
+    // ---- phase 3: the follower must REFUSE the >D rollback and keep its chain ----
+    // TIP cadence is 10s (TIP_CADENCE_S); the follower sees h=1 < h=25, GETs
+    // height 1, receives the ordering branch (fork at 0), and plan_reorg
+    // returns TooDeep{25} -> `reorg refused: depth 25 > 20 (keeping local
+    // chain)` on stderr (eprintln path of Outcome::Keep).
+    wait_file_contains(
+        &follower.stderr_path,
+        "reorg refused: depth 25 > 20 (keeping local chain)",
+        90,
+    );
+    println!("fc4depth: follower logged the exact TooDeep refusal");
+
+    // ---- phase 4: tips unchanged on both sides after the refusal ----
+    // A settle window so any wrongly-executed reorg would have moved the tip.
+    thread::sleep(Duration::from_secs(12));
+    let (f_h2, f_hash2) = tip_of(&rpc_f);
+    assert_eq!(
+        (f_h2, f_hash2.as_str()),
+        (f_h, f_hash.as_str()),
+        "follower must KEEP its degraded 25-block chain after the TooDeep refusal"
+    );
+    let (o_h2, o_hash2) = tip_of(&rpc_o);
+    assert_eq!(
+        (o_h2, o_hash2.as_str()),
+        (o_h, o_hash.as_str()),
+        "ordering must keep its own one-block branch (it never pulls peer branches)"
+    );
+    println!("fc4depth: tips unchanged (follower h{f_h2}, ordering h{o_h2}); drill complete");
+}
+
+/// Ordering spawn with its gossip address (separate helper so the follower
+/// spawn above can pass None cleanly).
+fn spawn_ordering_with_gossip(data_dir: &Path, rpc_addr: &str, gossip: &str) -> NodeProc {
+    let stdout_path = data_dir.join("ordering.out.log");
+    let stderr_path = data_dir.join("ordering.err.log");
+    let out_file = std::fs::File::create(&stdout_path)
+        .unwrap_or_else(|e| panic!("create stdout log {:?}: {}", stdout_path, e));
+    let err_file = std::fs::File::create(&stderr_path)
+        .unwrap_or_else(|e| panic!("create stderr log {:?}: {}", stderr_path, e));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_vidid-genesis"));
+    cmd.arg("--mode")
+        .arg("ordering")
+        .arg("--data")
+        .arg(data_dir)
+        .arg("--rpc")
+        .arg(rpc_addr)
+        .arg("--gossip")
+        .arg(gossip);
+    cmd.env("TN_TEST_SKIP_GPU", "1");
+    cmd.stdout(Stdio::from(out_file));
+    cmd.stderr(Stdio::from(err_file));
+    let child = cmd
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn vidid-genesis (ordering): {e}"));
+    NodeProc {
+        child,
+        stdout_path,
+        stderr_path,
+    }
+}
