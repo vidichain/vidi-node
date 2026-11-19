@@ -131,6 +131,15 @@ impl Kids {
             .arg(rpc_addr);
         if let Some(gossip) = gossip_addr_opt {
             cmd.arg("--gossip").arg(gossip);
+        } else {
+            // batch 15 M2 follow-up: an ordering node without --gossip would
+            // bind the hardcoded 127.0.0.1:9212 default, and two coexisting
+            // nodes race it — the loser now exits 2 (fail-fast listeners).
+            // Reserve an ephemeral port per spawn.
+            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve gossip port");
+            let g = format!("127.0.0.1:{}", l.local_addr().expect("gossip addr").port());
+            drop(l);
+            cmd.arg("--gossip").arg(g);
         }
         cmd.env("TN_TEST_SKIP_GPU", "1");
         cmd.stdout(Stdio::from(out_file));

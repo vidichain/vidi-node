@@ -42,6 +42,13 @@ impl Kid {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_vidid-genesis"));
         cmd.arg("--mode").arg("ordering").arg("--data").arg(data_dir);
         cmd.arg("--rpc").arg(rpc);
+        // batch 15 M2 follow-up: every ordering node binds a gossip socket;
+        // without an explicit --gossip two coexisting nodes race the hardcoded
+        // 127.0.0.1:9212 default and the loser now exits 2 (fail-fast).
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve gossip port");
+        let gossip = format!("127.0.0.1:{}", l.local_addr().expect("gossip addr").port());
+        drop(l);
+        cmd.arg("--gossip").arg(gossip);
         cmd.env("TN_TEST_SKIP_GPU", "1");
         cmd.stdout(Stdio::from(out_file));
         cmd.stderr(Stdio::from(err_file));

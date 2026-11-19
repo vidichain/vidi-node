@@ -84,6 +84,15 @@ impl Kid {
         cmd.arg("--mode").arg(mode).arg("--data").arg(data_dir);
         if let Some(g) = gossip {
             cmd.arg("--gossip").arg(g);
+        } else {
+            // batch 15 M2 follow-up: an ordering node without --gossip would
+            // bind the hardcoded 127.0.0.1:9212 default, and two coexisting
+            // nodes race it — the loser now exits 2 (fail-fast listeners).
+            // Reserve an ephemeral port per spawn; followers ignore the flag.
+            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve gossip port");
+            let g = format!("127.0.0.1:{}", l.local_addr().expect("gossip addr").port());
+            drop(l);
+            cmd.arg("--gossip").arg(g);
         }
         if let Some(p) = peer {
             cmd.arg("--peer").arg(p);
@@ -819,7 +828,11 @@ fn mine_verb_on_fast_sync_replica_answers_typed_not_panic() {
         r#"{{"snapshot_apply":{{"envelope":"{envelope}","root":"{root}","anchor":{anchor}}}}}"#
     );
     let mut rep = Kid { node: None };
-    rep.spawn("ordering", &dir_r, &addr_r, Some(&gossip_a), None);
+    // batch 15 M2 follow-up: src is LIVE and holds gossip_a — a second
+    // simultaneous ordering node cannot share that bind (fail-fast would
+    // exit 2; the old shape silently went deaf). None = the spawn helper
+    // reserves an ephemeral gossip port for this replica.
+    rep.spawn("ordering", &dir_r, &addr_r, None, None);
     wait_rpc_ready(&addr_r);
     let applied = rpc_raw(&addr_r, &apply_req);
     assert_eq!(
