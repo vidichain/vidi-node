@@ -1554,6 +1554,54 @@ fn verify_endpoints(
     out
 }
 
+/// V2-3b self-nomination allowlist: the host half of a `host:port` endpoint
+/// string. IPv6 bracket literals are stripped; everything downstream is an
+/// EXACT string comparison — no parsing, no DNS (the same zero-new-parse
+/// stance as the nomination shape check, so no new DoS surface either).
+fn host_of_endpoint(ep: &str) -> &str {
+    if let Some(rest) = ep.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return &rest[..end];
+        }
+    }
+    match ep.split_once(':') {
+        Some((host, _)) => host,
+        None => ep,
+    }
+}
+
+/// V2-3b: is a nominee endpoint's host in the allowlist? Host-level, exact
+/// string: same host on a different port IS in the set (honest residual,
+/// decision card §4 row 8 — port-level matching is deliberately not built).
+/// The caller has already run the shape check.
+fn nominee_allowed(allow: &[String], nominee: &str) -> bool {
+    let host = host_of_endpoint(nominee);
+    allow.iter().any(|a| a == host)
+}
+
+/// V2-3b: the allowlist seed, computed ONCE at boot (restart-only changes,
+/// no hot reload): hosts(--miner-rpc) first, then each --verify-pool entry,
+/// then each --verify-allow-host entry. First-occurrence dedup, empty hosts
+/// skipped. Never empty in practice — --miner-rpc always has a value (its
+/// default is 127.0.0.1:9222), so a bare node still trusts its own config.
+fn build_verify_allow_hosts(
+    miner_rpc: &str,
+    verify_pool: &[String],
+    extra: &[String],
+) -> Vec<String> {
+    let mut allow: Vec<String> = Vec::new();
+    for ep in std::iter::once(miner_rpc)
+        .chain(verify_pool.iter().map(String::as_str))
+        .chain(extra.iter().map(String::as_str))
+    {
+        let host = host_of_endpoint(ep);
+        if !host.is_empty() && !allow.iter().any(|a| a == host) {
+            allow.push(host.to_string());
+        }
+    }
+    allow
+}
+
 /// V2-2/V2-3 verify-delegation call: reads a LINE LOOP instead of one line.
 /// `{"vrb":...}` heartbeats re-arm the quiet deadline (the endpoint is alive
 /// and recomputing); the `{"vr":...}` answer returns; unrelated lines are
@@ -1635,6 +1683,14 @@ struct GossipCtx {
     /// after the primary/--miner-rpc when the transport fails. Empty = the
     /// pre-V2 two-endpoint behavior.
     verify_pool: Vec<String>,
+    /// V2-3b self-nomination allowlist: the hosts a hit's advertised
+    /// verify_rpc may name (host-level, exact string, no DNS). Seeded once at
+    /// boot from hosts(--miner-rpc) ∪ hosts(--verify-pool) ∪
+    /// hosts(--verify-allow-host); never empty because --miner-rpc always has
+    /// a value. A nominee outside the set degrades to the configured fallback
+    /// with one loud line — never a rejection of the hit itself. Restart-only
+    /// changes (no hot reload).
+    verify_allow_hosts: Vec<String>,
     /// S2 mempool WAL: every pool mutation fsyncs a record before memory;
     /// startup replay restores the pool (see MempoolWal).
     wal: Arc<MempoolWal>,
@@ -3944,6 +4000,16 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                                     // authoritative. Old miners omit the field
                                     // -> None -> today's behavior (wire
                                     // compatible both directions).
+                                    // V2-3b: after the shape check, the
+                                    // self-nomination allowlist decides WHO may
+                                    // head this hit's verify chain. A nominee
+                                    // whose host is outside the set degrades to
+                                    // None the same way (one loud line) — the
+                                    // hit itself keeps flowing through the
+                                    // node's configured chain and is still
+                                    // adjudicated end to end by the real
+                                    // recompute face. Dropping a nomination is
+                                    // never a block rejection.
                                     let hit_verify_rpc =
                                         req["hit"]["verify_rpc"].as_str().and_then(|s| {
                                             let well_formed = match s.split_once(':') {
@@ -3953,14 +4019,19 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                                                 }
                                                 None => false,
                                             };
-                                            if well_formed {
-                                                Some(s.to_string())
-                                            } else {
+                                            if !well_formed {
                                                 eprintln!(
                                                     "hit: malformed verify_rpc {s:?} ignored; configured fallback verifier will be used"
                                                 );
-                                                None
+                                                return None;
                                             }
+                                            if !nominee_allowed(&ctx.verify_allow_hosts, s) {
+                                                eprintln!(
+                                                    "verify nominee dropped: {s} not in the allow set (miner_rpc/verify_pool/--verify-allow-host)"
+                                                );
+                                                return None;
+                                            }
+                                            Some(s.to_string())
                                         });
                                     if ctx.mode.is_ordering_family() {
                                         match accept_and_measure(
@@ -4942,6 +5013,7 @@ fn main() {
     let mut gossip_given = false;
     let mut miner_rpc = "127.0.0.1:9222".to_string();
     let mut verify_pool: Vec<String> = Vec::new();
+    let mut verify_allow_extra: Vec<String> = Vec::new();
     let mut peers: Vec<String> = vec![];
     let mut mode: Option<Mode> = None;
     let mut selftest = false;
@@ -4961,6 +5033,21 @@ fn main() {
             // absent means today's two-endpoint behavior (wire compat).
             "--verify-pool" => {
                 verify_pool = args
+                    .next()
+                    .unwrap_or_default()
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+            // V2-3b: extra self-nomination allowlist hosts, comma-separated
+            // (same parse shape as --verify-pool: order-independent, empty
+            // items ignored). Appended to the default seed (hosts of
+            // --miner-rpc and --verify-pool) for ops setups whose honest
+            // verify endpoint is deliberately not in the pool. Single
+            // occurrence, like --verify-pool; no config file is introduced.
+            "--verify-allow-host" => {
+                verify_allow_extra = args
                     .next()
                     .unwrap_or_default()
                     .split(',')
@@ -5022,12 +5109,16 @@ fn main() {
             hexs(&c.anchor())[..16].to_string(),
         );
     }
+    // V2-3b: the self-nomination allowlist is a pure function of the boot
+    // flags — computed once here, never mutated, never hot-reloaded.
+    let verify_allow_hosts = build_verify_allow_hosts(&miner_rpc, &verify_pool, &verify_allow_extra);
     let ctx = GossipCtx {
         chain: chain.clone(),
         data: data.clone(),
         mode,
         miner_rpc: miner_rpc.clone(),
         verify_pool: verify_pool.clone(),
+        verify_allow_hosts,
         wal,
         uplink: Arc::new(Mutex::new(None)),
         fans: Arc::new(Mutex::new(Vec::new())),
@@ -6412,5 +6503,81 @@ mod batch14_binding_fleet_tests {
             let _ = n.kill();
             let _ = n.wait();
         }
+    }
+}
+
+// V2-3b self-nomination allowlist: pure-logic unit tests. The integration
+// drills (nominee dropped loud line, --verify-allow-host end to end, black-box
+// adjudication) live in tests/verify_allow_host_tests.rs.
+#[cfg(test)]
+mod verify_allow_host_tests {
+    use super::*;
+
+    #[test]
+    fn host_of_endpoint_strips_port_and_brackets() {
+        // v0.3 fleet shape: dotted-quad IPv4 + port
+        assert_eq!(host_of_endpoint("127.0.0.1:9222"), "127.0.0.1");
+        assert_eq!(host_of_endpoint("10.0.0.7:19555"), "10.0.0.7");
+        // bare host (no port): never produced by the shape-checked gate,
+        // but the allowlist seed must not mangle one either
+        assert_eq!(host_of_endpoint("verify.example"), "verify.example");
+        // IPv6 bracket literal: brackets stripped, colons inside kept
+        assert_eq!(host_of_endpoint("[::1]:9222"), "::1");
+        assert_eq!(host_of_endpoint("[2001:db8::1]:80"), "2001:db8::1");
+        // defensive: empty stays empty (skipped by the seed builder)
+        assert_eq!(host_of_endpoint(""), "");
+    }
+
+    #[test]
+    fn allow_set_never_empty_and_seeds_from_config() {
+        // bare node: default --miner-rpc alone -> exactly its host
+        assert_eq!(
+            build_verify_allow_hosts("127.0.0.1:9222", &[], &[]),
+            vec!["127.0.0.1".to_string()]
+        );
+        // pool hosts join; first-occurrence dedup; empty items skipped
+        assert_eq!(
+            build_verify_allow_hosts(
+                "127.0.0.1:9222",
+                &[
+                    "10.0.0.7:19555".to_string(),
+                    "".to_string(),
+                    "10.0.0.7:19556".to_string(),
+                    "127.0.0.1:1".to_string(),
+                ],
+                &[],
+            ),
+            vec!["127.0.0.1".to_string(), "10.0.0.7".to_string()]
+        );
+        // --verify-allow-host appends after miner_rpc and pool
+        assert_eq!(
+            build_verify_allow_hosts(
+                "127.0.0.1:9222",
+                &["10.0.0.7:19555".to_string()],
+                &["verify.example".to_string(), "10.0.0.7:1".to_string()],
+            ),
+            vec![
+                "127.0.0.1".to_string(),
+                "10.0.0.7".to_string(),
+                "verify.example".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn nominee_match_is_host_level_exact_string() {
+        let allow = build_verify_allow_hosts(
+            "127.0.0.1:9222",
+            &["10.0.0.7:19555".to_string()],
+            &["verify.example".to_string()],
+        );
+        // same host, different port: IN (host-level semantics, honest residual)
+        assert!(nominee_allowed(&allow, "127.0.0.1:65000"));
+        assert!(nominee_allowed(&allow, "10.0.0.7:1"));
+        // different host spelling: OUT (exact string — no DNS, no aliasing)
+        assert!(!nominee_allowed(&allow, "localhost:9222"));
+        assert!(!nominee_allowed(&allow, "evil.example:9222"));
+        // string-identical host: IN
+        assert!(nominee_allowed(&allow, "verify.example:12345"));
     }
 }
