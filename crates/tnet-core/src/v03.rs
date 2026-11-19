@@ -21,8 +21,14 @@
 //! 1. Changing ANY header field outside the unit-derived set (seed/nonce/prompt_sha/
 //!    toks/logits_digest/pow_digest) changes the envelope → changes the seed → the
 //!    unit fails (prompt_sha mismatch).
-//! 2. The unit-derived set is protected by full recomputation
-//!    seed→prompt_sha→toks→pow_digest + `check_target_v2`.
+//! 2. The unit-derived set is bound by the cheap layer's local checks (wired into
+//!    node acceptance in batch 13): `prompt_sha` recomputes deterministically from
+//!    the seed (`prompt_from_seed`, VOCAB×SEQ), `pow_digest` matches the fx face
+//!    over (toks, logits_digest) — both byte-aligned with the miner's construction
+//!    face (pinned test) — and toks are four vocabulary-range token ids. These
+//!    make a unit SELF-CONSISTENT and envelope-bound; proving a real forward pass
+//!    remains the GPU recompute layer's job (the derivation chain here documents
+//!    the construction, not a node-side model run).
 //!
 //! Coinbase is NOT carried (derived from height); seals aggregate a miner's whole
 //! activity in a window (non-contiguous); fee/vouch fields exist but are fail-closed
@@ -1454,6 +1460,20 @@ pub fn validate_seal(s: &SealV03, ctx: &SealCtx) -> SealVerdict {
             s.count
         ));
     }
+    // Batch 13 M3: bound the recount SPAN. `count <= SEAL_RUN_MAX` bounds the
+    // claimed leaves but not the scanned width — first..=last could stretch
+    // the whole chain height before the first reject (a cheap remote DoS on
+    // every validator, run before the signature check). No honest seal needs
+    // a span wider than the escrow window family: entries older than
+    // ESCROW_WINDOW burn, so a wider claim is economically meaningless, and
+    // an honest miner seals runs (at the cap: span == count == SEAL_RUN_MAX).
+    // Placed before every expensive step; typed, fail-closed.
+    if s.last_height - s.first_height + 1 > ESCROW_WINDOW {
+        return rej(format!(
+            "seal span {} blocks exceeds the escrow window {ESCROW_WINDOW} (bounded recount)",
+            s.last_height - s.first_height + 1
+        ));
+    }
     if s.last_height >= ctx.current_height {
         return rej("seal covers a block not strictly in the past (circularity guard)".into());
     }
@@ -2875,6 +2895,80 @@ mod tests {
         assert!(
             matches!(validate_seal(&crossing, &ctx_full(53)), SealVerdict::Reject(_)),
             "full nodes keep recounting from rows only — no horizon shortcut"
+        );
+    }
+
+    /// Batch 13 M3: the recount span is bounded by the escrow window BEFORE
+    /// any row scanning — a 65-wide seal (count within bounds, so the old
+    /// checks passed it into an O(chain-height) loop before the signature
+    /// check) is typed-rejected with ZERO mined_by traffic, while an honest
+    /// full-window 64-wide shape (32 mined heights spread across [1..=64])
+    /// still validates, scanning at most the window itself.
+    #[test]
+    fn seal_span_is_bounded_by_the_escrow_window_before_any_scan() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (sk, pk) = keys::keypair_from_seed(&[0x77u8; 32]);
+        let miner = addr_bytes_of_pk(&pk);
+        let scans = AtomicUsize::new(0);
+        let mined: Vec<u64> = (1..=64).step_by(2).collect(); // 32 heights in [1..=64]
+        let mined_by = |hh: u64, m: &[u8; 33]| -> Option<[u8; 32]> {
+            scans.fetch_add(1, Ordering::SeqCst);
+            if *m == miner && mined.contains(&hh) {
+                Some(fake_hash(hh))
+            } else {
+                None
+            }
+        };
+        let hash_of = |hh: u64| -> Option<[u8; 32]> {
+            if (1..=64).contains(&hh) {
+                Some(fake_hash(hh))
+            } else {
+                None
+            }
+        };
+        let pk_of = |_: &[u8; 33]| -> Option<Vec<u8>> { None };
+        let sealed_of = |_: &[u8; 33]| -> Vec<SealedRange> { Vec::new() };
+        let escrow_heights_of = |_: &[u8; 33]| -> Vec<u64> { Vec::new() };
+        let ctx = SealCtx {
+            current_height: 65,
+            hash_of: &hash_of,
+            mined_by: &mined_by,
+            pk_of: &pk_of,
+            sealed_of: &sealed_of,
+            horizon: 0,
+            escrow_heights_of: &escrow_heights_of,
+        };
+
+        // honest 64-wide shape: span exactly at the window, count at the cap
+        let leaves: Vec<[u8; 32]> =
+            mined.iter().map(|&h| seal_leaf(h, &fake_hash(h))).collect();
+        let honest = signed_seal(&sk, &pk, 1, 64, 32, merkle_root(&leaves), true);
+        assert!(
+            matches!(validate_seal(&honest, &ctx), SealVerdict::Valid(_)),
+            "a full-window honest seal must validate"
+        );
+        let scans_after_honest = scans.load(Ordering::SeqCst);
+        assert!(
+            scans_after_honest <= 64,
+            "the honest recount scanned {scans_after_honest} heights (window is 64)"
+        );
+
+        // forged 65-wide seal: typed reject with ZERO additional scan traffic
+        let wide = signed_seal(&sk, &pk, 1, 65, 1, fake_hash(424242), true);
+        scans.store(0, Ordering::SeqCst);
+        match validate_seal(&wide, &ctx) {
+            SealVerdict::Reject(e) => {
+                assert!(
+                    e.contains("escrow window"),
+                    "the typed error must name the window bound: {e}"
+                );
+            }
+            other => panic!("a 65-wide seal must be rejected, got {other:?}"),
+        }
+        assert_eq!(
+            scans.load(Ordering::SeqCst),
+            0,
+            "the width gate must fire before any row scan"
         );
     }
 

@@ -1074,6 +1074,23 @@ fn accept_phase1(
     if b.header.unit.seed != pow_seed_v03(&b.header, b.header.unit.nonce)? {
         return Err("unit.seed does not recompute from the envelope (binding failure)".into());
     }
+    // N-1 bindings (batch 13, P0): the PoW unit's three LOCAL derivations —
+    // the v0.2 cheap layer had them, the v0.3 acceptance face lacked them,
+    // which let an empty unit (zero toks, self-consistent digests) through.
+    // Aligned byte-for-byte with the miner's construction face (pinned by
+    // tnet-core tests::m1_derivations_align_with_the_miner_construction_face).
+    // Same skip switch as the target check: fleet drills mine synthetic units
+    // (toks [0,0,0,0], zero digests) that would fail a REAL-unit check —
+    // production (switch absent) enforces, test mode skips, uniformly.
+    //
+    // Honest boundary, stated: these bindings make a unit SELF-CONSISTENT
+    // (fields bound to each other and to the envelope), not proof of a real
+    // forward pass — (toks, logits_digest) remain cheaply grindable against
+    // the pow_digest formula. Economic enforcement still rides the verify
+    // layer; see SECURITY §5.5.
+    if target_check {
+        verify_unit_bindings(&b.header.unit)?;
+    }
     // genesis fail-closed surfaces (mirror assemble_block; acceptance must not
     // be laxer than construction)
     if !FEES_ACTIVE
@@ -1106,6 +1123,56 @@ fn accept_phase1(
         horizon: c.snapshot_at.unwrap_or(0),
     };
     validate_body_seals(b, &view)
+}
+
+/// N-1 (batch 13, P0): the PoW unit's three LOCAL derivations, extracted for
+/// direct testing. The v0.2 cheap layer had them; the v0.3 acceptance face
+/// lacked them, which let an empty unit (zero toks, self-consistent digests)
+/// through. Aligned byte-for-byte with the miner's construction face (pinned
+/// by tnet-core tests::m1_derivations_align_with_the_miner_construction_face).
+/// Gated at the accept site by the same skip switch as the target check:
+/// fleet drills mine synthetic units (toks [0,0,0,0], zero digests) that
+/// would fail a REAL-unit check — production enforces, test mode skips,
+/// uniformly.
+///
+/// Honest boundary, stated: these bindings make a unit SELF-CONSISTENT
+/// (fields bound to each other and to the envelope), not proof of a real
+/// forward pass — (toks, logits_digest) remain cheaply grindable against
+/// the pow_digest formula. Economic enforcement still rides the verify
+/// layer; see SECURITY §5.5.
+fn verify_unit_bindings(
+    u: &tnet_core::v03::UnitV03,
+) -> Result<(), String> {
+    // 1. toks shape + value range: exactly 4 token ids in the vocabulary
+    //    (decode enforces the count; the range is the acceptance check)
+    if u.toks.len() != 4 {
+        return Err(format!(
+            "unit.toks holds {} entries, exactly 4 required",
+            u.toks.len()
+        ));
+    }
+    if let Some(bad) = u
+        .toks
+        .iter()
+        .position(|t| *t < 0 || *t >= tnet_core::VOCAB as i64)
+    {
+        return Err(format!(
+            "unit.toks[{bad}] outside the vocabulary range [0, {}]",
+            tnet_core::VOCAB
+        ));
+    }
+    // 2. prompt_sha: deterministically recomputed from the bound seed
+    let psha = tnet_core::validate::prompt_sha_of(&hexs(&u.seed))
+        .map_err(|e| format!("unit prompt_sha recompute failed: {e}"))?;
+    if psha != hexs(&u.prompt_sha) {
+        return Err("unit.prompt_sha does not recompute from the seed (binding failure)".into());
+    }
+    // 3. pow_digest formula consistency: fx face over (toks, logits_digest)
+    let pd = tnet_core::validate::pow_digest_of(&u.toks, &hexs(&u.logits_digest));
+    if pd != hexs(&u.pow_digest) {
+        return Err("unit.pow_digest does not match the (toks, logits_digest) formula".into());
+    }
+    Ok(())
 }
 
 /// State transition (no lock): tx signatures, then on the projection the §4.3
@@ -3473,13 +3540,24 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
             let mut r = BufReader::new(s);
             loop {
                 let mut line = String::new();
-                match r.read_line(&mut line) {
+                // Batch 13 M2: the peer-controlled line is bounded WHILE
+                // READING (a fresh take per line, capacity = cap + 1 for the
+                // newline) — a newline-less stream can no longer balloon the
+                // buffer; it fills the take and the connection is dropped.
+                // The E7 strictly-greater boundary is preserved exactly: a
+                // line whose length (with newline) is <= the cap completes
+                // the read with take-headroom left and passes size_admit;
+                // anything longer hits the take or the same size_admit as
+                // before.
+                let mut bounded = (&mut r).take(limits::RPC_LINE_MAX_BYTES as u64 + 1);
+                match bounded.read_line(&mut line) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {}
                 }
+                let hit_cap = bounded.limit() == 0;
                 // E7 wiring (2026-11-18): the rpc line cap as a named limit
                 // (strictly-greater boundary preserved — 1 MiB max passes).
-                if limits::size_admit(line.len(), limits::RPC_LINE_MAX_BYTES).is_err() {
+                if hit_cap || limits::size_admit(line.len(), limits::RPC_LINE_MAX_BYTES).is_err() {
                     eprintln!("rpc: oversized request line dropped");
                     break;
                 }
@@ -5305,5 +5383,105 @@ mod v2_verify_chain_tests {
             verify_endpoints(None, "127.0.0.1:9", &[]),
             vec!["127.0.0.1:9"]
         );
+    }
+}
+
+#[cfg(test)]
+mod n1_unit_binding_tests {
+    use super::verify_unit_bindings;
+    use tnet_core::validate::{pow_digest_of, prompt_sha_of};
+    use tnet_core::v03::UnitV03;
+    use tnet_core::VOCAB;
+
+    /// An honest, fully-derived unit: seed bound, prompt_sha recomputed,
+    /// toks in vocabulary, pow_digest on the formula face. This is the shape
+    /// a real miner produces (under the miner's own construction face —
+    /// byte-alignment pinned in tnet-core
+    /// tests::m1_derivations_align_with_the_miner_construction_face).
+    fn honest_unit() -> UnitV03 {
+        let seed = [0x11u8; 32];
+        let toks = vec![7i64, 151_935, 42, 0];
+        let ld = [0xabu8; 32];
+        let psha: [u8; 32] = {
+            let v = prompt_sha_of(&crate::hexs(&seed)).expect("prompt_sha_of");
+            let mut a = [0u8; 32];
+            for i in 0..32 {
+                a[i] = u8::from_str_radix(&v[i * 2..i * 2 + 2], 16).unwrap();
+            }
+            a
+        };
+        let pd_hex = pow_digest_of(&toks, &crate::hexs(&ld));
+        let pd: [u8; 32] = {
+            let mut a = [0u8; 32];
+            for i in 0..32 {
+                a[i] = u8::from_str_radix(&pd_hex[i * 2..i * 2 + 2], 16).unwrap();
+            }
+            a
+        };
+        UnitV03 {
+            seed,
+            nonce: 0,
+            prompt_sha: psha,
+            toks,
+            logits_digest: ld,
+            pow_digest: pd,
+        }
+    }
+
+    #[test]
+    fn honest_unit_passes_all_three_bindings() {
+        assert_eq!(verify_unit_bindings(&honest_unit()), Ok(()));
+    }
+
+    #[test]
+    fn tampered_prompt_sha_is_refused() {
+        let mut u = honest_unit();
+        u.prompt_sha[0] ^= 0x01;
+        let err = verify_unit_bindings(&u).expect_err("tampered prompt_sha");
+        assert!(err.contains("prompt_sha"), "typed: {err}");
+    }
+
+    #[test]
+    fn tampered_tok_breaks_the_pow_digest_formula() {
+        let mut u = honest_unit();
+        u.toks[2] = 43; // any toks change must invalidate the formula face
+        let err = verify_unit_bindings(&u).expect_err("tampered toks");
+        assert!(err.contains("pow_digest"), "typed: {err}");
+    }
+
+    #[test]
+    fn tampered_logits_digest_breaks_the_pow_digest_formula() {
+        let mut u = honest_unit();
+        u.logits_digest[5] ^= 0xff;
+        let err = verify_unit_bindings(&u).expect_err("tampered logits_digest");
+        assert!(err.contains("pow_digest"), "typed: {err}");
+    }
+
+    #[test]
+    fn tampered_pow_digest_is_refused() {
+        let mut u = honest_unit();
+        u.pow_digest[31] ^= 0x01;
+        let err = verify_unit_bindings(&u).expect_err("tampered pow_digest");
+        assert!(err.contains("pow_digest"), "typed: {err}");
+    }
+
+    #[test]
+    fn toks_outside_the_vocabulary_are_refused() {
+        let mut u = honest_unit();
+        u.toks[0] = -1;
+        let err = verify_unit_bindings(&u).expect_err("negative toks");
+        assert!(err.contains("vocabulary"), "typed: {err}");
+        let mut u = honest_unit();
+        u.toks[1] = VOCAB as i64; // one past the top of the vocabulary
+        let err = verify_unit_bindings(&u).expect_err("vocab-top toks");
+        assert!(err.contains("vocabulary"), "typed: {err}");
+    }
+
+    #[test]
+    fn wrong_tok_count_is_refused() {
+        let mut u = honest_unit();
+        u.toks.pop();
+        let err = verify_unit_bindings(&u).expect_err("3 toks");
+        assert!(err.contains("exactly 4"), "typed: {err}");
     }
 }

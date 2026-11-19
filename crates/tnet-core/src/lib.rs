@@ -609,7 +609,62 @@ pub enum MinerVerifyResp {
 
 #[cfg(test)]
 mod tests {
-    use super::validate::check_target_v2;
+    use super::validate::{check_target_v2, pow_digest_of, prompt_sha_of};
+    use super::{SEQ, VOCAB};
+    use sha2::{Digest, Sha256};
+
+    /// Batch 13 M1 alignment pin: the NODE-side cheap-layer derivations
+    /// (`prompt_sha_of`, `pow_digest_of`) must be BYTE-IDENTICAL to the
+    /// MINER's v0.3 construction face (mine_8b_net.rs fills the unit with
+    /// prompt_from_seed(seed, 151936, 384) -> sha256(toks LE) for
+    /// prompt_sha, and the hand-rolled fx preimage
+    /// "vidi/test/v0/fx/v1|" || "vidi/test/v0/pow/v1|{ld}" || "|int64|(4,)|"
+    /// || toks_le || ";" for pow_digest). The acceptance-path bindings are
+    /// only sound if these agree — this test is the alignment evidence.
+    #[test]
+    fn m1_derivations_align_with_the_miner_construction_face() {
+        let seed_hex = "11".repeat(32);
+        // prompt_sha: both sides hash the SAME prompt tokens (prompt_from_seed
+        // with the pinned VOCAB=151936 / SEQ=384) as little-endian i64s.
+        let via_node = prompt_sha_of(&seed_hex).expect("prompt_sha_of");
+        let seed: [u8; 32] = {
+            let mut a = [0u8; 32];
+            for i in 0..32 {
+                a[i] = u8::from_str_radix(&seed_hex[i * 2..i * 2 + 2], 16).unwrap();
+            }
+            a
+        };
+        let prompt = pow2_pcg64::prompt_from_seed(&seed, VOCAB, SEQ);
+        let mut hh = Sha256::new();
+        for t in &prompt {
+            hh.update(t.to_le_bytes());
+        }
+        let via_miner: String = hh.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(via_node, via_miner, "prompt_sha faces must be byte-identical");
+
+        // pow_digest: the node-side fx_digest call vs the miner's hand-rolled
+        // preimage over the same (toks, logits_digest).
+        let toks = vec![7i64, 151_935, 42, 0];
+        let ld = "ab".repeat(32);
+        let via_node_pd = pow_digest_of(&toks, &ld);
+        let mut hh = Sha256::new();
+        hh.update(b"vidi/test/v0/fx/v1|");
+        hh.update(format!("vidi/test/v0/pow/v1|{ld}").as_bytes());
+        hh.update(b"|");
+        hh.update(b"int64");
+        hh.update(b"|");
+        hh.update(b"(4,)");
+        hh.update(b"|");
+        for t in &toks {
+            hh.update(&t.to_le_bytes());
+        }
+        hh.update(b";");
+        let via_miner_pd: String = hh.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            via_node_pd, via_miner_pd,
+            "pow_digest faces must be byte-identical"
+        );
+    }
 
     /// Bit-granularity target KAT (990 lines; generator verify_check_target_v2_gen.py,
     /// kept in the internal engineering archive; fingerprint sha16=d7ca03ea8492c3ad pinned
