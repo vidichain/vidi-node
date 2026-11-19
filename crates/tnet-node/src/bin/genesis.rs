@@ -1404,6 +1404,12 @@ struct GossipCtx {
     /// E4: the follower's current ordering uplink scoring identity (None when
     /// no uplink is connected or its address is not parseable).
     uplink_peer: Arc<Mutex<Option<peer_score::PeerId>>>,
+    /// E8 (batch 8): live ACCEPTED gossip sockets, total — admission counts
+    /// every accepted connection, not just registered fans, so handshake-
+    /// window connections are no longer invisible to the cap.
+    gossip_conns: Arc<AtomicUsize>,
+    /// E8: the same count broken out per peer IP (the per-address cap).
+    gossip_conns_per_addr: Arc<Mutex<HashMap<IpAddr, usize>>>,
 }
 
 /// RAII fan registration (GEN-8): the slot exists exactly as long as the
@@ -1430,6 +1436,33 @@ impl FanGuard {
 impl Drop for FanGuard {
     fn drop(&mut self) {
         lock_ok(&self.fans).retain(|(a, _)| *a != self.peer);
+    }
+}
+
+/// E8 (batch 8): an accepted gossip connection's admission slot — total and
+/// per-IP. RAII like FanGuard: a handshake failure drops the guard in the
+/// listener iteration; a live connection releases the slot when its
+/// connection thread ends (clean exit or panic unwind). Same accounting
+/// paradigm as the rpc face's per-IP table.
+struct GossipConnGuard {
+    total: Arc<AtomicUsize>,
+    per_addr: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ip: Option<IpAddr>,
+}
+
+impl Drop for GossipConnGuard {
+    fn drop(&mut self) {
+        self.total.fetch_sub(1, Ordering::SeqCst);
+        if let Some(ip) = self.ip.take() {
+            if let Ok(mut per) = self.per_addr.lock() {
+                if let Some(c) = per.get_mut(&ip) {
+                    *c -= 1;
+                    if *c == 0 {
+                        per.remove(&ip);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1970,10 +2003,6 @@ fn run_gossip_listener(ctx: GossipCtx, addr: String) {
     println!("gossip listening on {addr}");
     for st in listener.incoming() {
         let Ok(sock) = st else { continue };
-        if lock_ok(&ctx.fans).len() >= MAX_CONNECTIONS {
-            eprintln!("gossip: connection refused, at cap ({MAX_CONNECTIONS})");
-            continue;
-        }
         let peer = match sock.peer_addr() {
             Ok(a) => a,
             Err(_) => continue,
@@ -1989,11 +2018,45 @@ fn run_gossip_listener(ctx: GossipCtx, addr: String) {
             eprintln!("peer-score: refusing connection from banned peer {peer}");
             continue;
         }
+        // E8 (batch 8): per-address admission on top of the total cap, same
+        // paradigm as the rpc face. The OLD cap counted REGISTERED FANS, so
+        // connections sitting in (or dying in) the handshake were invisible
+        // to it — a per-IP flood of handshake-only connections could fill
+        // the backlog without ever counting. Admission now counts every
+        // ACCEPTED socket, and the slot is returned the moment the socket
+        // is gone (handshake failure or connection-thread exit).
+        let ip = peer.ip();
+        let admit = {
+            let per = lock_ok(&ctx.gossip_conns_per_addr);
+            let from = per.get(&ip).copied().unwrap_or(0);
+            limits::conn_admit(
+                ctx.gossip_conns.load(Ordering::SeqCst),
+                from,
+                &limits::ConnectionLimits::new(
+                    MAX_CONNECTIONS,
+                    limits::DEFAULT_MAX_CONNECTIONS_PER_ADDR,
+                ),
+            )
+        };
+        if let Err(reason) = admit {
+            eprintln!("gossip: connection refused ({reason})");
+            continue;
+        }
+        ctx.gossip_conns.fetch_add(1, Ordering::SeqCst);
+        lock_ok(&ctx.gossip_conns_per_addr)
+            .entry(ip)
+            .and_modify(|c| *c += 1)
+            .or_insert(1);
+        let conn_guard = GossipConnGuard {
+            total: ctx.gossip_conns.clone(),
+            per_addr: ctx.gossip_conns_per_addr.clone(),
+            ip: Some(ip),
+        };
         let ctx = ctx.clone();
         match gossip_handshake(&mut sock, ctx.mode.role()) {
             Err(e) => {
                 eprintln!("gossip: {e}");
-                continue;
+                continue; // conn_guard drops here — the slot is returned
             }
             Ok((r, _, _, peer_role)) => {
                 println!("gossip: peer {peer} connected role={peer_role}");
@@ -2003,10 +2066,11 @@ fn run_gossip_listener(ctx: GossipCtx, addr: String) {
                 // unwinds through the guard and the fan slot is released.
                 // Without it, every panic permanently leaks a slot and 16
                 // dead peers weld the gossip listener shut.
-                let guard = FanGuard::register(&ctx, peer, writer.clone());
+                let fan_guard = FanGuard::register(&ctx, peer, writer.clone());
                 refresh_gauges(&ctx);
                 std::thread::spawn(move || {
-                    let _guard = guard;
+                    let _fan = fan_guard;
+                    let _conn = conn_guard; // slot returns at thread end
                     ordering_conn_loop(r, peer, ctx);
                 });
             }
@@ -4375,6 +4439,8 @@ fn main() {
         scores: Arc::new(Mutex::new(peer_score::PeerScore::new())),
         metrics: Arc::new(Mutex::new(metrics::NodeMetrics::new())),
         uplink_peer: Arc::new(Mutex::new(None)),
+        gossip_conns: Arc::new(AtomicUsize::new(0)),
+        gossip_conns_per_addr: Arc::new(Mutex::new(HashMap::new())),
     };
     // gossip threads per mode (contract §1 binding rules)
     if mode.binds_gossip() {

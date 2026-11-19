@@ -914,43 +914,35 @@ fn fan_slots_survive_mass_abrupt_disconnects() {
     let chain3 = mine_to(&addr_a, &miner_hex, 1, 3, &mut prev_hex, &mut prev_ts);
     let tip3 = to_hex(&chain3[2]);
 
-    // sixteen peers that complete the handshake and then vanish abruptly:
-    // each held a fan slot for a moment
-    let mut slots: Vec<TcpStream> = Vec::new();
-    for i in 0..16usize {
-        let mut s = TcpStream::connect(&gossip_a)
-            .unwrap_or_else(|e| panic!("slot peer {i}: connect: {e}"));
-        s.set_read_timeout(Some(Duration::from_secs(5))).ok();
-        let (mtype, _payload) =
-            read_frame(&mut s).unwrap_or_else(|e| panic!("slot peer {i}: read hello: {e}"));
-        assert_eq!(mtype, MSG_HELLO, "slot peer {i}: first frame must be Hello");
-        write_frame(
-            &mut s,
-            MSG_HELLO,
-            &hello_encode(CHAIN_ID_TESTNET, PROTOCOL_VERSION, ROLE_FOLLOWER),
-        )
-        .unwrap_or_else(|e| panic!("slot peer {i}: send hello: {e}"));
-        slots.push(s);
-        std::thread::sleep(Duration::from_millis(150));
-    }
-
-    // while the sixteen hold their slots, the gossip cap must be observable:
-    // a seventeenth connection gets no handshake at all
-    {
-        let mut s17 = TcpStream::connect(&gossip_a).expect("cap probe: connect");
-        s17.set_read_timeout(Some(Duration::from_secs(3))).ok();
-        match read_frame(&mut s17) {
-            Err(_) => {} // no hello within 3s: the cap genuinely held
-            Ok((mtype, _)) => panic!(
-                "the seventeenth connection completed a handshake (mtype {mtype}) \
-                 — the sixteen open peers were not holding the cap"
-            ),
+    // E8 (batch 8): gossip admission counts ACCEPTED sockets per address
+    // (cap 4 per IP), so the old sixteen-concurrent-peers shape can no
+    // longer exist on loopback — and the per-address refusal probe now
+    // lives in gossip_wiring_tests (drill 5). The GEN-8 intent of THIS test
+    // is unchanged and stays here: abrupt mass disconnects must never weld
+    // the listener shut. The mass is expressed as WAVES of four: complete
+    // the handshake, then vanish abruptly, wave after wave.
+    for wave in 0..4usize {
+        let mut slots: Vec<TcpStream> = Vec::new();
+        for i in 0..4usize {
+            let mut s = TcpStream::connect(&gossip_a)
+                .unwrap_or_else(|e| panic!("wave {wave} slot peer {i}: connect: {e}"));
+            s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+            let (mtype, _payload) =
+                read_frame(&mut s).unwrap_or_else(|e| panic!("wave {wave} slot peer {i}: read hello: {e}"));
+            assert_eq!(mtype, MSG_HELLO, "wave {wave} slot peer {i}: first frame must be Hello");
+            write_frame(
+                &mut s,
+                MSG_HELLO,
+                &hello_encode(CHAIN_ID_TESTNET, PROTOCOL_VERSION, ROLE_FOLLOWER),
+            )
+            .unwrap_or_else(|e| panic!("wave {wave} slot peer {i}: send hello: {e}"));
+            slots.push(s);
         }
+        // abrupt drop of the whole wave: the slots must be released
+        drop(slots);
+        std::thread::sleep(Duration::from_millis(400));
     }
-
-    // abrupt drop of all sixteen: the slots must be released, not welded shut
-    drop(slots);
-    std::thread::sleep(Duration::from_secs(2));
+    std::thread::sleep(Duration::from_secs(1));
 
     // a fresh raw handshake must be served again (the cap freed)
     {

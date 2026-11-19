@@ -743,3 +743,53 @@ fn banned_uplink_is_not_reconnected_follower_side() {
     kid.kill();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+/// Drill 5 (E8, batch 8): the gossip listener admits per ADDRESS as well as
+/// per total — and it counts ACCEPTED sockets, not registered fans, so
+/// handshake-window connections can no longer hide from the cap. The fifth
+/// concurrent loopback connection is refused at accept (EOF, no Hello),
+/// the four live sessions keep being served, and closing one frees its
+/// slot for a fresh dial (the per-IP accounting returns).
+#[test]
+fn gossip_listener_caps_concurrent_connections_per_address() {
+    let _lock = common::FleetLock::acquire("gossip_listener_caps_concurrent_connections_per_address");
+    let dir = unique_temp_dir("peraddr");
+    let rpc_l = common::reserve_port();
+    let gos_l = common::reserve_port();
+    let rpc = format!("127.0.0.1:{}", rpc_l.port());
+    let gossip = format!("127.0.0.1:{}", gos_l.port());
+    let mut kid = Kid { node: None };
+    drop(rpc_l);
+    drop(gos_l);
+    kid.spawn("ordering", &dir, &rpc, Some(&gossip), None);
+    wait_rpc_ready(&rpc);
+
+    // four concurrent loopback sessions: complete handshakes, all served
+    let mut socks = Vec::new();
+    for _ in 0..4u8 {
+        socks.push(dial_ordering(&gossip));
+    }
+    // the fifth concurrent connection from the same address: refused at
+    // accept — the node never sends its Hello and closes the socket
+    let fifth = TcpStream::connect(&gossip).expect("dial (expected to be refused)");
+    wait_eof(fifth, "the 5th per-address connection must be refused at accept", 5);
+
+    // the four live sessions are untouched: each still answers a GET
+    for (i, s) in socks.iter_mut().enumerate() {
+        write_frame(s, MSG_GET, &varint(1)); // tip 0 -> honest NAK
+        let (mtype, _) = read_frame_expect(s, 10, "live session check");
+        assert_eq!(mtype, MSG_NAK, "session {i} must still be served at the per-addr cap");
+    }
+
+    // close one session -> its slot is returned -> a fresh dial completes
+    drop(socks.pop());
+    std::thread::sleep(Duration::from_millis(800)); // EOF reaches the node loop
+    let mut again = dial_ordering(&gossip);
+    write_frame(&mut again, MSG_GET, &varint(1));
+    let (mtype, _) = read_frame_expect(&mut again, 10, "fresh session after slot release");
+    assert_eq!(mtype, MSG_NAK, "the admitted replacement session must be served");
+
+    kid.kill();
+    let _ = std::fs::remove_dir_all(&dir);
+}
