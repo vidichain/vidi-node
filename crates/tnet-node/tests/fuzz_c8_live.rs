@@ -1326,11 +1326,12 @@ fn c8_snapshot_and_cone_verb_corpus() {
 /// Every corpus hit is honestly buildable and the configured fallback is
 /// armed with its honest answer — the ONLY variable is the hit-carried
 /// nominee string. Expected outcomes, pinned from the gate's own code:
-/// allowlist DROPS (one `verify nominee dropped:` line + one status-counter
+/// allowlist DROPS (one `verify nominee dropped:` line + one drop-counter
 /// bump) for foreign hosts — exact-string comparison catches case, padding
-/// and oversize — and `hit: malformed verify_rpc` lines (counter UNTOUCHED,
-/// batch 23 semantics: the counter counts allowlist drops, never shape
-/// failures) for shape failures. Every hit must still be accepted via the
+/// and oversize — and `hit: malformed verify_rpc` lines + one malformed-
+/// counter bump for shape failures (batch 27 split: `nominee_dropped_total`
+/// counts allowlist drops, `nominee_malformed_total` counts shape failures,
+/// each never the other). Every hit must still be accepted via the
 /// fallback, the fallback serves every verify, and the node never panics or
 /// hangs (liveness re-asserted mid-corpus and at the end).
 #[test]
@@ -1364,13 +1365,19 @@ fn c8_nominee_allowlist_gate_hostile_corpus_never_kills_the_hit() {
     let stderr_log = data_dir.join("node.err.log");
     wait_rpc_ready(&rpc);
 
-    // fresh node: the batch 23 counter starts at zero (segment always present)
+    // fresh node: both counters start at zero (segment always present)
     let st = rpc_call(&rpc, r#"{"status":null}"#, Duration::from_secs(30));
     assert_eq!(
         st["status"]["metrics"]["verify_delegation"]["nominee_dropped_total"]
             .as_u64(),
         Some(0),
         "the drop counter must start at zero: {st}"
+    );
+    assert_eq!(
+        st["status"]["metrics"]["verify_delegation"]["nominee_malformed_total"]
+            .as_u64(),
+        Some(0),
+        "the malformed counter must start at zero: {st}"
     );
 
     // (label, nominee, is_allowlist_drop): drop=true → the gate's member
@@ -1422,14 +1429,20 @@ fn c8_nominee_allowlist_gate_hostile_corpus_never_kills_the_hit() {
     // liveness after the whole corpus: process up, rpc answering
     assert_alive(&mut kid, &rpc, "after the full corpus");
 
-    // the batch 23 counter counted EXACTLY the allowlist drops — shape
-    // failures must not move it
+    // the counters split EXACTLY: dropped = allowlist drops (never shape
+    // failures), malformed = shape failures (never allowlist drops)
     let st = rpc_call(&rpc, r#"{"status":null}"#, Duration::from_secs(30));
     assert_eq!(
         st["status"]["metrics"]["verify_delegation"]["nominee_dropped_total"]
             .as_u64(),
         Some(expect_drops as u64),
-        "the counter must equal the allowlist-drop count ({expect_drops}), never the malformed count: {st}"
+        "the drop counter must equal the allowlist-drop count ({expect_drops}), never the malformed count: {st}"
+    );
+    assert_eq!(
+        st["status"]["metrics"]["verify_delegation"]["nominee_malformed_total"]
+            .as_u64(),
+        Some(expect_malformed as u64),
+        "the malformed counter must equal the shape-failure count ({expect_malformed}), never the drop count: {st}"
     );
 
     // stderr reconciliation: drop lines and malformed lines, per bucket

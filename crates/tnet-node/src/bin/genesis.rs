@@ -4023,6 +4023,20 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                                                 eprintln!(
                                                     "hit: malformed verify_rpc {s:?} ignored; configured fallback verifier will be used"
                                                 );
+                                                // Batch 27 (E5b): shape failures
+                                                // get their own status-observable
+                                                // counter, distinct from the
+                                                // allowlist drop counter below —
+                                                // broken shapes and foreign
+                                                // endpoints need different ops
+                                                // responses (runbook §0.8). Same
+                                                // lock discipline as the drop
+                                                // counter: no chain lock is held
+                                                // here, the metrics lock is taken
+                                                // alone and released at the end
+                                                // of this statement.
+                                                lock_ok(&ctx.metrics)
+                                                    .verify_nominee_malformed();
                                                 return None;
                                             }
                                             if !nominee_allowed(&ctx.verify_allow_hosts, s) {
