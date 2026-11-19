@@ -1360,3 +1360,43 @@ fn c8_score_saturation_eviction_and_ring() {
         "==== C8 FUZZ REPORT [saturation-eviction-ring] refusals=1 evictions=3 ring=3 panics=0 ===="
     );
 }
+
+/// Batch 9 M3: a header whose predecessor already sits at height u64::MAX has
+/// NO valid successor — the window monotonicity check must answer a typed
+/// HeightDiscontinuity instead of overflowing (`prev_height + 1` panicked in
+/// debug builds and wrapped in release). The honest window topping out AT
+/// u64::MAX is the control: it validates, proving the reject below is the
+/// repeat-height, not the tall chain itself.
+#[test]
+fn u64_max_height_predecessor_yields_typed_discontinuity_never_overflow() {
+    let checks = Checks::default();
+    let (anchor, mut headers) = honest_window(u64::MAX - 3, 3, 1);
+
+    // sanity control: heights u64::MAX-2 ..= u64::MAX validate honestly
+    let verdict = validate_window(&anchor, &headers, NOW_S, &checks);
+    match &verdict {
+        RelayVerdict::Valid { tip_height, .. } => {
+            assert_eq!(*tip_height, u64::MAX, "the honest window tops out at u64::MAX");
+        }
+        other => panic!("honest u64::MAX-tall window must validate, got {other:?}"),
+    }
+
+    // a 4th header repeating height u64::MAX: prev_height.checked_add(1) is
+    // None — typed discontinuity with expected = u64::MAX (no valid height
+    // exists past it), never an arithmetic panic in any build profile.
+    let mut repeat = headers[2].clone();
+    repeat.prev = header_hash(&headers[2]).expect("honest header hash");
+    repeat.ts = headers[2].ts + 1;
+    headers.push(repeat);
+    let err = expect_reject(
+        validate_window(&anchor, &headers, NOW_S, &checks),
+        "u64::MAX height repeat",
+    );
+    match err {
+        RelayError::HeightDiscontinuity { expected, got } => {
+            assert_eq!(expected, u64::MAX, "no valid height exists past u64::MAX");
+            assert_eq!(got, u64::MAX);
+        }
+        other => panic!("expected HeightDiscontinuity, got {other:?}"),
+    }
+}

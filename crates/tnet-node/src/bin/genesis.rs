@@ -302,6 +302,14 @@ struct ChainView<'a> {
     rows: &'a [Row],
     pubkeys: &'a BTreeMap<[u8; 33], Vec<u8>>,
     sealed_ranges: &'a BTreeMap<[u8; 33], Vec<SealedRange>>,
+    /// outstanding escrow entries per miner — the anchored below-horizon
+    /// recount basis on a fast-sync replica (checkpoint state_root covers it)
+    escrow: &'a BTreeMap<[u8; 33], Vec<(u64, u64)>>,
+    /// D1 fast-sync row horizon (0 = full chain): heights <= horizon are not
+    /// held as rows. On a replica hashes[0] is the checkpoint anchor hash and
+    /// rows[i] is height horizon+1+i, so the seal closures map heights through
+    /// the horizon; on a full chain the historical absolute indexing applies.
+    horizon: u64,
 }
 
 /// A3 interim ledger: one JSON object per line — hash hex, hex-encoded v0.3 face,
@@ -768,6 +776,8 @@ fn replay_row(c: &mut Chain, block: BlockV03, hash: [u8; 32], gpu: bool) -> Resu
         rows: &c.rows,
         pubkeys: &c.state.pubkeys,
         sealed_ranges: &c.state.sealed_ranges,
+        escrow: &c.state.escrow,
+        horizon: c.snapshot_at.unwrap_or(0),
     };
     let (releases, offenders) =
         validate_body_seals(&block, &view).map_err(|e| format!("seal replay failed: {e}"))?;
@@ -887,29 +897,51 @@ fn validate_body_seals(
     let mut releases = Vec::new();
     let mut offenders = Vec::new();
     for sl in &b.body.seals {
-        // GEN-3: rows/hashes are TAIL-relative on a fast-sync replica (they
-        // start at the snapshot checkpoint + 1), so a height never indexes
-        // directly — verify the row's own header height and answer None for
-        // anything this chain view does not actually hold.
+        // GEN-3 + batch-9 horizon mapping: heights are never indexed blindly.
+        // A full chain (horizon 0) keeps the historical absolute indexing; a
+        // fast-sync replica's rows/hashes are TAIL-RELATIVE (hashes[0] is the
+        // snapshot checkpoint anchor hash, rows[i] is height horizon+1+i), so
+        // both closures map through the horizon and answer None for anything
+        // below it — the validator then reconciles those heights from the
+        // anchored escrow records instead of rows (see validate_seal).
         let hash_of = |hh: u64| -> Option<[u8; 32]> {
             if hh == 0 {
                 return Some(view.anchor);
             }
-            let row_ok = view
-                .rows
-                .get(hh.checked_sub(1)? as usize)
-                .is_some_and(|r| r.block.header.height == hh);
-            if row_ok {
-                Some(view.hashes[(hh - 1) as usize])
+            if view.horizon > 0 {
+                let idx = hh.checked_sub(view.horizon)? as usize;
+                let row_ok = view
+                    .rows
+                    .get(idx.checked_sub(1)?)
+                    .is_some_and(|r| r.block.header.height == hh);
+                if row_ok {
+                    view.hashes.get(idx).copied()
+                } else {
+                    None
+                }
             } else {
-                None
+                let row_ok = view
+                    .rows
+                    .get(hh.checked_sub(1)? as usize)
+                    .is_some_and(|r| r.block.header.height == hh);
+                if row_ok {
+                    Some(view.hashes[(hh - 1) as usize])
+                } else {
+                    None
+                }
             }
         };
         let mined_by = |hh: u64, m: &[u8; 33]| -> Option<[u8; 32]> {
-            let mined_here = view
-                .rows
-                .get(hh.checked_sub(1)? as usize)
-                .is_some_and(|r| r.block.header.height == hh && r.block.header.miner == *m);
+            let mined_here = if view.horizon > 0 {
+                let idx = hh.checked_sub(view.horizon)? as usize;
+                view.rows
+                    .get(idx.checked_sub(1)?)
+                    .is_some_and(|r| r.block.header.height == hh && r.block.header.miner == *m)
+            } else {
+                view.rows
+                    .get(hh.checked_sub(1)? as usize)
+                    .is_some_and(|r| r.block.header.height == hh && r.block.header.miner == *m)
+            };
             if mined_here {
                 hash_of(hh)
             } else {
@@ -920,12 +952,20 @@ fn validate_body_seals(
         let sealed_of = |a: &[u8; 33]| {
             view.sealed_ranges.get(a).cloned().unwrap_or_default()
         };
+        let escrow_heights_of = |a: &[u8; 33]| -> Vec<u64> {
+            view.escrow
+                .get(a)
+                .map(|v| v.iter().map(|(eh, _)| *eh).collect())
+                .unwrap_or_default()
+        };
         let ctx = SealCtx {
             current_height: b.header.height,
             hash_of: &hash_of,
             mined_by: &mined_by,
             pk_of: &pk_of,
             sealed_of: &sealed_of,
+            horizon: view.horizon,
+            escrow_heights_of: &escrow_heights_of,
         };
         match validate_seal(sl, &ctx) {
             SealVerdict::Valid(r) => releases.push(r),
@@ -1062,6 +1102,8 @@ fn accept_phase1(
         rows: &c.rows,
         pubkeys: &c.state.pubkeys,
         sealed_ranges: &c.state.sealed_ranges,
+        escrow: &c.state.escrow,
+        horizon: c.snapshot_at.unwrap_or(0),
     };
     validate_body_seals(b, &view)
 }
@@ -1332,6 +1374,15 @@ fn verify_endpoints(
 /// for the full 600s budget (the h=116 wedge), while the default (90s)
 /// still covers the slowest honest silent verify (cuda 56.6s) so
 /// pre-heartbeat miners are never cut mid-recompute.
+/// Batch 9 M3: the verify RPC reads from a PEER-CONTROLLED endpoint — one
+/// line must never balloon our buffer without bound. The cap is PER LINE (a
+/// fresh take each read): generous enough to tolerate the pinned hostile
+/// garbage drills (2 MiB junk lines are read and skipped), strict enough that
+/// a single peer line can never hold an unbounded allocation. Many small
+/// lines (heartbeats) keep flowing; a line beyond the cap is a typed
+/// fail-closed transport error and walks the endpoint chain like any other.
+const VERIFY_LINE_CAP: u64 = 4 * 1024 * 1024;
+
 fn rpc_call_verify(addr: &str, req: &serde_json::Value) -> Result<serde_json::Value, String> {
     let quiet: u64 = std::env::var("TN_VERIFY_QUIET_SECS")
         .ok()
@@ -1346,9 +1397,23 @@ fn rpc_call_verify(addr: &str, req: &serde_json::Value) -> Result<serde_json::Va
     let mut r = BufReader::new(s);
     loop {
         let mut resp = String::new();
-        let n = r.read_line(&mut resp).map_err(|e| format!("rpc read: {e}"))?;
+        // per-line bound: a fresh take per read — one peer line may not hold
+        // more than VERIFY_LINE_CAP of our memory
+        let mut bounded = (&mut r).take(VERIFY_LINE_CAP);
+        let n = bounded
+            .read_line(&mut resp)
+            .map_err(|e| format!("rpc read: {e}"))?;
+        let hit_cap = bounded.limit() == 0;
         if n == 0 {
             return Err(format!("rpc read: {addr} closed the connection"));
+        }
+        if hit_cap {
+            // typed rejection reason: a peer-controlled endpoint must not be
+            // able to balloon our buffer past the wire cap
+            return Err(format!(
+                "rpc read: {addr} sent a line beyond the {} MiB verify wire cap (fail-closed)",
+                VERIFY_LINE_CAP / (1024 * 1024)
+            ));
         }
         let v: serde_json::Value = match serde_json::from_str(resp.trim()) {
             Ok(v) => v,
@@ -1758,6 +1823,8 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
         rows: &c.rows,
         pubkeys: &c.state.pubkeys,
         sealed_ranges: &c.state.sealed_ranges,
+        escrow: &c.state.escrow,
+        horizon: c.snapshot_at.unwrap_or(0),
     };
     // seals gate first: a rejected seal fails the whole template here, before
     // any tx-prefix work (see template_seal_check)

@@ -1368,6 +1368,19 @@ pub struct SealCtx<'a> {
     /// existing sealed ranges for an address — duplicate/double-seal detection;
     /// each entry carries the FULL prior seal face for §4.3 evidence (slice b)
     pub sealed_of: &'a dyn Fn(&[u8; 33]) -> Vec<SealedRange>,
+    /// D1 fast-sync row horizon: heights <= horizon are NOT held as rows by
+    /// this validator (snapshot fast-sync — the anchor that covers them is the
+    /// checkpoint state_root inside the installed envelope). 0 = full chain:
+    /// every height is row-verifiable and the checks below are bit-identical
+    /// to the pre-horizon semantics. A full node NEVER sets this above 0.
+    pub horizon: u64,
+    /// outstanding escrow entry heights for an address — per-height facts the
+    /// STATE anchors (one entry per accepted block of that miner, removed only
+    /// by a seal release — which records the range in `sealed_of` — or by the
+    /// burn sweep). Both the entries and the ranges live in the snapshot
+    /// envelope, so on a fast-sync replica this is the below-horizon recount
+    /// basis that the checkpoint state_root covers.
+    pub escrow_heights_of: &'a dyn Fn(&[u8; 33]) -> Vec<u64>,
 }
 
 /// A sealed range as recorded in consensus state (§4.2): the range + root that
@@ -1467,21 +1480,70 @@ pub fn validate_seal(s: &SealV03, ctx: &SealCtx) -> SealVerdict {
     // is a double-seal. Slice b: the stored SealedRange keeps the full prior
     // face (count/sig/pk), so the evidence below presents two COMPLETE seal
     // faces (§4.3) instead of the old count=0/no-sig placeholder.
-    let mut leaves: Vec<[u8; 32]> = Vec::new();
-    for hh in s.first_height..=s.last_height {
-        if let Some(bh) = (ctx.mined_by)(hh, &s.miner) {
-            leaves.push(seal_leaf(hh, &bh));
+    // Count + root reconciliation. On a full chain (horizon == 0) this is the
+    // exact held-row recount plus the merkle rebuild, bit-identical to the
+    // pre-horizon semantics (a full node never takes the branch below).
+    // Below a fast-sync replica's snapshot horizon the rows are NOT held, so
+    // the recount runs on the ANCHORED state records: held tail rows above the
+    // horizon count exactly, escrow entry heights below it are exact per-block
+    // facts the checkpoint state_root covers, and the residual (heights whose
+    // escrow already burned, or was never mined — the state cannot tell these
+    // apart) stays unverifiable: the claim is BOUNDED by it, not proven. The
+    // merkle leaves below the horizon cannot be rebuilt without the block
+    // hashes; the face still has to carry a valid signature over its whole
+    // content (checked below), and the residual trust is the same one the
+    // snapshot itself already rides — the accepted header chain / snapshot
+    // source honesty (PROTOCOL.md, "Fast-sync seal reconciliation").
+    if s.first_height > ctx.horizon {
+        let mut leaves: Vec<[u8; 32]> = Vec::new();
+        for hh in s.first_height..=s.last_height {
+            if let Some(bh) = (ctx.mined_by)(hh, &s.miner) {
+                leaves.push(seal_leaf(hh, &bh));
+            }
         }
-    }
-    if leaves.len() as u32 != s.count {
-        return rej(format!(
-            "seal count mismatch: claimed {} but chain shows {} blocks by this miner in range",
-            s.count,
-            leaves.len()
-        ));
-    }
-    if merkle_root(&leaves) != s.block_root {
-        return rej("seal block_root mismatch".into());
+        if leaves.len() as u32 != s.count {
+            return rej(format!(
+                "seal count mismatch: claimed {} but chain shows {} blocks by this miner in range",
+                s.count,
+                leaves.len()
+            ));
+        }
+        if merkle_root(&leaves) != s.block_root {
+            return rej("seal block_root mismatch".into());
+        }
+    } else {
+        let below_last = s.last_height.min(ctx.horizon);
+        // above the horizon: exact held-row recount
+        let mut verifiable: u32 = 0;
+        for hh in (below_last + 1)..=s.last_height {
+            if (ctx.mined_by)(hh, &s.miner).is_some() {
+                verifiable += 1;
+            }
+        }
+        // below the horizon: anchored escrow heights are exact facts (one
+        // entry per accepted block; a released height is absent here but then
+        // the range shows up in sealed_of and the overlap judgment below
+        // decides duplicate vs double-seal exactly as a full node would)
+        let esc_cnt = (ctx.escrow_heights_of)(&s.miner)
+            .into_iter()
+            .filter(|&eh| eh >= s.first_height && eh <= below_last)
+            .count() as u32;
+        let below_span = below_last - s.first_height + 1;
+        // one escrow entry per height by construction; saturate rather than
+        // underflow if a corrupt state ever breaks that invariant (only ever
+        // loosens the upper bound — the safe direction)
+        let unverifiable = below_span.saturating_sub(esc_cnt as u64);
+        let verifiable = verifiable as u64 + esc_cnt as u64;
+        let claimed = s.count as u64;
+        if claimed < verifiable || claimed > verifiable + unverifiable {
+            return rej(format!(
+                "seal count mismatch below the snapshot horizon: claimed {} but the \
+                 anchored state reconciles {} verifiable and {} unverifiable heights in range",
+                s.count, verifiable, unverifiable
+            ));
+        }
+        // the merkle root is not rebuildable without the below-horizon block
+        // hashes — deliberately unchecked here, documented as residual trust.
     }
     let msg = match seal_msg_bytes(s) {
         Ok(m) => m,
@@ -2444,6 +2506,8 @@ mod tests {
             mined_by: &mined_by,
             pk_of: &pk_of,
             sealed_of: &sealed_of,
+            horizon: 0,
+            escrow_heights_of: &|_: &[u8; 33]| Vec::new(),
         };
 
         let leaves: Vec<[u8; 32]> = [3u64, 5, 9]
@@ -2473,6 +2537,8 @@ mod tests {
             mined_by: &mined_by,
             pk_of: &pk_of_reg,
             sealed_of: &sealed_of,
+            horizon: 0,
+            escrow_heights_of: &|_: &[u8; 33]| Vec::new(),
         };
         let s2 = signed_seal(&sk, &pk, 1, 40, 3, root, false);
         assert!(matches!(
@@ -2521,6 +2587,8 @@ mod tests {
             mined_by: &mined_by,
             pk_of: &pk_of,
             sealed_of: &sealed_same,
+            horizon: 0,
+            escrow_heights_of: &|_: &[u8; 33]| Vec::new(),
         };
         let sd = signed_seal(&sk, &pk, 4, 12, 3, root, true);
         assert!(matches!(
@@ -2583,6 +2651,230 @@ mod tests {
         assert!(
             !double_seal_conflict(&a, &b2),
             "disjoint ranges never conflict"
+        );
+    }
+
+    /// Batch 9 M1: below-the-horizon seal reconciliation. A fast-sync replica
+    /// holds no rows at or under its snapshot checkpoint, so the recount of a
+    /// seal dipping below the horizon runs on the ANCHORED state records:
+    /// escrow entry heights are exact facts (checkpoint state_root covers
+    /// them), heights whose escrow already burned are bounded-but-unproven
+    /// (documented residual trust), and duplicate/double-seal routing stays
+    /// exactly on the hot-fix order (full pk/addr/signature validation before
+    /// any overlap judgment).
+    #[test]
+    fn seal_below_the_snapshot_horizon_reconciles_from_anchored_state() {
+        let (sk, pk) = keys::keypair_from_seed(&[0x5eu8; 32]);
+        let miner = addr_bytes_of_pk(&pk);
+
+        // Drill shape: every height 1..=60 mined by the miner, rows held ONLY
+        // above 50 (the replica starts at h=51), escrow holds heights 1..=52
+        // outstanding (nothing released yet).
+        let mined_by = |hh: u64, m: &[u8; 33]| -> Option<[u8; 32]> {
+            if *m == miner && hh > 50 && (1..=60).contains(&hh) {
+                Some(fake_hash(hh))
+            } else {
+                None
+            }
+        };
+        let hash_of = |hh: u64| -> Option<[u8; 32]> {
+            if hh > 50 && (1..=60).contains(&hh) {
+                Some(fake_hash(hh))
+            } else {
+                None
+            }
+        };
+        let pk_of = |_: &[u8; 33]| -> Option<Vec<u8>> { None };
+        let sealed_of = |_: &[u8; 33]| -> Vec<SealedRange> { Vec::new() };
+        let escrow: Vec<u64> = (1..=52).collect();
+        let escrow_heights_of = move |_: &[u8; 33]| -> Vec<u64> { escrow.clone() };
+        let ctx = |cur: u64| SealCtx {
+            current_height: cur,
+            hash_of: &hash_of,
+            mined_by: &mined_by,
+            pk_of: &pk_of,
+            sealed_of: &sealed_of,
+            horizon: 50,
+            escrow_heights_of: &escrow_heights_of,
+        };
+
+        // the crossing drill seal [1..=32] riding h=53: all 32 heights are
+        // escrow-anchored, so the reconciliation is EXACT — count 32 passes,
+        // 31 and 33 refuse. (The root is not rebuildable below the horizon;
+        // the face is signature-bound instead.)
+        let leaves: Vec<[u8; 32]> = (1..=32).map(|h| seal_leaf(h, &fake_hash(h))).collect();
+        let root = merkle_root(&leaves);
+        let s = signed_seal(&sk, &pk, 1, 32, 32, root, true);
+        assert!(
+            matches!(validate_seal(&s, &ctx(53)), SealVerdict::Valid(_)),
+            "the crossing drill seal must validate on the anchored escrow basis"
+        );
+        for bad_count in [31u32, 33] {
+            let bad = signed_seal(&sk, &pk, 1, 32, bad_count, root, true);
+            assert!(
+                matches!(validate_seal(&bad, &ctx(53)), SealVerdict::Reject(_)),
+                "crossing claim of {bad_count} must refuse (anchored records say 32)"
+            );
+        }
+
+        // burned residual: nothing anchored below the horizon any more — the
+        // claim is bounded by the span, not proven. Honest framing: this is
+        // the documented delegation to snapshot-source / accepted-chain
+        // honesty; the signature still binds the miner to its claim.
+        let no_escrow = |_: &[u8; 33]| -> Vec<u64> { Vec::new() };
+        let ctx_burn = |cur: u64| SealCtx {
+            current_height: cur,
+            hash_of: &hash_of,
+            mined_by: &mined_by,
+            pk_of: &pk_of,
+            sealed_of: &sealed_of,
+            horizon: 50,
+            escrow_heights_of: &no_escrow,
+        };
+        let burned = signed_seal(&sk, &pk, 1, 32, 32, root, true);
+        assert!(
+            matches!(validate_seal(&burned, &ctx_burn(53)), SealVerdict::Valid(_)),
+            "escrow-burned below-horizon claim is delegated (bounded by the span)"
+        );
+        let burned_small = signed_seal(&sk, &pk, 1, 32, 7, root, true);
+        assert!(
+            matches!(validate_seal(&burned_small, &ctx_burn(53)), SealVerdict::Valid(_)),
+            "any in-span claim passes when nothing below is anchored (delegation)"
+        );
+
+        // straddling seal [40..=60] riding h=61: heights 51..=60 recount from
+        // held rows (10) and 40..=50 from escrow (11 — the horizon height
+        // itself is below-boundary, its row is not held but its escrow entry
+        // is anchored) — exact again (0 unverifiable), so 21 passes and 20/22
+        // refuse.
+        let str_leaves: Vec<[u8; 32]> =
+            (40..=60).map(|h| seal_leaf(h, &fake_hash(h))).collect();
+        let str_root = merkle_root(&str_leaves);
+        let straddle = signed_seal(&sk, &pk, 40, 60, 21, str_root, true);
+        assert!(
+            matches!(validate_seal(&straddle, &ctx(61)), SealVerdict::Valid(_)),
+            "straddling seal reconciles rows above + escrow below, exactly"
+        );
+        for bad_count in [20u32, 22] {
+            let bad = signed_seal(&sk, &pk, 40, 60, bad_count, str_root, true);
+            assert!(
+                matches!(validate_seal(&bad, &ctx(61)), SealVerdict::Reject(_)),
+                "straddling claim of {bad_count} must refuse (exact reconciliation says 21)"
+            );
+        }
+
+        // duplicate/double-seal routing survives the horizon: a released
+        // range [1..=32] is recorded in state (escrow consumed), the same
+        // re-seal is a DUPLICATE, and a fully-valid different-root overlap is
+        // a DoubleSeal — never a count mismatch, never a forged-slash.
+        let prior = |_: &[u8; 33]| -> Vec<SealedRange> {
+            vec![SealedRange {
+                first: 1,
+                last: 32,
+                block_root: root,
+                count: 32,
+                sig: vec![0x5Au8; keys::SIG_LEN],
+                pk: None,
+            }]
+        };
+        let no_escrow2 = |_: &[u8; 33]| -> Vec<u64> { Vec::new() };
+        let ctx_dup = |cur: u64| SealCtx {
+            current_height: cur,
+            hash_of: &hash_of,
+            mined_by: &mined_by,
+            pk_of: &pk_of,
+            sealed_of: &prior,
+            horizon: 50,
+            escrow_heights_of: &no_escrow2,
+        };
+        let same = signed_seal(&sk, &pk, 1, 32, 32, root, true);
+        assert!(
+            matches!(validate_seal(&same, &ctx_dup(53)), SealVerdict::Reject(_)),
+            "re-sealing a below-horizon released range stays a duplicate"
+        );
+        let other_root = merkle_root(&[seal_leaf(777, &fake_hash(777))]);
+        let forged_fresh = signed_seal(&sk, &pk, 1, 32, 32, other_root, true);
+        match validate_seal(&forged_fresh, &ctx_dup(53)) {
+            SealVerdict::DoubleSeal { against, .. } => {
+                assert_eq!(against, (1, 32, root));
+            }
+            other => panic!("valid-face overlap must be DoubleSeal, got {other:?}"),
+        }
+    }
+
+    /// Batch 9 M1: the exact paths the horizon machinery must never loosen —
+    /// held-tail seals verify exactly on a replica, and a full node (horizon
+    /// 0) never enters the anchored shortcut at all.
+    #[test]
+    fn seal_above_the_horizon_and_full_nodes_stay_exact() {
+        let (sk, pk) = keys::keypair_from_seed(&[0x6fu8; 32]);
+        let miner = addr_bytes_of_pk(&pk);
+
+        let mined_by = |hh: u64, m: &[u8; 33]| -> Option<[u8; 32]> {
+            if *m == miner && hh > 50 && (1..=60).contains(&hh) {
+                Some(fake_hash(hh))
+            } else {
+                None
+            }
+        };
+        let hash_of = |hh: u64| -> Option<[u8; 32]> {
+            if hh > 50 && (1..=60).contains(&hh) {
+                Some(fake_hash(hh))
+            } else {
+                None
+            }
+        };
+        let pk_of = |_: &[u8; 33]| -> Option<Vec<u8>> { None };
+        let sealed_of = |_: &[u8; 33]| -> Vec<SealedRange> { Vec::new() };
+        let escrow_heights_of = |_: &[u8; 33]| -> Vec<u64> { Vec::new() };
+        let ctx = |cur: u64| SealCtx {
+            current_height: cur,
+            hash_of: &hash_of,
+            mined_by: &mined_by,
+            pk_of: &pk_of,
+            sealed_of: &sealed_of,
+            horizon: 50,
+            escrow_heights_of: &escrow_heights_of,
+        };
+
+        // a tail seal fully above the horizon verifies the EXACT way on the
+        // replica: right count+root passes, wrong count or wrong root refuse
+        // (original recount semantics, now actually reachable on a replica).
+        let tail_leaves: Vec<[u8; 32]> =
+            (51..=52).map(|h| seal_leaf(h, &fake_hash(h))).collect();
+        let tail_root = merkle_root(&tail_leaves);
+        let good = signed_seal(&sk, &pk, 51, 52, 2, tail_root, true);
+        assert!(matches!(validate_seal(&good, &ctx(53)), SealVerdict::Valid(_)));
+        let bad_count = signed_seal(&sk, &pk, 51, 52, 1, tail_root, true);
+        assert!(
+            matches!(validate_seal(&bad_count, &ctx(53)), SealVerdict::Reject(_)),
+            "held-tail recount stays exact: claimed 1, chain shows 2"
+        );
+        let bad_root = signed_seal(&sk, &pk, 51, 52, 2, fake_hash(999), true);
+        assert!(
+            matches!(validate_seal(&bad_root, &ctx(53)), SealVerdict::Reject(_)),
+            "held-tail merkle rebuild stays exact"
+        );
+
+        // a full node (horizon 0) NEVER takes the anchored shortcut: with no
+        // rows below 50 the very same crossing seal recounts to zero and
+        // rejects — the escrow records are irrelevant at horizon 0.
+        let escrow: Vec<u64> = (1..=52).collect();
+        let escrow_heights_of_full = move |_: &[u8; 33]| -> Vec<u64> { escrow.clone() };
+        let ctx_full = |cur: u64| SealCtx {
+            current_height: cur,
+            hash_of: &hash_of,
+            mined_by: &mined_by,
+            pk_of: &pk_of,
+            sealed_of: &sealed_of,
+            horizon: 0,
+            escrow_heights_of: &escrow_heights_of_full,
+        };
+        let leaves: Vec<[u8; 32]> = (1..=32).map(|h| seal_leaf(h, &fake_hash(h))).collect();
+        let crossing = signed_seal(&sk, &pk, 1, 32, 32, merkle_root(&leaves), true);
+        assert!(
+            matches!(validate_seal(&crossing, &ctx_full(53)), SealVerdict::Reject(_)),
+            "full nodes keep recounting from rows only — no horizon shortcut"
         );
     }
 

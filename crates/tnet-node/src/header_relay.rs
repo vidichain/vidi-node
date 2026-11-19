@@ -473,11 +473,19 @@ pub fn validate_window(
                     prev_hash_matches: prev_ok,
                 });
             }
-        } else if h.height != prev_height + 1 {
-            return reject(RelayError::HeightDiscontinuity {
-                expected: prev_height + 1,
-                got: h.height,
-            });
+        } else {
+            // batch 9 M3: a u64::MAX predecessor has NO valid successor —
+            // prev_height + 1 overflowed in debug builds (release wrapped).
+            // checked_add answers None there and the typed discontinuity
+            // fires; arithmetic hygiene, the shape stays unreachable on a
+            // real chain.
+            let expected = prev_height.checked_add(1);
+            if !matches!(expected, Some(e) if h.height == e) {
+                return reject(RelayError::HeightDiscontinuity {
+                    expected: expected.unwrap_or(u64::MAX),
+                    got: h.height,
+                });
+            }
         }
         // 3. linkage against the recomputed parent hash
         if idx > 0 && h.prev != prev_hash {

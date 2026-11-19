@@ -370,6 +370,8 @@ fn s2b_cross_block_double_seal_offender_slash() {
                 mined_by: &mined_by,
                 pk_of: &pk_of,
                 sealed_of: &sealed_of,
+                horizon: 0,
+                escrow_heights_of: &|_: &[u8; 33]| Vec::new(),
             },
         ) {
             SealVerdict::Valid(r) => r,
@@ -428,6 +430,8 @@ fn s2b_cross_block_double_seal_offender_slash() {
                 mined_by: &mined_by,
                 pk_of: &pk_of,
                 sealed_of: &sealed_of,
+                horizon: 0,
+                escrow_heights_of: &|_: &[u8; 33]| Vec::new(),
             },
         ) {
             SealVerdict::DoubleSeal { evidence, against, .. } => {

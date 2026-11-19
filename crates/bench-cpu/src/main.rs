@@ -315,6 +315,8 @@ fn build_bv_fixture() -> BvFixture {
         mined_by: &mined_by,
         pk_of: &pk_of,
         sealed_of: &sealed_empty,
+        horizon: 0,
+        escrow_heights_of: &|_: &[u8; 33]| Vec::new(),
     };
     let release = match validate_seal(&seal, &ctx) {
         SealVerdict::Valid(r) => r,
@@ -471,6 +473,8 @@ fn bv_verify(fx: &BvFixture) -> Result<[u8; 32], String> {
         mined_by: &mined_by,
         pk_of: &pk_of,
         sealed_of: &sealed_of,
+        horizon: 0,
+        escrow_heights_of: &|_: &[u8; 33]| Vec::new(),
     };
     let mut releases: Vec<SealRelease> = Vec::new();
     for s in &b.body.seals {

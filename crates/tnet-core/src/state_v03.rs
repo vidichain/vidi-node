@@ -807,6 +807,8 @@ mod tests {
             mined_by: &mined_by,
             pk_of: &pk_of,
             sealed_of: &sealed_of,
+            horizon: 0,
+            escrow_heights_of: &|_: &[u8; 33]| Vec::new(),
         };
 
         let mut st = StateV03::default();
@@ -1393,6 +1395,8 @@ mod tests {
                 mined_by: &mined_by,
                 pk_of: &pk_of_empty,
                 sealed_of: &sealed_of,
+                horizon: 0,
+                escrow_heights_of: &|_: &[u8; 33]| Vec::new(),
             },
         ) {
             crate::v03::SealVerdict::Valid(rel) => {
@@ -1453,6 +1457,8 @@ mod tests {
                 mined_by: &mined_by,
                 pk_of: &pk_of_reg,
                 sealed_of: &sealed_of,
+                horizon: 0,
+                escrow_heights_of: &|_: &[u8; 33]| Vec::new(),
             },
         ) {
             crate::v03::SealVerdict::Valid(rel2) => {
@@ -1473,6 +1479,8 @@ mod tests {
                         mined_by: &mined_by,
                         pk_of: &pk_of_empty,
                         sealed_of: &sealed_of,
+                        horizon: 0,
+                        escrow_heights_of: &|_: &[u8; 33]| Vec::new(),
                     },
                 ),
                 crate::v03::SealVerdict::Reject(_)
@@ -1501,6 +1509,8 @@ mod tests {
                         mined_by: &mined_by,
                         pk_of: &pk_of_empty,
                         sealed_of: &sealed_of,
+                        horizon: 0,
+                        escrow_heights_of: &|_: &[u8; 33]| Vec::new(),
                     },
                 ),
                 crate::v03::SealVerdict::Reject(_)
@@ -1595,6 +1605,8 @@ mod tests {
                 mined_by: &mined_by,
                 pk_of: &no_reg,
                 sealed_of: &sealed_empty,
+                horizon: 0,
+                escrow_heights_of: &|_: &[u8; 33]| Vec::new(),
             },
         ) {
             crate::v03::SealVerdict::Valid(r) => r,
@@ -1628,6 +1640,8 @@ mod tests {
                 mined_by: &mined_by,
                 pk_of: &pk_of,
                 sealed_of: &sealed_of,
+                horizon: 0,
+                escrow_heights_of: &|_: &[u8; 33]| Vec::new(),
             };
             match validate_seal(&s2, &ctx) {
                 crate::v03::SealVerdict::DoubleSeal { evidence, against, .. } => {
