@@ -1126,7 +1126,17 @@ fn state_transition(
     // §4.3: slash offenders BEFORE advancing (zeroed balances are then credited
     // only by surviving releases — deterministic for every implementation)
     for off in offenders {
-        proj.slash_double_seal(off, b.header.height);
+        let burned = proj.slash_double_seal(off, b.header.height);
+        // N-1 (batch 11): the CROSS-BLOCK confiscation was silent on this
+        // path — only the in-block evidence path logged. One line per event,
+        // matching the in-block face; the replay path keeps its own separate
+        // loop and stays silent (no boot spam), while the {status} counters
+        // below reconstruct history from the state maps either way.
+        println!(
+            "confiscation: height={} addr={} reason=double_seal burned={burned}",
+            b.header.height,
+            hexs(off)
+        );
     }
     proj.advance_block_v03(
         b.header.height,
@@ -3313,6 +3323,31 @@ struct StatusInputs<'a> {
     /// E5 (batch 6): the metrics snapshot, rendered by the caller under the
     /// metrics lock; the projection embeds it verbatim and stays pure.
     metrics: serde_json::Value,
+    /// N-1 (batch 11): slashing observability counters, derived from the
+    /// state's own reason maps by the caller under the chain lock.
+    slashing_events: u64,
+    slashed_atoms_total: u64,
+}
+
+/// N-1 (batch 11): slashing counters DERIVED from the state's reason maps —
+/// incremented nowhere. The maps ARE the recorded history, with ONE row per
+/// address (insert/replace semantics: a repeat offender's row reflects the
+/// LATEST confiscation, so the totals are the recorded slashing state, not a
+/// monotonic event log — a true monotonic counter would need a state-root
+/// semantics change, which is user-gated). This is exactly the face
+/// vidi-verify reports: it reads the same two maps, so the node's counters
+/// and the auditor's numbers agree by definition. The live accept path, the
+/// boot ledger replay, and a snapshot install reconstruct the exact same
+/// values by construction — restart consistency without replay-side counting.
+fn slashing_counters(st: &StateV03) -> (u64, u64) {
+    let events = (st.slashed.len() + st.slashed_double_seal.len()) as u64;
+    let atoms = st
+        .slashed
+        .values()
+        .map(|(t, _)| *t)
+        .chain(st.slashed_double_seal.values().map(|(t, _)| *t))
+        .sum();
+    (events, atoms)
 }
 
 /// {"status"} read-only snapshot (E5, 2026-11-18). Pure projection of
@@ -3336,6 +3371,10 @@ fn status_snapshot(i: &StatusInputs<'_>) -> serde_json::Value {
                 "miner_rpc": i.miner_rpc,
             },
             "metrics": i.metrics,
+            "slashing": {
+                "events": i.slashing_events,
+                "atoms_total": i.slashed_atoms_total,
+            },
         }
     })
 }
@@ -3900,9 +3939,14 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
                         // its fans stay empty). `uptime_secs`: process-
                         // local Instant taken once in main — no wall
                         // clock, no persisted state.
-                        let (tip_height, tip_hash, mempool_len) = {
+                        let (tip_height, tip_hash, mempool_len, slashing) = {
                             let c = lock_ok(&ctx.chain);
-                            (c.tip_height(), c.tip_hash(), c.mempool.len())
+                            (
+                                c.tip_height(),
+                                c.tip_hash(),
+                                c.mempool.len(),
+                                slashing_counters(&c.state),
+                            )
                         };
                         let peers = if ctx.mode == Mode::Follower {
                             usize::from(lock_ok(&ctx.uplink).is_some())
@@ -3925,6 +3969,8 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
                             gossip_addr: ctx.gossip_addr.as_deref(),
                             miner_rpc: &ctx.miner_rpc,
                             metrics: metrics_snapshot,
+                            slashing_events: slashing.0,
+                            slashed_atoms_total: slashing.1,
                         })
                     }
                     Some(k) if k == "stateproof" => {
@@ -4898,7 +4944,60 @@ mod e5_status_tests {
             gossip_addr: Some("127.0.0.1:9212"),
             miner_rpc: "127.0.0.1:9222",
             metrics: serde_json::json!({"blocks": {"accept_total": 0}}),
+            slashing_events: 0,
+            slashed_atoms_total: 0,
         }
+    }
+
+    #[test]
+    fn status_carries_the_slashing_counters() {
+        // N-1: the projection renders the derived counters verbatim under
+        // "slashing" — zero-clean state and a struck state alike.
+        let mut i = synthetic(Mode::Ordering);
+        assert_eq!(
+            status_snapshot(&i).pointer("/status/slashing/events").and_then(serde_json::Value::as_u64),
+            Some(0)
+        );
+        i.slashing_events = 2;
+        i.slashed_atoms_total = 5_700;
+        let v = status_snapshot(&i);
+        assert_eq!(
+            v.pointer("/status/slashing/events").and_then(serde_json::Value::as_u64),
+            Some(2)
+        );
+        assert_eq!(
+            v.pointer("/status/slashing/atoms_total").and_then(serde_json::Value::as_u64),
+            Some(5_700)
+        );
+    }
+
+    #[test]
+    fn n1_slashing_counters_derive_from_the_state_maps() {
+        // The derivation reads the state's own reason maps: zero state ->
+        // (0,0); a recorded confiscation moves both; a zero-balance re-slash
+        // records nothing. The maps are per-ADDRESS replace semantics — a
+        // repeat offender's row holds the LATEST confiscation (documented:
+        // recorded state, not a monotonic event log).
+        let mut st = StateV03::default();
+        assert_eq!(slashing_counters(&st), (0, 0));
+        let mut a = [0u8; 33];
+        a[0] = 0x01;
+        a[1] = 0xB2;
+        st.balances.insert(a, 5_000);
+        st.locked.insert(a, 0);
+        assert_eq!(st.slash_double_seal(&a, 10), 5_000);
+        assert_eq!(slashing_counters(&st), (1, 5_000));
+        // idempotent per height: the same event re-recorded moves nothing
+        assert_eq!(st.slash_double_seal(&a, 10), 0);
+        assert_eq!(slashing_counters(&st), (1, 5_000));
+        // a second event at a new height REPLACES the address's row (latest
+        // confiscation wins — the documented recorded-state semantics)
+        st.balances.insert(a, 700);
+        assert_eq!(st.slash_double_seal(&a, 11), 700);
+        assert_eq!(slashing_counters(&st), (1, 700));
+        // the OTHER reason map adds its own row (vidi-verify counts both maps)
+        st.slashed.insert(a, (123, 12));
+        assert_eq!(slashing_counters(&st), (2, 823));
     }
 
     #[test]
