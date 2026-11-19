@@ -5771,10 +5771,13 @@ mod v2_verify_chain_tests {
 
 #[cfg(test)]
 mod n1_unit_binding_tests {
-    use super::verify_unit_bindings;
+    use super::{
+        assemble_block, encode_block_v03, genesis_anchor, now_s, template_placeholder_miner,
+        verify_unit_bindings,
+    };
     use tnet_core::validate::{pow_digest_of, prompt_sha_of};
-    use tnet_core::v03::UnitV03;
-    use tnet_core::VOCAB;
+    use tnet_core::v03::{AssembleParams, BodyV03, UnitV03};
+    use tnet_core::{START_BITS, VOCAB};
 
     /// An honest, fully-derived unit: seed bound, prompt_sha recomputed,
     /// toks in vocabulary, pow_digest on the formula face. This is the shape
@@ -5866,5 +5869,507 @@ mod n1_unit_binding_tests {
         u.toks.pop();
         let err = verify_unit_bindings(&u).expect_err("3 toks");
         assert!(err.contains("exactly 4"), "typed: {err}");
+    }
+
+    // ---- batch 14 A lane: binding boundary matrix (typed, zero-panic) ----
+
+    /// hex -> [u8;32] (parse, never arithmetic on the text).
+    fn h32(v: &str) -> [u8; 32] {
+        crate::unhex(v)
+            .expect("hex")
+            .try_into()
+            .expect("exactly 32B")
+    }
+
+    /// Matrix row "toks length 0/5". Length 3 is covered by
+    /// wrong_tok_count_is_refused above; length 4 is the honest shape. The
+    /// error names the count it saw — exact text pinned.
+    #[test]
+    fn tok_counts_zero_and_five_are_refused_typed() {
+        let mut u = honest_unit();
+        u.toks.clear();
+        assert_eq!(
+            verify_unit_bindings(&u),
+            Err("unit.toks holds 0 entries, exactly 4 required".to_string())
+        );
+        let mut u = honest_unit();
+        u.toks.push(1);
+        assert_eq!(
+            verify_unit_bindings(&u),
+            Err("unit.toks holds 5 entries, exactly 4 required".to_string())
+        );
+    }
+
+    /// Layering note for the same rows: a length != 4 shape CANNOT reach this
+    /// binding over the {"hit"} face — the wire refuses the count on encode
+    /// (and decode mirrors it, reading exactly 4 zigzags), so the in-binding
+    /// length check is defense in depth only.
+    #[test]
+    fn the_wire_layer_refuses_non_four_tok_counts_before_any_binding() {
+        let mut b = assemble_block(
+            &AssembleParams {
+                height: 1,
+                prev: genesis_anchor().expect("genesis anchor"),
+                ts: now_s(),
+                bits: START_BITS as u8,
+                miner: template_placeholder_miner(),
+                state_root: None,
+                base_fee: 0,
+                fee_burned: 0,
+            },
+            &BodyV03 {
+                txs: vec![],
+                seals: vec![],
+                vouches: vec![],
+            },
+        )
+        .expect("assemble block");
+        b.header.unit.toks.clear();
+        assert_eq!(
+            encode_block_v03(&b),
+            Err("unit.toks must hold exactly 4 entries, got 0".to_string())
+        );
+        b.header.unit.toks = vec![0, 0, 0, 0, 0];
+        assert_eq!(
+            encode_block_v03(&b),
+            Err("unit.toks must hold exactly 4 entries, got 5".to_string())
+        );
+    }
+
+    /// Matrix row "toks value extremes": i64::MIN / i64::MAX decode fine (the
+    /// zigzag varint carries the full i64 range — pinned in tnet-core
+    /// spec1_edges_and_fail_closed), so the range check is the ONLY thing
+    /// standing between them and the fx face. The error names the FIRST
+    /// offending position.
+    #[test]
+    fn tok_value_extremes_are_refused_with_the_first_bad_position() {
+        for (idx, val) in [(2usize, i64::MIN), (3, i64::MAX), (0, VOCAB as i64)] {
+            let mut u = honest_unit();
+            u.toks[idx] = val;
+            assert_eq!(
+                verify_unit_bindings(&u),
+                Err(format!("unit.toks[{idx}] outside the vocabulary range [0, {VOCAB}]")),
+                "toks[{idx}] = {val}"
+            );
+        }
+    }
+
+    /// Matrix row "toks value 0 and VOCAB-1": the two IN-range boundaries pass
+    /// the range check and, with the digests recomputed, pass the whole face.
+    #[test]
+    fn tok_boundary_values_zero_and_vocab_top_pass() {
+        let mut u = honest_unit();
+        u.toks = vec![0, VOCAB as i64 - 1, 0, VOCAB as i64 - 1];
+        u.prompt_sha = h32(&prompt_sha_of(&crate::hexs(&u.seed)).expect("prompt_sha_of"));
+        u.pow_digest = h32(&pow_digest_of(&u.toks, &crate::hexs(&u.logits_digest)));
+        assert_eq!(verify_unit_bindings(&u), Ok(()));
+    }
+
+    /// Matrix row "prompt_sha all-0 / all-FF": both ride an honest pow_digest,
+    /// so on the accept site the cheap target gate passes and the refusal
+    /// lands exactly at this binding (pinned live in the fleet drill).
+    #[test]
+    fn prompt_sha_all_zero_and_all_ff_are_refused() {
+        for bad in [[0u8; 32], [0xffu8; 32]] {
+            let mut u = honest_unit();
+            u.prompt_sha = bad;
+            assert_eq!(
+                verify_unit_bindings(&u),
+                Err("unit.prompt_sha does not recompute from the seed (binding failure)".to_string())
+            );
+        }
+    }
+
+    /// Matrix row "prompt_sha single-bit flip": both bit edges of the field.
+    #[test]
+    fn prompt_sha_boundary_bit_flips_are_refused() {
+        for (byte, bit) in [(0usize, 0u8), (31, 7)] {
+            let mut u = honest_unit();
+            u.prompt_sha[byte] ^= 1 << bit;
+            assert_eq!(
+                verify_unit_bindings(&u),
+                Err("unit.prompt_sha does not recompute from the seed (binding failure)".to_string()),
+                "prompt_sha[{byte}] bit {bit}"
+            );
+        }
+    }
+
+    /// Matrix row "pow_digest all-0 / all-FF" AT THIS LAYER: both are plain
+    /// formula mismatches here. Layering on the accept site differs and is
+    /// pinned live in the fleet drill: there is NO explicit zero-digest cheap
+    /// gate — all-zero hex PASSES check_target_v2's leading-zero face at
+    /// START_BITS=4 and reaches this binding; all-FF fails the cheap gate
+    /// before the bindings ever run.
+    #[test]
+    fn pow_digest_all_zero_and_all_ff_are_refused_by_the_formula_face() {
+        for bad in [[0u8; 32], [0xffu8; 32]] {
+            let mut u = honest_unit();
+            u.pow_digest = bad;
+            assert_eq!(
+                verify_unit_bindings(&u),
+                Err("unit.pow_digest does not match the (toks, logits_digest) formula".to_string())
+            );
+        }
+    }
+
+    /// Matrix row "pow_digest single-bit flip": both bit edges of the field.
+    #[test]
+    fn pow_digest_boundary_bit_flips_are_refused() {
+        for (byte, bit) in [(0usize, 7u8), (31, 0)] {
+            let mut u = honest_unit();
+            u.pow_digest[byte] ^= 1 << bit;
+            assert_eq!(
+                verify_unit_bindings(&u),
+                Err("unit.pow_digest does not match the (toks, logits_digest) formula".to_string()),
+                "pow_digest[{byte}] bit {bit}"
+            );
+        }
+    }
+
+    /// Matrix row "seed tamper" AT THIS LAYER: the tampered seed recomputes a
+    /// different prompt_sha, so the refusal surfaces as the prompt_sha
+    /// mismatch. On the accept site the envelope seed check fires EARLIER
+    /// (and it is not gated on the skip switch) — ordering pinned live in the
+    /// fleet drill.
+    #[test]
+    fn seed_tamper_refuses_at_the_prompt_sha_recompute_inside_the_bindings() {
+        let mut u = honest_unit();
+        u.seed[7] ^= 0x10;
+        assert_eq!(
+            verify_unit_bindings(&u),
+            Err("unit.prompt_sha does not recompute from the seed (binding failure)".to_string())
+        );
+    }
+
+    /// The exact fleet-drill synthetic shape (toks [0,0,0,0], zero digests,
+    /// honest seed): in vocabulary range, but prompt_sha never recomputes —
+    /// production (skip switch absent) must refuse it HERE, before the formula
+    /// face is even consulted.
+    #[test]
+    fn the_fleet_synthetic_shape_is_refused_at_the_prompt_sha_binding() {
+        let mut u = honest_unit();
+        u.toks = vec![0, 0, 0, 0];
+        u.prompt_sha = [0u8; 32];
+        u.logits_digest = [0u8; 32];
+        u.pow_digest = [0u8; 32];
+        assert_eq!(
+            verify_unit_bindings(&u),
+            Err("unit.prompt_sha does not recompute from the seed (binding failure)".to_string())
+        );
+    }
+}
+
+// ---------------- batch 14 A lane: binding-boundary fleet live-fire ----------------
+
+/// One fleet drill (batch 14 A lane): the SAME synthetic face is submitted to
+/// the REAL node twice — once under the test skip switch (accepted, the drill
+/// path) and once with the switch absent (production face: cheap target gate,
+/// envelope seed binding and all three unit bindings enforced). The unit
+/// boundary shapes from the bin matrix are then walked against the production
+/// face through `{"hit"}` — every refusal lands on its documented layer, and
+/// the honest unit clears every binding to die only at the GPU transport (no
+/// verifier endpoint exists in this drill). Ports are ephemeral, reserved
+/// under the fleet contract; FleetLock arbitrates across cargo invocations.
+#[cfg(test)]
+mod batch14_binding_fleet_tests {
+    // NOTE: a #[path] inside an inline module resolves against the inline
+    // module's synthetic directory (src/bin/<mod>/), hence the extra ../
+    #[path = "../../../tests/common/mod.rs"]
+    mod fleet;
+
+    use super::{
+        assemble_block, encode_block_v03, genesis_anchor, hexs, now_s,
+        template_placeholder_miner, TEST_SKIP_GPU_ENV,
+    };
+    use tnet_core::validate::{check_target_v2, pow_digest_of, prompt_sha_of};
+    use tnet_core::v03::{pow_seed_v03, AssembleParams, BlockV03, BodyV03, UnitV03};
+    use tnet_core::START_BITS;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpStream;
+    use std::process::{Child, Command};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    fn h32(v: &str) -> [u8; 32] {
+        crate::unhex(v)
+            .expect("hex")
+            .try_into()
+            .expect("exactly 32B")
+    }
+
+    /// The h=1 empty-body block as the template path assembles it (unit
+    /// zeroed: toks [0,0,0,0], zero digests).
+    fn base_block() -> BlockV03 {
+        assemble_block(
+            &AssembleParams {
+                height: 1,
+                prev: genesis_anchor().expect("genesis anchor"),
+                ts: now_s(),
+                bits: START_BITS as u8,
+                miner: template_placeholder_miner(),
+                state_root: None,
+                base_fee: 0,
+                fee_burned: 0,
+            },
+            &BodyV03 {
+                txs: vec![],
+                seals: vec![],
+                vouches: vec![],
+            },
+        )
+        .expect("assemble block")
+    }
+
+    fn seed_of(blk: &BlockV03, nonce: u64) -> [u8; 32] {
+        pow_seed_v03(&blk.header, nonce).expect("pow seed")
+    }
+
+    fn psha_of(seed: &[u8; 32]) -> [u8; 32] {
+        h32(&prompt_sha_of(&hexs(seed)).expect("prompt_sha"))
+    }
+
+    /// Seal a face: recompute the unit seed from the (final) envelope, encode.
+    /// The envelope hash covers every non-unit field, so this mirrors the
+    /// miner's construction order.
+    fn to_face(mut blk: BlockV03) -> String {
+        blk.header.unit.seed = seed_of(&blk, blk.header.unit.nonce);
+        hexs(&encode_block_v03(&blk).expect("encode block"))
+    }
+
+    /// Ground an honest unit into `blk`: in-vocab toks, logits_digest ground
+    /// (the only free variable) until the formula digest clears the cheap
+    /// target, prompt_sha recomputed from the seed.
+    fn ground_honest(blk: &mut BlockV03) {
+        let toks = vec![7i64, 151_935, 42, 0];
+        let mut ld = [0xabu8; 32];
+        let mut pd_hex = String::new();
+        for i in 0..=65536u32 {
+            ld[0] = 0xabu8.wrapping_add(i as u8);
+            pd_hex = pow_digest_of(&toks, &hexs(&ld));
+            if check_target_v2(&pd_hex, START_BITS as usize) {
+                break;
+            }
+        }
+        assert!(
+            check_target_v2(&pd_hex, START_BITS as usize),
+            "grind exhausted without a target-clearing digest"
+        );
+        let seed = seed_of(blk, 0);
+        blk.header.unit = UnitV03 {
+            seed,
+            nonce: 0,
+            prompt_sha: psha_of(&seed),
+            toks,
+            logits_digest: ld,
+            pow_digest: h32(&pd_hex),
+        };
+    }
+
+    fn rpc_line(addr: &str, req: &str, timeout: Duration) -> Option<String> {
+        let s = TcpStream::connect(addr).ok()?;
+        s.set_read_timeout(Some(timeout)).ok()?;
+        let mut w = &s;
+        writeln!(w, "{req}").ok()?;
+        let mut r = BufReader::new(s);
+        let mut resp = String::new();
+        match r.read_line(&mut resp) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(resp),
+        }
+    }
+
+    fn wait_rpc_ready(addr: &str, deadline: Instant) {
+        while Instant::now() < deadline {
+            if TcpStream::connect(addr).is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        panic!("node rpc {addr} never came up");
+    }
+
+    fn hit(addr: &str, face_hex: &str) -> serde_json::Value {
+        let resp = rpc_line(
+            addr,
+            &format!("{{\"hit\":{{\"face\":\"{face_hex}\"}}}}"),
+            Duration::from_secs(30),
+        )
+        .expect("hit rpc answered");
+        serde_json::from_str(resp.trim()).expect("hitr json")
+    }
+
+    fn spawn_node(
+        bin: &std::path::Path,
+        data: &std::path::Path,
+        rpc: &str,
+        gossip: &str,
+        skip_gpu: bool,
+        work: &std::path::Path,
+        tag: &str,
+    ) -> Child {
+        let out = std::fs::File::create(work.join(format!("{tag}-stdout.log"))).unwrap();
+        let err = std::fs::File::create(work.join(format!("{tag}-stderr.log"))).unwrap();
+        let mut cmd = Command::new(bin);
+        cmd.arg("--mode")
+            .arg("ordering")
+            .arg("--data")
+            .arg(data)
+            .arg("--rpc")
+            .arg(rpc)
+            .arg("--gossip")
+            .arg(gossip)
+            .stdout(out)
+            .stderr(err);
+        if skip_gpu {
+            cmd.env(TEST_SKIP_GPU_ENV, "1");
+        } else {
+            // production face: the switch must be ABSENT even if the outer
+            // environment carries it
+            cmd.env_remove(TEST_SKIP_GPU_ENV);
+        }
+        cmd.spawn().expect("spawn vidid-genesis")
+    }
+
+    #[test]
+    fn binding_boundaries_live_fire_through_the_hit_face() {
+        let _fleet = fleet::FleetLock::acquire("batch14-a14-binding-fleet");
+        let exe = std::env::current_exe().expect("current_exe");
+        let build_dir = exe.parent().unwrap().parent().unwrap().to_path_buf();
+        let bin = build_dir.join(if cfg!(windows) {
+            "vidid-genesis.exe"
+        } else {
+            "vidid-genesis"
+        });
+        assert!(
+            bin.exists(),
+            "vidid-genesis binary not found at {} — run `cargo build -p tnet-node` first",
+            bin.display()
+        );
+        let work = std::env::temp_dir().join(format!(
+            "batch14-a14-binding-fleet-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&work).unwrap();
+
+        // -- the faces (unit math deterministic; ts = now) --
+        // synthetic drill shape: toks [0,0,0,0], zero digests (assembled default)
+        let face_synth = to_face(base_block());
+        let mut honest = base_block();
+        ground_honest(&mut honest);
+        let face_honest = to_face(honest.clone());
+        let mut flip = honest.clone();
+        flip.header.unit.prompt_sha[0] ^= 0x01;
+        let face_flip = to_face(flip);
+        // seed tamper rides the wire: NOT recomputed after the flip
+        let mut seed_tap = honest.clone();
+        seed_tap.header.unit.seed[0] ^= 0x01;
+        let face_seed = hexs(&encode_block_v03(&seed_tap).expect("encode block"));
+        let mut pdff = honest.clone();
+        pdff.header.unit.pow_digest = [0xffu8; 32];
+        let face_pdff = to_face(pdff);
+
+        // -- node A: test mode (skip switch SET) — the synthetic shape passes --
+        {
+            let rp = fleet::reserve_port();
+            let gp = fleet::reserve_port();
+            let rpc = format!("127.0.0.1:{}", rp.port());
+            let gossip = format!("127.0.0.1:{}", gp.port());
+            let mut a = {
+                drop(rp);
+                drop(gp);
+                spawn_node(
+                    &bin,
+                    &work.join("data-skip"),
+                    &rpc,
+                    &gossip,
+                    true,
+                    &work,
+                    "skip1",
+                )
+            };
+            wait_rpc_ready(&rpc, Instant::now() + Duration::from_secs(20));
+            let r = hit(&rpc, &face_synth);
+            assert_eq!(
+                r["hitr"]["ok"], true,
+                "skip=1 must accept the synthetic drill shape: {r}"
+            );
+            assert_eq!(r["hitr"]["height"], 1, "accepted at h=1: {r}");
+            let _ = a.kill();
+            let _ = a.wait();
+        }
+
+        // -- node B: production face (switch ABSENT) — every boundary shape
+        //    lands on its documented layer --
+        {
+            let rp = fleet::reserve_port();
+            let gp = fleet::reserve_port();
+            let rpc = format!("127.0.0.1:{}", rp.port());
+            let gossip = format!("127.0.0.1:{}", gp.port());
+            let mut n = {
+                drop(rp);
+                drop(gp);
+                spawn_node(
+                    &bin,
+                    &work.join("data-prod"),
+                    &rpc,
+                    &gossip,
+                    false,
+                    &work,
+                    "prod",
+                )
+            };
+            wait_rpc_ready(&rpc, Instant::now() + Duration::from_secs(20));
+
+            // the very bytes node A accepted — production refuses at the
+            // bindings. The all-0 pow_digest PASSES the cheap leading-zero
+            // gate (there is no zero-digest special case), so the refusal is
+            // the binding layer's prompt_sha recompute.
+            let r = hit(&rpc, &face_synth);
+            assert_eq!(
+                r["hitr"]["err"],
+                "unit.prompt_sha does not recompute from the seed (binding failure)",
+                "synthetic shape under the production face: {r}"
+            );
+
+            // honest unit, one flipped prompt_sha bit
+            let r = hit(&rpc, &face_flip);
+            assert_eq!(
+                r["hitr"]["err"],
+                "unit.prompt_sha does not recompute from the seed (binding failure)",
+                "flipped prompt_sha bit under the production face: {r}"
+            );
+
+            // seed tamper: the envelope check fires BEFORE the in-binding
+            // prompt_sha recompute (and it is not gated on the skip switch)
+            let r = hit(&rpc, &face_seed);
+            assert_eq!(
+                r["hitr"]["err"],
+                "unit.seed does not recompute from the envelope (binding failure)",
+                "seed tamper must surface at the envelope layer first: {r}"
+            );
+
+            // all-FF pow_digest: the cheap target gate fires before the bindings
+            let r = hit(&rpc, &face_pdff);
+            assert_eq!(
+                r["hitr"]["err"],
+                "pow_digest below target (cheap layer)",
+                "all-FF digest must surface at the cheap gate: {r}"
+            );
+
+            // the honest unit: every binding passes at the production face —
+            // the block walks all of phase 1 and dies at the GPU transport
+            // (this drill runs no verifier endpoint), never at a binding
+            let r = hit(&rpc, &face_honest);
+            let err = r["hitr"]["err"].as_str().unwrap_or("");
+            assert!(
+                err.contains("GPU verify delegation failed on every endpoint"),
+                "honest unit must clear ALL bindings at the production face: {r}"
+            );
+
+            let _ = n.kill();
+            let _ = n.wait();
+        }
     }
 }
