@@ -85,6 +85,12 @@ pub const WEIGHT_TIMEOUT: i64 = -10;
 /// misleading at near-zero cost to the liar; one order below proof faults.
 pub const WEIGHT_CONTRADICTION: i64 = -35;
 
+/// Gossip MSG_TXS over the per-peer-ip window cap (P1-3, batch 13). A rate
+/// fault, not a content lie: the frames were individually admissible, only
+/// their volume was not — the Timeout band, where volume is what matters
+/// (the default policy bans at the 10th over-cap frame within a half-life).
+pub const WEIGHT_TX_RATE_EXCESS: i64 = -10;
+
 /// Typed reason a served block/header failed validation. The weight is part
 /// of the type so callers cannot invent ad-hoc penalties; see `weight`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,6 +147,9 @@ pub enum ScoreEvent {
     Timeout,
     /// Peer issued contradicting announcements (collusion-flavored signal).
     ContradictedAnnouncements,
+    /// Peer exceeded the gossip MSG_TXS rate cap (per peer ip, per window;
+    /// P1-3, batch 13). Volume fault — see WEIGHT_TX_RATE_EXCESS.
+    TxRateExcess,
     /// Peer served a verified useful contribution.
     GoodBlock,
 }
@@ -152,6 +161,7 @@ impl ScoreEvent {
             ScoreEvent::BadBlock { reason } => reason.weight(),
             ScoreEvent::StaleTip => WEIGHT_STALE_TIP,
             ScoreEvent::Timeout => WEIGHT_TIMEOUT,
+            ScoreEvent::TxRateExcess => WEIGHT_TX_RATE_EXCESS,
             ScoreEvent::ContradictedAnnouncements => WEIGHT_CONTRADICTION,
             ScoreEvent::GoodBlock => WEIGHT_GOOD_BLOCK,
         }

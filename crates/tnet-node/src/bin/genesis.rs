@@ -57,6 +57,104 @@ mod first_spend;
 /// generous against honest use).
 static SUBMIT_RATE: std::sync::OnceLock<Mutex<limits::RateLimiter>> = std::sync::OnceLock::new();
 
+/// P1-3 (batch 13): gossip MSG_TXS rate limiter, per peer IP (120/min — the
+/// same magnitude as the rpc submit backstop). The rpc face is capped by
+/// SUBMIT_RATE; the raw gossip wire is not, so a flood that skips the rpc
+/// entirely would otherwise hit admit_tx_locked — and with it the chain
+/// lock — once per frame, unbounded.
+static GOSSIP_TXS_RATE: std::sync::OnceLock<Mutex<limits::RateLimiter>> = std::sync::OnceLock::new();
+
+/// P1-3: one gossip MSG_TXS admission against the per-peer-ip window cap.
+/// False = over cap: the caller answers a typed NAK, scores the peer, and
+/// the frame never reaches the admission gate (or the chain lock).
+fn gossip_txs_rate_admit(peer: SocketAddr) -> bool {
+    gossip_txs_rate_admit_key(peer.ip().to_string().as_bytes())
+}
+
+/// P1-3: the same gate over an explicit key (the follower's single uplink
+/// channel keys on a fixed tag — one connection, so the window cap there is
+/// a per-connection cap by construction).
+fn gossip_txs_rate_admit_key(key: &[u8]) -> bool {
+    let now = unix_now_s();
+    GOSSIP_TXS_RATE
+        .get_or_init(|| Mutex::new(limits::RateLimiter::new(120, 60)))
+        .lock()
+        .expect("gossip txs rate limiter")
+        .admit(now, key)
+}
+
+// P2-7 (batch 13, B lane): the {"snapshot"} / {"cone"} verbs replay the whole
+// chain under the chain lock, so each carries (a) its own per-peer-IP E7 rate
+// limiter (60/min — a spam backstop, generous against honest sync traffic and
+// far above the live fuzz corpora) and (b) a strictly-keyed result cache. A
+// cached response is served ONLY when the live chain key equals the key
+// captured at compute time: tip hash pins the rows (the replayed state, the
+// anchor face and the per-row gpu flags all derive from them), while tip
+// height, rows length and snapshot_at pin the chain shape. Any mismatch
+// recomputes — the cache can never serve a stale answer. Bounded to 4
+// entries, oldest evicted, so served envelopes cannot balloon.
+type HeavyCacheKey = (u64, u64, [u8; 32], Option<u64>, usize, Vec<u8>);
+static SNAPSHOT_RATE: std::sync::OnceLock<Mutex<limits::RateLimiter>> = std::sync::OnceLock::new();
+static CONE_RATE: std::sync::OnceLock<Mutex<limits::RateLimiter>> = std::sync::OnceLock::new();
+static SNAPSHOT_CACHE: std::sync::OnceLock<Mutex<Vec<(HeavyCacheKey, serde_json::Value)>>> =
+    std::sync::OnceLock::new();
+static CONE_CACHE: std::sync::OnceLock<Mutex<Vec<(HeavyCacheKey, serde_json::Value)>>> =
+    std::sync::OnceLock::new();
+
+/// P2-7: cache probe for the heavy read verbs. Strict equality on the whole
+/// key; the cache mutex is a leaf lock (taken only here, never around
+/// anything that takes the chain lock back).
+fn heavy_cache_get(
+    cache: &std::sync::OnceLock<Mutex<Vec<(HeavyCacheKey, serde_json::Value)>>>,
+    key: &HeavyCacheKey,
+) -> Option<serde_json::Value> {
+    let g = lock_ok(cache.get_or_init(|| Mutex::new(Vec::new())));
+    g.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+}
+
+/// P2-7: cache insert (bounded, oldest evicted; an equal key refreshes).
+fn heavy_cache_put(
+    cache: &std::sync::OnceLock<Mutex<Vec<(HeavyCacheKey, serde_json::Value)>>>,
+    key: HeavyCacheKey,
+    value: serde_json::Value,
+) {
+    const HEAVY_CACHE_CAP: usize = 4;
+    let mut g = lock_ok(cache.get_or_init(|| Mutex::new(Vec::new())));
+    if let Some(slot) = g.iter_mut().find(|(k, _)| *k == key) {
+        slot.1 = value;
+        return;
+    }
+    if g.len() >= HEAVY_CACHE_CAP {
+        g.remove(0);
+    }
+    g.push((key, value));
+}
+
+/// P2-7: injective byte encoding of PARSED cone queries for the cache key —
+/// per query: addr (33B) || field tag (1B) || field payload (u64 LE). Two
+/// different parsed query sets can never collide into one key.
+fn cone_queries_cache_key(queries: &[cone::ConeQuery]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(queries.len() * 42);
+    for q in queries {
+        out.extend_from_slice(&q.addr);
+        match &q.field {
+            cone::ConeField::Balance => out.push(0),
+            cone::ConeField::Locked => out.push(1),
+            cone::ConeField::Nonce => out.push(2),
+            cone::ConeField::Pubkey => out.push(3),
+            cone::ConeField::Unlocking { mature } => {
+                out.push(4);
+                out.extend_from_slice(&mature.to_le_bytes());
+            }
+            cone::ConeField::Escrow { credited_height } => {
+                out.push(5);
+                out.extend_from_slice(&credited_height.to_le_bytes());
+            }
+        }
+    }
+    out
+}
+
 use tnet_core::fork_choice::{
     chain_work, plan_reorg, plan_rollback, requeue_txs, PlanError, MAX_REORG_DEPTH,
 };
@@ -243,6 +341,14 @@ struct Chain {
     hashes: Vec<[u8; 32]>,
     state: StateV03,
     mempool: Vec<TxV03>,
+    /// P1-3 (batch 13): incremental tx_id index over `mempool`. Admission
+    /// dedupe used to rescan the whole pool (one body re-encode + hash per
+    /// pooled tx per submit, O(pool) under the chain lock). Maintained at
+    /// EVERY pool mutation site: insert (admission), remove (template
+    /// eviction, mined-tx commit), rebuild (boot WAL restore, reorg requeue).
+    /// Pure cache — the pool vec stays authoritative; the index is exact at
+    /// every point any read path touches it.
+    mempool_ids: HashSet<[u8; 32]>,
     /// D1: Some(h) once a state snapshot was installed at checkpoint h
     /// (fast-sync). While the local tip is below h, block acceptance refuses
     /// loudly: the blocks under the snapshot are not held locally, and
@@ -551,6 +657,7 @@ fn load_chain(data: &Path) -> Chain {
         hashes: vec![],
         state: StateV03::default(),
         mempool: vec![],
+        mempool_ids: HashSet::new(),
         snapshot_at: None,
         snapshot_anchor: None,
     };
@@ -732,6 +839,7 @@ fn install_snapshot_marker(data: &Path) -> Chain {
         hashes: vec![],
         state: dec.state,
         mempool: vec![],
+        mempool_ids: HashSet::new(),
         snapshot_at: Some(dec.height),
         snapshot_anchor: Some(SnapshotAnchor {
             height: dec.height,
@@ -812,6 +920,7 @@ fn replay_rows_upto(rows: &[Row], upto: u64) -> Result<StateV03, String> {
         hashes: vec![],
         state: StateV03::default(),
         mempool: vec![],
+        mempool_ids: HashSet::new(),
         snapshot_at: None,
         snapshot_anchor: None,
     };
@@ -1256,7 +1365,7 @@ fn commit_row(
     // is loud but non-fatal: the block is already in the ledger, and a
     // resurrected tx would just be evicted again by the next template (its
     // nonce is applied) — the pool self-heals.
-    let consumed: Vec<String> = c
+    let consumed: Vec<[u8; 32]> = c
         .mempool
         .iter()
         .filter(|m| {
@@ -1265,12 +1374,14 @@ fn commit_row(
                 .iter()
                 .any(|t| t.from == m.from && t.nonce == m.nonce)
         })
-        .filter_map(|m| tx_id_v03(m).ok().map(|i| hexs(&i)))
+        .filter_map(|m| tx_id_v03(m).ok())
         .collect();
     for id in &consumed {
-        if let Err(e) = wal.append_del(id) {
-            eprintln!("WAL: tombstone {id} failed ({e}); replay may resurrect a mined tx until the next template eviction");
+        if let Err(e) = wal.append_del(&hexs(id)) {
+            eprintln!("WAL: tombstone {} failed ({e}); replay may resurrect a mined tx until the next template eviction", hexs(id));
         }
+        // P1-3: mined-in txs leave the incremental tx_id index with the pool.
+        c.mempool_ids.remove(id);
     }
     c.state = proj;
     c.mempool.retain(|m| {
@@ -1747,10 +1858,12 @@ fn admit_tx_locked(c: &mut Chain, wal: &MempoolWal, face: &[u8]) -> Result<Optio
     }
     let id = tx_id_v03(&t)?;
     let id_hex = hexs(&id);
-    if c.mempool
-        .iter()
-        .any(|m| tx_id_v03(m).map(|x| x == id).unwrap_or(false))
-    {
+    // P1-3 (batch 13): the dedupe check reads the incremental tx_id index
+    // (O(1) hash lookup) instead of rescanning the pool with one body-hash
+    // per pooled tx — that rescan ran under the chain lock on every submit.
+    // The index is rebuilt at boot from the WAL restore and kept exact at
+    // every pool mutation site (see the mempool_ids field doc).
+    if c.mempool_ids.contains(&id) {
         return Ok(None);
     }
     if c.mempool.len() >= MEMPOOL_CAP {
@@ -1768,6 +1881,7 @@ fn admit_tx_locked(c: &mut Chain, wal: &MempoolWal, face: &[u8]) -> Result<Optio
     let face_hex = hexs(&encode_tx_v03(&t).map_err(|e| format!("tx re-encode: {e}"))?);
     wal.append_add(&face_hex, &id_hex)?;
     c.mempool.push(t);
+    c.mempool_ids.insert(id);
     Ok(Some(id_hex))
 }
 
@@ -1909,37 +2023,99 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
         println!("template: seal rejected at h={h}: {e}");
         return serde_json::json!({ "err": e });
     }
-    // deterministic pinned prefix: mempool head, <= MAX_TXS, truncated at the
-    // FIRST tx the acceptance transition rejects. Failure is monotone in
+    // deterministic pinned prefix: mempool head, <= MAX_TXS, truncated at
+    // the FIRST tx the acceptance transition rejects. Failure is monotone in
     // prefix length (signatures are checked list-wide, apply aborts in
     // order), so the longest passing prefix ends right before the first
-    // failing tx; that one is evicted from the mempool (printed). Seals are
-    // already gate-cleared, so failures below are tx-caused.
+    // failing tx. Seals are already gate-cleared, so failures below are
+    // tx-caused.
+    //
+    // P1-3 (batch 13): the OLD shape re-ran the full transition once per
+    // prefix length (worst case: one full transition per bad head tx, all
+    // under the chain lock) and evicted exactly ONE doomed tx per template
+    // request — a pool seeded with MEMPOOL_CAP junk that fails the
+    // transition kept that cost per miner request indefinitely (one eviction
+    // per request against a hostile refill). Now: ONE probe over the full
+    // head (the honest common case ends there); on failure the longest
+    // passing prefix length is found by binary search over the monotone
+    // boundary; then a single tail scan extends the surviving prefix tx by
+    // tx, and every tx that fails AFTER the surviving prefix is doomed for
+    // this template and batch-evicted below. The template still carries the
+    // longest passing prefix (of the post-eviction head — strictly the
+    // honest maximum); acceptance re-validates whatever a miner assembles,
+    // so no consensus surface moves.
     let mut prefix: Vec<TxV03> = c.mempool.iter().take(MAX_TXS).cloned().collect();
-    let mut pinned_proj: Option<StateV03> = None;
-    let mut pinned_len = 0usize;
-    for i in (0..=prefix.len()).rev() {
-        pinned_proj =
-            template_transition(&c, &view, h, prev, bits as u8, miner, &prefix[..i], &seals).ok();
-        if pinned_proj.is_some() {
-            pinned_len = i;
-            break;
-        }
-    }
-    if pinned_len < prefix.len() {
-        if let Ok(id) = tx_id_v03(&prefix[pinned_len]) {
-            let id_hex = hexs(&id);
-            println!("template: evicting tx {id_hex} (rejected by the acceptance transition)");
-            // S2 WAL: the eviction must survive a restart — tombstone before
-            // the pool mutation. Failure is loud and non-fatal: the replayed
-            // tx would fail the same transition and be evicted again.
+    let (pinned_len, pinned_proj, evicted) =
+        match template_transition(&c, &view, h, prev, bits as u8, miner, &prefix, &seals) {
+            Ok(proj) => (prefix.len(), Some(proj), Vec::<[u8; 32]>::new()),
+            Err(_) => {
+                // binary search the pass/fail boundary: prefix[..lo] passes,
+                // prefix[..hi] fails (lo=0 is safe: the seal gate above already
+                // probed the empty-tx transition through template_seal_check)
+                let (mut lo, mut hi) = (0usize, prefix.len());
+                while hi - lo > 1 {
+                    let mid = lo + (hi - lo) / 2;
+                    if template_transition(
+                        &c, &view, h, prev, bits as u8, miner, &prefix[..mid], &seals,
+                    )
+                    .is_ok()
+                    {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                // tail scan: one probe per remaining head tx — passes join the
+                // surviving prefix (`keep`), fails are doomed after it and
+                // evicted in the batch below. `proj` always mirrors the state
+                // of exactly `keep` — also for lo == 0: the empty-tx
+                // transition still applies the coinbase and the seal
+                // releases/slashes, so a checkpoint state root stays a real
+                // root (never null) even when every pooled tx is doomed.
+                let mut keep: Vec<TxV03> = prefix[..lo].to_vec();
+                let mut proj =
+                    template_transition(&c, &view, h, prev, bits as u8, miner, &keep, &seals)
+                        .ok();
+                let mut doomed: Vec<[u8; 32]> = Vec::new();
+                for j in lo..prefix.len() {
+                    keep.push(prefix[j].clone());
+                    match template_transition(&c, &view, h, prev, bits as u8, miner, &keep, &seals)
+                    {
+                        Ok(p) => proj = Some(p),
+                        Err(_) => {
+                            keep.pop();
+                            if let Ok(id) = tx_id_v03(&prefix[j]) {
+                                doomed.push(id);
+                            }
+                        }
+                    }
+                }
+                (keep.len(), proj, doomed)
+            }
+        };
+    if !evicted.is_empty() {
+        // S2 WAL: every eviction must survive a restart — tombstone before
+        // the pool mutation. Failure is loud and non-fatal: the replayed tx
+        // would fail the same transition and be evicted again.
+        println!(
+            "template: batch-evicted {} doomed tx(s) at h={h} (pinned prefix {})",
+            evicted.len(),
+            pinned_len
+        );
+        for id in &evicted {
+            let id_hex = hexs(id);
             if let Err(e) = ctx.wal.append_del(&id_hex) {
                 eprintln!(
                     "WAL: tombstone {id_hex} failed ({e}); evicted tx may reappear after restart"
                 );
             }
-            c.mempool
-                .retain(|m| tx_id_v03(m).map(|x| x != id).unwrap_or(true));
+        }
+        let evict: HashSet<[u8; 32]> = evicted.iter().copied().collect();
+        c.mempool
+            .retain(|m| tx_id_v03(m).map(|x| !evict.contains(&x)).unwrap_or(true));
+        // P1-3: evicted txs leave the incremental tx_id index with the pool.
+        for id in &evicted {
+            c.mempool_ids.remove(id);
         }
     }
     prefix.truncate(pinned_len);
@@ -2119,17 +2295,34 @@ fn ordering_conn_loop(mut r: BufReader<TcpStream>, peer: SocketAddr, ctx: Gossip
                 // insert fan it out to every live peer (the sender included —
                 // their tx_id dedupe makes the echo a no-op); duplicates are
                 // silent so a broadcast can never loop; rejects only log.
-                let outcome = {
-                    let mut c = lock_ok(&ctx.chain);
-                    admit_and_measure(&mut c, &ctx, &payload)
-                };
-                match outcome {
-                    Ok(Some(id)) => {
-                        println!("gossip: tx {id} pooled from {peer}");
-                        broadcast_tx(&ctx, &payload);
+                // P1-3 (batch 13): per-peer-ip window cap first — the rpc
+                // submit face is capped by SUBMIT_RATE but the raw wire is
+                // not, and every admitted frame takes the chain lock. An
+                // over-cap frame draws a typed NAK plus a score event and
+                // never reaches the admission gate.
+                if !gossip_txs_rate_admit(peer) {
+                    {
+                        let mut w = lock_ok(&my_writer);
+                        let _ = send_frame(
+                            &mut w,
+                            MSG_NAK,
+                            b"tx rate limited: over 120 MSG_TXS/min per peer ip",
+                        );
                     }
-                    Ok(None) => {}
-                    Err(e) => eprintln!("gossip: tx from {peer} rejected: {e}"),
+                    score_event(&ctx, peer, peer_score::ScoreEvent::TxRateExcess);
+                } else {
+                    let outcome = {
+                        let mut c = lock_ok(&ctx.chain);
+                        admit_and_measure(&mut c, &ctx, &payload)
+                    };
+                    match outcome {
+                        Ok(Some(id)) => {
+                            println!("gossip: tx {id} pooled from {peer}");
+                            broadcast_tx(&ctx, &payload);
+                        }
+                        Ok(None) => {}
+                        Err(e) => eprintln!("gossip: tx from {peer} rejected: {e}"),
+                    }
                 }
             }
             other => {
@@ -2170,27 +2363,37 @@ fn run_gossip_listener(ctx: GossipCtx, addr: String) {
         // ACCEPTED socket, and the slot is returned the moment the socket
         // is gone (handshake failure or connection-thread exit).
         let ip = peer.ip();
+        // P2-4 (batch 13, B lane): check-then-act closed, same shape as the
+        // rpc face. The old two-phase shape read both counters under the
+        // per-addr lock, dropped it, THEN incremented total and per-addr in
+        // two later lock holds — two concurrent accepts could both pass the
+        // check and overshoot either cap. The conn_admit verdict AND both
+        // increments now run under ONE lock hold of the per-addr table: the
+        // table doubles as the admission serialization point. Slot returns
+        // (GossipConnGuard drop) stay lock-free — a concurrent close can only
+        // make the loaded total stale-HIGH, i.e. a conservative refuse, never
+        // an overshoot.
         let admit = {
-            let per = lock_ok(&ctx.gossip_conns_per_addr);
+            let mut per = lock_ok(&ctx.gossip_conns_per_addr);
             let from = per.get(&ip).copied().unwrap_or(0);
-            limits::conn_admit(
+            let verdict = limits::conn_admit(
                 ctx.gossip_conns.load(Ordering::SeqCst),
                 from,
                 &limits::ConnectionLimits::new(
                     MAX_CONNECTIONS,
                     limits::DEFAULT_MAX_CONNECTIONS_PER_ADDR,
                 ),
-            )
+            );
+            if verdict.is_ok() {
+                ctx.gossip_conns.fetch_add(1, Ordering::SeqCst);
+                per.entry(ip).and_modify(|c| *c += 1).or_insert(1);
+            }
+            verdict
         };
         if let Err(reason) = admit {
             eprintln!("gossip: connection refused ({reason})");
             continue;
         }
-        ctx.gossip_conns.fetch_add(1, Ordering::SeqCst);
-        lock_ok(&ctx.gossip_conns_per_addr)
-            .entry(ip)
-            .and_modify(|c| *c += 1)
-            .or_insert(1);
         let conn_guard = GossipConnGuard {
             total: ctx.gossip_conns.clone(),
             per_addr: ctx.gossip_conns_per_addr.clone(),
@@ -2204,7 +2407,19 @@ fn run_gossip_listener(ctx: GossipCtx, addr: String) {
             }
             Ok((r, _, _, peer_role)) => {
                 println!("gossip: peer {peer} connected role={peer_role}");
-                let writer = Arc::new(Mutex::new(sock.try_clone().expect("clone fan writer")));
+                // P2-5 (batch 13, B lane): a failed writer clone must not take
+                // the listener down. The old expect() panicked the ACCEPT LOOP
+                // on the first clone failure — the thread dies, the node goes
+                // permanently deaf (the bind succeeded, so nothing restarts
+                // it). Fail loud for this one peer and keep accepting; the
+                // conn_guard drops on the continue and the slot is returned.
+                let writer = match sock.try_clone() {
+                    Ok(w) => Arc::new(Mutex::new(w)),
+                    Err(e) => {
+                        eprintln!("gossip: peer {peer} dropped: fan writer clone failed: {e}");
+                        continue;
+                    }
+                };
                 // GEN-8: registration rides a RAII guard owned by the
                 // connection thread — a panic in the loop (or anywhere below)
                 // unwinds through the guard and the fan slot is released.
@@ -3000,7 +3215,28 @@ fn execute_reorg(
         out.push('\n');
     }
     let tmp = path.with_extension("jsonl.reorg");
-    std::fs::write(&tmp, out).map_err(|e| format!("ledger tmp write: {e}"))?;
+    // P2-6 (batch 13, B lane): the rewrite previously relied on
+    // std::fs::write + rename with NO fsync — a crash in the window could
+    // leave the ledger on disk zero-length or half-written while the
+    // in-memory chain had already committed the new branch. Aligned with the
+    // house atomic-replace idiom (append_ledger's sync-all discipline, the
+    // mempool WAL compact, the ledger index rebuild): write the tmp, fsync
+    // the tmp FILE, then rename. No directory fsync — the existing idiom
+    // omits it (Windows cannot fsync a directory handle); the rename itself
+    // is atomic on both supported platforms, same as the WAL/index paths.
+    let mut reorg_tmp = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)
+        .map_err(|e| format!("ledger tmp open: {e}"))?;
+    reorg_tmp
+        .write_all(out.as_bytes())
+        .map_err(|e| format!("ledger tmp write: {e}"))?;
+    reorg_tmp
+        .sync_all()
+        .map_err(|e| format!("ledger tmp sync: {e}"))?;
+    drop(reorg_tmp);
     std::fs::rename(&tmp, &path).map_err(|e| format!("ledger rename: {e}"))?;
     let rebuilt = load_chain(data);
     let pool = std::mem::take(&mut c.mempool);
@@ -3009,6 +3245,10 @@ fn execute_reorg(
         hashes: rebuilt.hashes,
         state: rebuilt.state,
         mempool: pool,
+        // P1-3: the taken pool's ids rebuild after the requeue below (the
+        // apply loop between here and there only ever REMOVES from the
+        // index, and removals on an empty set are exact no-ops)
+        mempool_ids: HashSet::new(),
         snapshot_at: rebuilt.snapshot_at,
         snapshot_anchor: rebuilt.snapshot_anchor,
     };
@@ -3052,6 +3292,13 @@ fn execute_reorg(
             }
         }
     }
+    // P1-3: rebuild the incremental tx_id index over the requeued pool —
+    // exact after this point, so admission dedupe never trusts a stale set.
+    c.mempool_ids = c
+        .mempool
+        .iter()
+        .filter_map(|m| tx_id_v03(m).ok())
+        .collect();
     println!(
         "REORG apply: fork={} depth={} blocks={} wall={:.1}ms rolled_back={} applied={} requeued={queued} dropped={dropped} pool={}",
         plan.fork_height,
@@ -3197,14 +3444,29 @@ fn follower_conn_loop(mut r: BufReader<TcpStream>, ctx: GossipCtx) -> String {
                     // tx relay from the ordering point: same admission gate as
                     // the RPC submit; a follower never re-broadcasts (it has no
                     // fans), so the chain of relays always ends here.
-                    let outcome = {
-                        let mut c = lock_ok(&ctx.chain);
-                        admit_and_measure(&mut c, &ctx, &payload)
-                    };
-                    match outcome {
-                        Ok(Some(id)) => println!("gossip: tx {id} pooled from ordering"),
-                        Ok(None) => {}
-                        Err(e) => eprintln!("gossip: tx rejected: {e}"),
+                    // P1-3 (batch 13): the same window cap as the ordering
+                    // face, keyed by the single uplink channel (a follower
+                    // holds exactly one, so a fixed key IS the per-connection
+                    // cap here) — over-cap frames draw a typed NAK back to the
+                    // uplink plus an uplink score event, and never reach the
+                    // admission gate.
+                    if !gossip_txs_rate_admit_key(b"uplink") {
+                        let _ = uplink_send(
+                            &ctx,
+                            MSG_NAK,
+                            b"tx rate limited: over 120 MSG_TXS/min per peer ip",
+                        );
+                        score_uplink_event(&ctx, peer_score::ScoreEvent::TxRateExcess);
+                    } else {
+                        let outcome = {
+                            let mut c = lock_ok(&ctx.chain);
+                            admit_and_measure(&mut c, &ctx, &payload)
+                        };
+                        match outcome {
+                            Ok(Some(id)) => println!("gossip: tx {id} pooled from ordering"),
+                            Ok(None) => {}
+                            Err(e) => eprintln!("gossip: tx rejected: {e}"),
+                        }
                     }
                 }
                 MSG_HIT | MSG_GET => {
@@ -3468,42 +3730,48 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
     let rpc_conns_per_addr = Arc::new(Mutex::new(HashMap::<IpAddr, usize>::new()));
     for st in listener.incoming() {
         let Ok(s) = st else { continue };
-        if conns.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
-            eprintln!("rpc: connection refused, at cap ({MAX_CONNECTIONS})");
-            drop(s);
-            continue;
-        }
         // E7 wiring (2026-11-18): per-address admission on top of the total
         // cap. No per-address entry -> 0 current; unmappable peer (rare on a
         // bound TCP stream) -> 0, total cap still applies.
         let peer_ip: Option<IpAddr> = s.peer_addr().ok().map(|a| a.ip());
+        // P2-4 (batch 13, B lane): check-then-act closed. The old shape
+        // checked the total, then conn_admit under the per-addr lock, THEN
+        // incremented total and per-addr in separate lock holds — concurrent
+        // accepts could all pass and overshoot either cap. The verdict AND
+        // both increments now run under ONE lock hold of the per-addr table
+        // (the admission serialization point); the pre-E7 total gate
+        // (`conns.load() >= MAX_CONNECTIONS`) is subsumed — conn_admit
+        // checks the total first with the same at-cap=refuse boundary.
+        // Decrement side (the G guard) stays lock-free: a concurrent close
+        // can only make the loaded total stale-HIGH, i.e. a conservative
+        // refuse, never an overshoot. The former `.expect("rpc per-addr
+        // table")` locks are now lock_ok — a poisoned table must not panic
+        // the accept loop into permanent deafness (P2-5 sweep).
         let admit = {
-            let per = rpc_conns_per_addr.lock().expect("rpc per-addr table");
+            let mut per = lock_ok(&rpc_conns_per_addr);
             let from = peer_ip
                 .map(|ip| per.get(&ip).copied().unwrap_or(0))
                 .unwrap_or(0);
-            limits::conn_admit(
+            let verdict = limits::conn_admit(
                 conns.load(Ordering::SeqCst),
                 from,
                 &limits::ConnectionLimits::new(
                     MAX_CONNECTIONS,
                     limits::DEFAULT_MAX_CONNECTIONS_PER_ADDR,
                 ),
-            )
+            );
+            if verdict.is_ok() {
+                conns.fetch_add(1, Ordering::SeqCst);
+                if let Some(ip) = peer_ip {
+                    per.entry(ip).and_modify(|c| *c += 1).or_insert(1);
+                }
+            }
+            verdict
         };
         if let Err(reason) = admit {
             eprintln!("rpc: connection refused ({reason})");
             drop(s);
             continue;
-        }
-        conns.fetch_add(1, Ordering::SeqCst);
-        if let Some(ip) = peer_ip {
-            rpc_conns_per_addr
-                .lock()
-                .expect("rpc per-addr table")
-                .entry(ip)
-                .and_modify(|c| *c += 1)
-                .or_insert(1);
         }
         let conns = conns.clone();
         let per_conns = rpc_conns_per_addr.clone();
@@ -4127,6 +4395,30 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
                                 serde_json::json!({"snapshot": {"ok": false,
                                     "err": "missing height"}})
                             })?;
+                            // P2-7 (batch 13, B lane): per-peer-IP rate gate
+                            // BEFORE the chain lock — this verb replays the
+                            // whole chain while holding the chain lock, so
+                            // unbounded repeats freeze the node (they queue
+                            // every acceptance behind a replay). Same E7 shape
+                            // as submit (60/min, generous against honest sync
+                            // traffic; only admitted events consume budget).
+                            {
+                                let now = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_secs())
+                                    .unwrap_or(0);
+                                let key = peer_ip
+                                    .map(|ip| ip.to_string())
+                                    .unwrap_or_else(|| "unknown".to_string());
+                                let admit = lock_ok(SNAPSHOT_RATE.get_or_init(|| {
+                                    Mutex::new(limits::RateLimiter::new(60, 60))
+                                }))
+                                .admit(now, key.as_bytes());
+                                if !admit {
+                                    return Err(serde_json::json!({"snapshot": {"ok": false,
+                                        "err": "rate limited"}}));
+                                }
+                            }
                             let c = lock_ok(&ctx.chain);
                             let tip = c.tip_height();
                             if h == 0 || h % STATE_ROOT_EVERY != 0 {
@@ -4138,6 +4430,24 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
                                 return Err(serde_json::json!({"snapshot": {"ok": false,
                                     "err": format!("height {h} is not servable (tip {tip}, \
                                         installed snapshot {:?})", c.snapshot_at)}}));
+                            }
+                            // P2-7 (batch 13, B lane): strictly-keyed result
+                            // cache, probed after the refusals so their
+                            // precedence is untouched. tip_hash pins the rows
+                            // (state at h, anchor face, gpu flags all derive
+                            // from them); tip height, rows length and
+                            // snapshot_at pin the chain shape. Any mismatch
+                            // recomputes — never a stale serve.
+                            let cache_key: HeavyCacheKey = (
+                                h,
+                                tip,
+                                c.tip_hash(),
+                                c.snapshot_at,
+                                c.rows.len(),
+                                Vec::new(),
+                            );
+                            if let Some(hit) = heavy_cache_get(&SNAPSHOT_CACHE, &cache_key) {
+                                return Ok(hit);
                             }
                             // State selection: live at tip; the installed fast-sync
                             // checkpoint re-serves its installed state only while the
@@ -4211,13 +4521,20 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
                             } else {
                                 serde_json::Value::Null
                             };
-                            Ok(serde_json::json!({"snapshot": {
+                            let resp = Ok(serde_json::json!({"snapshot": {
                                 "ok": true,
                                 "height": h,
                                 "state_root": hexs(&state_root_v03(&st)),
                                 "envelope": hexs(&envelope),
                                 "anchor": anchor_js,
-                            }}))
+                            }}));
+                            // P2-7: success answers are the only cached kind —
+                            // refusals stay cheap to recompute and their text
+                            // must always track the live chain shape.
+                            if let Ok(v) = &resp {
+                                heavy_cache_put(&SNAPSHOT_CACHE, cache_key, v.clone());
+                            }
+                            resp
                         })();
                         match parsed {
                             Ok(resp) | Err(resp) => resp,
@@ -4413,6 +4730,29 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
                                 serde_json::json!({"cone": {"ok": false,
                                     "err": "missing height"}})
                             })?;
+                            // P2-7 (batch 13, B lane): per-peer-IP rate gate
+                            // BEFORE the chain lock, same as the {"snapshot"}
+                            // verb — prove replays the whole chain under the
+                            // chain lock; verify holds the lock too, so the
+                            // gate covers both ops (60/min, generous against
+                            // honest light-client traffic).
+                            {
+                                let now = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_secs())
+                                    .unwrap_or(0);
+                                let key = peer_ip
+                                    .map(|ip| ip.to_string())
+                                    .unwrap_or_else(|| "unknown".to_string());
+                                let admit = lock_ok(CONE_RATE.get_or_init(|| {
+                                    Mutex::new(limits::RateLimiter::new(60, 60))
+                                }))
+                                .admit(now, key.as_bytes());
+                                if !admit {
+                                    return Err(serde_json::json!({"cone": {"ok": false,
+                                        "err": "rate limited"}}));
+                                }
+                            }
                             let c = lock_ok(&ctx.chain);
                             match op {
                                 "prove" => {
@@ -4428,6 +4768,40 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
                                         return Err(serde_json::json!({"cone": {"ok": false,
                                             "err": format!("height {h} is not servable (tip {tip}, \
                                                 installed snapshot {:?})", c.snapshot_at)}}));
+                                    }
+                                    // P2-7 (batch 13, B lane): strictly-keyed
+                                    // prove cache, probed BEFORE the replay.
+                                    // The queries parse runs opportunistically
+                                    // here; a parse failure simply means no
+                                    // probe — the original path below keeps its
+                                    // exact error precedence (the refusals above
+                                    // fired first, the queries parse below still
+                                    // produces the typed error). Key bytes are
+                                    // the injective encoding of the PARSED
+                                    // queries, plus the same chain pin as the
+                                    // {"snapshot"} cache (tip_hash pins the
+                                    // replayed state; tip height, rows length
+                                    // and snapshot_at pin the chain shape).
+                                    let probe_key: Option<HeavyCacheKey> = (|| {
+                                        let qjs = sp["queries"].as_array()?;
+                                        let queries: Vec<cone::ConeQuery> = qjs
+                                            .iter()
+                                            .map(cone_query_from_json)
+                                            .collect::<Result<Vec<_>, String>>()
+                                            .ok()?;
+                                        Some((
+                                            h,
+                                            tip,
+                                            c.tip_hash(),
+                                            c.snapshot_at,
+                                            c.rows.len(),
+                                            cone_queries_cache_key(&queries),
+                                        ))
+                                    })();
+                                    if let Some(k) = &probe_key {
+                                        if let Some(hit) = heavy_cache_get(&CONE_CACHE, k) {
+                                            return Ok(hit);
+                                        }
                                     }
                                     let st = if h == tip
                                         || (c.snapshot_at == Some(h) && c.tip_height() <= h)
@@ -4462,14 +4836,20 @@ fn run_node_rpc(addr: String, ctx: GossipCtx, started: Instant) {
                                             serde_json::json!({"cone": {"ok": false,
                                                 "err": format!("{e:?}")}})
                                         })?;
-                                    Ok(serde_json::json!({"cone": {
+                                    let resp = Ok(serde_json::json!({"cone": {
                                         "ok": true,
                                         "height": h,
                                         "state_root": hexs(&root),
                                         "checkpoint": {"height": h, "state_root": hexs(&root)},
                                         "proofs": proofs.iter().map(cone_proof_to_json)
                                             .collect::<Vec<_>>(),
-                                    }}))
+                                    }}));
+                                    // P2-7: success answers only, same doctrine
+                                    // as the {"snapshot"} cache.
+                                    if let (Some(k), Ok(v)) = (&probe_key, &resp) {
+                                        heavy_cache_put(&CONE_CACHE, k.clone(), v.clone());
+                                    }
+                                    resp
                                 }
                                 "verify" => {
                                     let cpj = &sp["checkpoint"];
@@ -4612,6 +4992,9 @@ fn main() {
     {
         let mut c = lock_ok(&chain);
         c.mempool = restored_pool;
+        // P1-3: seed the incremental tx_id index from the restored pool (one
+        // body-hash per tx, once, at boot — never on the submit path).
+        c.mempool_ids = c.mempool.iter().filter_map(|t| tx_id_v03(t).ok()).collect();
     }
     {
         let c = lock_ok(&chain);
