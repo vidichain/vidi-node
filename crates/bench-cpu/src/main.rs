@@ -950,4 +950,9 @@ fn main() {
         eprintln!("\nverdict: at least one budget FAILED (see rows above)");
         std::process::exit(1);
     }
+    // Batch 15 M1: the success path must also carry a verdict line — the gate
+    // asserts its presence (batch 15 correction 2: an all-PASS bench printed
+    // nothing matchable, so a gate artifact could not witness bench health,
+    // and the batch-6 FAIL was equally invisible).
+    println!("verdict: all budgets within budget");
 }
