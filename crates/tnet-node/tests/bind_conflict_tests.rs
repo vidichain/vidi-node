@@ -110,3 +110,68 @@ fn gossip_port_occupied_exits_typed_2() {
     drop(rpc_guard); // release: the NODE must bind this one successfully
     node_must_refuse_occupied_port(&occupied, "gossip", &rpc, &occupied);
 }
+
+#[test]
+fn missing_gossip_flag_warns_exactly_once_and_runs() {
+    // batch 17 M3: ordering WITHOUT --gossip falls back to the hardcoded
+    // 9212 default — allowed (single-machine), but it must print EXACTLY ONE
+    // explicit warning line and the node must come up normally (the warning
+    // was previously only evidenced in bind_conflict_v15.txt; now it is a
+    // pinned test).
+    let dir = std::env::temp_dir().join(format!(
+        "bindconflict_warn_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("tmp dir");
+    let rpc_guard = common::reserve_port();
+    let rpc = format!("127.0.0.1:{}", rpc_guard.port());
+    drop(rpc_guard); // release: the node binds this rpc; gossip uses the default
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vidid-genesis"))
+        .arg("--mode")
+        .arg("ordering")
+        .arg("--data")
+        .arg(&dir)
+        .arg("--rpc")
+        .arg(&rpc)
+        .env("TN_TEST_SKIP_GPU", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn node");
+    // the node must come UP (no fail-fast refusal — 9212 is free here)
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if std::net::TcpStream::connect(&rpc).is_ok() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("node without --gossip did not come up on a free default port");
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let mut err = String::new();
+    child
+        .stderr
+        .take()
+        .expect("stderr pipe")
+        .read_to_string(&mut err)
+        .expect("read stderr");
+    let warns = err.matches("no --gossip given").count();
+    assert_eq!(
+        warns, 1,
+        "exactly one fallback warning expected, got {warns}: {err}"
+    );
+    assert!(
+        err.contains("single-machine setups only"),
+        "the warning must name the single-machine boundary: {err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
