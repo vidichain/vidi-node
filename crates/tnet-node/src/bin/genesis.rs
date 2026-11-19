@@ -6590,4 +6590,77 @@ mod verify_allow_host_tests {
         // string-identical host: IN
         assert!(nominee_allowed(&allow, "verify.example:12345"));
     }
+
+    // ---- batch 25 boundary pins: current behavior nailed. Several of these
+    // forms are UNREACHABLE through the live gate (the extraction shape check
+    // refuses them upstream) — pinned anyway so a future shape-check
+    // loosening cannot silently change allowlist semantics. ----
+
+    #[test]
+    fn host_of_endpoint_boundary_pins() {
+        // plain IPv4 host:port
+        assert_eq!(host_of_endpoint("127.0.0.1:9222"), "127.0.0.1");
+        // no colon at all: the whole string is the "host"
+        assert_eq!(host_of_endpoint("noport"), "noport");
+        // empty host (leading colon): empty host, skipped by the seed builder
+        assert_eq!(host_of_endpoint(":9222"), "");
+        // first-colon split: everything from the second colon on is "port"
+        assert_eq!(host_of_endpoint("a:b:c"), "a");
+        // bracketed IPv6 with and without port
+        assert_eq!(host_of_endpoint("[::1]:9222"), "::1");
+        assert_eq!(host_of_endpoint("[::1]"), "::1");
+        // UNCLOSED bracket: strip_prefix('[') succeeds but no ']' exists, so
+        // the function falls through to the first-colon split of the
+        // ORIGINAL string -> "[". Unreachable through the live gate (the
+        // shape check refuses "[::1": its port half ":1" does not parse),
+        // pinned so a shape-check loosening cannot silently change what the
+        // allowlist would then compare.
+        assert_eq!(host_of_endpoint("[::1"), "[");
+        // empty stays empty
+        assert_eq!(host_of_endpoint(""), "");
+    }
+
+    #[test]
+    fn nominee_allowed_is_exact_case_sensitive_untrimmed() {
+        let allow = vec!["localhost".to_string(), "127.0.0.1".to_string()];
+        // case-sensitive: LOCALHOST is a DIFFERENT host (no DNS folding)
+        assert!(!nominee_allowed(&allow, "LOCALHOST:9222"));
+        assert!(!nominee_allowed(&allow, "LocalHost:9222"));
+        assert!(nominee_allowed(&allow, "localhost:9222"));
+        // no trimming: a padded host is a different host
+        assert!(!nominee_allowed(&allow, " localhost:9222"));
+        assert!(!nominee_allowed(&allow, " 127.0.0.1:9222"));
+        // host level: a different port on the same host is IN
+        assert!(nominee_allowed(&allow, "127.0.0.1:65000"));
+        // empty allow set: nothing is ever allowed
+        assert!(!nominee_allowed(&[], "127.0.0.1:9222"));
+        assert!(!nominee_allowed(&[], "localhost:1"));
+    }
+
+    #[test]
+    fn build_verify_allow_hosts_order_dedup_and_bracket_strip() {
+        // order: miner_rpc first, pool next, extra last; first-occurrence
+        // dedup keeps the first; empty hosts skipped; a bracketed IPv6
+        // config endpoint seeds as the stripped literal
+        assert_eq!(
+            build_verify_allow_hosts(
+                "[::1]:9222",
+                &[
+                    "10.0.0.7:19555".to_string(),
+                    "10.0.0.7:19556".to_string(), // same host: dedup, first kept
+                    "".to_string(),               // empty host: skipped
+                ],
+                &["10.0.0.7:1".to_string(), "verify.example".to_string()],
+            ),
+            vec![
+                "::1".to_string(),
+                "10.0.0.7".to_string(),
+                "verify.example".to_string()
+            ]
+        );
+        // a BARE IPv6 literal ("::1", no brackets) yields an empty host at
+        // the first colon -> skipped: config must use the bracketed form
+        // (and the gate's shape check would refuse it as a nominee anyway)
+        assert_eq!(build_verify_allow_hosts("::1", &[], &[]), Vec::<String>::new());
+    }
 }

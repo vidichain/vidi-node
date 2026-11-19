@@ -1318,3 +1318,143 @@ fn c8_snapshot_and_cone_verb_corpus() {
     std::fs::remove_dir_all(&dir_a).ok();
     std::fs::remove_dir_all(&dir_b).ok();
 }
+
+// ===========================================================================
+// Batch 25: hostile nominee corpus over the self-nomination allowlist gate
+// ===========================================================================
+
+/// Every corpus hit is honestly buildable and the configured fallback is
+/// armed with its honest answer — the ONLY variable is the hit-carried
+/// nominee string. Expected outcomes, pinned from the gate's own code:
+/// allowlist DROPS (one `verify nominee dropped:` line + one status-counter
+/// bump) for foreign hosts — exact-string comparison catches case, padding
+/// and oversize — and `hit: malformed verify_rpc` lines (counter UNTOUCHED,
+/// batch 23 semantics: the counter counts allowlist drops, never shape
+/// failures) for shape failures. Every hit must still be accepted via the
+/// fallback, the fallback serves every verify, and the node never panics or
+/// hangs (liveness re-asserted mid-corpus and at the end).
+#[test]
+fn c8_nominee_allowlist_gate_hostile_corpus_never_kills_the_hit() {
+    let _fleet = common::FleetLock::acquire(
+        "c8_nominee_allowlist_gate_hostile_corpus_never_kills_the_hit",
+    );
+    let guard_rpc = common::reserve_port();
+    let guard_g = common::reserve_port();
+    let rpc = format!("127.0.0.1:{}", guard_rpc.port());
+    let gossip = format!("127.0.0.1:{}", guard_g.port());
+
+    // the honest configured fallback: adjudicates every corpus hit
+    let honest_cell: AnswerCell = Arc::new(Mutex::new(None));
+    let ep_honest = spawn_endpoint(common::reserve_port(), EpCfg {
+        lines: Vec::new(),
+        delay_ms: 0,
+        honest: Some(honest_cell.clone()),
+    });
+
+    drop(guard_rpc);
+    drop(guard_g);
+    let mut kid = Kid { node: None };
+    let stdout_log = {
+        let r = rpc.clone();
+        let g = gossip.clone();
+        let m = ep_honest.addr.clone(); // allow set = {127.0.0.1}
+        spawn_verify_node(&mut kid, &r, &g, &m, &[])
+    };
+    let data_dir = stdout_log.parent().expect("stdout log has a parent").to_path_buf();
+    let stderr_log = data_dir.join("node.err.log");
+    wait_rpc_ready(&rpc);
+
+    // fresh node: the batch 23 counter starts at zero (segment always present)
+    let st = rpc_call(&rpc, r#"{"status":null}"#, Duration::from_secs(30));
+    assert_eq!(
+        st["status"]["metrics"]["verify_delegation"]["nominee_dropped_total"]
+            .as_u64(),
+        Some(0),
+        "the drop counter must start at zero: {st}"
+    );
+
+    // (label, nominee, is_allowlist_drop): drop=true → the gate's member
+    // check refuses it (counter bumps); drop=false → the shape check refuses
+    // it first (malformed line, counter untouched).
+    let corpus: Vec<(&str, String, bool)> = vec![
+        ("a foreign host", "evil.example:9222".to_string(), true),
+        ("b uppercase host", "LOCALHOST:9222".to_string(), true),
+        ("c leading space", " 127.0.0.1:9222".to_string(), true),
+        ("d second colon", "127.0.0.1:9222:extra".to_string(), false),
+        ("e missing port", "127.0.0.1".to_string(), false),
+        ("f empty host", ":9222".to_string(), false),
+        ("g port overflow", "127.0.0.1:99999".to_string(), false),
+        ("h ipv6 bracket", "[::1]:9222".to_string(), false),
+        ("i 4096-char host", format!("{}:9222", "A".repeat(4096)), true),
+    ];
+
+    let mut expect_drops = 0usize;
+    let mut expect_malformed = 0usize;
+    for (i, (label, nominee, dropped)) in corpus.iter().enumerate() {
+        let (tip_height, tip_hash) = get_tip(&rpc);
+        let (face, _hash, ld_hex, ps_hex, toks_v) =
+            build_hit_block(tip_height + 1, &tip_hash, drill_miner(), [11, 22, 33, 44]);
+        *honest_cell.lock().expect("cell") =
+            Some(Answer { toks: toks_v, ld: ld_hex, ps: ps_hex });
+
+        let hitr = submit_hit(&rpc, &face, nominee);
+        assert_eq!(
+            hitr.get("hitr").and_then(|h| h.get("ok")).and_then(Value::as_bool),
+            Some(true),
+            "[{label}] the hit must be accepted regardless of the nominee: {hitr}"
+        );
+        if *dropped {
+            expect_drops += 1;
+        } else {
+            expect_malformed += 1;
+        }
+        assert_eq!(
+            ep_honest.requests.load(Ordering::SeqCst),
+            i + 1,
+            "[{label}] the configured fallback must have served verify #{}",
+            i + 1
+        );
+        if i % 3 == 2 {
+            assert_alive(&mut kid, &rpc, &format!("after corpus item {i}"));
+        }
+    }
+
+    // liveness after the whole corpus: process up, rpc answering
+    assert_alive(&mut kid, &rpc, "after the full corpus");
+
+    // the batch 23 counter counted EXACTLY the allowlist drops — shape
+    // failures must not move it
+    let st = rpc_call(&rpc, r#"{"status":null}"#, Duration::from_secs(30));
+    assert_eq!(
+        st["status"]["metrics"]["verify_delegation"]["nominee_dropped_total"]
+            .as_u64(),
+        Some(expect_drops as u64),
+        "the counter must equal the allowlist-drop count ({expect_drops}), never the malformed count: {st}"
+    );
+
+    // stderr reconciliation: drop lines and malformed lines, per bucket
+    let err = read_log(&stderr_log);
+    let drops = err
+        .lines()
+        .filter(|l| l.contains("verify nominee dropped:"))
+        .count();
+    let malformed = err
+        .lines()
+        .filter(|l| l.contains("hit: malformed verify_rpc"))
+        .count();
+    assert_eq!(
+        drops, expect_drops,
+        "drop-line count must equal the drop corpus: stderr:\n{err}"
+    );
+    assert_eq!(
+        malformed, expect_malformed,
+        "malformed-line count must equal the shape-failure corpus: stderr:\n{err}"
+    );
+    // every dropped nominee is echoed verbatim in its own drop line
+    for (label, nominee, dropped) in corpus.iter().filter(|(_, _, d)| *d) {
+        assert!(
+            err.contains(nominee.as_str()),
+            "[{label}] the drop line must echo the nominee verbatim"
+        );
+    }
+}
