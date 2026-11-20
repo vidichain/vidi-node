@@ -21,6 +21,13 @@
 //! NOTE (v0.2 migration): the scheme line changes the preimage byte layout relative to
 //! v0.1; replaying the archived v0.1 ledger with v0.2 code is not supported (chain
 //! resets at the v0.2 deployment window).
+//!
+//! FROZEN AUDIT SPECIMEN (batch 34c, 2026-11-20): the v0.2 NODE face
+//! (`vidid-test`) was retired; this library face stays ONLY as bit-exact
+//! replay material for the paused v0.2 chain — vidi-index / vidi-sdk /
+//! wire.rs sign and verify against the `vidi/test/v0.1/tx/v1` domain string
+//! byte-exactly. The string must never change and is NOT part of the v0.3
+//! network identity (batch 34d's NETWORK constant does not derive it).
 
 // Copyright 2026 The VIDI Project Authors
 // SPDX-License-Identifier: Apache-2.0

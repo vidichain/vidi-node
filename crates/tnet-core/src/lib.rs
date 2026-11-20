@@ -269,6 +269,12 @@ pub fn bits_for_height<F: Fn(u64) -> u64>(h: u64, ts_of: F) -> u32 {
 /// layer is orchestrated by the node and executed by the local miner).
 /// Input expected_bits = bits_for_height(height, chain).
 /// Depends on pow2 (PCG64 prompt recompute) and prims (pow_seed/fx_digest/check_target).
+///
+/// FROZEN AUDIT SURFACE (batch 34c): the v0.2 dev node was retired; this
+/// module (with `stake` and the flat v0.2 constants) stays for the frozen
+/// v0.2 chain tooling — vidi-verify replays ledgers through `cheap`,
+/// vidi-scan audits the 70/30 constants, and vidi-mine's decision ring uses
+/// `check_target_v2`. Values never change (bit-exact replay).
 pub mod validate {
     use super::*;
     use crate::keys;
@@ -503,109 +509,15 @@ pub mod validate {
     }
 }
 
-/// Ledger JSONL row (append-only; used for replay validation).
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct LedgerRow {
-    #[serde(flatten)]
-    pub block: Block,
-    pub hash: String,
-    #[serde(default)]
-    pub gpu_verified: bool,
-}
-
-/// gossip / RPC frames (JSON lines).
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(tag = "t")]
-pub enum GossipMsg {
-    #[serde(rename = "blk")]
-    Blk { b: Block },
-    #[serde(rename = "blks")]
-    Blks { bs: Vec<Block> },
-    #[serde(rename = "tip")]
-    Tip { height: u64, hash: String },
-    #[serde(rename = "get")]
-    /// `to` = exclusive upper bound of the requested window. None = legacy peer
-    /// semantics (full tail).
-    /// 2026-11-16 retro §2.4: full re-pulls on the 15s tick produced O(remaining)
-    /// redundant batches during catch-up (measured: 7655 duplicate rejections in 5.5
-    /// minutes); replaced with window pulls.
-    Get {
-        from: u64,
-        #[serde(default)]
-        to: Option<u64>,
-    },
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub enum NodeRpcReq {
-    #[serde(rename = "tip")]
-    Tip,
-    #[serde(rename = "hit")]
-    Hit { b: Block },
-    #[serde(rename = "pool")]
-    Pool,
-    #[serde(rename = "tx")]
-    Tx { t: crate::tx::Tx },
-    /// v0.2: per-address account query (balance/locked/on-chain nonce/pending mempool
-    /// count) — used by the wallet and faucet.
-    #[serde(rename = "acct")]
-    Acct { a: String },
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub enum NodeRpcResp {
-    #[serde(rename = "tipr")]
-    TipR {
-        height: u64,
-        prev: String,
-        bits: u32,
-        supply_miner: u64,
-        supply_stake: u64,
-    },
-    #[serde(rename = "okr")]
-    OkR {
-        ok: bool,
-        err: Option<String>,
-        hash: Option<String>,
-        height: Option<u64>,
-    },
-    #[serde(rename = "poolr")]
-    PoolR { txs: Vec<crate::tx::Tx> },
-    #[serde(rename = "txr")]
-    TxR { ok: bool, err: Option<String> },
-    #[serde(rename = "accr")]
-    AcctR {
-        addr: String,
-        balance: u64,
-        locked: u64,
-        nonce: u64,
-        pending: u64,
-    },
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub enum MinerVerifyReq {
-    #[serde(rename = "verify")]
-    Verify {
-        seed: String,
-        nonce: u64,
-        height: u64,
-        miner: String,
-    },
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub enum MinerVerifyResp {
-    #[serde(rename = "vr")]
-    Vr {
-        ok: bool,
-        err: Option<String>,
-        toks: Option<Vec<i64>>,
-        logits_digest: Option<String>,
-        pow_digest: Option<String>,
-        prompt_sha: Option<String>,
-    },
-}
+// Batch 34c (v0.2 dev-node retirement, 2026-11-20): `LedgerRow`, `GossipMsg`,
+// `NodeRpcReq`, `NodeRpcResp`, `MinerVerifyReq` and `MinerVerifyResp` were
+// removed — their only consumer in the whole tree was the retired
+// `vidid-test` dev binary (vidi-node/src/main.rs, full-repo grep evidence).
+// The v0.2 faces that FROZEN-CHAIN tooling still replays stay untouched:
+// `Block` (vidi-index, vidi-verify), `tx` (canonical_preimage — vidi-index,
+// vidi-sdk, wire.rs; the `vidi/test/v0.1/tx/v1` domain string is a frozen
+// audit specimen), `stake`/`validate` (vidi-verify, vidi-scan, vidi-mine),
+// `wire` (v0.2 base64 frames), and the flat v0.2 constants (vidi-scan).
 
 #[cfg(test)]
 mod tests {

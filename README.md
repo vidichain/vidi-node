@@ -1,8 +1,10 @@
 # vidi-node — node and consensus
 
-The node side of the VIDI fair-launch project: the `vidid-test` testnet node
-(the paused v0.x fleet binary, kept as the rollback path), the `vidid-genesis`
-v0.3 testnet node, and the `tnet-core` consensus library. The wallet CLI lives
+The node side of the VIDI fair-launch project: the `vidid-genesis`
+v0.3 testnet node and the `tnet-core` consensus library. The retired v0.2
+dev node (`vidid-test`) was removed in batch 34c (2026-11-20); the paused
+v0.2 chain keeps being audited by [`vidi-verify/`](../vidi-verify/) through
+the frozen `tnet-core` library faces. The wallet CLI lives
 in the sibling [`vidi-wallet/`](../vidi-wallet/) repo; the kernel/GPU stack
 lives in [`vidi-kernels/`](../vidi-kernels/).
 
@@ -20,7 +22,7 @@ height-gated).
 | path | contents |
 |---|---|
 | `crates/tnet-core/` | block format + canonical KV-LF serialization + cheap validation + coinbase (70/30 staking split) + staking state machine (lock/unlock/slashing) + difficulty retarget v1/v2 + text KATs (`vectors/tnet-core/`, compile-time `include_str!` dependencies) |
-| `crates/tnet-node/` | `vidid-test` (paused v0.x fleet binary, rollback path) + `vidid-genesis` (the v0.3 testnet node: gossip / ledger / RPC / miner GPU-verify service / snapshot & state-proof serving) |
+| `crates/tnet-node/` | `vidid-genesis` (the v0.3 testnet node: gossip / ledger / RPC / miner GPU-verify service / snapshot & state-proof serving). The retired v0.2 dev binary (`vidid-test`) was removed in batch 34c; the frozen v0.2 faces stay in `tnet-core` for chain-audit replay |
 | `crates/tnet-second-impl/` | independent second implementation of the state folds — a published audit asset, differentially cross-checked against `tnet-core` (it caught the constant-basis staking-split bug fixed in 2026-11-18) |
 
 ## Build and test

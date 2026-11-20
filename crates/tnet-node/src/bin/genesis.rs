@@ -21,8 +21,9 @@
 //! Hello = varint(chain_id)+u8(wire ver)+u8(role), chain_id/wire mismatch
 //! disconnects (never a silent downgrade).
 //!
-//! The v0.2 binary (`vidid-test`) is untouched: it remains the live-fleet binary
-//! and the old-chain replay/audit tool.
+//! The v0.2 dev binary (`vidid-test`) was retired in batch 34c (2026-11-20);
+//! frozen-chain audit lives in vidi-verify/vidi-scan/vidi-index over the
+//! frozen tnet-core library faces (tx/stake/validate/wire).
 
 // Copyright 2026 The VIDI Project Authors
 // SPDX-License-Identifier: Apache-2.0

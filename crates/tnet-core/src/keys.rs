@@ -391,6 +391,8 @@ mod tests {
         assert!(scheme_lens("65").is_err());
         assert!(scheme_lens("").is_err());
         assert!(scheme_lens("58").is_err());
+        // frozen v0.2 domain string: scheme-extraction test material only
+        // (batch 34c — the string itself is a frozen audit specimen, see tx.rs)
         let pre = format!("vidi/test/v0.1/tx/v1\nscheme {SCHEME_HEX}\ntype lock\n");
         assert_eq!(scheme_of(&pre).unwrap(), SCHEME_HEX);
         // block-canonical style: indented field lines, scheme not at a fixed position

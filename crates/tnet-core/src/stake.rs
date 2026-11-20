@@ -1,5 +1,9 @@
 //! stake — staking state machine (v0.1). Replayed block by block from genesis; deterministic.
 //!
+//! FROZEN AUDIT SURFACE (batch 34c): the v0.2 dev node was retired; this
+//! module stays for frozen-chain tooling (vidi-verify replays it) — values
+//! never change (bit-exact replay).
+//!
 //! Per-block processing order (fixed):
 //!   1. matured claims (expired unlocks move to balance automatically)
 //!   2. coinbase_miner credited to balance

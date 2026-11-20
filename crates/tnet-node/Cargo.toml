@@ -5,21 +5,17 @@ edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/vidichain/vidi-node"
 homepage = "https://vidichain.org"
-description = "vidid-test - the VIDI testnet node: gossip, block submission and ledger settlement"
+description = "vidid-genesis - the VIDI testnet node: gossip, block submission and ledger settlement"
 keywords = ["blockchain", "node", "testnet", "p2p"]
 categories = ["network-programming", "command-line-utilities"]
 # explicit bin targets only (autodiscovery would pick up stray src files)
 autobins = false
 
-# vidid-test — testnet v0 node (charter testnet W1, first slice). The live-fleet
-# binary: untouched by the v0.3 genesis work (rollback path stays intact).
-[[bin]]
-name = "vidid-test"
-path = "src/main.rs"
-
 # vidid-genesis — v0.3 genesis testnet node (A3b): five explicit modes,
-# Hit/Blk separation, fork-choice convergence. Does NOT replace vidid-test
-# until the genesis launch (A5).
+# Hit/Blk separation, fork-choice convergence. The legacy v0.2 dev binary
+# (vidid-test) was RETIRED in batch 34c (2026-11-20); the frozen v0.2 chain
+# keeps being audited by vidi-verify / vidi-scan / vidi-index against the
+# frozen tnet-core library faces (validate/stake/tx/wire).
 [[bin]]
 name = "vidid-genesis"
 path = "src/bin/genesis.rs"
