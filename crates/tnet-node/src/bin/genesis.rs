@@ -6817,3 +6817,110 @@ mod verify_allow_host_tests {
         assert_eq!(build_verify_allow_hosts("::1", &[], &[]), Vec::<String>::new());
     }
 }
+
+/// Batch 32c (idempotency audit): the mempool WAL must be idempotent on BOTH
+/// sides. Replay: the same file replayed twice yields the same pool; doubled
+/// adds collapse (tx_id dedupe), del-del and del-unknown are no-ops, and the
+/// startup compaction rewrites the file down to the live adds so the second
+/// replay reads the compacted form. Append: re-adding a live id or deleting
+/// an unknown one writes nothing (the `live` set gates every record).
+#[cfg(test)]
+mod mempool_wal_idempotency_tests {
+    use super::*;
+    use tnet_core::keys;
+    use tnet_core::v03::{addr_bytes_of_pk, tx_sign_msg, TX_KIND_SEND};
+
+    fn signed_send(seed_byte: u8, amount: u64) -> (TxV03, String, String) {
+        let (sk, pk) = keys::keypair_from_seed(&[seed_byte; 32]);
+        let mut to = [seed_byte; 33];
+        to[0] = 0x01; // address version byte (fail-closed shape check)
+        let mut t = TxV03 {
+            kind: TX_KIND_SEND,
+            from: addr_bytes_of_pk(&pk),
+            nonce: 0,
+            fee: 0,
+            to,
+            amount,
+            ops: vec![],
+            first_pk: Some(pk.clone()),
+            sig: Vec::new(),
+        };
+        let msg = tx_sign_msg(&t).expect("tx sign msg");
+        t.sig = keys::sign_checked(&sk, &pk, &msg).expect("sign tx");
+        let id_hex = hexs(&tx_id_v03(&t).expect("tx id"));
+        let face_hex = hexs(&encode_tx_v03(&t).expect("encode tx"));
+        (t, id_hex, face_hex)
+    }
+
+    fn wal_lines(path: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn mempool_wal_replay_and_append_are_idempotent() {
+        let dir = std::env::temp_dir().join(format!(
+            "vidi_wal_idem_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("mempool.wal");
+        let _ = std::fs::remove_file(&path);
+
+        let (_ta, id_a, face_a) = signed_send(0xA1, 1_000);
+        let (_tb, id_b, face_b) = signed_send(0xB2, 2_000);
+
+        // hostile history: doubled add, del-del on a live id, del-del on an
+        // unknown id, plus a del BEFORE its add — every redundancy must
+        // collapse to the same single live tx
+        std::fs::write(
+            &path,
+            format!(
+                "{{\"add\":\"{face_a}\"}}\n\
+                 {{\"add\":\"{face_a}\"}}\n\
+                 {{\"add\":\"{face_b}\"}}\n\
+                 {{\"del\":\"{id_b}\"}}\n\
+                 {{\"del\":\"{id_b}\"}}\n\
+                 {{\"del\":\"{id_a}\"}}\n\
+                 {{\"add\":\"{face_a}\"}}\n"
+            ),
+        )
+        .expect("write wal");
+
+        // replay 1: exactly one live tx (A); B was added then deleted, the
+        // final re-add of A is deduped by replay_check_add
+        let (pool, wal) = replay_mempool_wal_at(&path, MEMPOOL_CAP);
+        assert_eq!(pool.len(), 1, "redundant WAL history must collapse: {id_a}");
+        assert_eq!(hexs(&tx_id_v03(&pool[0]).unwrap()), id_a);
+        // the startup compaction rewrote the file down to the live adds
+        let lines = wal_lines(&path);
+        assert_eq!(lines.len(), 1, "compaction must leave one add line: {lines:?}");
+        assert!(lines[0].contains(&face_a), "compacted line must be A's add");
+
+        // replay 2 over the compacted file: the same pool again
+        let (pool2, wal) = replay_mempool_wal_at(&path, MEMPOOL_CAP);
+        assert_eq!(pool2.len(), 1);
+        assert_eq!(hexs(&tx_id_v03(&pool2[0]).unwrap()), id_a);
+        assert_eq!(wal_lines(&path).len(), 1, "compacted file stays one line");
+
+        // append-side idempotency: re-adding the live id writes nothing
+        wal.append_add(&face_a, &id_a).expect("append_add live id");
+        assert_eq!(wal_lines(&path).len(), 1, "re-add of a live id must not write");
+        // deleting an unknown id writes nothing (synthetic id never added)
+        let unknown = hexs(&[0xEEu8; 32]);
+        wal.append_del(&unknown).expect("append_del unknown id");
+        assert_eq!(wal_lines(&path).len(), 1, "del of an unknown id must not write");
+        // the real tombstone lands exactly once
+        wal.append_del(&id_a).expect("append_del live id");
+        assert_eq!(wal_lines(&path).len(), 2, "one del record expected");
+        // replay after the tombstone: the pool is empty, compaction empties the file
+        let (pool3, _wal) = replay_mempool_wal_at(&path, MEMPOOL_CAP);
+        assert_eq!(pool3.len(), 0, "tombstoned tx must not revive");
+        assert_eq!(wal_lines(&path).len(), 0, "compaction of an empty pool");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

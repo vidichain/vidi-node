@@ -471,6 +471,31 @@ fn snapshot_sync_replica_drill() {
     );
     assert_eq!(apply["snapshot_apply"]["height"].as_u64(), Some(50));
 
+    // 32c (idempotency audit): re-applying the SAME envelope on the now
+    // installed replica must be a typed reject — the one-install-per-data-dir
+    // guard (marker presence) fires before anything else, so a repeated
+    // request can never reinstall or double-write the marker (dispatch rule:
+    // the second send is side-effect-free).
+    let r = rpc_raw(
+        &addr_b,
+        &format!(
+            r#"{{"snapshot_apply":{{"envelope":"{env}","root":"{}","anchor":{anchor}}}}}"#,
+            to_hex(&sr50)
+        ),
+    );
+    assert_eq!(
+        r["snapshot_apply"]["ok"].as_bool(),
+        Some(false),
+        "re-apply on an installed replica must refuse: {r}"
+    );
+    assert!(
+        r["snapshot_apply"]["err"]
+            .as_str()
+            .unwrap_or("")
+            .contains("already installed"),
+        "re-apply must cite the one-install guard: {r}"
+    );
+
     // 31b-a honest fast-sync limitation (spec: rows scan only): right after
     // the install the replica holds NO rows — the h=50 checkpoint row is not
     // among them, so the pair is null even though the marker knows the root.
