@@ -146,9 +146,8 @@ fn pin_zero_sends_commit_tx_effects_but_the_live_root_stops_witnessing_them() {
     assert_eq!(
         state_root_v03(&pruned),
         root_after,
-        "P2: the live root holds no leaves for the zero-valued entries"
+        "P2: the live root holds no leaves for the zero-valued entries (it still holds the nonce leaf)"
     );
-    assert_eq!(state_root_v03(&pruned), root_before, "pruned, the live root is the pre-send root");
     assert_ne!(
         state_root_v03_legacy(&st),
         state_root_v03_legacy(&pruned),
