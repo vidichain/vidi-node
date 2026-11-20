@@ -33,6 +33,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+// batch 34a: chunked-snapshot staging hashes parts against the transfer
+// manifest (transport layer only — consensus bytes stay in tnet-core).
+use sha2::{Digest, Sha256};
 
 // D2/E7 (second batch, 2026-11-18): module-first files wired into the bin.
 // stateproof: read-only per-account state proofs ({"stateproof"} verb);
@@ -863,6 +866,160 @@ fn install_snapshot_marker(data: &Path) -> Chain {
             bits: anchor_bits,
         }),
     }
+}
+
+// ---------------- chunked snapshot staging (batch 34a, candidate A) ----------------
+//
+// Replica-side transfer staging: chunks land in
+// snapshot_parts/{height}-{root}-{chunk_root}/ as fsynced .part files, the
+// index-0 put stages the manifest, and commit reassembles + verifies through
+// the EXISTING VSNAP1 decode before the existing marker install. The staging
+// area is bounded (chunk count cap, per-chunk size cap via the request line
+// cap, TTL sweep, quota) and nothing outside the three staging verbs reads
+// or writes it.
+
+fn snapshot_parts_root(data: &Path) -> PathBuf {
+    data.join("snapshot_parts")
+}
+
+fn parts_dir_for(data: &Path, height: u64, root_hex: &str, croot_hex: &str) -> PathBuf {
+    snapshot_parts_root(data).join(format!("{height}-{root_hex}-{croot_hex}"))
+}
+
+/// fsync-atomic file replace inside the staging area: write tmp, sync,
+/// rename over the target — the house idiom (WAL compaction, idx rebuild,
+/// reorg replace). A crash mid-write can only leave a `.tmp` residue, never
+/// a torn `.part`; a torn tmp is swept or ignored (commit reads only exact
+/// `{index}.part` names).
+fn write_fsynced_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+    let tmp = target.with_extension("tmp");
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&tmp)
+        .map_err(|e| format!("stage tmp open {}: {e}", tmp.display()))?;
+    f.write_all(bytes)
+        .map_err(|e| format!("stage tmp write: {e}"))?;
+    f.sync_all()
+        .map_err(|e| format!("stage tmp fsync: {e}"))?;
+    drop(f);
+    std::fs::rename(&tmp, target)
+        .map_err(|e| format!("stage rename {}: {e}", target.display()))
+}
+
+/// Lazy staging sweep: remove transfer directories whose stamp is older
+/// than the TTL — or missing/unparseable, since a directory without a stamp
+/// never finished its index-0 put (crash residue). Stray non-directory
+/// files at the staging root are removed too. Called lazily at the start of
+/// every staging verb touch; no background thread. Returns the number of
+/// directories removed.
+fn sweep_stale_parts(data: &Path) -> usize {
+    let root = snapshot_parts_root(data);
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return 0;
+    };
+    let now = unix_now_s();
+    let ttl = limits::SNAPSHOT_PARTS_TTL_SECS;
+    let mut removed = 0usize;
+    for e in entries.flatten() {
+        let p = e.path();
+        if !p.is_dir() {
+            let _ = std::fs::remove_file(&p);
+            continue;
+        }
+        let fresh = std::fs::read_to_string(p.join("stamp.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| v["ts"].as_u64())
+            .map(|ts| ts.saturating_add(ttl) > now)
+            .unwrap_or(false);
+        if !fresh {
+            let _ = std::fs::remove_dir_all(&p);
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Total staged bytes across all transfer directories (`.tmp` residues
+/// count — they are real disk).
+fn staged_total_bytes(data: &Path) -> u64 {
+    let root = snapshot_parts_root(data);
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if let Ok(files) = std::fs::read_dir(&p) {
+                for f in files.flatten() {
+                    if let Ok(m) = f.metadata() {
+                        total = total.saturating_add(m.len());
+                    }
+                }
+            }
+        } else if let Ok(m) = e.metadata() {
+            total = total.saturating_add(m.len());
+        }
+    }
+    total
+}
+
+/// Load and verify the staged manifest for a transfer directory: parses
+/// manifest.json, enforces the count cap and total match, and re-derives
+/// the transfer anchor from the staged bytes — `chunk_root` must equal
+/// sha256(manifest ‖ root ‖ height), so a renamed or hand-made directory
+/// cannot smuggle a manifest past the put/commit checks.
+fn load_staged_manifest(
+    dir: &Path,
+    height: u64,
+    root: &[u8; 32],
+    chunk_root_hex: &str,
+) -> Result<Vec<[u8; 32]>, String> {
+    let raw = std::fs::read_to_string(dir.join("manifest.json"))
+        .map_err(|e| format!("manifest read: {e}"))?;
+    let v: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("manifest parse: {e}"))?;
+    let total = v["total"]
+        .as_u64()
+        .ok_or_else(|| "manifest missing total".to_string())?;
+    if total == 0 || total > limits::SNAPSHOT_CHUNK_COUNT_MAX as u64 {
+        return Err(format!(
+            "manifest total {total} outside 1..={}",
+            limits::SNAPSHOT_CHUNK_COUNT_MAX
+        ));
+    }
+    let arr = v["manifest"]
+        .as_array()
+        .ok_or_else(|| "manifest missing array".to_string())?;
+    if arr.len() as u64 != total {
+        return Err(format!(
+            "manifest total {total} != {} entries",
+            arr.len()
+        ));
+    }
+    let mut manifest = Vec::with_capacity(arr.len());
+    for (i, m) in arr.iter().enumerate() {
+        let hexs_m = m
+            .as_str()
+            .ok_or_else(|| format!("manifest[{i}] not a string"))?;
+        let raw_m = unhex(hexs_m).map_err(|e| format!("manifest[{i}] hex: {e}"))?;
+        let m32: [u8; 32] = raw_m
+            .try_into()
+            .map_err(|_| format!("manifest[{i}] not 32B"))?;
+        manifest.push(m32);
+    }
+    let croot = snapshot::chunk_root(&manifest, root, height);
+    if hexs(&croot) != chunk_root_hex {
+        return Err(format!(
+            "manifest does not bind to chunk_root {chunk_root_hex} (staged bytes compute {})",
+            hexs(&croot)
+        ));
+    }
+    Ok(manifest)
 }
 
 /// Replay ONE ledger line into the chain. All failure paths return Err —
@@ -5028,6 +5185,251 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                             Ok(resp) | Err(resp) => resp,
                         }
                     }
+                    Some(k) if k == "snapshot_chunk_put" => {
+                        // Batch 34a T2: replica-side chunk staging. The
+                        // index-0 put MUST carry the manifest and is where
+                        // the transfer anchor is verified (chunk_root =
+                        // sha256(manifest ‖ root ‖ height)); every later put
+                        // re-verifies the binding from the staged manifest
+                        // bytes, so a stale or hand-made directory cannot
+                        // mix transfers. Per chunk: sha256(chunk) ==
+                        // manifest[index]; the write is fsync-atomic
+                        // (tmp+rename) and overwriting an index is an
+                        // idempotent re-put. The single-install gates run at
+                        // PUT time — a replica holding anything refuses the
+                        // first chunk (fail-closed, no half-install entry).
+                        // Rate: shared SNAPSHOT_RATE bucket (33d §5 param 7).
+                        let sp = &req["snapshot_chunk_put"];
+                        let parsed = (|| -> Result<serde_json::Value, serde_json::Value> {
+                            {
+                                let now = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_secs())
+                                    .unwrap_or(0);
+                                let key = peer_ip
+                                    .map(|ip| ip.to_string())
+                                    .unwrap_or_else(|| "unknown".to_string());
+                                let admit = lock_ok(SNAPSHOT_RATE.get_or_init(|| {
+                                    Mutex::new(limits::RateLimiter::new(60, 60))
+                                }))
+                                .admit(now, key.as_bytes());
+                                if !admit {
+                                    return Err(serde_json::json!({"snapshot_chunk_put":
+                                        {"ok": false, "err": "rate limited"}}));
+                                }
+                            }
+                            let h = sp["height"].as_u64().ok_or_else(|| {
+                                serde_json::json!({"snapshot_chunk_put": {"ok": false,
+                                    "err": "missing height"}})
+                            })?;
+                            let root_hex = sp["root"].as_str().ok_or_else(|| {
+                                serde_json::json!({"snapshot_chunk_put": {"ok": false,
+                                    "err": "missing root"}})
+                            })?;
+                            let croot_hex = sp["chunk_root"].as_str().ok_or_else(|| {
+                                serde_json::json!({"snapshot_chunk_put": {"ok": false,
+                                    "err": "missing chunk_root"}})
+                            })?;
+                            let index = sp["index"].as_u64().ok_or_else(|| {
+                                serde_json::json!({"snapshot_chunk_put": {"ok": false,
+                                    "err": "missing index"}})
+                            })?;
+                            let total = sp["total"].as_u64().ok_or_else(|| {
+                                serde_json::json!({"snapshot_chunk_put": {"ok": false,
+                                    "err": "missing total"}})
+                            })?;
+                            let chunk_hex = sp["chunk"].as_str().ok_or_else(|| {
+                                serde_json::json!({"snapshot_chunk_put": {"ok": false,
+                                    "err": "missing chunk"}})
+                            })?;
+                            if h == 0 || h % STATE_ROOT_EVERY != 0 {
+                                return Err(serde_json::json!({"snapshot_chunk_put":
+                                    {"ok": false, "err": format!("height {h} is not a \
+                                        checkpoint (want > 0, % {STATE_ROOT_EVERY} == 0)")}}));
+                            }
+                            let root_raw = unhex(root_hex).map_err(|e| {
+                                serde_json::json!({"snapshot_chunk_put": {"ok": false,
+                                    "err": format!("root hex: {e}")}})
+                            })?;
+                            let root: [u8; 32] = root_raw.try_into().map_err(|_| {
+                                serde_json::json!({"snapshot_chunk_put": {"ok": false,
+                                    "err": "root not 32B"}})
+                            })?;
+                            let chunk = unhex(chunk_hex).map_err(|e| {
+                                serde_json::json!({"snapshot_chunk_put": {"ok": false,
+                                    "err": format!("chunk hex: {e}")}})
+                            })?;
+                            if chunk.is_empty() {
+                                return Err(serde_json::json!({"snapshot_chunk_put":
+                                    {"ok": false, "err": "empty chunk"}}));
+                            }
+                            if chunk.len() > limits::SNAPSHOT_CHUNK_MAX_BYTES {
+                                return Err(serde_json::json!({"snapshot_chunk_put":
+                                    {"ok": false, "err": format!("chunk {} B over the \
+                                        {} B cap", chunk.len(), limits::SNAPSHOT_CHUNK_MAX_BYTES)}}));
+                            }
+                            // single-install gates at put time (the same
+                            // three as {"snapshot_apply"} — a non-empty
+                            // replica never becomes a staging target)
+                            {
+                                let c = lock_ok(&ctx.chain);
+                                if !c.rows.is_empty() || !c.hashes.is_empty() {
+                                    return Err(serde_json::json!({"snapshot_chunk_put":
+                                        {"ok": false, "err": format!("chain not empty (tip \
+                                            {}): chunk staging is only for a fresh \
+                                            replica", c.tip_height())}}));
+                                }
+                                if c.snapshot_at.is_some() {
+                                    return Err(serde_json::json!({"snapshot_chunk_put":
+                                        {"ok": false, "err": "snapshot already installed \
+                                            (one install per data dir)"}}));
+                                }
+                            }
+                            if snapshot_marker_path(&ctx.data).exists() {
+                                return Err(serde_json::json!({"snapshot_chunk_put":
+                                    {"ok": false, "err": "snapshot marker already exists \
+                                        on disk"}}));
+                            }
+                            // staging hygiene: sweep first (may free space),
+                            // then quota with the incoming chunk included.
+                            // At most one transfer can ever commit (one
+                            // install per data dir), so an over-quota clear
+                            // cannot destroy a second honest transfer.
+                            sweep_stale_parts(&ctx.data);
+                            let staged = staged_total_bytes(&ctx.data);
+                            if staged + chunk.len() as u64 > limits::SNAPSHOT_PARTS_QUOTA_BYTES {
+                                let _ = std::fs::remove_dir_all(snapshot_parts_root(&ctx.data));
+                                return Err(serde_json::json!({"snapshot_chunk_put":
+                                    {"ok": false, "err": format!("staging quota exceeded \
+                                        ({} staged + {} incoming > {} B cap) — staging area \
+                                        cleared, transfer refused", staged, chunk.len(),
+                                        limits::SNAPSHOT_PARTS_QUOTA_BYTES)}}));
+                            }
+                            let dir = parts_dir_for(&ctx.data, h, root_hex, croot_hex);
+                            if index == 0 {
+                                // the manifest MUST ride the first put
+                                let mv = sp["manifest"].as_array().ok_or_else(|| {
+                                    serde_json::json!({"snapshot_chunk_put": {"ok": false,
+                                        "err": "index 0 must carry the manifest"}})
+                                })?;
+                                if mv.len() as u64 > limits::SNAPSHOT_CHUNK_COUNT_MAX as u64 {
+                                    return Err(serde_json::json!({"snapshot_chunk_put":
+                                        {"ok": false, "err": format!("manifest {} entries \
+                                            over the {} cap", mv.len(),
+                                            limits::SNAPSHOT_CHUNK_COUNT_MAX)}}));
+                                }
+                                if mv.len() as u64 != total {
+                                    return Err(serde_json::json!({"snapshot_chunk_put":
+                                        {"ok": false, "err": format!("total {total} != \
+                                            manifest {} entries", mv.len())}}));
+                                }
+                                let mut manifest = Vec::with_capacity(mv.len());
+                                for (i, m) in mv.iter().enumerate() {
+                                    let mh = m.as_str().ok_or_else(|| {
+                                        serde_json::json!({"snapshot_chunk_put": {"ok": false,
+                                            "err": format!("manifest[{i}] not a string")}})
+                                    })?;
+                                    let mb = unhex(mh).map_err(|e| {
+                                        serde_json::json!({"snapshot_chunk_put": {"ok": false,
+                                            "err": format!("manifest[{i}] hex: {e}")}})
+                                    })?;
+                                    let m32: [u8; 32] = mb.try_into().map_err(|_| {
+                                        serde_json::json!({"snapshot_chunk_put": {"ok": false,
+                                            "err": format!("manifest[{i}] not 32B")}})
+                                    })?;
+                                    manifest.push(m32);
+                                }
+                                let croot =
+                                    snapshot::chunk_root(&manifest, &root, h);
+                                if hexs(&croot) != croot_hex {
+                                    return Err(serde_json::json!({"snapshot_chunk_put":
+                                        {"ok": false, "err": format!("manifest does not \
+                                            bind to chunk_root {croot_hex} (computes {})",
+                                            hexs(&croot))}}));
+                                }
+                                if Sha256::digest(&chunk).as_slice() != &manifest[0][..] {
+                                    return Err(serde_json::json!({"snapshot_chunk_put":
+                                        {"ok": false, "err": "chunk 0 fails its manifest \
+                                            hash"}}));
+                                }
+                                std::fs::create_dir_all(&dir).map_err(|e| {
+                                    serde_json::json!({"snapshot_chunk_put": {"ok": false,
+                                        "err": format!("staging dir create: {e}")}})
+                                })?;
+                                let record = serde_json::json!({
+                                    "total": total,
+                                    "chunk_root": croot_hex,
+                                    "manifest": mv,
+                                });
+                                write_fsynced_atomic(
+                                    &dir.join("manifest.json"),
+                                    record.to_string().as_bytes(),
+                                )
+                                .map_err(|e| {
+                                    serde_json::json!({"snapshot_chunk_put": {"ok": false,
+                                        "err": e}})
+                                })?;
+                                let stamp = serde_json::json!({"ts": unix_now_s()});
+                                write_fsynced_atomic(
+                                    &dir.join("stamp.json"),
+                                    stamp.to_string().as_bytes(),
+                                )
+                                .map_err(|e| {
+                                    serde_json::json!({"snapshot_chunk_put": {"ok": false,
+                                        "err": e}})
+                                })?;
+                            } else {
+                                if index >= total {
+                                    return Err(serde_json::json!({"snapshot_chunk_put":
+                                        {"ok": false, "err": format!("index {index} out of \
+                                            range (total {total})")}}));
+                                }
+                                let manifest = load_staged_manifest(&dir, h, &root, croot_hex)
+                                    .map_err(|e| {
+                                        serde_json::json!({"snapshot_chunk_put": {"ok": false,
+                                            "err": e}})
+                                    })?;
+                                if total != manifest.len() as u64 {
+                                    return Err(serde_json::json!({"snapshot_chunk_put":
+                                        {"ok": false, "err": format!("total {total} != \
+                                            staged manifest {} entries", manifest.len())}}));
+                                }
+                                if Sha256::digest(&chunk).as_slice()
+                                    != &manifest[index as usize][..]
+                                {
+                                    return Err(serde_json::json!({"snapshot_chunk_put":
+                                        {"ok": false, "err": format!("chunk {index} fails \
+                                            its manifest hash")}}));
+                                }
+                                // refresh the stamp: an in-flight transfer is
+                                // never swept mid-push
+                                let stamp = serde_json::json!({"ts": unix_now_s()});
+                                write_fsynced_atomic(
+                                    &dir.join("stamp.json"),
+                                    stamp.to_string().as_bytes(),
+                                )
+                                .map_err(|e| {
+                                    serde_json::json!({"snapshot_chunk_put": {"ok": false,
+                                        "err": e}})
+                                })?;
+                            }
+                            // the part itself: fsync-atomic, overwrite is an
+                            // idempotent re-put
+                            let part = dir.join(format!("{index}.part"));
+                            write_fsynced_atomic(&part, &chunk).map_err(|e| {
+                                serde_json::json!({"snapshot_chunk_put": {"ok": false,
+                                    "err": e}})
+                            })?;
+                            Ok(serde_json::json!({"snapshot_chunk_put": {
+                                "ok": true,
+                                "index": index,
+                                "total": total,
+                            }}))
+                        })();
+                        match parsed {
+                            Ok(resp) | Err(resp) => resp,
+                        }
+                    }
                     Some(k) if k == "cone" => {
                         // D3 wiring (2026-11-19): the light-client verification
                         // cone over the D2 state-proof surface. prove resolves
@@ -7136,5 +7538,59 @@ mod mempool_wal_idempotency_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod snapshot_chunk_wire_tests {
+    // T2 hard gate (dispatcher ruling, 2026-11-20): a REAL serialized
+    // full-size chunk put request line must ride the rpc line cap —
+    // measured, not estimated (the T0 self-check uses a 4 KiB wrapper
+    // estimate; these tests pin the true wire). If either goes red, the
+    // chunk size or the request shape changed and the wire no longer
+    // carries a full chunk — stop and re-adjudicate.
+    use super::*;
+
+    fn put_line(manifest_entries: Option<usize>) -> usize {
+        let chunk = vec![0xa5u8; limits::SNAPSHOT_CHUNK_MAX_BYTES];
+        let mut put = serde_json::json!({
+            "height": 50u64,
+            "root": "ab".repeat(32),
+            "chunk_root": "cd".repeat(32),
+            "index": if manifest_entries.is_some() { 0u64 } else { 3u64 },
+            "total": manifest_entries.unwrap_or(4) as u64,
+            "chunk": hexs(&chunk),
+        });
+        if let Some(n) = manifest_entries {
+            put["manifest"] = serde_json::json!(
+                (0..n).map(|i| format!("{i:064x}")).collect::<Vec<_>>()
+            );
+        }
+        let req = serde_json::json!({ "snapshot_chunk_put": put });
+        let line = serde_json::to_string(&req).expect("serialize");
+        line.len()
+    }
+
+    #[test]
+    fn full_size_chunk_put_line_rides_the_rpc_line_cap() {
+        let line = put_line(None);
+        assert!(
+            line <= limits::RPC_LINE_MAX_BYTES,
+            "full-size chunk put line {line} B > cap {}",
+            limits::RPC_LINE_MAX_BYTES
+        );
+    }
+
+    #[test]
+    fn index_zero_put_line_with_full_manifest_rides_the_rpc_line_cap() {
+        // the index-0 put carries the manifest: at the count cap (1024 x
+        // 64-char hex) this is the largest line any chunk verb can produce
+        let line = put_line(Some(limits::SNAPSHOT_CHUNK_COUNT_MAX));
+        assert!(
+            line <= limits::RPC_LINE_MAX_BYTES,
+            "index-0 put line with a {}-entry manifest is {line} B > cap {}",
+            limits::SNAPSHOT_CHUNK_COUNT_MAX,
+            limits::RPC_LINE_MAX_BYTES
+        );
     }
 }
