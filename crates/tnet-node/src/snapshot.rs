@@ -346,6 +346,54 @@ pub fn decode_snapshot(
     })
 }
 
+// ---------------- transport chunking (batch 34a, candidate A) ----------------
+//
+// The envelope FORMAT is untouched: chunking slices the encoded envelope
+// bytes for transport only. A reassembled transfer is byte-identical to the
+// single-shot envelope (pinned below), and the install path is the existing
+// VSNAP1 decode + install with every check unchanged. No caps live here —
+// this module stays pure; the caller passes the user-approved chunk size
+// (limits::SNAPSHOT_CHUNK_MAX_BYTES) and the RPC verbs enforce the size /
+// count / quota caps.
+
+/// Slice an encoded envelope into consecutive `chunk_size`-byte pieces
+/// (last piece short) plus the per-chunk sha256 manifest in index order.
+/// Pure: no cap checks (count/size are the verbs' job); degenerate inputs
+/// are typed errors.
+pub fn chunk_envelope(
+    env: &[u8],
+    chunk_size: usize,
+) -> Result<(Vec<Vec<u8>>, Vec<[u8; 32]>), String> {
+    if chunk_size == 0 {
+        return Err("chunk size 0".into());
+    }
+    if env.is_empty() {
+        return Err("empty envelope".into());
+    }
+    let mut chunks = Vec::new();
+    let mut manifest = Vec::new();
+    for piece in env.chunks(chunk_size) {
+        manifest.push(Sha256::digest(piece).into());
+        chunks.push(piece.to_vec());
+    }
+    Ok((chunks, manifest))
+}
+
+/// The transfer anchor: `sha256(manifest ‖ root ‖ height)` — manifest is the
+/// concatenation of the per-chunk 32B digests in index order, root the raw
+/// 32B state root the envelope is pinned to, height little-endian u64 (the
+/// envelope's own integer convention). The layout is wire: pinned by a
+/// hand-built-preimage test below; moving it is a format change.
+pub fn chunk_root(manifest: &[[u8; 32]], root: &[u8; 32], height: u64) -> [u8; 32] {
+    let mut h = Sha256::new();
+    for m in manifest {
+        h.update(m);
+    }
+    h.update(root);
+    h.update(&height.to_le_bytes());
+    h.finalize().into()
+}
+
 // ---------------- tests ----------------
 
 #[cfg(test)]
@@ -477,5 +525,87 @@ mod tests {
             err.contains("canonical") || err.contains("parse"),
             "got: {err}"
         );
+    }
+
+    // ------------ transport chunking (batch 34a, candidate A) ------------
+
+    #[test]
+    fn chunker_slices_exactly_and_roundtrips_byte_identical() {
+        let st = rich_state();
+        let enc = encode_snapshot(50, &st).expect("encode");
+        // every size: exact total, tail-short, manifest pins each piece,
+        // reassembly byte-identical
+        for size in [1usize, 7, 64, 1000, enc.len(), enc.len() + 123] {
+            let (chunks, manifest) = chunk_envelope(&enc, size).expect("chunk");
+            assert_eq!(chunks.len(), manifest.len(), "manifest parallel");
+            assert_eq!(
+                chunks.len(),
+                enc.len().div_ceil(size),
+                "total for chunk size {size}"
+            );
+            for (i, c) in chunks.iter().enumerate() {
+                assert!(c.len() <= size, "piece {i} over size for {size}");
+                if i + 1 < chunks.len() {
+                    assert_eq!(c.len(), size, "only the tail piece is short");
+                }
+                assert_eq!(
+                    Sha256::digest(c).as_slice(),
+                    &manifest[i][..],
+                    "manifest[{i}] for size {size}"
+                );
+            }
+            let mut re = Vec::with_capacity(enc.len());
+            for c in &chunks {
+                re.extend_from_slice(c);
+            }
+            assert_eq!(re, enc, "reassembly must be byte-identical (size {size})");
+        }
+        // single-chunk face: the whole envelope in one piece
+        let (chunks, manifest) = chunk_envelope(&enc, 256 * 1024).expect("chunk");
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0], enc);
+        assert_eq!(manifest.len(), 1);
+    }
+
+    #[test]
+    fn chunk_root_layout_is_pinned() {
+        // the preimage is built BY HAND here: manifest concat ‖ 32B root ‖
+        // 8B LE height — if the layout ever moves, this red test forces a
+        // wire-format admission, not a silent change.
+        let manifest = [[1u8; 32], [2u8; 32]];
+        let root = [7u8; 32];
+        let height = 50u64;
+        let mut pre = Vec::new();
+        pre.extend_from_slice(&[1u8; 32]);
+        pre.extend_from_slice(&[2u8; 32]);
+        pre.extend_from_slice(&root);
+        pre.extend_from_slice(&height.to_le_bytes());
+        let want: [u8; 32] = Sha256::digest(&pre).into();
+        assert_eq!(
+            chunk_root(&manifest, &root, height),
+            want,
+            "layout: manifest ‖ root ‖ height(u64 LE)"
+        );
+        // a different concat order must not produce the same root
+        let mut shuffled = Vec::new();
+        shuffled.extend_from_slice(&root);
+        shuffled.extend_from_slice(&[1u8; 32]);
+        shuffled.extend_from_slice(&[2u8; 32]);
+        shuffled.extend_from_slice(&height.to_le_bytes());
+        let croot = chunk_root(&manifest, &root, height);
+        assert_ne!(<Sha256 as Digest>::digest(&shuffled).as_slice(), &croot[..]);
+        // total formula: any chunk mutation moves the transfer root
+        let mut other = manifest;
+        other[1][0] ^= 0xff;
+        assert_ne!(chunk_root(&other, &root, height), croot);
+        assert_ne!(chunk_root(&manifest, &root, height + 1), croot);
+    }
+
+    #[test]
+    fn chunker_refuses_degenerate_inputs() {
+        let st = rich_state();
+        let enc = encode_snapshot(50, &st).expect("encode");
+        assert!(chunk_envelope(&enc, 0).is_err(), "chunk size 0 refuses");
+        assert!(chunk_envelope(&[], 64).is_err(), "empty envelope refuses");
     }
 }

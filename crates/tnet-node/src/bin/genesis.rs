@@ -4865,6 +4865,169 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                             Ok(resp) | Err(resp) => resp,
                         }
                     }
+                    Some(k) if k == "snapshot_chunk" => {
+                        // Batch 34a (candidate A, user-ratified 2026-11-20):
+                        // transport-only chunked serve of the SAME checkpoint
+                        // state the {"snapshot"} verb serves. The VSNAP1
+                        // envelope format is untouched — chunks are byte
+                        // slices of the encoded envelope, each sha256-pinned
+                        // in a manifest whose transfer anchor is
+                        // chunk_root = sha256(manifest ‖ root ‖ height).
+                        // Request: {"height"} alone (or "index": null) ->
+                        // metadata {root, total, chunk_size, chunk_root,
+                        // manifest[], anchor}; {"height","index"} -> that one
+                        // chunk hex. Stateless: no result cache, chunks are
+                        // computed fresh per request (plan 33e T1). Selection
+                        // doctrine mirrors the {"snapshot"} arm line for line
+                        // and is kept duplicated ON PURPOSE so the old face
+                        // stays byte-identical (I1/I6 pin the equivalence).
+                        // Rate: shared SNAPSHOT_RATE bucket (60/60s per peer
+                        // IP) — 33d §5 param 7 ruling; a chunked sync spends
+                        // one admission per request.
+                        let sp = &req["snapshot_chunk"];
+                        let parsed = (|| -> Result<serde_json::Value, serde_json::Value> {
+                            let h = sp["height"].as_u64().ok_or_else(|| {
+                                serde_json::json!({"snapshot_chunk": {"ok": false,
+                                    "err": "missing height"}})
+                            })?;
+                            let index = sp["index"].as_u64();
+                            {
+                                let now = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_secs())
+                                    .unwrap_or(0);
+                                let key = peer_ip
+                                    .map(|ip| ip.to_string())
+                                    .unwrap_or_else(|| "unknown".to_string());
+                                let admit = lock_ok(SNAPSHOT_RATE.get_or_init(|| {
+                                    Mutex::new(limits::RateLimiter::new(60, 60))
+                                }))
+                                .admit(now, key.as_bytes());
+                                if !admit {
+                                    return Err(serde_json::json!({"snapshot_chunk":
+                                        {"ok": false, "err": "rate limited"}}));
+                                }
+                            }
+                            let c = lock_ok(&ctx.chain);
+                            let tip = c.tip_height();
+                            if h == 0 || h % STATE_ROOT_EVERY != 0 {
+                                return Err(serde_json::json!({"snapshot_chunk": {"ok": false,
+                                    "err": format!("height {h} is not a checkpoint \
+                                        (want > 0, % {STATE_ROOT_EVERY} == 0)")}}));
+                            }
+                            if h > tip && c.snapshot_at != Some(h) {
+                                return Err(serde_json::json!({"snapshot_chunk": {"ok": false,
+                                    "err": format!("height {h} is not servable (tip {tip}, \
+                                        installed snapshot {:?})", c.snapshot_at)}}));
+                            }
+                            let st = if h == tip
+                                || (c.snapshot_at == Some(h) && c.tip_height() <= h)
+                            {
+                                c.state.clone()
+                            } else if c.snapshot_at.is_some() {
+                                return Err(serde_json::json!({"snapshot_chunk": {"ok": false,
+                                    "err": format!("height {h} predates the rows this \
+                                        fast-sync replica holds (snapshot {:?}); serve {} \
+                                        or fetch from a full node", c.snapshot_at, tip)}}));
+                            } else {
+                                replay_rows_upto(&c.rows, h).map_err(|e| {
+                                    serde_json::json!({"snapshot_chunk": {"ok": false, "err": e}})
+                                })?
+                            };
+                            let envelope = snapshot::encode_snapshot(h, &st).map_err(|e| {
+                                serde_json::json!({"snapshot_chunk": {"ok": false, "err": e}})
+                            })?;
+                            // anchor face: identical doctrine to the
+                            // {"snapshot"} arm (the face is the authority; the
+                            // installer derives hash/ts/bits from it). Null
+                            // only for the installed pre-catch-up re-serve.
+                            let anchor_js = if h <= tip {
+                                let row = if h == tip {
+                                    c.rows.last()
+                                } else {
+                                    c.rows
+                                        .get((h - 1) as usize)
+                                        .filter(|r| r.block.header.height == h)
+                                };
+                                match row {
+                                    Some(r) => {
+                                        let hdr = &r.block.header;
+                                        let carrier = tnet_core::v03::BlockV03 {
+                                            header: hdr.clone(),
+                                            body: tnet_core::v03::BodyV03 {
+                                                txs: vec![],
+                                                seals: vec![],
+                                                vouches: vec![],
+                                            },
+                                        };
+                                        let face = encode_block_v03(&carrier).map_err(|e| {
+                                            serde_json::json!({"snapshot_chunk": {"ok": false,
+                                                "err": format!("anchor face encode: {e}")}})
+                                        })?;
+                                        serde_json::json!({
+                                            "height": hdr.height,
+                                            "hash": hexs(&r.hash),
+                                            "ts": hdr.ts,
+                                            "bits": hdr.bits,
+                                            "face": hexs(&face),
+                                        })
+                                    }
+                                    None => serde_json::Value::Null,
+                                }
+                            } else {
+                                serde_json::Value::Null
+                            };
+                            let root = state_root_v03(&st);
+                            let chunk_size = limits::SNAPSHOT_CHUNK_MAX_BYTES;
+                            let (chunks, manifest) =
+                                snapshot::chunk_envelope(&envelope, chunk_size).map_err(|e| {
+                                    serde_json::json!({"snapshot_chunk": {"ok": false, "err": e}})
+                                })?;
+                            let total = chunks.len() as u64;
+                            if total > limits::SNAPSHOT_CHUNK_COUNT_MAX as u64 {
+                                // unreachable at the ratified values
+                                // (1024 x 256 KiB = 256 MiB >> any servable
+                                // envelope), but the count cap is wire: a
+                                // manifest past it is refused, never served.
+                                return Err(serde_json::json!({"snapshot_chunk": {"ok": false,
+                                    "err": format!("envelope needs {total} chunks, over the \
+                                        {} chunk cap", limits::SNAPSHOT_CHUNK_COUNT_MAX)}}));
+                            }
+                            let croot = snapshot::chunk_root(&manifest, &root, h);
+                            match index {
+                                None => Ok(serde_json::json!({"snapshot_chunk": {
+                                    "ok": true,
+                                    "height": h,
+                                    "root": hexs(&root),
+                                    "chunk_size": chunk_size,
+                                    "total": total,
+                                    "chunk_root": hexs(&croot),
+                                    "manifest": manifest.iter().map(|m| hexs(m))
+                                        .collect::<Vec<_>>(),
+                                    "anchor": anchor_js,
+                                }})),
+                                Some(i) => {
+                                    if i >= total {
+                                        return Err(serde_json::json!({"snapshot_chunk":
+                                            {"ok": false, "err": format!("index {i} out of \
+                                                range (total {total})")}}));
+                                    }
+                                    Ok(serde_json::json!({"snapshot_chunk": {
+                                        "ok": true,
+                                        "height": h,
+                                        "root": hexs(&root),
+                                        "index": i,
+                                        "total": total,
+                                        "chunk_root": hexs(&croot),
+                                        "chunk": hexs(&chunks[i as usize]),
+                                    }}))
+                                }
+                            }
+                        })();
+                        match parsed {
+                            Ok(resp) | Err(resp) => resp,
+                        }
+                    }
                     Some(k) if k == "cone" => {
                         // D3 wiring (2026-11-19): the light-client verification
                         // cone over the D2 state-proof surface. prove resolves
