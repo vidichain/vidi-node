@@ -22,11 +22,12 @@
 //! neither bin is touched. Wiring into `vidid-genesis` is deliberately left
 //! to the main session — each item below carries a "WIRING POINT" note with
 //! the exact insertion site in `src/bin/genesis.rs` (line numbers as of
-//! 2026-11-18).
+//! 2026-11-18; re-anchored to measured sites 2026-11-20, batch 34a).
 //!
 //! Boundary conventions, chosen to be byte-compatible with the live faces:
 //! - connection caps and size caps use "at cap = refuse" (`current >= cap`),
-//!   matching the existing total-connection gate (`genesis.rs:2086`);
+//!   matching the shipped conn_admit call sites (rpc `genesis.rs:3864`,
+//!   gossip `genesis.rs:2456`);
 //! - size uses a strict-greater reject, so `len == max_bytes` passes —
 //!   identical to the existing rpc line check (`genesis.rs:3929`/:3937);
 //! - clock skew passes when the offset is exactly at the threshold and
@@ -45,22 +46,23 @@ use std::fmt;
 pub const RPC_LINE_MAX_BYTES: usize = 1_048_576;
 
 /// gossip frame cap: `tnet-core::wire_bin::MAX_FRAME` (wire_bin.rs:385),
-/// enforced on the declared length at receive (`genesis.rs:1117`). FACT.
+/// enforced on the declared length at receive (`genesis.rs:1835`). FACT.
 pub const GOSSIP_FRAME_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// single-tx cap: `tnet-core::v03::TX_MAX_BYTES` (v03.rs:86; one tx is at
 /// most 18,544 B on the wire, 32 KiB leaves ~1.7x headroom). FACT.
 pub const TX_MAX_BYTES: usize = 32 * 1024;
 
-/// total-connection cap: `MAX_CONNECTIONS` (genesis.rs:67), enforced at the
-/// rpc accept loop (genesis.rs:2086) and the gossip accept loop
-/// (genesis.rs:1579). FACT.
+/// total-connection cap: `MAX_CONNECTIONS` (genesis.rs:214), enforced via
+/// conn_admit at the rpc accept loop (genesis.rs:3864) and the gossip
+/// accept loop (genesis.rs:2456). FACT.
 pub const DEFAULT_MAX_TOTAL_CONNECTIONS: usize = 16;
 
-/// per-address connection cap. PROPOSAL for the main session to ratify: no
-/// per-address gate exists today (genesis.rs:2086 counts only the total);
-/// 4-of-16 leaves headroom for a legit peer holding a few sockets while
-/// capping a one-address flood.
+/// per-address connection cap. WIRED (batch 8/E8 + the 2026-11-18 second
+/// batch): both accept faces run conn_admit with this cap (rpc
+/// genesis.rs:3864, gossip genesis.rs:2456 — per-address tables beside the
+/// totals). 4-of-16 leaves headroom for a legit peer holding a few sockets
+/// while capping a one-address flood.
 pub const DEFAULT_MAX_CONNECTIONS_PER_ADDR: usize = 4;
 
 /// clock-skew tolerance. PROPOSAL for the main session to ratify: the
@@ -102,7 +104,8 @@ impl fmt::Display for DenyReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConnectionLimits {
     /// Maximum live connections across all peers (today: `MAX_CONNECTIONS`,
-    /// genesis.rs:67, counted by the `conns` AtomicUsize at genesis.rs:2083).
+    /// genesis.rs:214, counted by the rpc `conns` AtomicUsize at
+    /// genesis.rs:3837 / the gossip `gossip_conns` at genesis.rs:5202).
     pub max_total: usize,
     /// Maximum live connections from any single peer address. Not tracked on
     /// the node today — the wiring must add a per-address counter beside
@@ -121,22 +124,21 @@ impl ConnectionLimits {
 
 /// Gate one incoming connection.
 ///
-/// `current_total` is the node-wide live count (the `conns` counter read at
-/// genesis.rs:2086); `current_from_addr` is the live count already accepted
-/// from the SAME peer address. Cap semantics are "at cap = refuse":
-/// admission requires `current < cap`, byte-compatible with the existing
-/// `>= MAX_CONNECTIONS` check. The total gate is evaluated first so the
-/// outer cap wins when both are saturated (same order as today's single
-/// gate).
+/// `current_total` is the node-wide live count (rpc: the `conns`
+/// AtomicUsize; gossip: `gossip_conns` — both loaded at the conn_admit call
+/// sites, `genesis.rs:3864` rpc / `genesis.rs:2456` gossip);
+/// `current_from_addr` is the live count already accepted from the SAME
+/// peer address. Cap semantics are "at cap = refuse": admission requires
+/// `current < cap`. The total gate is evaluated first so the outer cap wins
+/// when both are saturated.
 ///
-/// WIRING POINT (wired by the main session): rpc accept loop
-/// `run_node_rpc` (genesis.rs:2084-2090) — today it only checks the total
-/// (`conns.load(..) >= MAX_CONNECTIONS`, genesis.rs:2086); keep that shape
-/// and add a `Arc<Mutex<HashMap<SocketAddr, usize>>>` beside `conns`
-/// (genesis.rs:2083), call this before spawning, and have the per-connection
-/// Drop guard `G` (genesis.rs:2097-2103) decrement both maps. The gossip
-/// accept loop needs the same treatment (genesis.rs:1579). Deny path stays
-/// the loud eprintln + drop used today (genesis.rs:2087-2089).
+/// WIRING STATUS: wired on BOTH faces (batch 8/E8 + the 2026-11-18 second
+/// batch) — rpc accept loop `genesis.rs:3864` with the per-connection Drop
+/// guard `G` (`genesis.rs:3891`); gossip accept loop `run_gossip_listener`
+/// (`genesis.rs:2412`) admits under one per-addr lock hold at
+/// `genesis.rs:2453-2469` with `GossipConnGuard` returning the slot
+/// (`genesis.rs:2474`). Deny path is the loud eprintln + drop
+/// (`genesis.rs:3881` rpc / `genesis.rs:2471` gossip).
 pub fn conn_admit(
     current_total: usize,
     current_from_addr: usize,
@@ -165,7 +167,7 @@ pub fn conn_admit(
 /// WIRING STATUS: wired — the live rpc line check at genesis.rs:3937 IS
 /// `size_admit(line.len(), limits::RPC_LINE_MAX_BYTES)` (a
 /// zero-behavior-change refactor, shipped). The gossip frame face is already
-/// bounded against `MAX_FRAME` at receive (genesis.rs:1117) and single txs are
+/// bounded against `MAX_FRAME` at receive (genesis.rs:1835) and single txs are
 /// already bounded by `TX_MAX_BYTES` at decode (tnet-core v03.rs:86); leave
 /// both as they are.
 pub fn size_admit(len: usize, max_bytes: usize) -> Result<(), DenyReason> {
