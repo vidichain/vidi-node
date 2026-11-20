@@ -521,14 +521,26 @@ fn replay_mempool_wal(data: &Path) -> (Vec<TxV03>, Arc<MempoolWal>) {
 
 fn replay_mempool_wal_at(path: &Path, cap: usize) -> (Vec<TxV03>, Arc<MempoolWal>) {
     let existed = path.exists();
+    // set only on a SUCCESSFUL read: compaction must never run against an
+    // unreadable file (an empty live set would overwrite the original bytes)
+    let mut read_ok = false;
     let mut live: Vec<(String, TxV03)> = Vec::new(); // (id_hex, tx) in pool order
     let mut lines = 0usize;
     let mut skipped = 0usize;
     if existed {
-        let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
-            eprintln!("mempool WAL: read failed ({e}); starting with an empty pool");
-            String::new()
-        });
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => {
+                read_ok = true;
+                t
+            }
+            Err(e) => {
+                eprintln!(
+                    "mempool WAL: read failed ({e}); starting with an empty pool \
+                     — ORIGINAL FILE PRESERVED, compaction skipped"
+                );
+                String::new()
+            }
+        };
         for (i, line) in text.lines().enumerate() {
             if line.trim().is_empty() {
                 continue;
@@ -579,10 +591,14 @@ fn replay_mempool_wal_at(path: &Path, cap: usize) -> (Vec<TxV03>, Arc<MempoolWal
         }
     }
     // compact: rewrite only the live adds (atomic tmp + fsync + rename) so the
-    // WAL cannot grow without bound across restarts. On failure the original
-    // file is kept — the restored pool above is already correct either way,
-    // and appends continue against it.
-    if existed {
+    // WAL cannot grow without bound across restarts. Gated on a SUCCESSFUL
+    // read: compacting over an unreadable file (bad encoding / IO error)
+    // would overwrite the original bytes with an empty live set and destroy
+    // the raw evidence — on a failed read the original file is preserved
+    // as-is. On compaction failure the original file is kept — the read
+    // succeeded there, so the restored pool above is already correct either
+    // way, and appends continue against it.
+    if existed && read_ok {
         let compact = (|| -> Result<(), String> {
             let mut body = String::new();
             for (_, t) in &live {
@@ -6920,6 +6936,41 @@ mod mempool_wal_idempotency_tests {
         let (pool3, _wal) = replay_mempool_wal_at(&path, MEMPOOL_CAP);
         assert_eq!(pool3.len(), 0, "tombstoned tx must not revive");
         assert_eq!(wal_lines(&path).len(), 0, "compaction of an empty pool");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F1 (batch 33a): a failed boot read (invalid UTF-8 here) must leave the
+    /// WAL file byte-for-byte intact — empty pool, no compaction, no tmp
+    /// residue. The original bytes stay on disk for forensics/manual repair.
+    /// Positive control (successful read still compacts) is pinned by
+    /// `mempool_wal_replay_and_append_are_idempotent` above.
+    #[test]
+    fn wal_read_failure_preserves_original_bytes() {
+        let dir = std::env::temp_dir().join(format!(
+            "vidi_wal_readfail_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("mempool.wal");
+        let _ = std::fs::remove_file(&path);
+
+        // invalid UTF-8 (0xFF 0xFE) makes read_to_string fail while the file
+        // still exists on disk
+        let original: &[u8] = b"\xff\xfe{\"add\":\"00\"}\n";
+        std::fs::write(&path, original).expect("write raw wal");
+
+        let (pool, _wal) = replay_mempool_wal_at(&path, MEMPOOL_CAP);
+        assert!(pool.is_empty(), "unreadable WAL must restore an empty pool");
+        let got = std::fs::read(&path).expect("re-read raw wal");
+        assert_eq!(
+            got, original,
+            "failed read must preserve the original bytes (no compaction)"
+        );
+        assert!(
+            !path.with_extension("wal.tmp").exists(),
+            "no compaction tmp residue allowed"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
