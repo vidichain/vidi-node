@@ -28,7 +28,7 @@
 //! - connection caps and size caps use "at cap = refuse" (`current >= cap`),
 //!   matching the existing total-connection gate (`genesis.rs:2086`);
 //! - size uses a strict-greater reject, so `len == max_bytes` passes —
-//!   identical to the existing rpc line check (`genesis.rs:2116`);
+//!   identical to the existing rpc line check (`genesis.rs:3929`/:3937);
 //! - clock skew passes when the offset is exactly at the threshold and
 //!   rejects only past it.
 
@@ -40,7 +40,8 @@ use std::fmt;
 // ---------------------------------------------------------------------------
 
 /// rpc request-line cap: the live rpc drops any line over exactly this
-/// bound (`genesis.rs:2116`). FACT — matches the shipped behavior.
+/// bound (`genesis.rs:3937`; the read itself is bounded at cap+1,
+/// `genesis.rs:3929`). FACT — matches the shipped behavior.
 pub const RPC_LINE_MAX_BYTES: usize = 1_048_576;
 
 /// gossip frame cap: `tnet-core::wire_bin::MAX_FRAME` (wire_bin.rs:385),
@@ -158,12 +159,13 @@ pub fn conn_admit(
 ///
 /// Boundary is strict-greater: `len == max_bytes` passes, `len + 1` is
 /// denied — byte-identical to the live rpc line check
-/// (`line.len() > 1_048_576`, genesis.rs:2116).
+/// (`size_admit(line.len(), RPC_LINE_MAX_BYTES)`, genesis.rs:3937, fed by
+/// the bounded read at genesis.rs:3929).
 ///
-/// WIRING POINT (wired by the main session): replace the inline rpc check at
-/// genesis.rs:2116 with `size_admit(line.len(), RPC_LINE_MAX_BYTES)` — a
-/// zero-behavior-change refactor. The gossip frame face is already bounded
-/// against `MAX_FRAME` at receive (genesis.rs:1117) and single txs are
+/// WIRING STATUS: wired — the live rpc line check at genesis.rs:3937 IS
+/// `size_admit(line.len(), limits::RPC_LINE_MAX_BYTES)` (a
+/// zero-behavior-change refactor, shipped). The gossip frame face is already
+/// bounded against `MAX_FRAME` at receive (genesis.rs:1117) and single txs are
 /// already bounded by `TX_MAX_BYTES` at decode (tnet-core v03.rs:86); leave
 /// both as they are.
 pub fn size_admit(len: usize, max_bytes: usize) -> Result<(), DenyReason> {
@@ -333,3 +335,39 @@ pub fn clock_verdict(local_unix: u64, peer_unix: u64, max_skew_secs: u64) -> Ske
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Snapshot chunking (batch 34a; user-approved 2026-11-20, batch 33d §5)
+// ---------------------------------------------------------------------------
+
+/// Transport-layer chunk size for snapshot envelopes (candidate A): one
+/// chunk is at most this many BINARY bytes, so its hex encoding (2x) plus
+/// the JSON wrapper stays well inside the 1 MiB RPC line cap
+/// ([`RPC_LINE_MAX_BYTES`]). MEASURED (T0, 2026-11-20): 512 KiB is NOT
+/// feasible — its hex is exactly 1,048,576 B, equal to the cap with zero
+/// wrapper room, so newline + JSON wrapper push every full-size chunk line
+/// over and the rpc drops it (genesis.rs:3929/:3937); the value is
+/// therefore the batch 33d §5 ALTERNATIVE, 256 KiB (dispatcher ruling,
+/// ~2x line-cap headroom). The line cap itself is NOT widened (batch 13
+/// DoS red line); chunking rides inside it. The VSNAP1 envelope format is
+/// untouched — chunking is transport-only; a reassembled transfer must
+/// byte-match the single-shot face (install path shared). Value
+/// USER-RATIFIED 2026-11-20.
+pub const SNAPSHOT_CHUNK_MAX_BYTES: usize = 256 * 1024;
+
+/// Maximum chunk count one snapshot transfer may declare. Pure
+/// self-imposed cap: a lying manifest cannot inflate `total` past this
+/// (each declared chunk costs one staging slot, and staging is quota-bound
+/// below). USER-APPROVED value (1024).
+pub const SNAPSHOT_CHUNK_COUNT_MAX: usize = 1024;
+
+/// Replica-side chunk staging TTL: part files older than this are swept at
+/// boot and after each commit (lazy in-process sweep, no background
+/// thread). USER-APPROVED value (24h).
+pub const SNAPSHOT_PARTS_TTL_SECS: u64 = 86_400;
+
+/// Replica-side staging quota across ALL chunk directories combined: an
+/// over-quota transfer is cleared and refused (typed). Sized as one
+/// ~10^6-leaf envelope (~64 MiB — batch 14C linear extrapolation,
+/// inferred) plus margin. USER-APPROVED value (128 MiB).
+pub const SNAPSHOT_PARTS_QUOTA_BYTES: u64 = 128 * 1024 * 1024;

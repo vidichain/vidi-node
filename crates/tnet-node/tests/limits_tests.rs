@@ -14,7 +14,8 @@ mod limits;
 use limits::{
     clock_verdict, conn_admit, size_admit, ConnectionLimits, DenyReason, RateLimiter, Skew,
     DEFAULT_MAX_CONNECTIONS_PER_ADDR, DEFAULT_MAX_SKEW_SECS, DEFAULT_MAX_TOTAL_CONNECTIONS,
-    GOSSIP_FRAME_MAX_BYTES, RPC_LINE_MAX_BYTES, TX_MAX_BYTES,
+    GOSSIP_FRAME_MAX_BYTES, RPC_LINE_MAX_BYTES, SNAPSHOT_CHUNK_COUNT_MAX, SNAPSHOT_CHUNK_MAX_BYTES,
+    SNAPSHOT_PARTS_QUOTA_BYTES, SNAPSHOT_PARTS_TTL_SECS, TX_MAX_BYTES,
 };
 
 // ---------------------------------------------------------------------------
@@ -242,4 +243,69 @@ fn clock_verdict_helpers_and_display() {
         "connection refused: per-address cap"
     );
     assert_eq!(DenyReason::SizeCap.to_string(), "payload rejected: over size cap");
+}
+
+// ---------------------------------------------------------------------------
+// 5. snapshot chunking constants (batch 34a) — design-rationale self-checks
+// ---------------------------------------------------------------------------
+
+#[test]
+fn snapshot_chunk_hex_rides_inside_the_rpc_line_cap() {
+    // A chunk request line = JSON wrapper + hex(chunk) = 2x binary + keys
+    // (one 64-char chunk_root hex among them). 4 KiB headroom is generous;
+    // if this goes red the chunk size no longer rides the batch-13 line cap
+    // and the red line is being widened — stop and re-adjudicate.
+    let hex_chunk = SNAPSHOT_CHUNK_MAX_BYTES * 2;
+    assert!(
+        hex_chunk + 4096 <= RPC_LINE_MAX_BYTES,
+        "chunk {}B hex {}B + 4096 wrapper must fit the {}B line cap",
+        SNAPSHOT_CHUNK_MAX_BYTES,
+        hex_chunk,
+        RPC_LINE_MAX_BYTES
+    );
+}
+
+#[test]
+fn snapshot_chunked_face_carries_the_single_shot_face() {
+    // Any envelope the single-shot apply face can install (up to 512 KiB
+    // binary = the 1 MiB hex input cap / 2, tnet-core tx.rs HEX_MAX_INPUT)
+    // must fit the declared chunk face: ceil(512 KiB / chunk size) chunks,
+    // inside the count cap. Chunking is additive transport — it never makes
+    // a servable state untransferable. (A "one chunk >= the single-shot
+    // face" pin would be WRONG here: chunking exists precisely to split
+    // what one line cannot carry — T0 first draft, corrected per ruling.)
+    let single_shot_max: usize = 512 * 1024;
+    let chunks = single_shot_max.div_ceil(SNAPSHOT_CHUNK_MAX_BYTES);
+    assert!(
+        chunks <= SNAPSHOT_CHUNK_COUNT_MAX,
+        "a 512 KiB single-shot envelope needs {chunks} chunks; count cap is {}",
+        SNAPSHOT_CHUNK_COUNT_MAX
+    );
+    assert_eq!(chunks, 2, "512 KiB / 256 KiB = 2 chunks at the ratified value");
+}
+
+#[test]
+fn snapshot_chunk_capacity_covers_the_projected_envelope() {
+    // Batch 14C measured the 10^5-leaf envelope at 7.05 MiB and linearly
+    // extrapolates the 10^6-leaf envelope to ~64 MiB (INFERRED, batch 33d
+    // §1.4 — not a chain-achieved number). The declared chunk face must
+    // carry that projection with margin.
+    let capacity = SNAPSHOT_CHUNK_COUNT_MAX as u64 * SNAPSHOT_CHUNK_MAX_BYTES as u64;
+    assert!(
+        capacity >= 64 * 1024 * 1024,
+        "chunk face capacity {capacity}B must cover the ~64MiB 10^6-leaf projection"
+    );
+}
+
+#[test]
+fn snapshot_parts_quota_holds_one_projected_envelope() {
+    // Staging quota = one in-flight projected envelope (~64 MiB, inferred
+    // projection as above) plus margin; below that an honest 10^6-leaf
+    // transfer could not stage at all. USER-APPROVED value: 128 MiB.
+    assert!(SNAPSHOT_PARTS_QUOTA_BYTES >= 64 * 1024 * 1024);
+    assert_eq!(SNAPSHOT_PARTS_QUOTA_BYTES, 128 * 1024 * 1024);
+    // TTL must outlast any honest slow transfer (an hour is the floor;
+    // approved value is 24h).
+    assert!(SNAPSHOT_PARTS_TTL_SECS >= 3_600);
+    assert_eq!(SNAPSHOT_PARTS_TTL_SECS, 86_400);
 }
