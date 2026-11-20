@@ -3365,6 +3365,95 @@ mod tests {
         }
     }
 
+    /// Batch 32b reverse-verification: the emission constants must keep
+    /// expressing the documented calendar — a 30-day ramp and a 13-year decay
+    /// at a 365-day year, both in blocks of TARGET_BLOCK_S. If any schedule
+    /// constant, the block-time target, or the calendar reading drifts, this
+    /// trips before the code and the spec/public pages diverge again
+    /// (the 2026-11-20 site incident was exactly this divergence class).
+    #[test]
+    fn emission_constants_express_the_documented_calendar() {
+        assert_eq!(REWARD_RAMP, 30 * 86400 / crate::TARGET_BLOCK_S);
+        assert_eq!(REWARD_DECAY, 13 * 365 * 86400 / crate::TARGET_BLOCK_S);
+        assert_eq!(
+            REWARD_DECAY - REWARD_RAMP,
+            (13 * 365 - 30) * 86400 / crate::TARGET_BLOCK_S
+        );
+        // the tail's annual issuance quoted by the public pages: 50 * 1440 * 365
+        assert_eq!(
+            REWARD_TAIL * (86400 / crate::TARGET_BLOCK_S) * 365,
+            26_280_000_000_000_000
+        );
+        // the ramp reaches exactly R0 at RAMP (continuity into the decay line)
+        assert_eq!(reward_at(REWARD_RAMP), REWARD_R0);
+    }
+
+    /// Batch 32b: the escrow burn window is DEFINED as W = 2B (SEAL_RUN_MAX's
+    /// doc comment, spec §7.1). Pin the definitional relation so a one-sided
+    /// retune of either constant trips here.
+    #[test]
+    fn escrow_window_is_twice_the_seal_run_cap() {
+        assert_eq!(ESCROW_WINDOW, 2 * SEAL_RUN_MAX);
+    }
+
+    /// Batch 32b: fee adjustment target = MAX_BLOCK_BYTES / 2 (spec §6.2). The
+    /// constant is derived in code; this pins the derivation so a hand retune
+    /// of either side cannot pass silently.
+    #[test]
+    fn fee_target_weight_is_half_the_block_body_cap() {
+        assert_eq!(FEE_TARGET_WEIGHT, MAX_BLOCK_BYTES as u64 / 2);
+    }
+
+    /// Batch 32b: binding hierarchy — a full batch of max-wire txs
+    /// (32 × 32 KiB = 1 MiB) exceeds the body cap (320 KiB), so
+    /// MAX_BLOCK_BYTES, not the count cap times the tx cap, is the operative
+    /// byte bound on a block body. If either cap moves, this forces a fresh
+    /// look at which bound actually bites.
+    #[test]
+    fn block_body_cap_binds_before_count_times_tx_cap() {
+        assert!(MAX_TXS * TX_MAX_BYTES > MAX_BLOCK_BYTES);
+    }
+
+    /// Batch 32b: the header has its own, smaller cap (MAX_BLOCK_BYTES doc
+    /// comment). Trivial today; it pins the cap ordering the framing relies on.
+    #[test]
+    fn header_cap_is_smaller_than_the_body_cap() {
+        assert!(HEADER_MAX_BYTES < MAX_BLOCK_BYTES);
+    }
+
+    /// Batch 32b: TX_MAX_BYTES' doc block derives the worst-case wire encoding
+    /// at 18,544 B (256-op batch, u64::MAX fields, full ML-DSA-87 witness =
+    /// PK 2592 + SIG 4627) with ~1.7x headroom under the 32 KiB cap. Recompute
+    /// the actual encoding here so the derivation cannot rot: any wire-format
+    /// or signature-parameter change trips this before the cap stops covering
+    /// the true worst case.
+    #[test]
+    fn tx_wire_cap_covers_the_recomputed_worst_case_batch() {
+        let worst = TxV03 {
+            kind: TX_KIND_BATCH,
+            from: [0x11u8; 33],
+            nonce: u64::MAX,
+            fee: u64::MAX,
+            // a batch must not carry a top-level recipient (enforced by the
+            // encoder), so the worst case is the empty recipient + max ops
+            to: [0u8; 33],
+            amount: 0,
+            ops: (0..MAX_BATCH_OPS)
+                .map(|_| BatchOp::Send {
+                    to: [0x33u8; 33],
+                    amount: u64::MAX,
+                })
+                .collect(),
+            first_pk: Some(vec![0x44u8; keys::PK_LEN]),
+            sig: vec![0x55u8; keys::SIG_LEN],
+        };
+        let mut w = Writer::new();
+        encode_tx(&mut w, &worst).unwrap();
+        assert_eq!(w.out.len(), 18_544);
+        // >= 1.7x headroom, integer form
+        assert!(TX_MAX_BYTES * 10 >= w.out.len() * 17);
+    }
+
     /// EM-1..EM-6: emission KATs (values precomputed by the dispatch, bit-exact).
     #[test]
     fn emission_kat() {

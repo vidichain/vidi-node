@@ -613,6 +613,17 @@ mod tests {
     use super::{SEQ, VOCAB};
     use sha2::{Digest, Sha256};
 
+    /// Batch 32b: the v0.2 flat-reward constants must keep expressing the
+    /// 70/30 split across their two files — lib.rs carries the flat reward,
+    /// stake.rs carries the staker share, and the pair is only coherent as
+    /// 70/30. A one-sided retune of either value trips here (the v0.2 binary
+    /// still mines with these; see the duplicate-definitions row of the
+    /// constants audit, 2026-11-20).
+    #[test]
+    fn flat_v02_reward_constants_still_split_7030() {
+        assert_eq!(crate::stake::STAKE_PER_BLOCK * 10, super::REWARD_ATOMS * 3);
+    }
+
     /// Batch 13 M1 alignment pin: the NODE-side cheap-layer derivations
     /// (`prompt_sha_of`, `pow_digest_of`) must be BYTE-IDENTICAL to the
     /// MINER's v0.3 construction face (mine_8b_net.rs fills the unit with
