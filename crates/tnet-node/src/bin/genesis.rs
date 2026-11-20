@@ -1183,14 +1183,17 @@ fn replay_row(c: &mut Chain, block: BlockV03, hash: [u8; 32], gpu: bool) -> Resu
     };
     let (releases, offenders) =
         validate_body_seals(&block, &view).map_err(|e| format!("seal replay failed: {e}"))?;
-    for off in &offenders {
-        c.state.slash_double_seal(off, block.header.height);
-    }
     // batch 34i M1: advance a CLONE — a rejected block (including the
     // tail-quarantined last line) must leave the replayed prefix state
     // untouched; committing per-tx effects straight into c.state would let a
     // quarantined block keep its first txs' fee/tip/burn effects at boot.
+    // The double-seal slash is INSIDE the clone for the same reason (M2a):
+    // a block with in-block evidence that is later rejected at advance must
+    // not leave the confiscation in the prefix state.
     let mut proj = c.state.clone();
+    for off in &offenders {
+        proj.slash_double_seal(off, block.header.height);
+    }
     proj.advance_block_v03(
         block.header.height,
         block.header.miner,
