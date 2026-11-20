@@ -6171,6 +6171,31 @@ fn main() {
             "*** pruned mode: body pruning lands with A4 (block index) — running with FULL retention until then ***"
         );
     }
+    // Batch 34d: the compiled network identity is asserted at boot — the
+    // node prints the single-source identity set, and if the operator pinned
+    // an expected network (TN_EXPECT_NETWORK) that does not match this
+    // build's NETWORK, the node REFUSES to start (typed exit 2, fail-closed
+    // — a mismatched-network build never serves). This is a self-consistency
+    // gate: it proves the build's compiled constant, not the operator's
+    // intent (see the batch 34d delivery note residual).
+    {
+        if let Ok(want) = std::env::var("TN_EXPECT_NETWORK") {
+            if want != tnet_core::keys::NETWORK {
+                eprintln!(
+                    "network identity mismatch: build NETWORK={} != expected {want} \
+                     (TN_EXPECT_NETWORK) — refusing to start (fail-closed)",
+                    tnet_core::keys::NETWORK
+                );
+                std::process::exit(2);
+            }
+        }
+        println!(
+            "network identity: NETWORK={} CHAIN_ID={} ctx_v03={} (single-source, batch 34d)",
+            tnet_core::keys::NETWORK,
+            tnet_core::keys::CHAIN_ID,
+            String::from_utf8_lossy(&tnet_core::keys::CTX_V03),
+        );
+    }
     let chain = Arc::new(Mutex::new(load_chain(&data)));
     // E5 {"status"} uptime origin: process-local monotonic clock, taken once
     // before any thread exists. Never persisted, never wall-clock-derived.

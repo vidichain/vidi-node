@@ -151,7 +151,7 @@ pub fn verify_tx_sig(tx: &Tx) -> Result<(), String> {
             sig.len()
         ));
     }
-    crate::keys::verify(&pk, canonical_preimage(tx).as_bytes(), &sig)
+    crate::keys::verify_v02(&pk, canonical_preimage(tx).as_bytes(), &sig)
         .then_some(())
         .ok_or_else(|| "tx signature verification failed".to_string())
 }
@@ -269,7 +269,7 @@ mod tests {
             nonce: 0,
             sig: String::new(),
         };
-        tx.sig = hex(&crate::keys::sign(&sk, canonical_preimage(&tx).as_bytes()).unwrap());
+        tx.sig = hex(&crate::keys::sign_v02(&sk, canonical_preimage(&tx).as_bytes()).unwrap());
         assert_eq!(addr_of_tx(&tx.from).unwrap(), addr);
         assert!(verify_tx_sig(&tx).is_ok());
         tx.amount += 1;
@@ -315,7 +315,7 @@ mod tests {
             nonce: 0,
             sig: String::new(),
         };
-        tx.sig = hex(&crate::keys::sign(&sk, canonical_preimage(&tx).as_bytes()).unwrap());
+        tx.sig = hex(&crate::keys::sign_v02(&sk, canonical_preimage(&tx).as_bytes()).unwrap());
         assert!(verify_tx_sig(&tx).is_ok());
         let pre = canonical_preimage(&tx);
         assert!(pre.contains(&format!("to {to}\n")));
@@ -344,7 +344,7 @@ mod tests {
         tx.sig = hex(&crate::keys::sign(&sk, evil_pre.as_bytes()).unwrap());
         assert!(verify_tx_sig(&tx).is_err());
         // the honest preimage verifies
-        tx.sig = hex(&crate::keys::sign(&sk, canonical_preimage(&tx).as_bytes()).unwrap());
+        tx.sig = hex(&crate::keys::sign_v02(&sk, canonical_preimage(&tx).as_bytes()).unwrap());
         assert!(verify_tx_sig(&tx).is_ok());
     }
 

@@ -479,7 +479,9 @@ pub mod validate {
             return Err("miner field != sha256(miner_pk)[..32] (identity binding mismatch)".into());
         }
         let miner_balance_addr = keys::addr_of_pk(&pk_bytes);
-        if !keys::verify(
+        // frozen v0.2 block signatures verify under the FROZEN context
+        // (batch 34d): this whole cheap-layer path replays the paused chain.
+        if !keys::verify_v02(
             &pk_bytes,
             canonical_block_without_sig(b).as_bytes(),
             &sig_bytes,

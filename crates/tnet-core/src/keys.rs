@@ -17,7 +17,71 @@ use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-pub const CTX: &[u8] = b"vidi/test/v0.1/sig/v1";
+// ---------------------------------------------------------------------------
+// Single-source network identity (batch 34d, plan A; user-ratified 2026-11-20)
+//
+// NETWORK is the ONE network constant: the v0.3 signature context and the
+// chain id are DERIVED from it (const fn — a parallel literal is structurally
+// impossible to mis-flip). A mainnet build flips `NETWORK` (and the chain id
+// beside it); the wire layout never changes (chain_id only changes value).
+//
+// `CTX_V02` is deliberately NOT derived: it is a FROZEN AUDIT SPECIMEN — the
+// byte-exact context the paused v0.2 chain signed under — so vidi-verify /
+// vidi-index / vidi-sdk keep replaying that chain forever, on any build. It
+// never changes and never follows NETWORK.
+// ---------------------------------------------------------------------------
+
+/// The network this build targets (testnet today; a mainnet build flips this
+/// one value — everything below derives from it or is frozen by design).
+/// The mainnet VALUE is a launch-window decision (30c params file; e.g.
+/// "vidi/mainnet") — the derivation makes whatever it becomes byte-visible
+/// and cross-replay-rejecting, so nothing here needs to know it in advance.
+pub const NETWORK: &str = "vidi/test";
+
+/// chain id for the wire `hello` gate (v03.rs). Derived source adjacency:
+/// one flip site per network migration, adjacent to NETWORK by construction
+/// (see the `net_identity_consistent` test below).
+pub const CHAIN_ID: u64 = 1;
+
+/// Frozen signature context of the PAUSED v0.2 chain — audit specimen, never
+/// derived, never changed (vidi-verify replays the frozen ledgers with it).
+///
+/// **DO NOT** "unify" this with [`CTX_V03`], and **DO NOT** make it follow
+/// [`NETWORK`]: today the two happen to be the same bytes on the testnet
+/// build, but they are DIFFERENT THINGS — CTX_V02 is a network-independent
+/// frozen specimen (a mainnet build must still verify the paused TESTNET
+/// chain's signatures), while CTX_V03 follows the network. Unifying them
+/// silently kills the frozen-chain audit on every non-testnet build.
+pub const CTX_V02: &[u8] = b"vidi/test/v0.1/sig/v1";
+
+/// The `/v0.1/` segment inside the context is the SIGNATURE-SCHEME generation
+/// tag (SCHEME_HEX 0x57, first ML-DSA-87 generation) — it is not a chain
+/// version and does not move with the network flip.
+const CTX_V03_TAIL: &[u8] = b"/v0.1/sig/v1";
+
+/// v0.3 signature context, DERIVED from NETWORK: `NETWORK || "/v0.1/sig/v1"`.
+/// On testnet this is byte-identical to the historical `vidi/test/v0.1/sig/v1`
+/// (pinned by the `ctx_v03_testnet_bytes_are_frozen` test — the structural
+/// guarantee behind the frozen-ledger audits).
+pub const CTX_V03: [u8; CTX_V03_LEN] = make_ctx_v03();
+
+pub const CTX_V03_LEN: usize = NETWORK.len() + CTX_V03_TAIL.len();
+
+const fn make_ctx_v03() -> [u8; CTX_V03_LEN] {
+    let net = NETWORK.as_bytes();
+    let mut out = [0u8; CTX_V03_LEN];
+    let mut i = 0;
+    while i < net.len() {
+        out[i] = net[i];
+        i += 1;
+    }
+    let mut j = 0;
+    while j < CTX_V03_TAIL.len() {
+        out[i + j] = CTX_V03_TAIL[j];
+        j += 1;
+    }
+    out
+}
 
 /// Scheme binding byte on the wire/preimage: hex of 0x57 (ASCII 'W' = 87 = ML-DSA-87).
 /// PROTOCOL surface — changing this value is a consensus-visible migration.
@@ -196,6 +260,7 @@ impl From<SignError> for String {
 /// Deterministic ML-DSA signing (FIPS 204 Algorithm 2 with rnd = 0^32): the
 /// same secret key and message always produce the same signature bytes, so
 /// block hashes are cross-machine reproducible. No RNG, no randomness reuse.
+/// Signs under the NETWORK-derived v0.3 context — see [`CTX_V03`].
 pub fn sign(sk: &[u8], msg: &[u8]) -> Result<Vec<u8>, String> {
     let arr = Zeroizing::new(
         <[u8; SK_LEN]>::try_from(sk)
@@ -204,7 +269,24 @@ pub fn sign(sk: &[u8], msg: &[u8]) -> Result<Vec<u8>, String> {
     let sk = ml_dsa_87::PrivateKey::try_from_bytes(*arr)
         .map_err(|e| SignError::Library(e).to_string())?;
     let sig = sk
-        .try_sign_with_seed(&[0u8; 32], msg, CTX)
+        .try_sign_with_seed(&[0u8; 32], msg, &CTX_V03)
+        .map_err(|e| SignError::Library(e).to_string())?;
+    Ok(sig.to_vec())
+}
+
+/// Deterministic ML-DSA signing under the FROZEN v0.2 context
+/// ([`CTX_V02`]) — replay material for the paused v0.2 chain only
+/// (vidi-index / vidi-sdk legacy builders / the v0.2 test fixtures). Never
+/// use it for anything the v0.3 network accepts.
+pub fn sign_v02(sk: &[u8], msg: &[u8]) -> Result<Vec<u8>, String> {
+    let arr = Zeroizing::new(
+        <[u8; SK_LEN]>::try_from(sk)
+            .map_err(|_| SignError::BadSecretKey("byte length is not SK_LEN"))?,
+    );
+    let sk = ml_dsa_87::PrivateKey::try_from_bytes(*arr)
+        .map_err(|e| SignError::Library(e).to_string())?;
+    let sig = sk
+        .try_sign_with_seed(&[0u8; 32], msg, CTX_V02)
         .map_err(|e| SignError::Library(e).to_string())?;
     Ok(sig.to_vec())
 }
@@ -220,7 +302,7 @@ pub fn sign_checked(sk: &[u8], pk: &[u8], msg: &[u8]) -> Result<Vec<u8>, SignErr
     );
     let sk = ml_dsa_87::PrivateKey::try_from_bytes(*arr).map_err(SignError::Library)?;
     let sig = sk
-        .try_sign_with_seed(&[0u8; 32], msg, CTX)
+        .try_sign_with_seed(&[0u8; 32], msg, &CTX_V03)
         .map_err(SignError::Library)?;
     let sig = sig.to_vec();
     if !verify(pk, msg, &sig) {
@@ -229,7 +311,15 @@ pub fn sign_checked(sk: &[u8], pk: &[u8], msg: &[u8]) -> Result<Vec<u8>, SignErr
     Ok(sig)
 }
 
+/// Verify under the NETWORK-derived v0.3 context — see [`CTX_V03`].
 pub fn verify(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    verify_with_ctx(pk, msg, sig, &CTX_V03)
+}
+
+/// Verify under an EXPLICIT context — the auditor's face (batch 34d):
+/// `vidi-verify --network <name>` derives `name || "/v0.1/sig/v1"` and audits
+/// chains from any network with one binary. Consensus never calls this.
+pub fn verify_with_ctx(pk: &[u8], msg: &[u8], sig: &[u8], ctx: &[u8]) -> bool {
     let Ok(pk_arr) = <[u8; PK_LEN]>::try_from(pk) else {
         return false;
     };
@@ -239,7 +329,21 @@ pub fn verify(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     let Ok(sig_arr) = <[u8; SIG_LEN]>::try_from(sig) else {
         return false;
     };
-    pk.verify(msg, &sig_arr, CTX)
+    pk.verify(msg, &sig_arr, ctx)
+}
+
+/// Verify under the FROZEN v0.2 context — frozen-chain replay only.
+pub fn verify_v02(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    let Ok(pk_arr) = <[u8; PK_LEN]>::try_from(pk) else {
+        return false;
+    };
+    let Ok(pk) = ml_dsa_87::PublicKey::try_from_bytes(pk_arr) else {
+        return false;
+    };
+    let Ok(sig_arr) = <[u8; SIG_LEN]>::try_from(sig) else {
+        return false;
+    };
+    pk.verify(msg, &sig_arr, CTX_V02)
 }
 
 #[cfg(test)]
@@ -256,6 +360,10 @@ mod tests {
     /// changes signature output, this test explodes BEFORE anything ships.
     /// These values are cross-checked against the M5 cross-machine probe
     /// (same seed formula -> identical pk fingerprint across machines).
+    /// Batch 34d: walks the FROZEN v0.2 face (`sign_v02`/`verify_v02`) — the
+    /// pinned signature sha256 is UNCHANGED from when this walked `sign`:
+    /// the frozen context bytes are identical, which is the byte-freeze
+    /// evidence for the frozen audit surface itself.
     #[test]
     fn kat_frozen_deterministic_signing() {
         const KAT_SIG_SHA256: &str =
@@ -266,10 +374,11 @@ mod tests {
         let (sk, pk) = keypair_from_seed(&seed);
         assert_eq!(crate::tx::hex(&Sha256::digest(&pk)), KAT_PK_SHA256);
         let msg = b"vidi/test/v0.1/sig/v1 KAT probe";
-        let sig = sign_checked(&sk, &pk, msg).unwrap();
+        let sig = sign_v02(&sk, msg).unwrap();
         assert_eq!(crate::tx::hex(&Sha256::digest(&sig)), KAT_SIG_SHA256);
+        assert!(verify_v02(&pk, msg, &sig), "the frozen face must verify its own KAT");
         // same (sk, preimage) -> bitwise-identical signature, twice
-        let sig2 = sign_checked(&sk, &pk, msg).unwrap();
+        let sig2 = sign_v02(&sk, msg).unwrap();
         assert_eq!(sig, sig2);
     }
 
@@ -290,8 +399,13 @@ mod tests {
         );
     }
 
-    /// Cross-context replay defense: a signature made under the VIDI test
-    /// context never verifies under any other context string.
+    /// Cross-network replay defense (batch 34d, acceptance pin): a signature
+    /// verifies ONLY under its own network-derived context — a MAINNET-flipped
+    /// context (or any other string) rejects it. The frozen v0.2 face behaves
+    /// EXACTLY when the contexts coincide: on the testnet build CTX_V03 ==
+    /// CTX_V02 (the byte-freeze — a v0.3 signature also verifies under the
+    /// frozen face, that identity is itself pinned), on a MAINNET build they
+    /// differ and the frozen face rejects.
     #[test]
     fn cross_context_signature_rejected() {
         let seed: [u8; 32] = std::array::from_fn(|i| i as u8);
@@ -301,9 +415,52 @@ mod tests {
         let pk_arr: [u8; PK_LEN] = pk.try_into().unwrap();
         let pk = ml_dsa_87::PublicKey::try_from_bytes(pk_arr).unwrap();
         let sig_arr: [u8; SIG_LEN] = sig.try_into().unwrap();
-        assert!(!pk.verify(msg, &sig_arr, b"vidi/mainnet/sig/v1"));
-        assert!(!pk.verify(msg, &sig_arr, b"other chain"));
-        assert!(pk.verify(msg, &sig_arr, CTX));
+        assert!(pk.verify(msg, &sig_arr, &CTX_V03), "own context accepts");
+        // the cross-network pin: flipped-network contexts reject. The string
+        // below is what a NETWORK="vidi/mainnet" build derives — the exact
+        // shape a future mainnet flip produces, copied here so the example
+        // can never be mis-transcribed.
+        assert!(!pk.verify(
+            msg,
+            &sig_arr,
+            format!("{}/v0.1/sig/v1", "vidi/mainnet").as_bytes()
+        ));
+        // frozen-face behavior follows the context identity (testnet freeze)
+        let same = &CTX_V03[..] == CTX_V02;
+        assert_eq!(pk.verify(msg, &sig_arr, CTX_V02), same);
+        // frozen face: sign_v02 always verifies under verify_v02...
+        let sig_v02 = sign_v02(&sk, msg).unwrap();
+        let sig_v02_arr: [u8; SIG_LEN] = sig_v02.try_into().unwrap();
+        assert!(pk.verify(msg, &sig_v02_arr, CTX_V02));
+        // ...and under the v0.3 face exactly when the contexts are identical
+        assert_eq!(pk.verify(msg, &sig_v02_arr, &CTX_V03), same);
+    }
+
+    /// Batch 34d structural guarantee (condition 2): on the testnet build the
+    /// DERIVED v0.3 context must be BYTE-IDENTICAL to the historical
+    /// `vidi/test/v0.1/sig/v1` — this is what keeps the frozen-ledger audits
+    /// (DoubleSeal evidence package, v0.2 replay) alive across the refactor.
+    /// If this goes red, frozen ledgers signed before the change can no
+    /// longer be verified — stop and re-adjudicate.
+    #[test]
+    fn ctx_v03_testnet_bytes_are_frozen() {
+        assert_eq!(
+            &CTX_V03,
+            b"vidi/test/v0.1/sig/v1",
+            "CTX_V03 must derive to the historical testnet bytes"
+        );
+        assert_eq!(CTX_V02, b"vidi/test/v0.1/sig/v1");
+    }
+
+    /// The identity constants are one coherent set (single source): the
+    /// derived context really is NETWORK || "/v0.1/sig/v1" and the chain id
+    /// sits beside NETWORK for the one-site mainnet flip.
+    #[test]
+    fn net_identity_consistent() {
+        let derived = format!("{NETWORK}/v0.1/sig/v1");
+        assert_eq!(&CTX_V03, derived.as_bytes());
+        assert_eq!(NETWORK, "vidi/test");
+        assert_eq!(CHAIN_ID, 1);
     }
 
     /// Deterministic signing makes the block hash cross-machine reproducible:

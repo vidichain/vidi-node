@@ -67,8 +67,10 @@ pub const FEE_WEIGHT_PER_OP: u64 = 64;
 pub const FEE_TARGET_WEIGHT: u64 = (MAX_BLOCK_BYTES as u64) / 2;
 /// base_fee clamp ceiling (spec §6.2).
 pub const FEE_BASE_CAP: u64 = 1_000_000_000;
-/// chain_id, testnet (params-file value once the file exists).
-pub const CHAIN_ID_TESTNET: u64 = 1;
+/// chain id — DERIVED SOURCE (batch 34d): the single network constant lives
+/// in `keys::CHAIN_ID` (adjacent to `keys::NETWORK`, one flip site per
+/// network migration); this alias keeps the historical name compiling.
+pub const CHAIN_ID_TESTNET: u64 = keys::CHAIN_ID;
 /// Forks-table placeholders (spec §6.2/§6.4/§7.2): until the genesis params file
 /// activates them, fee and vouch surfaces are fail-closed to zero.
 pub const FEES_ACTIVE: bool = false;
@@ -869,9 +871,12 @@ fn decode_header(r: &mut Reader) -> Result<HeaderV03, String> {
         ));
     }
     let chain_id = r.varint("chain_id").map_err(b2s)?;
-    if chain_id != CHAIN_ID_TESTNET {
+    if chain_id != keys::CHAIN_ID {
+        // single source (batch 34d): the rendered text is identical to the
+        // pre-34d form — the batch-33b scripted pin depends on it verbatim
         return Err(format!(
-            "chain_id {chain_id} != {CHAIN_ID_TESTNET} (fail-closed)"
+            "chain_id {chain_id} != {} (fail-closed)",
+            keys::CHAIN_ID
         ));
     }
     let height = r.varint("height").map_err(b2s)?;
@@ -1449,7 +1454,16 @@ impl std::fmt::Debug for SealVerdict {
     }
 }
 
+/// Seal validation under the build's NETWORK-derived v0.3 context — the
+/// consensus face (unchanged signature; every consensus caller lands here).
 pub fn validate_seal(s: &SealV03, ctx: &SealCtx) -> SealVerdict {
+    validate_seal_in(s, ctx, &keys::CTX_V03)
+}
+
+/// Network-parameterized form for the AUDITOR (batch 34d): `vidi-verify
+/// --network <name>` derives `name || "/v0.1/sig/v1"` and audits chains from
+/// any network with a single binary. Consensus NEVER calls this directly.
+pub fn validate_seal_in(s: &SealV03, ctx: &SealCtx, sig_ctx: &[u8]) -> SealVerdict {
     let rej = |m: String| SealVerdict::Reject(m);
     if s.first_height == 0 || s.first_height > s.last_height {
         return rej("seal range invalid (need 1 <= first <= last)".into());
@@ -1569,7 +1583,7 @@ pub fn validate_seal(s: &SealV03, ctx: &SealCtx) -> SealVerdict {
         Ok(m) => m,
         Err(e) => return rej(e),
     };
-    if s.sig.len() != keys::SIG_LEN || !keys::verify(&pk, &msg, &s.sig) {
+    if s.sig.len() != keys::SIG_LEN || !keys::verify_with_ctx(&pk, &msg, &s.sig, sig_ctx) {
         return rej("seal signature invalid".into());
     }
     // duplicate vs double-seal against existing sealed ranges (acceptance table)

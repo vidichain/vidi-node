@@ -225,7 +225,7 @@ mod tests {
             nonce,
             sig: String::new(),
         };
-        let sig = keys::sign(sk, canonical_preimage(&tx).as_bytes()).unwrap();
+        let sig = keys::sign_v02(sk, canonical_preimage(&tx).as_bytes()).unwrap();
         tx.sig = crate::tx::hex(&sig);
         tx
     }
@@ -239,7 +239,7 @@ mod tests {
             nonce,
             sig: String::new(),
         };
-        let sig = keys::sign(sk, canonical_preimage(&tx).as_bytes()).unwrap();
+        let sig = keys::sign_v02(sk, canonical_preimage(&tx).as_bytes()).unwrap();
         tx.sig = crate::tx::hex(&sig);
         tx
     }
@@ -272,7 +272,7 @@ mod tests {
         // rejections: missing to / bad address / insufficient balance
         let mut t = mk_send(&s1, &pk_a, &sk_a, &b, 1, 2);
         t.to = String::new();
-        let sig = keys::sign(&sk_a, canonical_preimage(&t).as_bytes()).unwrap();
+        let sig = keys::sign_v02(&sk_a, canonical_preimage(&t).as_bytes()).unwrap();
         t.sig = crate::tx::hex(&sig);
         assert!(st.advance(4, &a, 350 * E9, 150 * E9, &[t]).is_err());
         let t = mk_send(&s1, &pk_a, &sk_a, "vidi1short", 1, 2);

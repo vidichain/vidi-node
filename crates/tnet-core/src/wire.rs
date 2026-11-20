@@ -190,7 +190,7 @@ mod tests {
             sig: String::new(),
         };
         tx.sig = crate::tx::hex(
-            &crate::keys::sign(&sk, crate::tx::canonical_preimage(&tx).as_bytes()).unwrap(),
+            &crate::keys::sign_v02(&sk, crate::tx::canonical_preimage(&tx).as_bytes()).unwrap(),
         );
         // new wire format: pk hex never hits the wire, base64 does; lossless roundtrip
         let j = serde_json::to_string(&tx).unwrap();
