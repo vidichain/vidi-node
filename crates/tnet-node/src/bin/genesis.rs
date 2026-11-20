@@ -164,12 +164,12 @@ use tnet_core::fork_choice::{
 };
 use tnet_core::state_v03::{state_root_v03, StateV03};
 use tnet_core::v03::{
-    assemble_block, bits_for_height_v03, block_hash_v03, decode_block_v03, decode_seal_v03,
-    decode_tx_v03, encode_block_v03, encode_seal_v03, encode_tx_v03, genesis_anchor,
-    merkle_root, pow_seed_v03, seal_id_v03, tx_id_v03, tx_root_of_body,
-    validate_seal, validate_state_root_rule, validate_ts_v03, vouch_id_v03, AssembleParams,
-    BlockV03, BodyV03, SealCtx, SealRelease, SealV03, SealVerdict, SealedRange, TxV03,
-    CHAIN_ID_TESTNET, FEES_ACTIVE, MAX_SEALS, MAX_TXS, STATE_ROOT_EVERY, VOUCHES_ACTIVE,
+    assemble_block, bits_for_height_v03, block_hash_v03, check_header_fee_burned,
+    decode_block_v03, decode_seal_v03, decode_tx_v03, encode_block_v03, encode_seal_v03,
+    encode_tx_v03, genesis_anchor, merkle_root, pow_seed_v03, seal_id_v03, tx_id_v03,
+    tx_root_of_body, validate_seal, validate_state_root_rule, validate_ts_v03, vouch_id_v03,
+    AssembleParams, BlockV03, BodyV03, SealCtx, SealRelease, SealV03, SealVerdict, SealedRange,
+    TxV03, CHAIN_ID_TESTNET, FEES_ACTIVE, MAX_SEALS, MAX_TXS, STATE_ROOT_EVERY, VOUCHES_ACTIVE,
 };
 use tnet_core::wire_bin::{
     frame, hello_decode, hello_encode, unframe, MAX_FRAME, MSG_BLKS, MSG_BLOCK, MSG_GET, MSG_HELLO,
@@ -1186,15 +1186,24 @@ fn replay_row(c: &mut Chain, block: BlockV03, hash: [u8; 32], gpu: bool) -> Resu
     for off in &offenders {
         c.state.slash_double_seal(off, block.header.height);
     }
-    c.state
-        .advance_block_v03(
-            block.header.height,
-            block.header.miner,
-            &block.body.txs,
-            block.header.base_fee,
-            &releases,
-        )
-        .map_err(|e| format!("state advance failed: {e}"))?;
+    // batch 34i M1: advance a CLONE — a rejected block (including the
+    // tail-quarantined last line) must leave the replayed prefix state
+    // untouched; committing per-tx effects straight into c.state would let a
+    // quarantined block keep its first txs' fee/tip/burn effects at boot.
+    let mut proj = c.state.clone();
+    proj.advance_block_v03(
+        block.header.height,
+        block.header.miner,
+        &block.body.txs,
+        block.header.base_fee,
+        &releases,
+    )
+    .map_err(|e| format!("state advance failed: {e}"))?;
+    // batch 34i M1: same fee_burned claim check as live acceptance — a
+    // restart must refuse a lying header exactly like the live path
+    check_header_fee_burned(&block.header, &block.body.txs)
+        .map_err(|e| format!("fee_burned replay check failed: {e}"))?;
+    c.state = proj;
     c.hashes.push(hash);
     c.rows.push(Row {
         block,
@@ -1615,6 +1624,10 @@ fn state_transition(
         b.header.base_fee,
         releases,
     )?;
+    // batch 34i M1: the header's fee_burned claim must equal the applied
+    // base charges — scaffold while FEES_ACTIVE is false (0 == 0), bites at
+    // activation. A lying header is rejected here AND in boot replay.
+    check_header_fee_burned(&b.header, &b.body.txs)?;
     if let Some(claimed) = b.header.state_root {
         let actual = state_root_v03(proj);
         if actual != claimed {

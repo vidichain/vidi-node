@@ -67,6 +67,66 @@ pub const FEE_WEIGHT_PER_OP: u64 = 64;
 pub const FEE_TARGET_WEIGHT: u64 = (MAX_BLOCK_BYTES as u64) / 2;
 /// base_fee clamp ceiling (spec §6.2).
 pub const FEE_BASE_CAP: u64 = 1_000_000_000;
+/// h=1 base fee (spec §6.2): the genesis HEADER carries base_fee 0, but the
+/// first MINED block's adjustment base is this constant (batch 34i M1,
+/// user-approved 2026-11-20). The auditor declares a chain's fee ruleset
+/// from its h=1 header base_fee: 0 = pre-activation chain, this value =
+/// activated chain.
+pub const FEE_BASE_INITIAL: u64 = 1000;
+
+/// Fee-base adjustment (spec §6.2, batch 34i M1): integer-only, ±max(1,
+/// prev>>3) around the target weight, clamped to [0, FEE_BASE_CAP]. `prev`
+/// is the previous block's header base_fee; `w_prev` its body weight (Σ
+/// tx_weight of the block's txs). No floats anywhere (red line).
+pub fn next_base_fee(prev: u64, w_prev: u64) -> u64 {
+    let delta = 1.max(prev >> 3);
+    let next = if w_prev > FEE_TARGET_WEIGHT {
+        prev.checked_add(delta).unwrap_or(FEE_BASE_CAP)
+    } else if w_prev < FEE_TARGET_WEIGHT {
+        prev.saturating_sub(delta)
+    } else {
+        prev
+    };
+    next.min(FEE_BASE_CAP)
+}
+
+/// The base fee block `height` must carry: h=1 is the special case (the
+/// genesis header's base_fee is 0 and there is no previous block to adjust
+/// from — the first mined block starts at [`FEE_BASE_INITIAL`]); h>=2
+/// adjusts from the previous header's base_fee and the previous body weight.
+pub fn expected_base_fee(height: u64, prev_base_fee: u64, prev_weight: u64) -> u64 {
+    if height == 1 {
+        FEE_BASE_INITIAL
+    } else {
+        next_base_fee(prev_base_fee, prev_weight)
+    }
+}
+
+/// Batch 34i M1: the header's `fee_burned` claim must equal the block's
+/// actual base charges — Σ base_fee × tx_weight(t) in checked arithmetic.
+/// A lying header fails closed here, identically in live acceptance, boot
+/// replay, and the auditor. Scaffold while FEES_ACTIVE is false (base fee 0
+/// ⇒ sum 0 ⇒ trivially satisfied); it bites the moment fees activate.
+pub fn check_header_fee_burned(header: &HeaderV03, txs: &[TxV03]) -> Result<(), String> {
+    let mut total: u64 = 0;
+    for t in txs {
+        let w = tx_weight(t)?;
+        let charge = header
+            .base_fee
+            .checked_mul(w)
+            .ok_or_else(|| "base charge overflow (base_fee × weight)".to_string())?;
+        total = total
+            .checked_add(charge)
+            .ok_or_else(|| "fee_burned sum overflow".to_string())?;
+    }
+    if header.fee_burned != total {
+        return Err(format!(
+            "header fee_burned {} != applied base charges {} (fail-closed)",
+            header.fee_burned, total
+        ));
+    }
+    Ok(())
+}
 /// chain id — DERIVED SOURCE (batch 34d): the single network constant lives
 /// in `keys::CHAIN_ID` (adjacent to `keys::NETWORK`, one flip site per
 /// network migration); this alias keeps the historical name compiling.
@@ -3551,5 +3611,108 @@ mod tests {
         let mut bad = v.clone();
         bad.block_hash = fake_hash(2);
         assert!(!verify_vouch(&bad, &pk).unwrap());
+    }
+}
+
+/// Batch 34i M1: the fee-base adjustment schedule — the KAT table from the
+/// construction order (every value integer-derived, no floats), the h=1
+/// special case, and the fee_burned claim check.
+#[cfg(test)]
+mod fee_adjustment_tests {
+    use super::*;
+
+    #[test]
+    fn next_base_fee_kat_table() {
+        // prev=0 & empty block: decrease floors at 0 (0 - max(1,0) saturates)
+        assert_eq!(next_base_fee(0, 0), 0);
+        // prev=0 & over-target block: increase from zero starts at exactly 1
+        assert_eq!(next_base_fee(0, MAX_BLOCK_BYTES as u64), 1);
+        // prev=1000 & empty: 1000 - max(1,125) = 875
+        assert_eq!(next_base_fee(1000, 0), 875);
+        // prev=1000 & full: 1000 + 125 = 1125
+        assert_eq!(next_base_fee(1000, MAX_BLOCK_BYTES as u64), 1125);
+        // prev=1e9 & over-target: the cap clamps 1e9 + 125e6 back to 1e9
+        assert_eq!(next_base_fee(FEE_BASE_CAP, MAX_BLOCK_BYTES as u64), FEE_BASE_CAP);
+        // prev=1 & empty: the floor eats the whole step (1 - 1 = 0)
+        assert_eq!(next_base_fee(1, 0), 0);
+        // exactly at target: unchanged
+        assert_eq!(next_base_fee(1000, FEE_TARGET_WEIGHT), 1000);
+        assert_eq!(next_base_fee(0, FEE_TARGET_WEIGHT), 0);
+    }
+
+    #[test]
+    fn expected_base_fee_h1_is_the_initial_constant() {
+        // h=1 ignores the genesis header's base fee (0) entirely
+        assert_eq!(expected_base_fee(1, 0, 0), FEE_BASE_INITIAL);
+        assert_eq!(expected_base_fee(1, FEE_BASE_CAP, MAX_BLOCK_BYTES as u64), FEE_BASE_INITIAL);
+        assert_eq!(FEE_BASE_INITIAL, 1000, "user-approved initial (h=1)");
+        // h>=2 follows the schedule from the previous header's base fee
+        assert_eq!(expected_base_fee(2, FEE_BASE_INITIAL, 0), 875);
+        assert_eq!(expected_base_fee(2, FEE_BASE_INITIAL, MAX_BLOCK_BYTES as u64), 1125);
+    }
+
+    fn assembled_header(base_fee: u64, fee_burned: u64, tx: Option<TxV03>) -> HeaderV03 {
+        // FEES_ACTIVE=false fail-closes assemble against ANY fee (header AND
+        // tx fee fields), so the unit builds the header DIRECTLY — plain
+        // data; this fn checks the claim against the txs, not the hash.
+        HeaderV03 {
+            height: 50,
+            prev: [0u8; 32],
+            ts: 1,
+            bits: 4,
+            unit: UnitV03 {
+                seed: [0u8; 32],
+                nonce: 0,
+                prompt_sha: [0u8; 32],
+                toks: vec![],
+                logits_digest: [0u8; 32],
+                pow_digest: [0u8; 32],
+            },
+            miner: [1u8; 33],
+            tx_count: tx.as_ref().map_or(0, |_| 1),
+            tx_root: [0u8; 32],
+            state_root: None,
+            seals_count: 0,
+            seals_root: [0u8; 32],
+            vouches_count: 0,
+            vouches_root: [0u8; 32],
+            base_fee,
+            fee_burned,
+        }
+    }
+
+    #[test]
+    fn fee_burned_claim_check_accepts_honest_and_refuses_liars() {
+        let (_sk, pk) = keys::keypair_from_seed(&[0x41u8; 32]);
+        let tx = TxV03 {
+            kind: TX_KIND_SEND,
+            from: addr_bytes_of_pk(&pk),
+            nonce: 0,
+            fee: 60_000,
+            to: [7u8; 33],
+            amount: 1_000,
+            ops: vec![],
+            first_pk: Some(pk.clone()),
+            sig: Vec::new(),
+        };
+        let base_fee = 1_000u64;
+        let charge = base_fee.checked_mul(tx_weight(&tx).unwrap()).unwrap();
+        // honest header: fee_burned == the applied base charge
+        let honest = assembled_header(base_fee, charge, Some(tx.clone()));
+        check_header_fee_burned(&honest, std::slice::from_ref(&tx)).expect("honest claim");
+        // liar (under-claims): typed refusal naming both sides
+        let liar = assembled_header(base_fee, charge - 1, Some(tx.clone()));
+        let err = check_header_fee_burned(&liar, std::slice::from_ref(&tx))
+            .expect_err("an under-claiming header must refuse");
+        assert!(
+            err.contains("header fee_burned") && err.contains("fail-closed"),
+            "typed lie refusal: {err}"
+        );
+        // liar (over-claims)
+        let liar2 = assembled_header(base_fee, charge + 1, Some(tx.clone()));
+        assert!(check_header_fee_burned(&liar2, std::slice::from_ref(&tx)).is_err());
+        // zero-fee scaffold: empty txs with a zero claim pass trivially
+        let zero = assembled_header(0, 0, None);
+        check_header_fee_burned(&zero, &[]).expect("the FEES_ACTIVE=false scaffold");
     }
 }

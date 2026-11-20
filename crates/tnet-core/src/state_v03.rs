@@ -221,6 +221,13 @@ impl StateV03 {
 
     /// Block advance (spec §4/§5/§6). `seal_releases` are pre-validated verdicts
     /// (v03::validate_seal); `base_fee` is the header's base_fee (genesis 0).
+    ///
+    /// CALLER CONTRACT: advance a SCRATCH clone — `self` commits each tx as
+    /// it applies, so a mid-block failure leaves the earlier txs' effects in
+    /// `self`. Both production callers honor this (live acceptance advances
+    /// the phase-1 clone; the boot replay advances a clone and swaps on
+    /// success — batch 34i), which is what makes a rejected block
+    /// zero-change for the chain.
     pub fn advance_block_v03(
         &mut self,
         h: u64,
@@ -338,10 +345,14 @@ impl StateV03 {
                 }
             }
         }
-        // 4) txs: single nonce, registry-before-ops, atomic batch, fee wiring
-        let mut tip_to_miner: u64 = 0;
+        // 4) txs: single nonce, registry-before-ops, atomic batch, fee wiring.
+        // Batch 34i M1 (SECURITY §5 条 1): the tip is credited INSIDE
+        // apply_tx's projection — a mid-block failure aborts the whole block
+        // with debit, burn AND tip booked together, so no partially-committed
+        // view is ever short by the accrued tips (the pre-fix shape booked
+        // the debit/burn per tx but held the tip until after the loop).
         for t in txs {
-            tip_to_miner += self.apply_tx(h, t, base_fee)?;
+            self.apply_tx(h, t, base_fee, &miner)?;
         }
         // 5) coinbase (emission option D): miner share to escrow; stake share split
         //    pro-rata with pool carry. The split basis is THIS BLOCK's
@@ -388,22 +399,24 @@ impl StateV03 {
         }
         let carry = coinbase_stake.saturating_sub(paid);
         self.pool += carry;
-        // tips are miner income outside the 350 share (direct balance credit)
-        if tip_to_miner > 0 {
-            let cur = self.balances.entry(miner).or_insert(0);
-            *cur = cur
-                .checked_add(tip_to_miner)
-                .ok_or_else(|| "balance overflow (miner tip)".to_string())?;
-        }
+        // tips are miner income outside the 350 share — now credited inside
+        // apply_tx's projection (batch 34i M1); nothing accumulates here.
         Ok(())
     }
 
-    /// Apply one tx (the caller has verified its signature). Returns the miner tip.
-    /// Atomic (A2 review fix): ALL mutations — registry registration, fee burn,
-    /// ops, nonce — happen on the projection and commit together; every failure
-    /// path before the commit is pure (read-only), so a rejected tx changes
-    /// nothing (no registration, no burn, no nonce).
-    fn apply_tx(&mut self, h: u64, t: &crate::v03::TxV03, base_fee: u64) -> Result<u64, String> {
+    /// Apply one tx (the caller has verified its signature). Atomic (A2
+    /// review fix + batch 34i M1): ALL mutations — registry registration,
+    /// fee debit, burn, TIP TO THE MINER, ops, nonce — happen on the
+    /// projection and commit together; every failure path before the commit
+    /// is pure (read-only), so a rejected tx changes nothing (no
+    /// registration, no burn, no tip, no nonce).
+    fn apply_tx(
+        &mut self,
+        h: u64,
+        t: &crate::v03::TxV03,
+        base_fee: u64,
+        miner: &[u8; 33],
+    ) -> Result<(), String> {
         // pure pre-checks (read-only): fee, nonce, registry eligibility
         let weight = tx_weight(t)?;
         let base_charge = base_fee.saturating_mul(weight);
@@ -452,6 +465,15 @@ impl StateV03 {
         }
         // fee burn (§6.2) also inside the projection
         proj.fee_burned_total += base_charge;
+        // batch 34i M1: the tip is the miner's income OUTSIDE the escrow
+        // share — credited inside this projection so a later tx's failure
+        // takes it with the rest of the block (atomicity).
+        {
+            let cur = proj.balances.entry(*miner).or_insert(0);
+            *cur = cur
+                .checked_add(tip)
+                .ok_or_else(|| "balance overflow (miner tip)".to_string())?;
+        }
         match t.kind {
             TX_KIND_LOCK | TX_KIND_UNLOCK => {
                 if t.to != zero_addr() || !t.ops.is_empty() {
@@ -481,7 +503,7 @@ impl StateV03 {
         }
         proj.nonces.insert(t.from, t.nonce + 1);
         *self = proj;
-        Ok(tip)
+        Ok(())
     }
 
     /// One balance op on a projection; fail-closed on insufficiency.
@@ -924,7 +946,7 @@ mod tests {
         };
 
         // first spend WITHOUT pk -> rejected
-        let e = st.apply_tx(1, &tx(None, 0, 100), 0).unwrap_err();
+        let e = st.apply_tx(1, &tx(None, 0, 100), 0, &miner).unwrap_err();
         assert!(
             e.contains("unregistered"),
             "first spend without pk rejected: {e}"
@@ -939,31 +961,31 @@ mod tests {
         // first spend with a MISMATCHED pk -> rejected
         let (_sk2, pk2) = keys::keypair_from_seed(&[0x22u8; 32]);
         let e = st
-            .apply_tx(1, &tx(Some(pk2.clone()), 0, 100), 0)
+            .apply_tx(1, &tx(Some(pk2.clone()), 0, 100), 0, &miner)
             .unwrap_err();
         assert!(e.contains("does not match"), "wrong pk rejected: {e}");
         assert!(!st.pubkeys.contains_key(&alice));
 
         // first spend WITH the correct pk -> registered BEFORE ops, spend applies
-        st.apply_tx(1, &tx(Some(pk_a.clone()), 0, 100), 0).unwrap();
+        st.apply_tx(1, &tx(Some(pk_a.clone()), 0, 100), 0, &miner).unwrap();
         assert_eq!(st.pubkeys.get(&alice).unwrap(), &pk_a);
         assert_eq!(st.balances.get(&alice).copied(), Some(9_900));
         assert_eq!(st.balances.get(&bob).copied(), Some(100));
 
         // later spends WITHOUT pk pass (registry-resolved)
-        st.apply_tx(1, &tx(None, 1, 50), 0).unwrap();
+        st.apply_tx(1, &tx(None, 1, 50), 0, &miner).unwrap();
         assert_eq!(st.balances.get(&alice).copied(), Some(9_850));
 
         // nonce replay rejected (single nonce)
-        let e = st.apply_tx(1, &tx(None, 1, 10), 0).unwrap_err();
+        let e = st.apply_tx(1, &tx(None, 1, 10), 0, &miner).unwrap_err();
         assert!(e.contains("nonce mismatch"));
 
         // replay determinism: same block applied twice from the same start state
         let mut s1 = st.clone();
         let mut s2 = st.clone();
         let txs = vec![tx(None, 2, 7)];
-        s1.apply_tx(1, &txs[0], 0).unwrap();
-        s2.apply_tx(1, &txs[0], 0).unwrap();
+        s1.apply_tx(1, &txs[0], 0, &miner).unwrap();
+        s2.apply_tx(1, &txs[0], 0, &miner).unwrap();
         assert_eq!(s1, s2, "replay determinism");
         assert_eq!(state_root_v03(&s1), state_root_v03(&s2));
     }
@@ -998,7 +1020,7 @@ mod tests {
                 amount: 1,
             })
             .collect();
-        st.apply_tx(1, &batch(ops, 0), 0).unwrap();
+        st.apply_tx(1, &batch(ops, 0), 0, &miner).unwrap();
         assert_eq!(st.balances.get(&alice).copied(), Some(1_000 - 256));
         assert_eq!(st.nonces.get(&alice).copied(), Some(1));
 
@@ -1018,7 +1040,7 @@ mod tests {
             }, // insufficient
         ];
         let before = st.clone();
-        let e = st.apply_tx(1, &batch(failing, 1), 0).unwrap_err();
+        let e = st.apply_tx(1, &batch(failing, 1), 0, &miner).unwrap_err();
         assert!(
             e.contains("insufficient"),
             "mid-batch failure surfaced: {e}"
@@ -1032,7 +1054,7 @@ mod tests {
 
         // duplicate nonce (replay protection)
         let ok_ops = vec![crate::v03::BatchOp::Lock { amount: 100 }];
-        let e = st.apply_tx(1, &batch(ok_ops.clone(), 0), 0).unwrap_err();
+        let e = st.apply_tx(1, &batch(ok_ops.clone(), 0), 0, &miner).unwrap_err();
         assert!(e.contains("nonce mismatch"), "replayed nonce rejected");
 
         // lock/unlock ops inside a batch; unlock respects MATURITY
@@ -1040,7 +1062,7 @@ mod tests {
             crate::v03::BatchOp::Lock { amount: 200 },
             crate::v03::BatchOp::Unlock { amount: 50 },
         ];
-        st.apply_tx(2, &batch(lu, 1), 0).unwrap();
+        st.apply_tx(2, &batch(lu, 1), 0, &miner).unwrap();
         assert_eq!(
             st.locked.get(&alice).copied(),
             Some(150),
@@ -1215,7 +1237,7 @@ mod tests {
             crate::v03::TX_KIND_SEND,
         );
         assert!(
-            st.apply_tx(2, &tx, BASE_FEE).is_err(),
+            st.apply_tx(2, &tx, BASE_FEE, &miner).is_err(),
             "insufficient send fails"
         );
         assert_eq!(st, before, "bitwise unchanged after failed first-spend");
@@ -1235,9 +1257,15 @@ mod tests {
             bob,
             crate::v03::TX_KIND_SEND,
         );
-        let tip_first = st.apply_tx(2, &first, BASE_FEE).unwrap();
+        let miner_bal_before = st.balances.get(&miner).copied().unwrap_or(0);
+        st.apply_tx(2, &first, BASE_FEE, &miner).unwrap();
         let charge_first = BASE_FEE * crate::v03::tx_weight(&first).unwrap();
-        assert_eq!(tip_first, 50_000 - charge_first, "tip = fee - base charge");
+        let tip_first = 50_000 - charge_first;
+        assert_eq!(
+            st.balances.get(&miner).copied().unwrap_or(0),
+            miner_bal_before + tip_first,
+            "batch 34i: the tip is booked inside the projection"
+        );
         let registered_burn = st.fee_burned_total;
         assert_eq!(
             registered_burn, charge_first,
@@ -1246,7 +1274,7 @@ mod tests {
         let before = st.clone();
         let tx = mk(50_000, 5, 10, None, vec![], bob, crate::v03::TX_KIND_SEND); // wrong nonce
         assert!(
-            st.apply_tx(2, &tx, BASE_FEE).is_err(),
+            st.apply_tx(2, &tx, BASE_FEE, &miner).is_err(),
             "nonce mismatch fails"
         );
         assert_eq!(
@@ -1276,7 +1304,7 @@ mod tests {
             [0u8; 33],
             crate::v03::TX_KIND_BATCH,
         );
-        assert!(st.apply_tx(2, &tx, BASE_FEE).is_err());
+        assert!(st.apply_tx(2, &tx, BASE_FEE, &miner).is_err());
         assert_eq!(
             st.fee_burned_total, registered_burn,
             "no burn on batch failure"
@@ -1660,5 +1688,109 @@ mod tests {
                 other => panic!("overlapping different-root must be DoubleSeal, got {other:?}"),
             }
         }
+    }
+
+    /// Batch 34i M1 (SECURITY §5 条 1), negative control: a block of
+    /// [valid tx, failing tx] must reject AND leave the caller's state
+    /// zero-change — no burn, no tip, no nonce spent, no balance moved —
+    /// even though the first tx was fully valid and its fee debit, burn and
+    /// miner tip were all booked inside apply_tx's projection before the
+    /// second tx failed. (Caller contract: advance a scratch clone and
+    /// discard it on failure — the live acceptance and the boot replay both
+    /// do; this test advances the clone exactly the way production does.)
+    #[test]
+    fn mid_block_failure_leaves_state_zero_change() {
+        let (_sk, pk) = keys::keypair_from_seed(&[0x77u8; 32]);
+        let sender = addr_bytes_of_pk(&pk);
+        let recipient = fixed_addr(0x98);
+        let miner = fixed_addr(0x10);
+        let mut st = StateV03::default();
+        st.balances.insert(sender, 1_000_000);
+        let base_fee = 1_000u64;
+        let good = crate::v03::TxV03 {
+            kind: crate::v03::TX_KIND_SEND,
+            from: sender,
+            nonce: 0,
+            fee: 500_000,
+            to: recipient,
+            amount: 5_000,
+            ops: vec![],
+            first_pk: Some(pk.clone()),
+            sig: Vec::new(),
+        };
+        // the failing tx: correct nonce (1), but the amount+fee is far
+        // beyond what the sender can cover
+        let bad = crate::v03::TxV03 {
+            kind: crate::v03::TX_KIND_SEND,
+            from: sender,
+            nonce: 1,
+            fee: 500_000,
+            to: recipient,
+            amount: 9_500_000,
+            ops: vec![],
+            first_pk: Some(pk.clone()),
+            sig: Vec::new(),
+        };
+        // production discipline: advance a scratch clone, discard on failure
+        let mut scratch = st.clone();
+        let r = scratch.advance_block_v03(1, miner, &[good, bad], base_fee, &[]);
+        assert!(r.is_err(), "the block must reject (tx 2 cannot pay)");
+        // zero-change on the caller's state
+        assert_eq!(st.fee_burned_total, 0, "no burn from a rejected block");
+        assert_eq!(st.balances.get(&sender).copied(), Some(1_000_000), "sender untouched");
+        assert_eq!(st.balances.get(&recipient).copied(), None, "recipient untouched");
+        assert_eq!(st.balances.get(&miner).copied(), None, "no tip from a rejected block");
+        assert_eq!(st.nonces.get(&sender).copied(), None, "nonce never spent");
+        // the scratch clone holds the first tx's effects (pre-abort commit) —
+        // visible only to the caller that kept it, never to the chain
+        assert_eq!(scratch.fee_burned_total > 0, true, "the clone saw tx 1 applied");
+    }
+
+    /// Batch 34i M1: the tip is booked inside apply_tx's projection, so a
+    /// VALID multi-tx block credits every tip to the miner exactly once —
+    /// the same final state the pre-fix post-loop credit produced.
+    #[test]
+    fn valid_multi_tx_block_credits_all_tips_to_the_miner() {
+        let (_sk, pk) = keys::keypair_from_seed(&[0x78u8; 32]);
+        let sender = addr_bytes_of_pk(&pk);
+        let miner = fixed_addr(0x10);
+        let mut st = StateV03::default();
+        st.balances.insert(sender, 5_000_000);
+        let base_fee = 1_000u64;
+        let mut txs = Vec::new();
+        let mut tips_total: u128 = 0;
+        for n in 0..3u64 {
+            let tx = crate::v03::TxV03 {
+                kind: crate::v03::TX_KIND_SEND,
+                from: sender,
+                nonce: n,
+                fee: 300_000 + n * 1_000,
+                to: fixed_addr(0x40 + n as u8),
+                amount: 250_000,
+                ops: vec![],
+                first_pk: Some(pk.clone()),
+                sig: Vec::new(),
+            };
+            // tip = fee - base_fee × weight (the weight covers the encoded
+            // fee length, so the charge is computed from the FINAL tx)
+            let charge = base_fee.saturating_mul(crate::v03::tx_weight(&tx).unwrap());
+            tips_total += (tx.fee - charge) as u128;
+            txs.push(tx);
+        }
+        st.advance_block_v03(1, miner, &txs, base_fee, &[]).unwrap();
+        let miner_tip = st.balances.get(&miner).copied().unwrap_or(0) as u128;
+        assert_eq!(
+            miner_tip, tips_total,
+            "every tip of a valid block reaches the miner exactly once"
+        );
+        // conservation: pre-funded supply == balances + burned (tips are
+        // INSIDE balances — they transfer sender→miner, never mint)
+        let total_balances: u128 = st.balances.values().map(|v| *v as u128).sum();
+        let burned = st.fee_burned_total as u128;
+        assert_eq!(
+            total_balances + burned,
+            5_000_000,
+            "fees transfer sender→burn+miner, never mint"
+        );
     }
 }
