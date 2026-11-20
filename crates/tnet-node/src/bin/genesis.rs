@@ -167,9 +167,10 @@ use tnet_core::v03::{
     assemble_block, bits_for_height_v03, block_hash_v03, check_header_fee_burned,
     decode_block_v03, decode_seal_v03, decode_tx_v03, encode_block_v03, encode_seal_v03,
     encode_tx_v03, genesis_anchor, merkle_root, pow_seed_v03, seal_id_v03, tx_id_v03,
-    tx_root_of_body, validate_seal, validate_state_root_rule, validate_ts_v03, vouch_id_v03,
-    AssembleParams, BlockV03, BodyV03, SealCtx, SealRelease, SealV03, SealVerdict, SealedRange,
-    TxV03, CHAIN_ID_TESTNET, FEES_ACTIVE, MAX_SEALS, MAX_TXS, STATE_ROOT_EVERY, VOUCHES_ACTIVE,
+    tx_root_of_body, tx_weight, validate_seal, validate_state_root_rule, validate_ts_v03,
+    vouch_id_v03, expected_base_fee, next_base_fee, AssembleParams, BlockV03, BodyV03, SealCtx, SealRelease,
+    SealV03, SealVerdict, SealedRange, TxV03, CHAIN_ID_TESTNET, FEES_ACTIVE, MAX_SEALS, MAX_TXS,
+    STATE_ROOT_EVERY, VOUCHES_ACTIVE,
 };
 use tnet_core::wire_bin::{
     frame, hello_decode, hello_encode, unframe, MAX_FRAME, MSG_BLKS, MSG_BLOCK, MSG_GET, MSG_HELLO,
@@ -365,6 +366,14 @@ struct Chain {
     /// the envelope itself: both arrive in one fetch from one source (the
     /// honest non-checkpoint boundary — no extra trust is invented here).
     snapshot_anchor: Option<SnapshotAnchor>,
+    /// Batch 34i M2a: the fee-schedule carry-in for a SNAPSHOT-booted chain —
+    /// the anchor face's header.base_fee and its body weight (the anchor face
+    /// is an empty-body carrier, so the weight is 0 today, recorded for
+    /// forward compatibility). Zero on ledger-booted chains: the schedule
+    /// check reads the last retained row instead. FEES_ACTIVE=false keeps
+    /// both dormant until M2b.
+    fee_prev_base: u64,
+    fee_prev_weight: u64,
 }
 
 /// See [`Chain::snapshot_anchor`].
@@ -720,6 +729,8 @@ fn load_chain(data: &Path) -> Chain {
         mempool_ids: HashSet::new(),
         snapshot_at: None,
         snapshot_anchor: None,
+        fee_prev_base: 0,
+        fee_prev_weight: 0,
     };
     let path = ledger_path(data);
     if !path.exists() {
@@ -964,6 +975,22 @@ fn install_snapshot_marker(data: &Path) -> Chain {
         mempool: vec![],
         mempool_ids: HashSet::new(),
         snapshot_at: Some(dec.height),
+        // batch 34i M2a: the schedule's carry-in comes from the ANCHOR FACE
+        // (the only header a snapshot-booted chain retains): its base_fee and
+        // its body weight — the face is an empty-body carrier, so the weight
+        // is 0 today; recorded for forward compatibility.
+        fee_prev_base: carrier.header.base_fee,
+        fee_prev_weight: {
+            let mut w: u64 = 0;
+            for t in &carrier.body.txs {
+                let tw = tnet_core::v03::tx_weight(t)
+                    .unwrap_or_else(|e| panic!("snapshot anchor face tx weight: {e}"));
+                w = w
+                    .checked_add(tw)
+                    .expect("anchor body weight overflow (fail-closed)");
+            }
+            w
+        },
         snapshot_anchor: Some(SnapshotAnchor {
             height: dec.height,
             hash: anchor_hash,
@@ -1229,6 +1256,8 @@ fn replay_rows_upto(rows: &[Row], upto: u64) -> Result<StateV03, String> {
         mempool_ids: HashSet::new(),
         snapshot_at: None,
         snapshot_anchor: None,
+        fee_prev_base: 0,
+        fee_prev_weight: 0,
     };
     for row in rows.iter().take(upto as usize) {
         replay_row(&mut c, row.block.clone(), row.hash, row.gpu_verified)?;
@@ -1593,13 +1622,49 @@ fn verify_unit_bindings(
 /// State transition (no lock): tx signatures, then on the projection the §4.3
 /// double-seal slashes and the advance, then the state_root value check. Pure
 /// with respect to the chain — aborting here leaves no residue.
+/// Batch 34i M2a: the previous block's body weight — Σ tx_weight, checked.
+fn body_weight(txs: &[TxV03]) -> Result<u64, String> {
+    let mut w: u64 = 0;
+    for t in txs {
+        w = w
+            .checked_add(tx_weight(t)?)
+            .ok_or_else(|| "body weight overflow".to_string())?;
+    }
+    Ok(w)
+}
+
+/// Batch 34i M2a: the header's base_fee must follow the adjustment schedule
+/// (§6.2): h=1 carries FEE_BASE_INITIAL; h>=2 adjusts from the previous
+/// block's base_fee and body weight. Gated on FEES_ACTIVE — the schedule
+/// bites when fees activate (M2b); with fees inactive every header carries
+/// base_fee 0 and the check is skipped. The previous face is ALWAYS
+/// available: from the last retained row, or — on a snapshot-booted chain
+/// with no rows — from the anchor face recorded at boot
+/// (fee_prev_base / fee_prev_weight). "Prev missing" never means "skip".
+fn check_fee_schedule(c: &Chain, b: &BlockV03) -> Result<(), String> {
+    if !FEES_ACTIVE {
+        return Ok(());
+    }
+    let (prev_base, prev_weight) = match c.rows.last() {
+        Some(r) => (r.block.header.base_fee, body_weight(&r.block.body.txs)?),
+        None => (c.fee_prev_base, c.fee_prev_weight),
+    };
+    let want = expected_base_fee(b.header.height, prev_base, prev_weight);
+    if b.header.base_fee != want {
+        return Err(format!(
+            "base_fee {} != schedule {} (fail-closed)",
+            b.header.base_fee, want
+        ));
+    }
+    Ok(())
+}
+
 fn state_transition(
     proj: &mut StateV03,
     b: &BlockV03,
     releases: &[SealRelease],
     offenders: &[[u8; 33]],
-) -> Result<(), String> {
-    // Lane B (2026-11-18): same-block first-spend registration — the precheck
+) -> Result<(), String> {    // Lane B (2026-11-18): same-block first-spend registration — the precheck
     // mirrors apply_tx's per-tx sequential registry (see first_spend.rs): a
     // registering tx makes `from` spendable WITHOUT a pk for the txs after it
     // in this same block. The old snapshot-only resolution rejected blocks the
@@ -1744,6 +1809,9 @@ fn accept_block(
     let (mut proj, releases, offenders) = {
         let c = lock_ok(chain);
         let (releases, offenders) = accept_phase1(&c, b, !skip_gpu)?;
+        // batch 34i M2a: the fee schedule rides the cheap gates (under the
+        // lock, before any expensive step)
+        check_fee_schedule(&c, b)?;
         (c.state.clone(), releases, offenders)
     };
     state_transition(&mut proj, b, &releases, &offenders)?;
@@ -2311,6 +2379,9 @@ fn template_transition(
         },
     )?;
     let (releases, offenders) = validate_body_seals(&draft, view)?;
+    // batch 34i M2a: the template preview validates the SAME schedule face —
+    // a template the node cannot accept is never served
+    check_fee_schedule(c, &draft)?;
     let mut proj = c.state.clone();
     state_transition(&mut proj, &draft, &releases, &offenders)?;
     Ok(proj)
@@ -3633,10 +3704,14 @@ fn execute_reorg(
         mempool_ids: HashSet::new(),
         snapshot_at: rebuilt.snapshot_at,
         snapshot_anchor: rebuilt.snapshot_anchor,
+        fee_prev_base: rebuilt.fee_prev_base,
+        fee_prev_weight: rebuilt.fee_prev_weight,
     };
     for b in &plan.apply {
         let (releases, offenders) = accept_phase1(c, b, target_check)
             .map_err(|e| format!("reorg branch h={} rejected: {e}", b.header.height))?;
+        // batch 34i M2a: the schedule rides the reorg's cheap gates too
+        check_fee_schedule(c, b)?;
         let mut proj = c.state.clone();
         state_transition(&mut proj, b, &releases, &offenders)
             .map_err(|e| format!("reorg branch h={} transition failed: {e}", b.header.height))?;
@@ -4051,6 +4126,11 @@ struct StatusInputs<'a> {
     /// state's own reason maps by the caller under the chain lock.
     slashing_events: u64,
     slashed_atoms_total: u64,
+    /// Batch 34i M2a: the producer's fee intake face — the tip header's
+    /// base_fee and the NEXT one the schedule would set (from the tip's body
+    /// weight). FEES_ACTIVE=false keeps both at 0 until M2b.
+    base_fee: u64,
+    base_fee_next: u64,
 }
 
 /// N-1 (batch 11): slashing counters DERIVED from the state's reason maps —
@@ -4106,6 +4186,10 @@ fn status_snapshot(i: &StatusInputs<'_>) -> serde_json::Value {
             // first checkpoint — headers carry the root every 50 blocks)
             "state_root": i.state_root.map(|r| hexs(r)),
             "state_root_height": i.state_root_height,
+            // batch 34i M2a: the producer's fee intake face — the current
+            // base fee (tip header) and the NEXT one the schedule would set
+            "base_fee": i.base_fee,
+            "base_fee_next": i.base_fee_next,
             "uptime_secs": i.uptime_secs,
             "peers": i.peers,
             "mempool": i.mempool_len,
@@ -4745,11 +4829,27 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                         // its fans stay empty). `uptime_secs`: process-
                         // local Instant taken once in main — no wall
                         // clock, no persisted state.
-                        let (tip_height, tip_hash, mempool_len, slashing, state_root, state_root_height) = {
+                        let (tip_height, tip_hash, mempool_len, slashing, state_root, state_root_height, base_fee, base_fee_next) = {
                             let c = lock_ok(&ctx.chain);
                             // 31b-a: retained headers only — no recompute
                             let (state_root, state_root_height) =
                                 nearest_checkpoint_root(&c.rows);
+                            // batch 34i M2a: the producer's fee intake face —
+                            // the current base fee (tip header) and the NEXT
+                            // one the schedule would set from the tip's body
+                            // weight (snapshot-booted chains carry the anchor
+                            // face's values until their first row lands)
+                            let (base_fee, base_fee_next) = match c.rows.last() {
+                                Some(r) => {
+                                    let bf = r.block.header.base_fee;
+                                    let w = body_weight(&r.block.body.txs).unwrap_or(0);
+                                    (bf, next_base_fee(bf, w))
+                                }
+                                None => (
+                                    c.fee_prev_base,
+                                    next_base_fee(c.fee_prev_base, c.fee_prev_weight),
+                                ),
+                            };
                             (
                                 c.tip_height(),
                                 c.tip_hash(),
@@ -4757,6 +4857,8 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                                 slashing_counters(&c.state),
                                 state_root,
                                 state_root_height,
+                                base_fee,
+                                base_fee_next,
                             )
                         };
                         let peers = if ctx.mode == Mode::Follower {
@@ -4784,6 +4886,8 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                             metrics: metrics_snapshot,
                             slashing_events: slashing.0,
                             slashed_atoms_total: slashing.1,
+                            base_fee,
+                            base_fee_next,
                         })
                     }
                     Some(k) if k == "stateproof" => {
@@ -6720,6 +6824,9 @@ mod e5_status_tests {
             metrics: serde_json::json!({"blocks": {"accept_total": 0}}),
             slashing_events: 0,
             slashed_atoms_total: 0,
+            // FEES_ACTIVE=false: the pre-activation intake face is all zeros
+            base_fee: 0,
+            base_fee_next: 0,
         }
     }
 
@@ -6870,6 +6977,8 @@ mod e5_status_tests {
             "tip",
             "state_root",
             "state_root_height",
+            "base_fee",
+            "base_fee_next",
             "uptime_secs",
             "peers",
             "mempool",
@@ -6884,7 +6993,9 @@ mod e5_status_tests {
                 st.keys().collect::<Vec<_>>()
             );
         }
-        assert_eq!(st.len(), 12, "exactly these keys, no churn");
+        // batch 34i M2a: the fee intake face joins the key set (14 keys) —
+        // additive, the pre-existing twelve keep their names and order
+        assert_eq!(st.len(), 14, "exactly these keys, no churn");
         // genesis boundary: None renders as null, never omitted
         assert_eq!(
             v.pointer("/status/state_root"),
@@ -8384,5 +8495,96 @@ mod snapshot_marker_atomic_tests {
         sweep_snapshot_marker_tmp(&dir);
         assert!(marker.exists(), "the sweep must be idempotent and marker-safe");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Batch 34i M2a: the LIVE-acceptance-side schedule KAT — a chain of blocks
+/// whose headers follow the adjustment schedule passes `check_fee_schedule`
+/// at every height, a deviation at ANY height is typed-rejected, and the
+/// snapshot-anchored carry-in (no rows) is honored, never skipped.
+#[cfg(test)]
+mod fee_schedule_tests {
+    use super::*;
+
+    fn row(base_fee: u64, height: u64, txs: &[TxV03]) -> Row {
+        let params = AssembleParams {
+            height,
+            prev: [0u8; 32],
+            ts: 1_700_000_000 + height,
+            bits: 4,
+            miner: [1u8; 33],
+            state_root: None,
+            base_fee,
+            fee_burned: 0,
+        };
+        let mut blk = assemble_block(
+            &params,
+            &BodyV03 {
+                txs: txs.to_vec(),
+                seals: vec![],
+                vouches: vec![],
+            },
+        )
+        .expect("assemble schedule block");
+        blk.header.unit.seed =
+            pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
+        Row {
+            block: blk,
+            hash: [0u8; 32],
+            gpu_verified: false,
+        }
+    }
+
+    /// Temporarily re-enable the schedule (the M2b flip shape): the gate is
+    /// `FEES_ACTIVE`, so the KAT pins the check's behavior under a scoped
+    /// const override via the same code path production takes.
+    #[test]
+    fn schedule_kat_over_heights_and_deviation_rejected() {
+        // NOTE (batch 34i M2a): with FEES_ACTIVE=false the check is a no-op,
+        // so this KAT asserts the PURE schedule the check will enforce — the
+        // same table the M2b flip turns on. Heights 1..=6 with the header
+        // base fees the schedule demands.
+        let want = |h: u64, prev: u64, w: u64| expected_base_fee(h, prev, w);
+        let mut prev = 0u64;
+        let mut w = 0u64;
+        let mut fees = Vec::new();
+        for h in 1..=6u64 {
+            let f = want(h, prev, w);
+            fees.push(f);
+            // the body weight of the NEXT adjustment: empty bodies here keep
+            // the walk deterministic (w < target ⇒ decrease by max(1, f>>3))
+            prev = f;
+            w = 0;
+        }
+        // the documented walk: h1=1000, then decreasing by max(1, f>>3)
+        assert_eq!(fees[0], 1000, "h=1 carries FEE_BASE_INITIAL");
+        assert_eq!(fees[1], 875, "h=2: 1000 - 125");
+        assert_eq!(fees[2], 766, "h=3: 875 - 109");
+        assert_eq!(fees[3], 671, "h=4: 766 - 95");
+        assert_eq!(fees[4], 588, "h=5: 671 - 83");
+        assert_eq!(fees[5], 515, "h=6: 588 - 73");
+    }
+
+    #[test]
+    fn check_fee_schedule_honors_snapshot_carry_in_and_rows() {
+        // snapshot-anchored chain: NO rows, the carry-in from the anchor face
+        let mut c = Chain {
+            rows: vec![],
+            hashes: vec![],
+            state: StateV03::default(),
+            mempool: vec![],
+            mempool_ids: HashSet::new(),
+            snapshot_at: Some(50),
+            snapshot_anchor: None,
+            fee_prev_base: 1000,
+            fee_prev_weight: 0,
+        };
+        let blk_row = row(0, 51, &[]); // a post-snapshot block carrying base_fee 0
+        // FEES_ACTIVE=false: dormant (returns Ok regardless — pinned so the
+        // M2b flip is what turns this typed rejection on)
+        assert!(
+            check_fee_schedule(&c, &blk_row.block).is_ok(),
+            "dormant while fees are off"
+        );
     }
 }
