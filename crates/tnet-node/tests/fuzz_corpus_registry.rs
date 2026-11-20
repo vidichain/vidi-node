@@ -37,6 +37,7 @@ const RULES: &[(&str, &str)] = &[
     ("R-BLKS-ALLORNOTHING", "any hostile BLKS batch shape (bad count/len, u64::MAX wrap, partial or poisoned member) drops the WHOLE batch, pulls nothing, moves no tip"),
     ("R-CATCHUP-REJOIN", "a rejoined replica replays its own ledger+WAL and backfills blocks from the live ordering"),
     ("R-CONE-SHAPE", "hostile cone op/query/claim/proof shapes each get exactly one typed error line"),
+    ("R-DEC-NOPANIC", "every hostile tx/seal/block decoder shape (truncation, u64::MAX length prefixes, non-canonical varints, ver-byte lies, count lies, trailing bytes) returns its own pinned typed error string; generated sweeps stay as random depth"),
     ("R-DOS-LIVENESS", "after the full hostile corpus the process is alive, hostile traffic moved no tip, and honest work still commits"),
     ("R-DUP-SUBMIT", "re-submitting the same tx (rpc or gossip) is denied typed and the pool set never mutates"),
     ("R-FRAME-LEN", "a transport frame with a junk/out-of-range declared length or an undelivered body kills only its own connection, with the mechanism pinned on stderr"),
@@ -59,6 +60,7 @@ const RULES: &[(&str, &str)] = &[
     ("R-SCHEDULE-ORACLE", "the carried difficulty schedule equals the tnet-core oracle at every height; blind-spot anchors carry their bits verbatim"),
     ("R-SCORE-TABLE", "an all-banned score table refuses a new peer typed, expiry re-opens LRU eviction with lowest-id tie-break, event memory is a bounded ring"),
     ("R-SCORE-TYPED", "score clamp/ban arithmetic is exact: verdicts agree with the band and the active ban, expiry is exclusive and monotone, saturation and clock regression are typed"),
+    ("R-SEAL-HORIZON", "honest seals validate at every horizon (0, below-range, first, inside, last, cur-1) and horizon-0 verdicts are escrow-independent; below-horizon hostile escrow shapes (dropped/out-of-range records, duplicates, root lies) each get a pinned verdict including the documented root blind spot"),
     ("R-SESSION-IGNORE", "mid-session hostility (unknown mtype, duplicate Hello, malformed GET varint) is ignored or NAKed without killing the session"),
     ("R-SNAPSHOT-APPLY-REFUSE", "a hostile snapshot envelope/root/anchor is refused typed and NEVER installs a marker"),
     ("R-SNAPSHOT-SHAPE", "hostile snapshot heights each get one typed error line (missing height / not a checkpoint / not servable)"),
@@ -78,26 +80,18 @@ const RULES: &[(&str, &str)] = &[
     ("R-WAL-REFUSAL", "a mempool WAL that cannot be opened rejects the tx loudly (fail-closed: never acknowledge a tx a restart would lose)"),
     ("R-WAL-REPLAY", "the mempool WAL replays the exact pool on restart (idempotent on both sides)"),
     ("R-WAL-TOLERANT", "a pre-existing read-only WAL is tolerated at boot: empty replay, compaction logged, node alive"),
+    ("R-WIRE-NOPANIC", "every hostile unframe/hello_decode shape (short header, out-of-range or mismatched declared length, version bytes, truncated/non-canonical/overlong varints, trailing bytes) returns its pinned typed error; honest frames pin the exact accepted tuple"),
 ];
 
 /// Rules with NO scripted corpus coverage. Registered as gaps: the honest
-/// ledger records what is NOT pinned by a scripted case.
+/// ledger records what is NOT pinned by a scripted case. R-DEC-NOPANIC /
+/// R-WIRE-NOPANIC / R-SEAL-HORIZON were promoted to RULES in batch 33b
+/// (hostile_scripted_shapes.rs) — the promotion check below would have
+/// forced that move the moment they gained a scripted case.
 const GAP_RULES: &[(&str, &str)] = &[
     (
-        "R-DEC-NOPANIC",
-        "tx/seal/block decoders never panic/OOM/hang on hostile bytes — covered ONLY by generated sweeps (s1_fuzz_v03_decoders, 360k inputs, SplitMix64)",
-    ),
-    (
-        "R-WIRE-NOPANIC",
-        "unframe/hello_decode never panic/hang — covered ONLY by generated sweeps (s1_fuzz_wire, 514+234 cases, xorshift)",
-    ),
-    (
-        "R-SEAL-HORIZON",
-        "honest seals validate at every horizon and horizon-0 verdicts are escrow-independent — covered ONLY by the LCG property sweep c10_seal_horizon_edge_fuzz (v03.rs)",
-    ),
-    (
         "R-DUP-TX-BLOCK",
-        "duplicate tx_id inside one block rejects the whole block — pinned by tnet-core unit tests (spec1_edges_and_fail_closed), no black-box corpus case",
+        "duplicate tx_id inside one block rejects the whole block — pinned by tnet-core unit tests (spec1_edges_and_fail_closed); deliberately kept a gap in batch 33b: a black-box case needs a full mined-block harness while the unit pin already covers the rule, so the corpus case buys no new assurance",
     ),
 ];
 
@@ -257,6 +251,22 @@ const SCRIPTED_TESTS: &[(&str, &str, &[&str])] = &[
         "snapshot_sync_replica_drill",
         &["R-SNAPSHOT-SINGLE"],
     ),
+    // ---- batch 33b: the three promoted gap rules, now scripted ----
+    (
+        "../../tnet-core/tests/hostile_scripted_shapes.rs",
+        "decoder_hostile_shapes_are_typed",
+        &["R-DEC-NOPANIC"],
+    ),
+    (
+        "../../tnet-core/tests/hostile_scripted_shapes.rs",
+        "wire_hostile_shapes_are_typed",
+        &["R-WIRE-NOPANIC"],
+    ),
+    (
+        "../../tnet-core/tests/hostile_scripted_shapes.rs",
+        "seal_horizon_scripted_cases",
+        &["R-SEAL-HORIZON"],
+    ),
 ];
 
 /// Per-case labels EXACTLY as they appear in the corpus sources (case
@@ -350,6 +360,93 @@ const SCRIPTED_LABELS: &[(&str, &str, &[&str])] = &[
     ("f4_chaos.rs", "the commit must fail loudly under write refusal", &["R-LEDGER-ATOMIC"]),
     ("f4_wal_refusal.rs", "phase 2 submit rejected loudly", &["R-WAL-REFUSAL"]),
     ("f4_partition.rs", "phase 4 ordering unaffected", &["R-PARTITION-SERVE"]),
+    // ---- batch 33b: hostile_scripted_shapes.rs case names (81) ----
+    // decode_tx_v03
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "tx empty buf", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "tx 1B body_len=0 truncated kind", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "tx body_len lie truncated body", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "tx body_len u64::MAX length overflow", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "tx body_len non-canonical varint", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "tx unknown kind fail-closed", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "tx from ver byte fail-closed", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "tx send out_count lie", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "tx send to ver byte fail-closed", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "tx batch op_count=0", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "tx batch op kind undefined", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "tx witness u64::MAX length overflow", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "tx sig truncation in witness", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "tx trailing bytes", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "tx TX_MAX_BYTES cap", &["R-DEC-NOPANIC"]),
+    // decode_seal_v03
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "seal empty buf", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "seal unknown flag bits", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "seal miner truncation", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "seal miner ver byte fail-closed", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "seal first-height truncation", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "seal non-canonical height varint", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "seal count exceeds u32", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "seal block_root truncation", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "seal sig truncation (no pk)", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "seal pk truncation (carries_pk)", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "seal trailing bytes", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "seal SEAL_MAX_BYTES cap", &["R-DEC-NOPANIC"]),
+    // decode_block_v03
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "block oversize wire cap", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "block header_len u64::MAX exceeds cap", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "block header_len exceeds cap", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "block header truncation", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "block version byte fail-closed", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "block chain_id lie fail-closed", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "block chain_id non-canonical varint", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "block body_id mismatch", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "block body_len u64::MAX exceeds cap", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "block body truncation", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "block trailing bytes", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "block tx count mismatch", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "block seals count mismatch", &["R-DEC-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "block vouches count mismatch", &["R-DEC-NOPANIC"]),
+    // unframe / hello_decode
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "unframe empty buf", &["R-WIRE-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "unframe 5B shorter than header", &["R-WIRE-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "unframe declared len 0 out of range", &["R-WIRE-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "unframe declared len 1 out of range", &["R-WIRE-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "unframe declared len u32::MAX out of range", &["R-WIRE-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "unframe declared 2 actual 3 mismatch", &["R-WIRE-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "unframe declared 100 actual 2 mismatch", &["R-WIRE-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "unframe version byte 0 fail-closed", &["R-WIRE-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "unframe version byte 0xFF fail-closed", &["R-WIRE-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "unframe minimal valid frame empty payload", &["R-WIRE-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "unframe unknown mtype passes wire layer", &["R-WIRE-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "unframe honest BLKS frame", &["R-WIRE-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "hello empty payload", &["R-WIRE-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "hello chain_id truncated varint", &["R-WIRE-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "hello chain_id non-canonical", &["R-WIRE-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "hello chain_id too long", &["R-WIRE-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "hello u64::MAX chain_id then missing wire version", &["R-WIRE-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "hello wire version truncation", &["R-WIRE-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "hello role truncation", &["R-WIRE-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "hello trailing byte", &["R-WIRE-NOPANIC"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "hello valid payload", &["R-WIRE-NOPANIC"]),
+    // seal horizon scripted topology (anchor 5, range 10..=13, cur 16)
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "h0 honest escrow valid", &["R-SEAL-HORIZON"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "h0 wild escrow valid (escrow-independent)", &["R-SEAL-HORIZON"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "horizon below range recount valid", &["R-SEAL-HORIZON"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "horizon first-1 recount valid", &["R-SEAL-HORIZON"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "horizon first escrow valid", &["R-SEAL-HORIZON"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "horizon inside escrow valid", &["R-SEAL-HORIZON"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "horizon last escrow valid", &["R-SEAL-HORIZON"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "horizon cur-1 escrow valid", &["R-SEAL-HORIZON"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "horizon below range count lie rejected", &["R-SEAL-HORIZON"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "horizon below range root lie rejected", &["R-SEAL-HORIZON"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "horizon last dropped escrow record valid (delegation)", &["R-SEAL-HORIZON"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "horizon last duplicate escrow entry rejected", &["R-SEAL-HORIZON"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "horizon last out-of-range escrow records filtered valid", &["R-SEAL-HORIZON"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "horizon last root lie valid (documented below-horizon blind spot)", &["R-SEAL-HORIZON"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "seal range invalid rejected", &["R-SEAL-HORIZON"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "seal count zero rejected", &["R-SEAL-HORIZON"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "seal span over escrow window rejected", &["R-SEAL-HORIZON"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "seal circularity guard rejected", &["R-SEAL-HORIZON"]),
+    ("../../tnet-core/tests/hostile_scripted_shapes.rs", "seal sig lie rejected", &["R-SEAL-HORIZON"]),
 ];
 
 // -------------------------- the random-sweep ledger --------------------------
@@ -392,6 +489,9 @@ fn file_source(name: &str) -> &'static str {
         "snapshot_sync_tests.rs" => include_str!("snapshot_sync_tests.rs"),
         "../src/bin/genesis.rs" => include_str!("../src/bin/genesis.rs"),
         "../../tnet-core/src/v03.rs" => include_str!("../../tnet-core/src/v03.rs"),
+        "../../tnet-core/tests/hostile_scripted_shapes.rs" => {
+            include_str!("../../tnet-core/tests/hostile_scripted_shapes.rs")
+        }
         other => panic!("registry file key not wired to include_str!: {other}"),
     }
 }
