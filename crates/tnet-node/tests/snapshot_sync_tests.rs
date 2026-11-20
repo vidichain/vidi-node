@@ -701,13 +701,11 @@ fn chunked_transfer_audit_regressions() {
     miner[0] = 0x01;
     miner[1] = 0x5a;
     let miner_hex = to_hex(&miner);
-    let mut prev_hex = genesis_anchor_hex();
     let mut prev_ts = 0u64;
     for h in 1..=50u64 {
         let tpl = template_call(&addr_a, &miner_hex);
         let face = assemble_from_template(&tpl, prev_ts + 1);
-        let hash = submit_hit_ok(&addr_a, &face, h);
-        prev_hex = to_hex(&hash);
+        submit_hit_ok(&addr_a, &face, h);
         prev_ts += 1;
     }
 

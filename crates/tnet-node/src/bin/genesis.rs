@@ -166,7 +166,7 @@ use tnet_core::state_v03::{state_root_v03, StateV03};
 use tnet_core::v03::{
     assemble_block, bits_for_height_v03, block_hash_v03, decode_block_v03, decode_seal_v03,
     decode_tx_v03, encode_block_v03, encode_seal_v03, encode_tx_v03, genesis_anchor,
-    genesis_header, merkle_root, pow_seed_v03, seal_id_v03, tx_id_v03, tx_root_of_body,
+    merkle_root, pow_seed_v03, seal_id_v03, tx_id_v03, tx_root_of_body,
     validate_seal, validate_state_root_rule, validate_ts_v03, vouch_id_v03, AssembleParams,
     BlockV03, BodyV03, SealCtx, SealRelease, SealV03, SealVerdict, SealedRange, TxV03,
     CHAIN_ID_TESTNET, FEES_ACTIVE, MAX_SEALS, MAX_TXS, STATE_ROOT_EVERY, VOUCHES_ACTIVE,
@@ -6683,6 +6683,7 @@ mod s2_wal_tests {
 #[cfg(test)]
 mod e5_status_tests {
     use super::*;
+    use tnet_core::v03::genesis_header;
 
     /// Synthetic inputs only — no chain, no sockets, no locks. `tip_hash` is
     /// a promoted constant so the struct is 'static-clean.
