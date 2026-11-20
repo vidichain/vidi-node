@@ -300,6 +300,23 @@ fn snapshot_sync_replica_drill() {
                 tpl["state_root"].is_null(),
                 "h={h} is no checkpoint: state_root must be null ({tpl})"
             );
+            // 31b-a: at a NON-checkpoint tip (rows held, including the h=50
+            // checkpoint row) the status pair resolves to the NEAREST
+            // checkpoint — height 50, root sr50 — pinned once at h=53.
+            if h == 53 {
+                let r = rpc_raw(&addr_a, r#"{"status":null}"#);
+                assert_eq!(
+                    r.pointer("/status/state_root_height")
+                        .and_then(Value::as_u64),
+                    Some(50),
+                    "non-checkpoint tip 53 must name the nearest checkpoint height: {r}"
+                );
+                assert_eq!(
+                    r.pointer("/status/state_root").and_then(Value::as_str),
+                    Some(to_hex(&sr50.expect("sr50 captured at h=50")).as_str()),
+                    "non-checkpoint tip 53 must carry the nearest checkpoint root: {r}"
+                );
+            }
         }
         let face = assemble_from_template(&tpl, prev_ts + 1);
         let hash = submit_hit_ok(&addr_a, &face, h);
@@ -390,6 +407,20 @@ fn snapshot_sync_replica_drill() {
         "fresh replica must refuse to serve: {r}"
     );
 
+    // 31b-a genesis boundary: a fresh replica (tip 0, no rows) reports the
+    // null pair — the keys are always present, values null, never omitted
+    let r = rpc_raw(&addr_b, r#"{"status":null}"#);
+    assert_eq!(
+        r.pointer("/status/state_root"),
+        Some(&Value::Null),
+        "fresh replica state_root must be null: {r}"
+    );
+    assert_eq!(
+        r.pointer("/status/state_root_height"),
+        Some(&Value::Null),
+        "fresh replica state_root_height must be null: {r}"
+    );
+
     // tampered envelope refuses (one payload byte flipped)
     let mut env_bytes = tx::hex_to_bytes(&env).expect("envelope hex");
     let flip = env_bytes.len() - 33; // last payload byte, checksum untouched
@@ -439,6 +470,21 @@ fn snapshot_sync_replica_drill() {
         "honest install must succeed: {apply}"
     );
     assert_eq!(apply["snapshot_apply"]["height"].as_u64(), Some(50));
+
+    // 31b-a honest fast-sync limitation (spec: rows scan only): right after
+    // the install the replica holds NO rows — the h=50 checkpoint row is not
+    // among them, so the pair is null even though the marker knows the root.
+    let r = rpc_raw(&addr_b, r#"{"status":null}"#);
+    assert_eq!(
+        r.pointer("/status/state_root"),
+        Some(&Value::Null),
+        "fast-sync replica before tail replay: state_root null (rows scan only): {r}"
+    );
+    assert_eq!(
+        r.pointer("/status/state_root_height"),
+        Some(&Value::Null),
+        "fast-sync replica before tail replay: state_root_height null: {r}"
+    );
 
     // re-serve: byte-identical to what it installed (canonical cross-process)
     let r = rpc_raw(&addr_b, r#"{"snapshot":{"height":50}}"#);
@@ -574,5 +620,19 @@ fn snapshot_sync_replica_drill() {
         state_root_v03(&st),
         sr100,
         "snapshot + tail replay must land exactly on the h=100 header root"
+    );
+
+    // ---- 31b-a: the SOURCE (tip 100 — a checkpoint, all rows retained)
+    //      reports the checkpoint pair: (sr100, 100).
+    let r = rpc_raw(&addr_a, r#"{"status":null}"#);
+    assert_eq!(
+        r.pointer("/status/state_root_height").and_then(Value::as_u64),
+        Some(100),
+        "source state_root_height must be 100: {r}"
+    );
+    assert_eq!(
+        r.pointer("/status/state_root").and_then(Value::as_str),
+        Some(to_hex(&sr100).as_str()),
+        "source state_root must be the h=100 root: {r}"
     );
 }

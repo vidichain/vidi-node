@@ -161,12 +161,11 @@ use tnet_core::fork_choice::{
 use tnet_core::state_v03::{state_root_v03, StateV03};
 use tnet_core::v03::{
     assemble_block, bits_for_height_v03, block_hash_v03, decode_block_v03, decode_seal_v03,
-    decode_tx_v03, encode_block_v03, encode_seal_v03, encode_tx_v03, genesis_anchor, merkle_root,
-    pow_seed_v03, seal_id_v03, tx_id_v03, tx_root_of_body, validate_seal,
-    validate_state_root_rule, validate_ts_v03, vouch_id_v03, AssembleParams, BlockV03, BodyV03,
-    SealCtx, SealRelease, SealV03, SealVerdict, SealedRange, TxV03, CHAIN_ID_TESTNET,
-    FEES_ACTIVE, MAX_SEALS,
-    MAX_TXS, STATE_ROOT_EVERY, VOUCHES_ACTIVE,
+    decode_tx_v03, encode_block_v03, encode_seal_v03, encode_tx_v03, genesis_anchor,
+    genesis_header, merkle_root, pow_seed_v03, seal_id_v03, tx_id_v03, tx_root_of_body,
+    validate_seal, validate_state_root_rule, validate_ts_v03, vouch_id_v03, AssembleParams,
+    BlockV03, BodyV03, SealCtx, SealRelease, SealV03, SealVerdict, SealedRange, TxV03,
+    CHAIN_ID_TESTNET, FEES_ACTIVE, MAX_SEALS, MAX_TXS, STATE_ROOT_EVERY, VOUCHES_ACTIVE,
 };
 use tnet_core::wire_bin::{
     frame, hello_decode, hello_encode, unframe, MAX_FRAME, MSG_BLKS, MSG_BLOCK, MSG_GET, MSG_HELLO,
@@ -3711,6 +3710,12 @@ struct StatusInputs<'a> {
     mode: Mode,
     tip_height: u64,
     tip_hash: &'a [u8; 32],
+    /// 31b-a: the tip-or-below checkpoint's state root, taken from the
+    /// RETAINED headers only (zero recompute; None before the first
+    /// checkpoint — headers carry it every 50 blocks). Rendered as
+    /// hex-or-null; the keys are always present.
+    state_root: Option<&'a [u8; 32]>,
+    state_root_height: Option<u64>,
     mempool_len: usize,
     peers: usize,
     uptime_secs: u64,
@@ -3753,12 +3758,33 @@ fn slashing_counters(st: &StateV03) -> (u64, u64) {
 /// clock or env of its own. The RPC branch is the only state reader; it hands
 /// over scalars and writes the returned Value as one line. Additive verb —
 /// every other verb and the unknown-verb fallthrough are untouched.
+/// 31b-a: the tip-or-below checkpoint's state root, from the RETAINED
+/// headers only (zero recompute, zero disk; O(checkpoint window) <= 50).
+/// None before the first checkpoint — including a fast-sync replica whose
+/// checkpoint row is not held locally (the marker is not a row; spec:
+/// rows scan only).
+fn nearest_checkpoint_root(rows: &[Row]) -> (Option<[u8; 32]>, Option<u64>) {
+    rows.iter()
+        .rev()
+        .find_map(|row| {
+            row.block
+                .header
+                .state_root
+                .map(|r| (Some(r), Some(row.block.header.height)))
+        })
+        .unwrap_or((None, None))
+}
+
 fn status_snapshot(i: &StatusInputs<'_>) -> serde_json::Value {
     serde_json::json!({
         "status": {
             "mode": i.mode.label(),
             "role": i.mode.role(),
             "tip": { "height": i.tip_height, "hash": hexs(i.tip_hash) },
+            // 31b-a: hex-or-null, keys always present (null before the
+            // first checkpoint — headers carry the root every 50 blocks)
+            "state_root": i.state_root.map(|r| hexs(r)),
+            "state_root_height": i.state_root_height,
             "uptime_secs": i.uptime_secs,
             "peers": i.peers,
             "mempool": i.mempool_len,
@@ -4398,13 +4424,18 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                         // its fans stay empty). `uptime_secs`: process-
                         // local Instant taken once in main — no wall
                         // clock, no persisted state.
-                        let (tip_height, tip_hash, mempool_len, slashing) = {
+                        let (tip_height, tip_hash, mempool_len, slashing, state_root, state_root_height) = {
                             let c = lock_ok(&ctx.chain);
+                            // 31b-a: retained headers only — no recompute
+                            let (state_root, state_root_height) =
+                                nearest_checkpoint_root(&c.rows);
                             (
                                 c.tip_height(),
                                 c.tip_hash(),
                                 c.mempool.len(),
                                 slashing_counters(&c.state),
+                                state_root,
+                                state_root_height,
                             )
                         };
                         let peers = if ctx.mode == Mode::Follower {
@@ -4420,6 +4451,8 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                             mode: ctx.mode,
                             tip_height,
                             tip_hash: &tip_hash,
+                            state_root: state_root.as_ref(),
+                            state_root_height,
                             mempool_len,
                             peers,
                             uptime_secs: started.elapsed().as_secs(),
@@ -5560,6 +5593,8 @@ mod e5_status_tests {
             mode,
             tip_height: 7,
             tip_hash: &[0xab_u8; 32],
+            state_root: None,
+            state_root_height: None,
             mempool_len: 5,
             peers: 2,
             uptime_secs: 3601,
@@ -5703,6 +5738,110 @@ mod e5_status_tests {
         assert_eq!(
             v["status"]["metrics"], m,
             "metrics snapshot projects verbatim"
+        );
+    }
+
+    #[test]
+    fn status_key_set_is_stable_with_the_state_root_pair() {
+        // 31b-a: the two new keys are ALWAYS present (null before the first
+        // checkpoint — never omitted), and the top-level key set does not
+        // churn.
+        let i = synthetic(Mode::Ordering);
+        let v = status_snapshot(&i);
+        let st = v["status"].as_object().expect("status object");
+        for k in [
+            "mode",
+            "role",
+            "tip",
+            "state_root",
+            "state_root_height",
+            "uptime_secs",
+            "peers",
+            "mempool",
+            "gpu",
+            "listeners",
+            "metrics",
+            "slashing",
+        ] {
+            assert!(
+                st.contains_key(k),
+                "status key {k} missing (keys: {:?})",
+                st.keys().collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(st.len(), 12, "exactly these keys, no churn");
+        // genesis boundary: None renders as null, never omitted
+        assert_eq!(
+            v.pointer("/status/state_root"),
+            Some(&serde_json::Value::Null)
+        );
+        assert_eq!(
+            v.pointer("/status/state_root_height"),
+            Some(&serde_json::Value::Null)
+        );
+    }
+
+    #[test]
+    fn status_projects_the_checkpoint_root_when_present() {
+        static SR: [u8; 32] = [0x5a_u8; 32];
+        let mut i = synthetic(Mode::Ordering);
+        i.state_root = Some(&SR);
+        i.state_root_height = Some(50);
+        let v = status_snapshot(&i);
+        assert_eq!(
+            v.pointer("/status/state_root").and_then(serde_json::Value::as_str),
+            Some(hexs(&SR).as_str()),
+            "the checkpoint root projects as hex"
+        );
+        assert_eq!(
+            v.pointer("/status/state_root_height")
+                .and_then(serde_json::Value::as_u64),
+            Some(50)
+        );
+    }
+
+    #[test]
+    fn nearest_checkpoint_root_scans_the_retained_headers() {
+        // genesis boundary: no rows at all (tip 0) -> the null pair
+        assert_eq!(nearest_checkpoint_root(&[]), (None, None));
+        let base = genesis_header();
+        let mk = |h: u64, root: Option<[u8; 32]>| -> Row {
+            let mut header = base.clone();
+            header.height = h;
+            header.state_root = root;
+            Row {
+                block: BlockV03 {
+                    header,
+                    body: BodyV03 {
+                        txs: vec![],
+                        seals: vec![],
+                        vouches: vec![],
+                    },
+                },
+                hash: [0_u8; 32],
+                gpu_verified: false,
+            }
+        };
+        // non-checkpoint tip 53 with the h=50 checkpoint below -> (root, 50)
+        let rows = vec![
+            mk(50, Some([0x5a_u8; 32])),
+            mk(51, None),
+            mk(52, None),
+            mk(53, None),
+        ];
+        assert_eq!(
+            nearest_checkpoint_root(&rows),
+            (Some([0x5a_u8; 32]), Some(50))
+        );
+        // a checkpoint tip carries its own root
+        let rows = vec![
+            mk(50, Some([0x5a_u8; 32])),
+            mk(99, None),
+            mk(100, Some([0xa5_u8; 32])),
+        ];
+        assert_eq!(
+            nearest_checkpoint_root(&rows),
+            (Some([0xa5_u8; 32]), Some(100))
         );
     }
 }
