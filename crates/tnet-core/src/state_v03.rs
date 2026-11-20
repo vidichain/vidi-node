@@ -111,9 +111,31 @@ fn state_leaf(comp: StateLeafComp, key: &[u8], value: u64) -> [u8; 32] {
 /// raw tuple order (addr, amount, mature_height); escrow by (addr, credited
 /// height); slashing evidence under one tag with distinct keys. Scale
 /// assumption <= 10^6 accounts (<2s per checkpoint) — spec §10.
+///
+/// GEN-7 P2 (batch 34i M2a, user-approved): ZERO-value BALANCES leaves do
+/// not enter the root. The pre-amendment face — zero balances included —
+/// survives as [`state_root_v03_legacy`] for the auditor's pre-activation
+/// chains only. A zero balance is not a holding: an account that spent its
+/// last atom stops being a leaf (it can re-enter by holding again).
 pub fn state_root_v03(st: &StateV03) -> [u8; 32] {
+    merkle_root(&collect_state_leaves(st, false))
+}
+
+/// The PRE-P2 face: zero-value BALANCES leaves INCLUDED. Audit-only —
+/// vidi-verify uses it to re-audit pre-activation chains whose checkpoint
+/// headers pin this legacy derivation. Never change its inputs.
+pub fn state_root_v03_legacy(st: &StateV03) -> [u8; 32] {
+    merkle_root(&collect_state_leaves(st, true))
+}
+
+fn collect_state_leaves(st: &StateV03, legacy: bool) -> Vec<[u8; 32]> {
     let mut leaves: Vec<[u8; 32]> = Vec::new();
     for (addr, bal) in &st.balances {
+        // GEN-7 P2: zero-value balance leaves stay out of the live root
+        // (the legacy audit face keeps them)
+        if !legacy && *bal == 0 {
+            continue;
+        }
         leaves.push(state_leaf(StateLeafComp::Balances, addr, *bal));
     }
     for (addr, amt) in &st.locked {
@@ -178,7 +200,7 @@ pub fn state_root_v03(st: &StateV03) -> [u8; 32] {
         leaves.push(state_leaf(StateLeafComp::Slashed, &key, *total));
     }
     leaves.push(state_leaf(StateLeafComp::FeePool, b"fee_pool", st.fee_pool));
-    merkle_root(&leaves)
+    leaves
 }
 
 impl StateV03 {

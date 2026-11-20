@@ -166,7 +166,61 @@ pub fn fee_pool_leaf(fee_pool: u64) -> [u8; 32] {
 /// sealed ranges in stored `Vec` order. This is a line-for-line mirror of the
 /// traversal in `state_root_v03`; the root-equality tests are the guard that
 /// the mirror never drifts.
+///
+/// GEN-7 P2 (batch 34i M2a): ZERO-value BALANCES leaves do not enter the
+/// sequence — matching the live root. The pre-amendment sequence (zero
+/// balances included) is [`state_leaves_legacy`], the auditor's face for
+/// pre-activation chains.
 pub fn state_leaves(st: &StateV03) -> Vec<[u8; 32]> {
+    let mut leaves: Vec<[u8; 32]> = Vec::new();
+    for (addr, bal) in &st.balances {
+        // GEN-7 P2: zero-value balance leaves stay out (live root face)
+        if *bal == 0 {
+            continue;
+        }
+        leaves.push(balance_leaf(addr, *bal));
+    }
+    for (addr, amt) in &st.locked {
+        leaves.push(locked_leaf(addr, *amt));
+    }
+    for (addr, n) in &st.nonces {
+        leaves.push(nonce_leaf(addr, *n));
+    }
+    let mut unlocking = st.unlocking.clone();
+    unlocking.sort();
+    for (addr, amt, mature) in &unlocking {
+        leaves.push(unlocking_leaf(addr, *amt, *mature));
+    }
+    leaves.push(pool_leaf(st.pool));
+    leaves.push(burned_leaf(st.burned));
+    for (addr, entries) in &st.escrow {
+        for (eh, amt) in entries {
+            leaves.push(escrow_leaf(addr, *eh, *amt));
+        }
+    }
+    for (addr, pk) in &st.pubkeys {
+        leaves.push(pubkey_leaf(addr, pk));
+    }
+    for (addr, ranges) in &st.sealed_ranges {
+        for r in ranges {
+            // leaf inputs FROZEN (slice b): count/sig/pk stay out of the tree
+            leaves.push(sealed_leaf(addr, r.first, r.last, &r.block_root));
+        }
+    }
+    for (addr, (total, height)) in &st.slashed {
+        leaves.push(slashed_leaf(0x01, addr, *total, *height));
+    }
+    for (addr, (total, height)) in &st.slashed_double_seal {
+        leaves.push(slashed_leaf(0x02, addr, *total, *height));
+    }
+    leaves.push(fee_pool_leaf(st.fee_pool));
+    leaves
+}
+
+/// The PRE-P2 leaf sequence: zero-value BALANCES leaves INCLUDED. Audit-only
+/// mirror of [`state_root_v03_legacy`] — the root-equality test pins the
+/// mirror against it. Never change its inputs.
+pub fn state_leaves_legacy(st: &StateV03) -> Vec<[u8; 32]> {
     let mut leaves: Vec<[u8; 32]> = Vec::new();
     for (addr, bal) in &st.balances {
         leaves.push(balance_leaf(addr, *bal));
@@ -194,7 +248,6 @@ pub fn state_leaves(st: &StateV03) -> Vec<[u8; 32]> {
     }
     for (addr, ranges) in &st.sealed_ranges {
         for r in ranges {
-            // leaf inputs FROZEN (slice b): count/sig/pk stay out of the tree
             leaves.push(sealed_leaf(addr, r.first, r.last, &r.block_root));
         }
     }
@@ -276,8 +329,22 @@ pub enum AccountField {
 
 /// Leaves preceding the Escrow component in tag order: balances + locked +
 /// nonces + unlocking + the pool/burned scalar pair.
+// GEN-7 P2 (batch 34i M2a): zero-value BALANCE entries hold no leaf. Every
+// index below counts balances through these two helpers so the indexes and
+// the leaf sequence can never disagree about which balances are leaves.
+fn nonzero_balances_before(st: &StateV03, addr: &[u8; 33]) -> usize {
+    st.balances
+        .range(..*addr)
+        .filter(|(_, v)| **v != 0)
+        .count()
+}
+
+fn nonzero_balance_count(st: &StateV03) -> usize {
+    st.balances.values().filter(|v| **v != 0).count()
+}
+
 fn escrow_base(st: &StateV03) -> usize {
-    st.balances.len() + st.locked.len() + st.nonces.len() + st.unlocking.len() + 2
+    nonzero_balance_count(st) + st.locked.len() + st.nonces.len() + st.unlocking.len() + 2
 }
 
 /// Total number of leaves preceding the Pubkeys component in tag order:
@@ -295,20 +362,22 @@ fn pubkey_base(st: &StateV03) -> usize {
 pub fn account_leaf_index(st: &StateV03, field: AccountField, addr: &[u8; 33]) -> Option<usize> {
     match field {
         AccountField::Balance => {
-            if !st.balances.contains_key(addr) {
-                return None;
+            // GEN-7 P2: a ZERO balance holds no leaf — there is nothing to
+            // prove about a holding that does not exist
+            match st.balances.get(addr) {
+                Some(v) if *v != 0 => Some(nonzero_balances_before(st, addr)),
+                _ => None,
             }
-            Some(st.balances.range(..*addr).count())
         }
         AccountField::Locked => {
-            let base = st.balances.len();
+            let base = nonzero_balance_count(st);
             if !st.locked.contains_key(addr) {
                 return None;
             }
             Some(base + st.locked.range(..*addr).count())
         }
         AccountField::Nonce => {
-            let base = st.balances.len() + st.locked.len();
+            let base = nonzero_balance_count(st) + st.locked.len();
             if !st.nonces.contains_key(addr) {
                 return None;
             }
@@ -334,7 +403,7 @@ pub fn unlocking_leaf_index(st: &StateV03, addr: &[u8; 33], mature: u64) -> Opti
     let pos = unlocking
         .iter()
         .position(|(a, _, m)| a == addr && *m == mature)?;
-    Some(st.balances.len() + st.locked.len() + st.nonces.len() + pos)
+    Some(nonzero_balance_count(st) + st.locked.len() + st.nonces.len() + pos)
 }
 
 /// Canonical leaf index of `addr`'s escrow entry credited at `credited_h`
