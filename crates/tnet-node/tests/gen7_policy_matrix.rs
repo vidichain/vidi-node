@@ -56,7 +56,7 @@
 //! job; the state layer sees pre-verified txs, so dummy sigs are fine.
 
 use tnet_core::keys;
-use tnet_core::state_v03::{state_root_v03, zero_addr, StateV03};
+use tnet_core::state_v03::{state_root_v03, state_root_v03_legacy, zero_addr, StateV03};
 use tnet_core::v03::{addr_bytes_of_pk, BatchOp, TxV03, TX_KIND_BATCH, TX_KIND_SEND};
 
 /// Synthetic address (ver byte + a repeated tag); the state layer never
@@ -104,7 +104,7 @@ fn keypair(seed: u8) -> Vec<u8> {
 /// the daily bloat estimate. When either policy lands, this test is flipped
 /// in the same change (see the FLIP PROTOCOL in the module docs).
 #[test]
-fn pin_current_zero_amount_send_mints_zero_balance_leaves() {
+fn pin_zero_sends_commit_tx_effects_but_the_live_root_stops_witnessing_them() {
     let pk = keypair(0xA7);
     let from = addr_bytes_of_pk(&pk);
     let rcpt = plain_addr(0x71);
@@ -112,10 +112,11 @@ fn pin_current_zero_amount_send_mints_zero_balance_leaves() {
     let mut st = StateV03::default();
     let root_before = state_root_v03(&st);
 
-    // (1) the finding: accepted from an unfunded address, entries minted
+    // (1) UNCHANGED tx-level effects: accepted from an unfunded address,
+    // zero entries minted, nonce consumed, pk registered
     let tx = zero_send(from, 0, rcpt, Some(pk.clone()));
     st.advance_block_v03(1, miner, &[tx], 0, &[])
-        .expect("GEN-7 pin: a zero-amount send from an address with no balance entry is accepted today");
+        .expect("the zero-amount send stays accepted (tx-level face untouched by P2)");
     assert_eq!(
         st.balances.get(&from),
         Some(&0),
@@ -132,16 +133,26 @@ fn pin_current_zero_amount_send_mints_zero_balance_leaves() {
         "the first-spend pk is registered (tx-level effects all commit)"
     );
 
-    // (2) the root moved — and by exactly the zero entries' own leaves
+    // (2) FLIPPED (batch 34i M2a): the LIVE root no longer witnesses the
+    // zero entries — pruning them returns the root to the pre-send value
+    // (the root moved only by the nonce leaf). The LEGACY face still
+    // witnesses them: that is exactly what the auditor's pre-activation
+    // replay pins.
     let root_after = state_root_v03(&st);
-    assert_ne!(root_after, root_before, "the zero-amount send moved the state root");
+    assert_ne!(root_after, root_before, "the nonce leaf moved the live root");
     let mut pruned = st.clone();
     pruned.balances.remove(&from);
     pruned.balances.remove(&rcpt);
-    assert_ne!(
+    assert_eq!(
         state_root_v03(&pruned),
         root_after,
-        "today each zero-valued Balances entry is a witnessed leaf of the state root (the bloat surface)"
+        "P2: the live root holds no leaves for the zero-valued entries"
+    );
+    assert_eq!(state_root_v03(&pruned), root_before, "pruned, the live root is the pre-send root");
+    assert_ne!(
+        state_root_v03_legacy(&st),
+        state_root_v03_legacy(&pruned),
+        "the LEGACY face still witnesses the zero entries (frozen audit surface)"
     );
 
     // (3) repeatable at will — even from the zero entry just minted (the
