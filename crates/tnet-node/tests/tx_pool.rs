@@ -489,3 +489,117 @@ fn tx_pool_rpc_submit_gossip_relay_and_dedupe() {
     // ---- phase 7: kids Drop kills every child on this AND the panic path ----
     println!("txpool: phase 7 done; children stopped by the Drop guard");
 }
+
+// ---- batch 31a: scripted duplicate-submit sequence (Orien methodology —
+// sequenced attacks over random single shots). Wiring-order fact: the submit
+// rate limiter sits BEFORE the tx_id dedupe, so duplicates consume submit
+// budget; this drill pins the DEDUPE semantics under repetition — the pool
+// set never mutates, ids never change, and a duplicate of a pooled tx is
+// denied with the same typed err before and after new admissions.
+#[test]
+fn duplicate_submit_sequence_never_mutates_the_pool() {
+    let _fleet = common::FleetLock::acquire("tx_pool");
+    let mut kids = Kids::new();
+    let dir_o = unique_dir("ordering-dupseq");
+    let rpc_o_r = common::reserve_port();
+    let rpc_o = addr_of(rpc_o_r.port());
+    drop(rpc_o_r);
+    kids.spawn("ordering", &dir_o, &rpc_o, None, None);
+    wait_rpc_ready(&rpc_o);
+
+    let seed: [u8; 32] = std::array::from_fn(|i| (i as u8) + 7);
+    let (sk, pk) = keys::keypair_from_seed(&seed);
+    let from = addr_bytes_of_pk(&pk);
+    let mk = |nonce: u64, amount: u64, tag: u8| -> (String, String) {
+        let mut t = TxV03 {
+            kind: TX_KIND_SEND,
+            from,
+            nonce,
+            fee: 0,
+            to: fixed_addr(tag),
+            amount,
+            ops: vec![],
+            first_pk: Some(pk.clone()),
+            sig: Vec::new(),
+        };
+        signed_tx(&sk, &pk, &mut t);
+        (
+            to_hex(&tx_id_v03(&t).expect("tx id")),
+            to_hex(&encode_tx_v03(&t).expect("encode tx")),
+        )
+    };
+
+    let submit = |face: &str| -> Value {
+        rpc_call(&rpc_o, &format!(r#"{{"submit":{{"tx":"{face}"}}}}"#))
+    };
+
+    let (id1, face1) = mk(0, 1_000, 0xB1);
+    let r = submit(&face1);
+    assert_eq!(
+        r.get("ok").and_then(Value::as_bool),
+        Some(true),
+        "first admit must succeed: {r}"
+    );
+    let pool = wait_pool_size(&rpc_o, 1);
+    assert_eq!(pool["ids"][0].as_str(), Some(id1.as_str()));
+
+    // storm: 20 exact duplicates of tx1 — every one the same typed deny
+    // (the deny reply is {"err": …} with NO ok key — assert the err directly)
+    for i in 0..20 {
+        let r = submit(&face1);
+        assert!(
+            r.get("ok").and_then(Value::as_bool).is_none(),
+            "duplicate #{i} must not carry ok=true: {r}"
+        );
+        assert!(
+            r["err"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("duplicate:"),
+            "duplicate #{i} must carry the typed dedupe err: {r}"
+        );
+    }
+    let pool = wait_pool_size(&rpc_o, 1);
+    assert_eq!(
+        pool["ids"][0].as_str(),
+        Some(id1.as_str()),
+        "pool holds exactly tx1 after the storm"
+    );
+
+    // a distinct tx inside the storm window must still admit: dedupe denies
+    // never poison the pool or the admission path
+    let (id2, face2) = mk(1, 2_000, 0xB2);
+    let r = submit(&face2);
+    assert_eq!(
+        r.get("ok").and_then(Value::as_bool),
+        Some(true),
+        "distinct tx must admit after the storm: {r}"
+    );
+    wait_pool_size(&rpc_o, 2);
+
+    // duplicates of BOTH pooled txs deny identically; the pool set is
+    // byte-identical to {id1, id2} — nothing evicted, nothing reordered away
+    for face in [&face1, &face2] {
+        let r = submit(face);
+        assert!(
+            r.get("ok").and_then(Value::as_bool).is_none()
+                && r["err"]
+                    .as_str()
+                    .unwrap_or("")
+                    .starts_with("duplicate:"),
+            "re-duplicate must deny with the typed dedupe err: {r}"
+        );
+    }
+    let pool = wait_pool_size(&rpc_o, 2);
+    let ids: std::collections::HashSet<&str> = pool["ids"]
+        .as_array()
+        .unwrap_or_else(|| panic!("pool missing ids: {pool}"))
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        ids.contains(id1.as_str()) && ids.contains(id2.as_str()) && ids.len() == 2,
+        "pool ids must still be exactly the two admitted txs: {pool}"
+    );
+    println!("txpool: duplicate sequence done — the pool set never mutated");
+}

@@ -462,6 +462,44 @@ fn snapshot_sync_replica_drill() {
         "double install must refuse: {r}"
     );
 
+    // ---- batch 31a scripted sequence: a hostile apply AFTER the install
+    //      must refuse and leave the installed marker byte-identical (the
+    //      refusal rides the one-install rule, never a corruption-driven
+    //      rewrite), with the original snapshot still served byte-identical
+    //      afterwards.
+    let marker_b = dir_b.join("snapshot_state.json");
+    let marker_before =
+        std::fs::read(&marker_b).expect("marker must exist after the install");
+    let mut tampered2 = tx::hex_to_bytes(&env).expect("envelope hex");
+    let last = tampered2.len() - 1;
+    tampered2[last] ^= 0x80;
+    let r = rpc_raw(
+        &addr_b,
+        &format!(
+            r#"{{"snapshot_apply":{{"envelope":"{}","root":"{}","anchor":{}}}}}"#,
+            to_hex(&tampered2),
+            to_hex(&sr50),
+            anchor
+        ),
+    );
+    assert_eq!(
+        r["snapshot_apply"]["ok"].as_bool(),
+        Some(false),
+        "hostile apply after install must refuse: {r}"
+    );
+    let marker_after =
+        std::fs::read(&marker_b).expect("marker must survive the hostile apply");
+    assert_eq!(
+        marker_before, marker_after,
+        "a refused apply must not touch the installed marker"
+    );
+    let r = rpc_raw(&addr_b, r#"{"snapshot":{"height":50}}"#);
+    assert_eq!(
+        r["snapshot"]["envelope"].as_str(),
+        Some(env.as_str()),
+        "original snapshot must still be served byte-identical after the hostile apply"
+    );
+
     // block acceptance refuses while fast-synced: the stale h=1 hit would
     // pass every shape check, so the refusal must name the snapshot guard
     let r = submit_hit(&addr_b, &faces[0]);

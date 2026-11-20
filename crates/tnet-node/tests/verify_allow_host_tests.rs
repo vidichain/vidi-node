@@ -1220,3 +1220,97 @@ fn vah_row12_malformed_counter_counts_shape_failures_only() {
     );
     cleanup(rig);
 }
+
+/// Row 13 (batch 31a): the gate is STATELESS per hit — a scripted
+/// same-host variant sequence (exact -> padded -> port-zero -> exact ->
+/// trailing-space -> exact) must keep admits as admits and drops as drops
+/// with no carry-over: a hostile variant never poisons a later exact
+/// nominee, and an admitted nominee never relaxes the check for later
+/// variants. Every hit is still adjudicated end to end via the configured
+/// fallback.
+#[test]
+fn vah_row13_same_host_variant_sequence_never_poisons_the_gate() {
+    let _fleet = common::FleetLock::acquire("vah");
+    let exe = env!("CARGO_BIN_EXE_vidid-genesis");
+    let cfg = honest_slot();
+    let fallback = spawn_fake_miner(common::reserve_port(), cfg.clone());
+    let rig = rig(exe, Some(&fallback)); // allow set = {127.0.0.1}
+
+    let counters = |rig: &Rig| -> (u64, u64) {
+        let resp = rpc_call_to(
+            &rig.ordering_rpc,
+            "{\"status\":null}",
+            Duration::from_secs(10),
+        )
+        .unwrap_or_else(|e| panic!("vah r13: status rpc: {e}"));
+        let vd = &resp["status"]["metrics"]["verify_delegation"];
+        let dropped = vd["nominee_dropped_total"].as_u64().unwrap_or_else(|| {
+            panic!("vah r13: nominee_dropped_total missing/not u64: {resp}")
+        });
+        let malformed = vd["nominee_malformed_total"]
+            .as_u64()
+            .unwrap_or_else(|| {
+                panic!("vah r13: nominee_malformed_total missing/not u64: {resp}")
+            });
+        (dropped, malformed)
+    };
+
+    // variants over the fallback's own host:port (in-set by construction).
+    // Shape semantics pinned here: a LEADING space stays inside the host
+    // field (well-formed, allowlist drop), while a TRAILING space lands in
+    // the port field and breaks the u16 parse (malformed path, never a
+    // drop) — the sequence proves the two refusal classes never blur.
+    let exact = fallback.addr.clone(); // in set -> nominee admitted
+    let padded = format!(" {exact}"); // host " 127.0.0.1" -> well-formed, allowlist drop
+    let padded2 = format!("{exact} "); // port "59336 " -> u16 parse fails -> MALFORMED
+    let port_zero = "127.0.0.1:0"; // same host, port 0 -> host-level admit (row 8)
+    let seq = [
+        (exact.clone(), 0, 0),
+        (padded, 1, 0),
+        (port_zero.to_string(), 1, 0),
+        (exact.clone(), 1, 0), // legal AGAIN after a hostile variant
+        (padded2, 1, 1),       // trailing space = malformed, not a drop
+        (exact.clone(), 1, 1), // legal again: still admitted
+    ];
+    // OBSERVABLE (the degrade semantics — same lesson as rows 3/9): the HIT
+    // is accepted regardless (ok=true every step); the gate verdict lives in
+    // the drop counter + loud line (and the malformed counter for shape
+    // failures), and the fake miner serves exactly one verify per hit
+    // whether the nominee was admitted (primary) or dropped (fallback walk).
+
+    for (i, (nominee, want_drops, want_malformed)) in seq.iter().enumerate() {
+        let n = i + 1;
+        let (tip_height, tip_hash) = get_tip(&rig.ordering_rpc)
+            .unwrap_or_else(|e| panic!("vah r13: tip before hit {n}: {e}"));
+        let block = build_hit_block(tip_height + 1, &tip_hash, drill_miner(), base_toks());
+        arm_honest(&cfg, &block);
+        let hitr = submit_hit(
+            &rig.ordering_rpc,
+            &block.0,
+            Some(nominee.as_str()),
+            Duration::from_secs(120),
+        )
+        .unwrap_or_else(|e| panic!("vah r13: hit {n} rpc: {e}"));
+        assert_eq!(
+            hitr["hitr"]["ok"].as_bool(),
+            Some(true),
+            "vah r13: hit {n} must be accepted regardless of the nominee (degrade): {hitr}"
+        );
+        assert_eq!(
+            counters(&rig),
+            (*want_drops, *want_malformed),
+            "vah r13: after hit {n} dropped must be {want_drops}, malformed {want_malformed}"
+        );
+        assert_eq!(
+            fallback.requests.load(Ordering::SeqCst),
+            i + 1,
+            "vah r13: the fake miner serves exactly one verify per hit"
+        );
+        assert_eq!(
+            loud_count(&rig.dir),
+            *want_drops as usize,
+            "vah r13: one loud drop line per dropped variant"
+        );
+    }
+    cleanup(rig);
+}
