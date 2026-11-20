@@ -661,3 +661,246 @@ fn snapshot_sync_replica_drill() {
         "source state_root must be the h=100 root: {r}"
     );
 }
+
+#[test]
+fn chunked_transfer_audit_regressions() {
+    // Batch 34a audit regressions, through the REAL rpc face:
+    // P0 — a put with total=0 (or an out-of-range index) is a typed
+    //      refusal, never a panic, and the node keeps answering.
+    // P1 — an honestly-served envelope staged under a RELABELED height
+    //      directory must commit to a typed refusal (the installed height
+    //      is the envelope's own, never the directory's), leaving the
+    //      marker absent and the staging area intact — and the honest
+    //      transfer under its true height still commits afterwards.
+    let _lock = common::FleetLock::acquire("chunked_transfer_audit_regressions");
+    let uniq = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir_a = std::env::temp_dir().join(format!("chunksrc_{uniq}"));
+    let dir_b = std::env::temp_dir().join(format!("chunkrep_{uniq}"));
+    std::fs::create_dir_all(&dir_a).expect("source data dir");
+    std::fs::create_dir_all(&dir_b).expect("replica data dir");
+
+    let guard_a = common::reserve_port();
+    let guard_g = common::reserve_port();
+    let guard_b = common::reserve_port();
+    let addr_a = format!("127.0.0.1:{}", guard_a.port());
+    let gossip_a = format!("127.0.0.1:{}", guard_g.port());
+    let addr_b = format!("127.0.0.1:{}", guard_b.port());
+
+    let mut src = Kid { node: None };
+    drop(guard_a);
+    drop(guard_g);
+    src.spawn(&dir_a, &addr_a, Some(&gossip_a));
+    wait_rpc_ready(&addr_a);
+
+    let mut miner = [0u8; 33];
+    miner[0] = 0x01;
+    miner[1] = 0x5a;
+    let miner_hex = to_hex(&miner);
+    let mut prev_hex = genesis_anchor_hex();
+    let mut prev_ts = 0u64;
+    for h in 1..=50u64 {
+        let tpl = template_call(&addr_a, &miner_hex);
+        let face = assemble_from_template(&tpl, prev_ts + 1);
+        let hash = submit_hit_ok(&addr_a, &face, h);
+        prev_hex = to_hex(&hash);
+        prev_ts += 1;
+    }
+
+    // serve the h=50 checkpoint both ways; the anchor must be identical on
+    // both faces (the chunked metadata carries the same face authority)
+    let serve = rpc_raw(&addr_a, r#"{"snapshot":{"height":50}}"#);
+    assert_eq!(serve["snapshot"]["ok"].as_bool(), Some(true), "serve: {serve}");
+    let root = serve["snapshot"]["state_root"].as_str().expect("root").to_string();
+    let anchor = serve["snapshot"]["anchor"].clone();
+    let meta = rpc_raw(&addr_a, r#"{"snapshot_chunk":{"height":50}}"#);
+    assert_eq!(
+        meta["snapshot_chunk"]["ok"].as_bool(),
+        Some(true),
+        "chunk metadata: {meta}"
+    );
+    let total = meta["snapshot_chunk"]["total"].as_u64().expect("total");
+    let croot50 = meta["snapshot_chunk"]["chunk_root"]
+        .as_str()
+        .expect("chunk_root")
+        .to_string();
+    assert_eq!(meta["snapshot_chunk"]["anchor"], anchor, "anchor identical on both faces");
+    let mf: Vec<[u8; 32]> = meta["snapshot_chunk"]["manifest"]
+        .as_array()
+        .expect("manifest")
+        .iter()
+        .map(|m| hex32(m.as_str().expect("manifest hex")))
+        .collect();
+    assert_eq!(mf.len() as u64, total);
+    let root_bytes = hex32(&root);
+
+    // fetch chunk 0 and stage it honestly under h=50
+    let c0 = rpc_raw(
+        &addr_a,
+        &format!(r#"{{"snapshot_chunk":{{"height":50,"index":0}}}}"#),
+    );
+    assert_eq!(c0["snapshot_chunk"]["ok"].as_bool(), Some(true), "chunk 0: {c0}");
+    assert_eq!(c0["snapshot_chunk"]["total"].as_u64(), Some(total));
+    let chunk_hex = c0["snapshot_chunk"]["chunk"].as_str().expect("chunk").to_string();
+
+    let mut rep = Kid { node: None };
+    drop(guard_b);
+    rep.spawn(&dir_b, &addr_b, None);
+    wait_rpc_ready(&addr_b);
+
+    // ---- P0 probe: total=0 is a typed refusal, not a panic ----
+    let r = rpc_raw(
+        &addr_b,
+        &format!(
+            r#"{{"snapshot_chunk_put":{{"height":50,"root":"{root}","chunk_root":"{croot50}","index":0,"total":0,"chunk":"aa","manifest":[]}}}}"#
+        ),
+    );
+    assert_eq!(
+        r["snapshot_chunk_put"]["ok"].as_bool(),
+        Some(false),
+        "total=0 put must refuse: {r}"
+    );
+    assert!(
+        r["snapshot_chunk_put"]["err"]
+            .as_str()
+            .unwrap_or("")
+            .contains("outside 1..="),
+        "total=0 refusal must cite the bounds: {r}"
+    );
+    // ...and an out-of-range index on the same shared path
+    let r = rpc_raw(
+        &addr_b,
+        &format!(
+            r#"{{"snapshot_chunk_put":{{"height":50,"root":"{root}","chunk_root":"{croot50}","index":9,"total":1,"chunk":"aa"}}}}"#
+        ),
+    );
+    assert_eq!(
+        r["snapshot_chunk_put"]["ok"].as_bool(),
+        Some(false),
+        "index>=total put must refuse: {r}"
+    );
+    assert!(
+        r["snapshot_chunk_put"]["err"]
+            .as_str()
+            .unwrap_or("")
+            .contains("out of range"),
+        "index refusal must cite the range: {r}"
+    );
+    // the node is still alive and no staging junk was created
+    let r = rpc_raw(&addr_b, r#"{"status":null}"#);
+    assert!(r.get("status").is_some(), "node must survive the refusals: {r}");
+    assert!(
+        !dir_b.join("snapshot_parts").exists(),
+        "refused puts must not create staging directories"
+    );
+
+    // ---- honest put under h=50 ----
+    let r = rpc_raw(
+        &addr_b,
+        &format!(
+            r#"{{"snapshot_chunk_put":{{"height":50,"root":"{root}","chunk_root":"{croot50}","index":0,"total":{total},"chunk":"{chunk_hex}","manifest":{}}}}}"#,
+            meta["snapshot_chunk"]["manifest"]
+        ),
+    );
+    assert_eq!(
+        r["snapshot_chunk_put"]["ok"].as_bool(),
+        Some(true),
+        "honest h=50 put must succeed: {r}"
+    );
+
+    // ---- P1: relabel the SAME honest envelope under a directory named
+    //      h=100. The binding is recomputed honestly for (manifest, root,
+    //      100) — the put face accepts it by design (it cannot know which
+    //      height is "right"); the COMMIT must refuse it. ----
+    let croot100 = to_hex(&snapshot::chunk_root(&mf, &root_bytes, 100));
+    let r = rpc_raw(
+        &addr_b,
+        &format!(
+            r#"{{"snapshot_chunk_put":{{"height":100,"root":"{root}","chunk_root":"{croot100}","index":0,"total":{total},"chunk":"{chunk_hex}","manifest":{}}}}}"#,
+            meta["snapshot_chunk"]["manifest"]
+        ),
+    );
+    assert_eq!(
+        r["snapshot_chunk_put"]["ok"].as_bool(),
+        Some(true),
+        "self-consistent relabeled put is accepted by the staging face: {r}"
+    );
+    let r = rpc_raw(
+        &addr_b,
+        &format!(
+            r#"{{"snapshot_chunk_commit":{{"height":100,"root":"{root}","chunk_root":"{croot100}","anchor":{anchor}}}}}"#
+        ),
+    );
+    assert_eq!(
+        r["snapshot_chunk_commit"]["ok"].as_bool(),
+        Some(false),
+        "relabeled commit must refuse: {r}"
+    );
+    assert!(
+        r["snapshot_chunk_commit"]["err"]
+            .as_str()
+            .unwrap_or("")
+            .contains("envelope height"),
+        "refusal must name the height mismatch: {r}"
+    );
+    assert!(
+        !dir_b.join("snapshot_state.json").exists(),
+        "a refused commit must leave no marker"
+    );
+    assert!(
+        dir_b
+            .join("snapshot_parts")
+            .join(format!("100-{root}-{croot100}"))
+            .is_dir(),
+        "the refused transfer's staging area must stay intact"
+    );
+
+    // ---- the honest transfer under its true height still commits ----
+    let r = rpc_raw(
+        &addr_b,
+        &format!(
+            r#"{{"snapshot_chunk_commit":{{"height":50,"root":"{root}","chunk_root":"{croot50}","anchor":{anchor}}}}}"#
+        ),
+    );
+    assert_eq!(
+        r["snapshot_chunk_commit"]["ok"].as_bool(),
+        Some(true),
+        "honest commit must succeed: {r}"
+    );
+    assert_eq!(
+        r["snapshot_chunk_commit"]["height"].as_u64(),
+        Some(50),
+        "the installed height is the envelope's own: {r}"
+    );
+    assert_eq!(
+        r["snapshot_chunk_commit"]["state_root"].as_str(),
+        Some(root.as_str()),
+        "installed root is the served checkpoint root"
+    );
+    let marker = std::fs::read(dir_b.join("snapshot_state.json")).expect("marker exists");
+    let marker_v: Value = serde_json::from_slice(&marker).expect("marker json");
+    assert_eq!(marker_v["height"].as_u64(), Some(50), "marker height = envelope height");
+    // the honest commit consumed its staging area; the relabeled one is
+    // untouched by design (only the committing transfer is cleaned)
+    assert!(
+        !dir_b
+            .join("snapshot_parts")
+            .join(format!("50-{root}-{croot50}"))
+            .exists(),
+        "a successful commit consumes its own staging directory"
+    );
+    // a second commit refuses (one install per data dir, chunked face too)
+    let r = rpc_raw(
+        &addr_b,
+        &format!(
+            r#"{{"snapshot_chunk_commit":{{"height":50,"root":"{root}","chunk_root":"{croot50}","anchor":{anchor}}}}}"#
+        ),
+    );
+    assert_eq!(
+        r["snapshot_chunk_commit"]["ok"].as_bool(),
+        Some(false),
+        "re-commit must refuse after the install: {r}"
+    );
+}

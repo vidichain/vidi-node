@@ -1022,6 +1022,23 @@ fn load_staged_manifest(
     Ok(manifest)
 }
 
+/// Common put-path bounds (batch 34a P0 fix): `total` must sit inside the
+/// count cap and `index` inside it, enforced BEFORE any manifest indexing —
+/// a total=0 (or out-of-range index) request is a typed refusal, never a
+/// `manifest[0]` panic on the unauthenticated rpc face.
+fn chunk_put_bounds(total: u64, index: u64) -> Result<(), String> {
+    if total == 0 || total > limits::SNAPSHOT_CHUNK_COUNT_MAX as u64 {
+        return Err(format!(
+            "total {total} outside 1..={}",
+            limits::SNAPSHOT_CHUNK_COUNT_MAX
+        ));
+    }
+    if index >= total {
+        return Err(format!("index {index} out of range (total {total})"));
+    }
+    Ok(())
+}
+
 /// Replay ONE ledger line into the chain. All failure paths return Err —
 /// the caller decides panic (mid-file) vs quarantine (final line).
 fn replay_ledger_line(c: &mut Chain, line: &str) -> Result<(), String> {
@@ -5238,6 +5255,14 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                                 serde_json::json!({"snapshot_chunk_put": {"ok": false,
                                     "err": "missing total"}})
                             })?;
+                            // P0 fix (batch 34a audit): total/index bounds
+                            // BEFORE any manifest indexing — a total=0 or
+                            // out-of-range request is a typed refusal shared
+                            // by both branches, never a panic.
+                            chunk_put_bounds(total, index).map_err(|e| {
+                                serde_json::json!({"snapshot_chunk_put": {"ok": false,
+                                    "err": e}})
+                            })?;
                             let chunk_hex = sp["chunk"].as_str().ok_or_else(|| {
                                 serde_json::json!({"snapshot_chunk_put": {"ok": false,
                                     "err": "missing chunk"}})
@@ -5298,6 +5323,11 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                             sweep_stale_parts(&ctx.data);
                             let staged = staged_total_bytes(&ctx.data);
                             if staged + chunk.len() as u64 > limits::SNAPSHOT_PARTS_QUOTA_BYTES {
+                                // known residual (batch 34a delivery note):
+                                // this clear is not serialized against a
+                                // concurrent commit's locked staging reads —
+                                // a raced commit gets a typed read failure
+                                // (fail-closed, never a partial install).
                                 let _ = std::fs::remove_dir_all(snapshot_parts_root(&ctx.data));
                                 return Err(serde_json::json!({"snapshot_chunk_put":
                                     {"ok": false, "err": format!("staging quota exceeded \
@@ -5379,11 +5409,6 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                                         "err": e}})
                                 })?;
                             } else {
-                                if index >= total {
-                                    return Err(serde_json::json!({"snapshot_chunk_put":
-                                        {"ok": false, "err": format!("index {index} out of \
-                                            range (total {total})")}}));
-                                }
                                 let manifest = load_staged_manifest(&dir, h, &root, croot_hex)
                                     .map_err(|e| {
                                         serde_json::json!({"snapshot_chunk_put": {"ok": false,
@@ -5666,6 +5691,18 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                                     serde_json::json!({"snapshot_chunk_commit": {"ok": false,
                                         "err": e}})
                                 })?;
+                            // P1 fix (batch 34a audit): the install height is
+                            // the ENVELOPE's own, never the request/directory
+                            // name — a relabeled directory must not mount a
+                            // state at a height it does not name (same layer
+                            // as the anchor-height cross-check below and in
+                            // {"snapshot_apply"}).
+                            if h != dec.height {
+                                return Err(serde_json::json!({"snapshot_chunk_commit":
+                                    {"ok": false, "err": format!("directory height {h} != \
+                                        envelope height {} — refusing, fail-closed",
+                                        dec.height)}}));
+                            }
                             // anchor: identical face-authority cross-check as
                             // {"snapshot_apply"} (the face is the authority;
                             // the readable triple is cross-checked against it)
@@ -5761,6 +5798,10 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                                         "err": format!("marker fsync: {e}")}})
                                 })?;
                             }
+                            // the installed height is the envelope's own (P1
+                            // fix): shadow the request height here — the
+                            // anchor triple below is the face-derived truth.
+                            let h = dec.height;
                             let root_out = hexs(&dec.state_root);
                             c.state = dec.state;
                             c.snapshot_at = Some(h);
@@ -7951,5 +7992,31 @@ mod snapshot_chunk_wire_tests {
             limits::SNAPSHOT_CHUNK_COUNT_MAX,
             limits::RPC_LINE_MAX_BYTES
         );
+    }
+
+    #[test]
+    fn chunk_put_bounds_refuse_degenerate_totals_without_panicking() {
+        // P0 regression (batch 34a audit): a put with total=0 and an empty
+        // manifest used to reach `manifest[0]` and panic on the
+        // unauthenticated rpc face. The bounds check must refuse typed
+        // BEFORE any manifest indexing, for BOTH branches of the put.
+        assert!(chunk_put_bounds(0, 0).is_err());
+        assert_eq!(
+            chunk_put_bounds(0, 0).unwrap_err(),
+            "total 0 outside 1..=1024",
+            "total=0 must cite the bounds"
+        );
+        assert!(chunk_put_bounds(0, 5).is_err());
+        // the index must sit inside total (shared by both branches)
+        assert!(chunk_put_bounds(4, 4).is_err());
+        assert!(chunk_put_bounds(4, 9).is_err());
+        assert_eq!(
+            chunk_put_bounds(4, 9).unwrap_err(),
+            "index 9 out of range (total 4)"
+        );
+        assert!(chunk_put_bounds(4, 3).is_ok());
+        assert!(chunk_put_bounds(1024, 1023).is_ok());
+        // and the count cap itself
+        assert!(chunk_put_bounds(1025, 0).is_err());
     }
 }
