@@ -467,8 +467,10 @@ impl StateV03 {
         proj.fee_burned_total += base_charge;
         // batch 34i M1: the tip is the miner's income OUTSIDE the escrow
         // share — credited inside this projection so a later tx's failure
-        // takes it with the rest of the block (atomicity).
-        {
+        // takes it with the rest of the block (atomicity). tip == 0 credits
+        // NOTHING (no zero-balance leaf is minted — the pre-fee-era leaf
+        // shape is preserved byte-for-byte).
+        if tip > 0 {
             let cur = proj.balances.entry(*miner).or_insert(0);
             *cur = cur
                 .checked_add(tip)
