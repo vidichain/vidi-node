@@ -5430,6 +5430,365 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                             Ok(resp) | Err(resp) => resp,
                         }
                     }
+                    Some(k) if k == "snapshot_chunk_status" => {
+                        // Batch 34a T3: the resume query face. {height, root}
+                        // (chunk_root optional for an exact match) ->
+                        // {exists, chunk_root, total, have, missing}. Strictly
+                        // read-only over the staging area (the lazy sweep may
+                        // remove expired dirs — that is its job, not a
+                        // mutation of any live transfer). No single-install
+                        // gates: asking what is staged is always safe.
+                        let sp = &req["snapshot_chunk_status"];
+                        let parsed = (|| -> Result<serde_json::Value, serde_json::Value> {
+                            {
+                                let now = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_secs())
+                                    .unwrap_or(0);
+                                let key = peer_ip
+                                    .map(|ip| ip.to_string())
+                                    .unwrap_or_else(|| "unknown".to_string());
+                                let admit = lock_ok(SNAPSHOT_RATE.get_or_init(|| {
+                                    Mutex::new(limits::RateLimiter::new(60, 60))
+                                }))
+                                .admit(now, key.as_bytes());
+                                if !admit {
+                                    return Err(serde_json::json!({"snapshot_chunk_status":
+                                        {"ok": false, "err": "rate limited"}}));
+                                }
+                            }
+                            let h = sp["height"].as_u64().ok_or_else(|| {
+                                serde_json::json!({"snapshot_chunk_status": {"ok": false,
+                                    "err": "missing height"}})
+                            })?;
+                            let root_hex = sp["root"].as_str().ok_or_else(|| {
+                                serde_json::json!({"snapshot_chunk_status": {"ok": false,
+                                    "err": "missing root"}})
+                            })?;
+                            let croot_opt = sp["chunk_root"].as_str();
+                            sweep_stale_parts(&ctx.data);
+                            let prefix = format!("{h}-{root_hex}-");
+                            let mut matches: Vec<PathBuf> = Vec::new();
+                            if let Ok(es) = std::fs::read_dir(snapshot_parts_root(&ctx.data)) {
+                                for e in es.flatten() {
+                                    let name = e.file_name().to_string_lossy().to_string();
+                                    let exact =
+                                        croot_opt.map(|c| name == format!("{prefix}{c}"));
+                                    if name.starts_with(&prefix)
+                                        && exact.unwrap_or(true)
+                                        && e.path().is_dir()
+                                    {
+                                        matches.push(e.path());
+                                    }
+                                }
+                            }
+                            match matches.len() {
+                                0 => Ok(serde_json::json!({"snapshot_chunk_status": {
+                                    "ok": true,
+                                    "exists": false,
+                                    "height": h,
+                                    "root": root_hex,
+                                    "have": [],
+                                    "missing": [],
+                                }})),
+                                1 => {
+                                    let dir = &matches[0];
+                                    let name = dir
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().to_string())
+                                        .unwrap_or_default();
+                                    let dir_croot = name[prefix.len()..].to_string();
+                                    let root_raw = unhex(root_hex).map_err(|e| {
+                                        serde_json::json!({"snapshot_chunk_status":
+                                            {"ok": false, "err": format!("root hex: {e}")}})
+                                    })?;
+                                    let root: [u8; 32] = root_raw.try_into().map_err(|_| {
+                                        serde_json::json!({"snapshot_chunk_status":
+                                            {"ok": false, "err": "root not 32B"}})
+                                    })?;
+                                    let manifest = load_staged_manifest(
+                                        dir, h, &root, &dir_croot,
+                                    )
+                                    .map_err(|e| {
+                                        serde_json::json!({"snapshot_chunk_status":
+                                            {"ok": false, "err": e}})
+                                    })?;
+                                    let total = manifest.len() as u64;
+                                    let mut have = Vec::new();
+                                    let mut missing = Vec::new();
+                                    for i in 0..total {
+                                        if dir.join(format!("{i}.part")).exists() {
+                                            have.push(i);
+                                        } else {
+                                            missing.push(i);
+                                        }
+                                    }
+                                    Ok(serde_json::json!({"snapshot_chunk_status": {
+                                        "ok": true,
+                                        "exists": true,
+                                        "height": h,
+                                        "root": root_hex,
+                                        "chunk_root": dir_croot,
+                                        "total": total,
+                                        "have": have,
+                                        "missing": missing,
+                                    }}))
+                                }
+                                _ => Err(serde_json::json!({"snapshot_chunk_status":
+                                    {"ok": false, "err": "multiple staged transfers match \
+                                        (height, root) — pass chunk_root for an exact \
+                                        query"}})),
+                            }
+                        })();
+                        match parsed {
+                            Ok(resp) | Err(resp) => resp,
+                        }
+                    }
+                    Some(k) if k == "snapshot_chunk_commit" => {
+                        // Batch 34a T3: reassemble, verify EVERYTHING, install
+                        // through the existing path. Order: single-install
+                        // gates -> staging checks (manifest binding, complete
+                        // index set, per-chunk hashes) -> reassembly -> the
+                        // existing decode_snapshot with every check one
+                        // unmodified (checksum, canonical encoding, state
+                        // root, pinned root) -> the anchor face cross-check
+                        // identical to {"snapshot_apply"} -> the same marker
+                        // write (byte-identical format; test I1 pins marker
+                        // equality) -> the same in-memory install -> staging
+                        // cleanup on success. Any refusal before the marker
+                        // create leaves the marker absent and the staging
+                        // area intact for resume.
+                        let sp = &req["snapshot_chunk_commit"];
+                        let parsed = (|| -> Result<serde_json::Value, serde_json::Value> {
+                            {
+                                let now = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_secs())
+                                    .unwrap_or(0);
+                                let key = peer_ip
+                                    .map(|ip| ip.to_string())
+                                    .unwrap_or_else(|| "unknown".to_string());
+                                let admit = lock_ok(SNAPSHOT_RATE.get_or_init(|| {
+                                    Mutex::new(limits::RateLimiter::new(60, 60))
+                                }))
+                                .admit(now, key.as_bytes());
+                                if !admit {
+                                    return Err(serde_json::json!({"snapshot_chunk_commit":
+                                        {"ok": false, "err": "rate limited"}}));
+                                }
+                            }
+                            let h = sp["height"].as_u64().ok_or_else(|| {
+                                serde_json::json!({"snapshot_chunk_commit": {"ok": false,
+                                    "err": "missing height"}})
+                            })?;
+                            let root_hex = sp["root"].as_str().ok_or_else(|| {
+                                serde_json::json!({"snapshot_chunk_commit": {"ok": false,
+                                    "err": "missing root"}})
+                            })?;
+                            let croot_hex = sp["chunk_root"].as_str().ok_or_else(|| {
+                                serde_json::json!({"snapshot_chunk_commit": {"ok": false,
+                                    "err": "missing chunk_root"}})
+                            })?;
+                            let root_raw = unhex(root_hex).map_err(|e| {
+                                serde_json::json!({"snapshot_chunk_commit": {"ok": false,
+                                    "err": format!("root hex: {e}")}})
+                            })?;
+                            let root: [u8; 32] = root_raw.try_into().map_err(|_| {
+                                serde_json::json!({"snapshot_chunk_commit": {"ok": false,
+                                    "err": "root not 32B"}})
+                            })?;
+                            let mut c = lock_ok(&ctx.chain);
+                            if !c.rows.is_empty() || !c.hashes.is_empty() {
+                                return Err(serde_json::json!({"snapshot_chunk_commit":
+                                    {"ok": false, "err": format!("chain not empty (tip {}): \
+                                        snapshot install is only for a fresh replica",
+                                        c.tip_height())}}));
+                            }
+                            if c.snapshot_at.is_some() {
+                                return Err(serde_json::json!({"snapshot_chunk_commit":
+                                    {"ok": false, "err": "snapshot already installed (one \
+                                        install per data dir)"}}));
+                            }
+                            if snapshot_marker_path(&ctx.data).exists() {
+                                return Err(serde_json::json!({"snapshot_chunk_commit":
+                                    {"ok": false, "err": "snapshot marker already exists \
+                                        on disk"}}));
+                            }
+                            sweep_stale_parts(&ctx.data);
+                            let dir = parts_dir_for(&ctx.data, h, root_hex, croot_hex);
+                            if !dir.is_dir() {
+                                return Err(serde_json::json!({"snapshot_chunk_commit":
+                                    {"ok": false, "err": format!("no staged transfer for \
+                                        (height {h}, root {}, chunk_root {croot_hex}) — \
+                                        nothing to commit",
+                                        &root_hex[..16])}}));
+                            }
+                            let manifest =
+                                load_staged_manifest(&dir, h, &root, croot_hex).map_err(|e| {
+                                    serde_json::json!({"snapshot_chunk_commit": {"ok": false,
+                                        "err": e}})
+                                })?;
+                            let total = manifest.len() as u64;
+                            // completeness: the full index set must be present
+                            let mut missing = Vec::new();
+                            for i in 0..total {
+                                if !dir.join(format!("{i}.part")).exists() {
+                                    missing.push(i);
+                                }
+                            }
+                            if !missing.is_empty() {
+                                return Err(serde_json::json!({"snapshot_chunk_commit":
+                                    {"ok": false, "err": format!("missing chunk indexes \
+                                        {missing:?} — commit refused, zero writes")}}));
+                            }
+                            // reassembly: read each part once, hash it
+                            // against the manifest, append in index order
+                            let mut env = Vec::new();
+                            for i in 0..total {
+                                let bytes = std::fs::read(dir.join(format!("{i}.part")))
+                                    .map_err(|e| {
+                                        serde_json::json!({"snapshot_chunk_commit":
+                                            {"ok": false, "err": format!("chunk {i} read: \
+                                                {e}")}})
+                                    })?;
+                                if Sha256::digest(&bytes).as_slice() != &manifest[i as usize][..]
+                                {
+                                    return Err(serde_json::json!({"snapshot_chunk_commit":
+                                        {"ok": false, "err": format!("chunk {i} fails its \
+                                            manifest hash — commit refused, zero \
+                                            writes")}}));
+                                }
+                                env.extend_from_slice(&bytes);
+                            }
+                            // the EXISTING decode: every check one unmodified
+                            let dec = snapshot::decode_snapshot(&env, Some(&root))
+                                .map_err(|e| {
+                                    serde_json::json!({"snapshot_chunk_commit": {"ok": false,
+                                        "err": e}})
+                                })?;
+                            // anchor: identical face-authority cross-check as
+                            // {"snapshot_apply"} (the face is the authority;
+                            // the readable triple is cross-checked against it)
+                            let av = &sp["anchor"];
+                            let a_face_hex = av["face"].as_str().ok_or_else(|| {
+                                serde_json::json!({"snapshot_chunk_commit": {"ok": false,
+                                    "err": "missing anchor.face (checkpoint block \
+                                        carrier encode)"}})
+                            })?;
+                            let a_height = av["height"].as_u64().ok_or_else(|| {
+                                serde_json::json!({"snapshot_chunk_commit": {"ok": false,
+                                    "err": "missing anchor.height"}})
+                            })?;
+                            let a_face_raw = unhex(a_face_hex).map_err(|e| {
+                                serde_json::json!({"snapshot_chunk_commit": {"ok": false,
+                                    "err": format!("anchor face hex: {e}")}})
+                            })?;
+                            let carrier = decode_block_v03(&a_face_raw).map_err(|e| {
+                                serde_json::json!({"snapshot_chunk_commit": {"ok": false,
+                                    "err": format!("anchor face decode: {e}")}})
+                            })?;
+                            if !carrier.body.txs.is_empty()
+                                || !carrier.body.seals.is_empty()
+                                || !carrier.body.vouches.is_empty()
+                            {
+                                return Err(serde_json::json!({"snapshot_chunk_commit":
+                                    {"ok": false, "err": "anchor face must be an empty-body \
+                                        carrier"}}));
+                            }
+                            let a_hash = block_hash_v03(&carrier).map_err(|e| {
+                                serde_json::json!({"snapshot_chunk_commit": {"ok": false,
+                                    "err": format!("anchor face hash: {e}")}})
+                            })?;
+                            let a_ts = carrier.header.ts;
+                            let a_bits = carrier.header.bits;
+                            let claimed_hash = av["hash"].as_str().ok_or_else(|| {
+                                serde_json::json!({"snapshot_chunk_commit": {"ok": false,
+                                    "err": "missing anchor.hash"}})
+                            })?;
+                            let claimed_ts = av["ts"].as_u64().ok_or_else(|| {
+                                serde_json::json!({"snapshot_chunk_commit": {"ok": false,
+                                    "err": "missing anchor.ts"}})
+                            })?;
+                            let claimed_bits = av["bits"].as_u64().ok_or_else(|| {
+                                serde_json::json!({"snapshot_chunk_commit": {"ok": false,
+                                    "err": "missing anchor.bits"}})
+                            })?;
+                            if claimed_hash != hexs(&a_hash)
+                                || claimed_ts != a_ts
+                                || claimed_bits != a_bits as u64
+                            {
+                                return Err(serde_json::json!({"snapshot_chunk_commit":
+                                    {"ok": false, "err": "anchor triple inconsistent with \
+                                        anchor face (tampered field?) — refusing, \
+                                        fail-closed"}}));
+                            }
+                            if a_height != dec.height {
+                                return Err(serde_json::json!({"snapshot_chunk_commit":
+                                    {"ok": false, "err": format!("anchor height {} != \
+                                        envelope height {}", a_height, dec.height)}}));
+                            }
+                            // marker: byte-identical format to the single-shot
+                            // apply (same json literal, same write sequence)
+                            {
+                                use std::io::Write as _;
+                                let mut f = std::fs::OpenOptions::new()
+                                    .create_new(true)
+                                    .write(true)
+                                    .open(snapshot_marker_path(&ctx.data))
+                                    .map_err(|e| {
+                                        serde_json::json!({"snapshot_chunk_commit":
+                                            {"ok": false, "err": format!("marker create: \
+                                                {e}")}})
+                                    })?;
+                                let record = serde_json::json!({
+                                    "height": dec.height,
+                                    "root": hexs(&dec.state_root),
+                                    "envelope": hexs(&env),
+                                    "anchor": {
+                                        "height": dec.height,
+                                        "hash": hexs(&a_hash),
+                                        "ts": a_ts,
+                                        "bits": a_bits,
+                                        "face": hexs(&a_face_raw),
+                                    },
+                                });
+                                f.write_all(record.to_string().as_bytes()).map_err(|e| {
+                                    serde_json::json!({"snapshot_chunk_commit": {"ok": false,
+                                        "err": format!("marker write: {e}")}})
+                                })?;
+                                f.sync_all().map_err(|e| {
+                                    serde_json::json!({"snapshot_chunk_commit": {"ok": false,
+                                        "err": format!("marker fsync: {e}")}})
+                                })?;
+                            }
+                            let root_out = hexs(&dec.state_root);
+                            c.state = dec.state;
+                            c.snapshot_at = Some(h);
+                            c.snapshot_anchor = Some(SnapshotAnchor {
+                                height: h,
+                                hash: a_hash,
+                                ts: a_ts,
+                                bits: a_bits,
+                            });
+                            println!(
+                                "SNAPSHOT APPLY h={h} root={} — fast-sync state installed; \
+                                 block acceptance disabled until header-relay catch-up \
+                                 (chunked transfer)",
+                                root_out[..16].to_string()
+                            );
+                            // success: the staging area for this transfer is
+                            // consumed
+                            let _ = std::fs::remove_dir_all(&dir);
+                            Ok(serde_json::json!({"snapshot_chunk_commit": {
+                                "ok": true,
+                                "height": h,
+                                "state_root": root_out,
+                            }}))
+                        })();
+                        match parsed {
+                            Ok(resp) | Err(resp) => resp,
+                        }
+                    }
                     Some(k) if k == "cone" => {
                         // D3 wiring (2026-11-19): the light-client verification
                         // cone over the D2 state-proof surface. prove resolves
