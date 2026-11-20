@@ -1221,6 +1221,11 @@ fn replay_row(c: &mut Chain, block: BlockV03, hash: [u8; 32], gpu: bool) -> Resu
     for off in &offenders {
         proj.slash_double_seal(off, block.header.height);
     }
+    // batch 34i M2b: the fee schedule rides the boot replay too — the same
+    // header is rejected live AND at restart (a pre-activation data dir
+    // replayed by a fee-activated node fails loudly HERE, which is the
+    // documented "old chains are audit-only" contract, not a silent accept)
+    check_fee_schedule(c, &block)?;
     proj.advance_block_v03(
         block.header.height,
         block.header.miner,
@@ -1619,10 +1624,9 @@ fn verify_unit_bindings(
     Ok(())
 }
 
-/// State transition (no lock): tx signatures, then on the projection the §4.3
-/// double-seal slashes and the advance, then the state_root value check. Pure
-/// with respect to the chain — aborting here leaves no residue.
-/// Batch 34i M2a: the previous block's body weight — Σ tx_weight, checked.
+/// The previous block's body weight — Σ tx_weight, checked (batch 34i M2a:
+/// the adjustment schedule's `W_prev` input, shared by the node check and
+/// the `{"status"}` fee face).
 fn body_weight(txs: &[TxV03]) -> Result<u64, String> {
     let mut w: u64 = 0;
     for t in txs {
@@ -1631,6 +1635,34 @@ fn body_weight(txs: &[TxV03]) -> Result<u64, String> {
             .ok_or_else(|| "body weight overflow".to_string())?;
     }
     Ok(w)
+}
+
+/// Batch 34i M2b fix ①: the producer's fee intake face — the current base
+/// fee (tip header; the anchor carry-in on a snapshot-booted chain) and the
+/// fee the schedule DEMANDS for the next height via `expected_base_fee`
+/// (NOT the raw adjustment: on a tip-0 chain the next height is h=1, whose
+/// consensus face is FEE_BASE_INITIAL — the M2a bug made a wallet read 0,
+/// sign fee 0, and the launch chain's first tx die at acceptance).
+fn fee_intake_face(c: &Chain) -> (u64, u64) {
+    // the NEXT height: one past the tip row — or, on a snapshot-booted
+    // chain with no rows, one past the SNAPSHOT (the anchor face is the
+    // retained "previous block", so h=51 follows the anchor's base fee —
+    // NOT h=1, whose FEE_BASE_INITIAL face only exists on a true genesis)
+    let (next_height, current, w) = match c.rows.last() {
+        Some(r) => (
+            r.block.header.height + 1,
+            r.block.header.base_fee,
+            body_weight(&r.block.body.txs),
+        ),
+        None if c.snapshot_at.is_some() => (
+            c.snapshot_at.expect("checked above") + 1,
+            c.fee_prev_base,
+            Ok(c.fee_prev_weight),
+        ),
+        None => (1, 0, Ok(0)),
+    };
+    let w = w.unwrap_or(0);
+    (current, expected_base_fee(next_height, current, w))
 }
 
 /// Batch 34i M2a: the header's base_fee must follow the adjustment schedule
@@ -1659,12 +1691,16 @@ fn check_fee_schedule(c: &Chain, b: &BlockV03) -> Result<(), String> {
     Ok(())
 }
 
+/// State transition (no lock): tx signatures, then on the projection the §4.3
+/// double-seal slashes and the advance, then the state_root value check. Pure
+/// with respect to the chain — aborting here leaves no residue.
 fn state_transition(
     proj: &mut StateV03,
     b: &BlockV03,
     releases: &[SealRelease],
     offenders: &[[u8; 33]],
-) -> Result<(), String> {    // Lane B (2026-11-18): same-block first-spend registration — the precheck
+) -> Result<(), String> {
+    // Lane B (2026-11-18): same-block first-spend registration — the precheck
     // mirrors apply_tx's per-tx sequential registry (see first_spend.rs): a
     // registering tx makes `from` spendable WITHOUT a pk for the txs after it
     // in this same block. The old snapshot-only resolution rejected blocks the
@@ -4829,27 +4865,12 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                         // its fans stay empty). `uptime_secs`: process-
                         // local Instant taken once in main — no wall
                         // clock, no persisted state.
-                        let (tip_height, tip_hash, mempool_len, slashing, state_root, state_root_height, base_fee, base_fee_next) = {
+                            let (tip_height, tip_hash, mempool_len, slashing, state_root, state_root_height, base_fee, base_fee_next) = {
                             let c = lock_ok(&ctx.chain);
                             // 31b-a: retained headers only — no recompute
                             let (state_root, state_root_height) =
                                 nearest_checkpoint_root(&c.rows);
-                            // batch 34i M2a: the producer's fee intake face —
-                            // the current base fee (tip header) and the NEXT
-                            // one the schedule would set from the tip's body
-                            // weight (snapshot-booted chains carry the anchor
-                            // face's values until their first row lands)
-                            let (base_fee, base_fee_next) = match c.rows.last() {
-                                Some(r) => {
-                                    let bf = r.block.header.base_fee;
-                                    let w = body_weight(&r.block.body.txs).unwrap_or(0);
-                                    (bf, next_base_fee(bf, w))
-                                }
-                                None => (
-                                    c.fee_prev_base,
-                                    next_base_fee(c.fee_prev_base, c.fee_prev_weight),
-                                ),
-                            };
+                            let (base_fee, base_fee_next) = fee_intake_face(&c);
                             (
                                 c.tip_height(),
                                 c.tip_hash(),
@@ -6849,6 +6870,55 @@ mod e5_status_tests {
         assert_eq!(
             v.pointer("/status/slashing/atoms_total").and_then(serde_json::Value::as_u64),
             Some(5_700)
+        );
+    }
+
+    /// Batch 34i M2b fix ①: `base_fee_next` must be the schedule's demand
+    /// for the NEXT HEIGHT — on a tip-0 (empty) chain that is h=1, whose
+    /// consensus face is FEE_BASE_INITIAL=1000, NEVER the raw adjustment of
+    /// a zero base (the M2a bug: a wallet reading 0 would sign fee 0 and
+    /// the first tx of the launch chain would die at acceptance).
+    #[test]
+    fn status_base_fee_next_on_an_empty_chain_is_the_h1_initial() {
+        // batch 34i M2b fix ①: `base_fee_next` must be the schedule's demand
+        // for the NEXT HEIGHT. On a tip-0 (empty) chain that next height is
+        // h=1, whose consensus face is FEE_BASE_INITIAL=1000 — NEVER the raw
+        // adjustment of a zero base (next(0,0)=0), which is what the M2a
+        // bug made wallets read.
+        let empty = Chain {
+            rows: vec![],
+            hashes: vec![],
+            state: StateV03::default(),
+            mempool: vec![],
+            mempool_ids: HashSet::new(),
+            snapshot_at: None,
+            snapshot_anchor: None,
+            fee_prev_base: 0,
+            fee_prev_weight: 0,
+        };
+        let (cur, next) = fee_intake_face(&empty);
+        assert_eq!(cur, 0, "an empty chain's current base fee is the genesis 0");
+        assert_eq!(
+            next,
+            tnet_core::v03::FEE_BASE_INITIAL,
+            "base_fee_next must name h=1's face (FEE_BASE_INITIAL), not next(0,0)=0"
+        );
+        // a snapshot-anchored chain: the walk starts FROM the anchor carry-in
+        let mut snap = Chain {
+            rows: vec![],
+            hashes: vec![],
+            state: StateV03::default(),
+            mempool: vec![],
+            mempool_ids: HashSet::new(),
+            snapshot_at: Some(50),
+            snapshot_anchor: None,
+            fee_prev_base: 1000,
+            fee_prev_weight: 0,
+        };
+        let (_cur, next2) = fee_intake_face(&snap);
+        assert_eq!(
+            next2, 875,
+            "h=51's face adjusts from the anchor face's base_fee (1000 -> 875 on an empty body)"
         );
     }
 
