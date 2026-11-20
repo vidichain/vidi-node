@@ -457,6 +457,9 @@ struct WalInner {
     /// writes and keeps tombstones targeted (never a del for an id the WAL
     /// does not hold).
     live: HashSet<String>,
+    /// Batch 34b: successful wal fsyncs since construction — the fsync-count
+    /// test hook (one group write = one fsync) and cheap observability.
+    fsyncs: u64,
 }
 
 impl MempoolWal {
@@ -466,8 +469,15 @@ impl MempoolWal {
             inner: Mutex::new(WalInner {
                 file: None,
                 live: HashSet::new(),
+                fsyncs: 0,
             }),
         }
+    }
+
+    /// Successful-wal-fsync count since construction (test hook).
+    #[cfg(test)]
+    fn fsync_count(&self) -> u64 {
+        lock_ok(&self.inner).fsyncs
     }
 
     /// Persist one add record. Idempotent for a live id (pool admission
@@ -485,18 +495,42 @@ impl MempoolWal {
 
     /// Persist one del (tombstone) record. A del for an id the WAL does not
     /// hold is a no-op — block txs that were never pooled write nothing.
+    /// Degenerate form of [`MempoolWal::append_dels`] (batch 34b).
     fn append_del(&self, id_hex: &str) -> Result<(), String> {
+        self.append_dels(std::slice::from_ref(&id_hex.to_string()))
+    }
+
+    /// Persist a GROUP of del (tombstone) records as one buffered write +
+    /// ONE fsync (batch 34b, design A道-tombstone组提交-2026-11-19): K pool
+    /// consumption/eviction fsyncs become 1. Non-live ids are filtered —
+    /// per-element semantics identical to [`MempoolWal::append_del`]. The
+    /// group fsync completes BEFORE any live-set mutation, so the crash
+    /// windows are exactly the single-record ones generalised: before the
+    /// fsync the whole group is absent on disk and memory is untouched; a
+    /// torn group tail is handled by the existing loud-skip replay (prefix
+    /// lines apply, the torn line is skipped loudly) — zero new replay
+    /// code. A failed group write is loud at the caller and non-fatal:
+    /// every id in the group shares the resurrect-until-eviction window.
+    fn append_dels(&self, id_hexes: &[String]) -> Result<(), String> {
         let mut g = lock_ok(&self.inner);
-        if !g.live.contains(id_hex) {
+        let group: Vec<&String> = id_hexes.iter().filter(|id| g.live.contains(*id)).collect();
+        if group.is_empty() {
             return Ok(());
         }
-        wal_write_line(&mut g, &self.path, &format!("{{\"del\":\"{id_hex}\"}}\n"))?;
-        g.live.remove(id_hex);
+        let mut buf = String::new();
+        for id in &group {
+            buf.push_str(&format!("{{\"del\":\"{id}\"}}\n"));
+        }
+        wal_write_line(&mut g, &self.path, &buf)?;
+        for id in &group {
+            g.live.remove(*id);
+        }
         Ok(())
     }
 }
 
-/// Write + fsync one WAL line, opening the append handle on first use.
+/// Write + fsync one WAL line (or one group buffer), opening the append
+/// handle on first use. Counts every successful fsync.
 fn wal_write_line(g: &mut WalInner, path: &Path, line: &str) -> Result<(), String> {
     if g.file.is_none() {
         let f = std::fs::OpenOptions::new()
@@ -509,7 +543,9 @@ fn wal_write_line(g: &mut WalInner, path: &Path, line: &str) -> Result<(), Strin
     let f = g.file.as_mut().unwrap();
     f.write_all(line.as_bytes())
         .map_err(|e| format!("wal write: {e}"))?;
-    f.sync_all().map_err(|e| format!("wal fsync: {e}"))
+    f.sync_all().map_err(|e| format!("wal fsync: {e}"))?;
+    g.fsyncs = g.fsyncs.wrapping_add(1);
+    Ok(())
 }
 
 /// Startup replay: rebuild the pool from the WAL. Every add record passes the
@@ -1565,10 +1601,19 @@ fn commit_row(
         })
         .filter_map(|m| tx_id_v03(m).ok())
         .collect();
+    // Batch 34b: the whole consumption tombstones as ONE buffered write +
+    // one fsync (was one fsync per tx). Failure is loud at the group level
+    // and non-fatal — every id in the group shares the same
+    // resurrect-until-next-template-eviction window as before.
+    let consumed_hex: Vec<String> = consumed.iter().map(|id| hexs(id)).collect();
+    if let Err(e) = wal.append_dels(&consumed_hex) {
+        eprintln!(
+            "WAL: tombstone group of {} failed ({e}); replay may resurrect mined \
+             txs until the next template eviction",
+            consumed_hex.len()
+        );
+    }
     for id in &consumed {
-        if let Err(e) = wal.append_del(&hexs(id)) {
-            eprintln!("WAL: tombstone {} failed ({e}); replay may resurrect a mined tx until the next template eviction", hexs(id));
-        }
         // P1-3: mined-in txs leave the incremental tx_id index with the pool.
         c.mempool_ids.remove(id);
     }
@@ -2342,18 +2387,19 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
         // S2 WAL: every eviction must survive a restart — tombstone before
         // the pool mutation. Failure is loud and non-fatal: the replayed tx
         // would fail the same transition and be evicted again.
+        // Batch 34b: the batch evicts as ONE buffered write + one fsync.
         println!(
             "template: batch-evicted {} doomed tx(s) at h={h} (pinned prefix {})",
             evicted.len(),
             pinned_len
         );
-        for id in &evicted {
-            let id_hex = hexs(id);
-            if let Err(e) = ctx.wal.append_del(&id_hex) {
-                eprintln!(
-                    "WAL: tombstone {id_hex} failed ({e}); evicted tx may reappear after restart"
-                );
-            }
+        let evicted_hex: Vec<String> = evicted.iter().map(|id| hexs(id)).collect();
+        if let Err(e) = ctx.wal.append_dels(&evicted_hex) {
+            eprintln!(
+                "WAL: tombstone group of {} failed ({e}); evicted txs may reappear \
+                 after restart",
+                evicted_hex.len()
+            );
         }
         let evict: HashSet<[u8; 32]> = evicted.iter().copied().collect();
         c.mempool
@@ -8018,5 +8064,168 @@ mod snapshot_chunk_wire_tests {
         assert!(chunk_put_bounds(1024, 1023).is_ok());
         // and the count cap itself
         assert!(chunk_put_bounds(1025, 0).is_err());
+    }
+}
+
+/// Batch 34b (A道 tombstone group commit): the group write is ONE buffered
+/// write + ONE fsync; per-element semantics (live filter, unknown-id no-op,
+/// batch live removal) match append_del exactly; a torn group tail replays
+/// as prefix-applies + loud-skip with zero new replay code; the fsync
+/// counter pins K dels = 1 fsync across K=1..=32.
+#[cfg(test)]
+mod mempool_wal_group_tests {
+    use super::*;
+    use tnet_core::keys;
+    use tnet_core::v03::{addr_bytes_of_pk, tx_sign_msg, TX_KIND_SEND};
+
+    fn signed_send(seed_byte: u8, amount: u64) -> (TxV03, String, String) {
+        let (sk, pk) = keys::keypair_from_seed(&[seed_byte; 32]);
+        let mut to = [seed_byte; 33];
+        to[0] = 0x01; // address version byte (fail-closed shape check)
+        let mut t = TxV03 {
+            kind: TX_KIND_SEND,
+            from: addr_bytes_of_pk(&pk),
+            nonce: 0,
+            fee: 0,
+            to,
+            amount,
+            ops: vec![],
+            first_pk: Some(pk.clone()),
+            sig: Vec::new(),
+        };
+        let msg = tx_sign_msg(&t).expect("tx sign msg");
+        t.sig = keys::sign_checked(&sk, &pk, &msg).expect("sign tx");
+        let id_hex = hexs(&tx_id_v03(&t).expect("tx id"));
+        let face_hex = hexs(&encode_tx_v03(&t).expect("encode tx"));
+        (t, id_hex, face_hex)
+    }
+
+    fn wal_group_dir(tag: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "vidi_wal_group_{tag}_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("mempool.wal");
+        let _ = std::fs::remove_file(&path);
+        (dir, path)
+    }
+
+    #[test]
+    fn group_bytes_are_contiguous_del_lines_and_live_updates_batch() {
+        let (dir, path) = wal_group_dir("bytes");
+        let wal = MempoolWal::new(path.clone());
+        let (_t1, id_a, face_a) = signed_send(0xA1, 1_000);
+        let (_t2, id_b, face_b) = signed_send(0xB2, 2_000);
+        let (_t3, id_c, face_c) = signed_send(0xC3, 3_000);
+        wal.append_add(&face_a, &id_a).unwrap();
+        wal.append_add(&face_b, &id_b).unwrap();
+        wal.append_add(&face_c, &id_c).unwrap();
+        assert_eq!(wal.fsync_count(), 3, "three adds = three fsyncs");
+        // the group: A and C tombstone in ONE write
+        let before = wal.fsync_count();
+        wal.append_dels(&[id_a.clone(), id_c.clone()]).unwrap();
+        assert_eq!(wal.fsync_count() - before, 1, "one group = ONE fsync");
+        // the file tail is exactly the two contiguous del lines, request order
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "{{\"add\":\"{face_a}\"}}\n{{\"add\":\"{face_b}\"}}\n{{\"add\":\"{face_c}\"}}\n{{\"del\":\"{id_a}\"}}\n{{\"del\":\"{id_c}\"}}\n"
+            ),
+            "group = contiguous del lines in request order"
+        );
+        // live updated as a batch: re-dels are no-ops (no bytes, no fsync)
+        let before = wal.fsync_count();
+        wal.append_del(&id_a).unwrap();
+        wal.append_dels(&[id_a.clone(), id_c.clone()]).unwrap();
+        assert_eq!(wal.fsync_count(), before, "post-group re-dels write nothing");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        // replay converges: B alone survives
+        let (pool, _wal2) = replay_mempool_wal_at(&path, MEMPOOL_CAP);
+        assert_eq!(pool.len(), 1, "only B survives the group");
+        assert_eq!(hexs(&tx_id_v03(&pool[0]).unwrap()), id_b);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn group_filters_non_live_and_empty_group_writes_nothing() {
+        let (dir, path) = wal_group_dir("filter");
+        let wal = MempoolWal::new(path.clone());
+        let (_t, id_a, face_a) = signed_send(0xA1, 1_000);
+        let unknown = hexs(&[7u8; 32]);
+        wal.append_add(&face_a, &id_a).unwrap();
+        // mixed group: only the live id writes; the unknown is filtered
+        wal.append_dels(&[unknown.to_string(), id_a.clone()])
+            .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text,
+            format!("{{\"add\":\"{face_a}\"}}\n{{\"del\":\"{id_a}\"}}\n"),
+            "the unknown id must be filtered out of the group"
+        );
+        // a wholly-unknown group on a FRESH wal writes nothing and creates
+        // no file (the handle is never opened)
+        let (dir2, path2) = wal_group_dir("empty");
+        let wal2 = MempoolWal::new(path2.clone());
+        wal2.append_dels(&[unknown.to_string()]).unwrap();
+        assert!(
+            !path2.exists(),
+            "an empty group must not create the wal file"
+        );
+        assert_eq!(wal2.fsync_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn fsync_count_is_one_per_group_for_k_1_to_32() {
+        let (dir, path) = wal_group_dir("ksweep");
+        let wal = MempoolWal::new(path.clone());
+        let mut ids = Vec::new();
+        for k in 1..=32usize {
+            let (_t, id, face) = signed_send(k as u8, 1_000 + k as u64);
+            wal.append_add(&face, &id).unwrap();
+            ids.push(id);
+        }
+        assert_eq!(wal.fsync_count(), 32, "K adds = K fsyncs (adds are not grouped)");
+        // ONE group del of all K
+        wal.append_dels(&ids).unwrap();
+        assert_eq!(
+            wal.fsync_count(),
+            33,
+            "K dels in one group = 1 fsync (was K: the batch-34b saving)"
+        );
+        let (pool, _w) = replay_mempool_wal_at(&path, MEMPOOL_CAP);
+        assert_eq!(pool.len(), 0, "the group tombstoned everything");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn torn_group_replays_prefix_and_loud_skips_the_torn_line() {
+        let (dir, path) = wal_group_dir("torn");
+        let (_t1, id_a, face_a) = signed_send(0xA1, 1_000);
+        let (_t2, id_b, face_b) = signed_send(0xB2, 2_000);
+        // a group of two dels torn mid-second-line: the first del line is
+        // complete, the second is cut before its closing quote
+        std::fs::write(
+            &path,
+            format!(
+                "{{\"add\":\"{face_a}\"}}\n{{\"add\":\"{face_b}\"}}\n{{\"del\":\"{id_a}\"}}\n{{\"del\":\"{id_b}\""
+            ),
+        )
+        .unwrap();
+        let (pool, wal) = replay_mempool_wal_at(&path, MEMPOOL_CAP);
+        // the prefix del applied (A gone); the torn del line is skipped
+        // loudly (B survives) — the existing f4_wal_refusal replay shape,
+        // zero new replay code
+        assert_eq!(pool.len(), 1, "the torn group must leave B alive");
+        assert_eq!(hexs(&tx_id_v03(&pool[0]).unwrap()), id_b);
+        // the WAL keeps appending against the recovered prefix
+        let (_t3, id_c, face_c) = signed_send(0xC3, 3_000);
+        wal.append_add(&face_c, &id_c).unwrap();
+        let (pool2, _w2) = replay_mempool_wal_at(&path, MEMPOOL_CAP);
+        assert_eq!(pool2.len(), 2, "A stays tombstoned; B and C live");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
