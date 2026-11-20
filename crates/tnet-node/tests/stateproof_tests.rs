@@ -20,11 +20,11 @@ use stateproof::{
     account_leaf, account_leaf_index, account_proof, balance_leaf, burned_leaf, escrow_leaf,
     escrow_leaf_index, fee_pool_leaf, locked_leaf, nonce_leaf, pool_leaf, prove_account,
     prove_escrow_entry, prove_unlocking_entry, pubkey_leaf, sealed_leaf, slashed_leaf,
-    state_leaves, unlocking_leaf, unlocking_leaf_index, verify_account_proof, verify_proof,
-    AccountField,
+    state_leaves, state_leaves_legacy, unlocking_leaf, unlocking_leaf_index,
+    verify_account_proof, verify_proof, AccountField,
 };
 use tnet_core::keys;
-use tnet_core::state_v03::{state_root_v03, StateLeafComp, StateV03};
+use tnet_core::state_v03::{state_root_v03, state_root_v03_legacy, StateLeafComp, StateV03};
 use tnet_core::v03::{merkle_root, SealedRange};
 
 fn fixed_addr(tag: u8) -> [u8; 33] {
@@ -141,13 +141,16 @@ fn empty_state_minimal_tree_and_root_bit_identical() {
 
 /// Full-component synthetic state: root equality is the bit-consistency gate;
 /// per-component leaf spot checks pin every tag's key/value encoding.
+/// GEN-7 P2 (batch 34i M2a): a3's balance is ZERO — its leaf is EXCLUDED
+/// (the live root has 22 leaves, not the legacy 23).
 #[test]
 fn synthetic_state_root_bit_identical_and_leaves_match_encodings() {
     let st = synthetic_state();
     let leaves = state_leaves(&st);
-    // 3 balances + 2 locked + 2 nonces + 3 unlocking + pool + burned + 3 escrow
-    // + 2 pubkeys + 3 sealed + 1 slashed + 1 double-seal + fee_pool
-    assert_eq!(leaves.len(), 23);
+    // 2 balances (a3's zero balance holds no leaf under P2) + 2 locked
+    // + 2 nonces + 3 unlocking + pool + burned + 3 escrow + 2 pubkeys
+    // + 3 sealed + 1 slashed + 1 double-seal + fee_pool
+    assert_eq!(leaves.len(), 22);
     assert_eq!(
         merkle_root(&leaves),
         state_root_v03(&st),
@@ -167,54 +170,66 @@ fn synthetic_state_root_bit_identical_and_leaves_match_encodings() {
         balance_leaf(&a1, 1_000)
     );
 
-    // tag 1 balances: idx 0..2, byte order
+    // GEN-7 P2: the zero balance is UNPROVABLE — no leaf, no index
+    assert_eq!(
+        account_leaf_index(&st, AccountField::Balance, &a3),
+        None,
+        "a zero balance is not a holding (P2)"
+    );
+    // and the two faces genuinely differ on this state (explicit P2 pin)
+    assert_ne!(state_root_v03(&st), state_root_v03_legacy(&st));
+    assert_eq!(
+        merkle_root(&state_leaves_legacy(&st)),
+        state_root_v03_legacy(&st),
+        "the legacy mirror folds to the legacy root bitwise"
+    );
+
+    // tag 1 balances: a1/a2 only (byte order); a3's zero leaf is gone
     assert_eq!(account_leaf_index(&st, AccountField::Balance, &a1), Some(0));
     assert_eq!(account_leaf_index(&st, AccountField::Balance, &a2), Some(1));
-    assert_eq!(account_leaf_index(&st, AccountField::Balance, &a3), Some(2));
     assert_eq!(leaves[0], balance_leaf(&a1, 1_000));
     assert_eq!(leaves[1], balance_leaf(&a2, 2_000));
-    assert_eq!(leaves[2], balance_leaf(&a3, 0), "zero-value leaf occupies");
-    // tag 2 locked: base 3
-    assert_eq!(account_leaf_index(&st, AccountField::Locked, &a1), Some(3));
-    assert_eq!(account_leaf_index(&st, AccountField::Locked, &a3), Some(4));
-    assert_eq!(leaves[3], locked_leaf(&a1, 500));
-    assert_eq!(leaves[4], locked_leaf(&a3, 700));
-    // tag 3 nonces: base 5
-    assert_eq!(account_leaf_index(&st, AccountField::Nonce, &a1), Some(5));
-    assert_eq!(account_leaf_index(&st, AccountField::Nonce, &a2), Some(6));
-    assert_eq!(leaves[5], nonce_leaf(&a1, 3));
-    assert_eq!(leaves[6], nonce_leaf(&a2, 9));
+    // tag 2 locked: base 2
+    assert_eq!(account_leaf_index(&st, AccountField::Locked, &a1), Some(2));
+    assert_eq!(account_leaf_index(&st, AccountField::Locked, &a3), Some(3));
+    assert_eq!(leaves[2], locked_leaf(&a1, 500));
+    assert_eq!(leaves[3], locked_leaf(&a3, 700));
+    // tag 3 nonces: base 4
+    assert_eq!(account_leaf_index(&st, AccountField::Nonce, &a1), Some(4));
+    assert_eq!(account_leaf_index(&st, AccountField::Nonce, &a2), Some(5));
+    assert_eq!(leaves[4], nonce_leaf(&a1, 3));
+    assert_eq!(leaves[5], nonce_leaf(&a2, 9));
     // tag 4 unlocking: sorted (addr, amount, mature) -> (a1,50,99) (a1,200,30) (a3,100,50)
-    assert_eq!(unlocking_leaf_index(&st, &a1, 99), Some(7));
-    assert_eq!(unlocking_leaf_index(&st, &a1, 30), Some(8));
-    assert_eq!(unlocking_leaf_index(&st, &a3, 50), Some(9));
-    assert_eq!(leaves[7], unlocking_leaf(&a1, 50, 99));
-    assert_eq!(leaves[8], unlocking_leaf(&a1, 200, 30));
-    assert_eq!(leaves[9], unlocking_leaf(&a3, 100, 50));
-    // tags 5/6 scalars at 10/11
-    assert_eq!(leaves[10], pool_leaf(42));
-    assert_eq!(leaves[11], burned_leaf(7));
-    // tag 7 escrow: base 12, stored order within a1's Vec (h=5 before h=2)
-    assert_eq!(escrow_leaf_index(&st, &a1, 5), Some(12));
-    assert_eq!(escrow_leaf_index(&st, &a1, 2), Some(13));
-    assert_eq!(escrow_leaf_index(&st, &a4, 3), Some(14));
-    assert_eq!(leaves[12], escrow_leaf(&a1, 5, 111));
-    assert_eq!(leaves[13], escrow_leaf(&a1, 2, 222));
-    assert_eq!(leaves[14], escrow_leaf(&a4, 3, 333));
-    // tag 8 pubkeys: base 15; value = sha256(pk)[..8] as u64 LE
-    assert_eq!(account_leaf_index(&st, AccountField::Pubkey, &a1), Some(15));
-    assert_eq!(account_leaf_index(&st, AccountField::Pubkey, &a2), Some(16));
-    assert_eq!(leaves[15], pubkey_leaf(&a1, &[9u8; keys::PK_LEN]));
-    assert_eq!(leaves[16], pubkey_leaf(&a2, &[7u8; keys::PK_LEN]));
-    // tag 9 sealed: base 17, stored order
-    assert_eq!(leaves[17], sealed_leaf(&a1, 1, 2, &fake_root(11)));
-    assert_eq!(leaves[18], sealed_leaf(&a1, 3, 4, &fake_root(12)));
-    assert_eq!(leaves[19], sealed_leaf(&a4, 2, 3, &fake_root(13)));
-    // tag 10 slashed: 0x01 then 0x02 evidence at 20/21
-    assert_eq!(leaves[20], slashed_leaf(0x01, &a2, 12_000, 70));
-    assert_eq!(leaves[21], slashed_leaf(0x02, &a3, 5_000, 71));
-    // tag 11 fee_pool at 22
-    assert_eq!(leaves[22], fee_pool_leaf(0));
+    assert_eq!(unlocking_leaf_index(&st, &a1, 99), Some(6));
+    assert_eq!(unlocking_leaf_index(&st, &a1, 30), Some(7));
+    assert_eq!(unlocking_leaf_index(&st, &a3, 50), Some(8));
+    assert_eq!(leaves[6], unlocking_leaf(&a1, 50, 99));
+    assert_eq!(leaves[7], unlocking_leaf(&a1, 200, 30));
+    assert_eq!(leaves[8], unlocking_leaf(&a3, 100, 50));
+    // tags 5/6 scalars at 9/10
+    assert_eq!(leaves[9], pool_leaf(42));
+    assert_eq!(leaves[10], burned_leaf(7));
+    // tag 7 escrow: base 11, stored order within a1's Vec (h=5 before h=2)
+    assert_eq!(escrow_leaf_index(&st, &a1, 5), Some(11));
+    assert_eq!(escrow_leaf_index(&st, &a1, 2), Some(12));
+    assert_eq!(escrow_leaf_index(&st, &a4, 3), Some(13));
+    assert_eq!(leaves[11], escrow_leaf(&a1, 5, 111));
+    assert_eq!(leaves[12], escrow_leaf(&a1, 2, 222));
+    assert_eq!(leaves[13], escrow_leaf(&a4, 3, 333));
+    // tag 8 pubkeys: base 14; value = sha256(pk)[..8] as u64 LE
+    assert_eq!(account_leaf_index(&st, AccountField::Pubkey, &a1), Some(14));
+    assert_eq!(account_leaf_index(&st, AccountField::Pubkey, &a2), Some(15));
+    assert_eq!(leaves[14], pubkey_leaf(&a1, &[9u8; keys::PK_LEN]));
+    assert_eq!(leaves[15], pubkey_leaf(&a2, &[7u8; keys::PK_LEN]));
+    // tag 9 sealed: base 16, stored order
+    assert_eq!(leaves[16], sealed_leaf(&a1, 1, 2, &fake_root(11)));
+    assert_eq!(leaves[17], sealed_leaf(&a1, 3, 4, &fake_root(12)));
+    assert_eq!(leaves[18], sealed_leaf(&a4, 2, 3, &fake_root(13)));
+    // tag 10 slashed: 0x01 then 0x02 evidence at 19/20
+    assert_eq!(leaves[19], slashed_leaf(0x01, &a2, 12_000, 70));
+    assert_eq!(leaves[20], slashed_leaf(0x02, &a3, 5_000, 71));
+    // tag 11 fee_pool at 21
+    assert_eq!(leaves[21], fee_pool_leaf(0));
 }
 
 /// Structural finding pin: conservation counters (fee_burned_total here) are
@@ -250,7 +265,7 @@ fn escrow_stored_order_is_canonical() {
         state_root_v03(&st2),
         "bit-consistency holds under the other stored order too"
     );
-    assert_eq!(escrow_leaf_index(&st2, &a1, 2), Some(12), "h=2 now first");
+    assert_eq!(escrow_leaf_index(&st2, &a1, 2), Some(11), "h=2 now first");
 }
 
 /// Unlocking order-insensitivity: any insertion order of the same entries
@@ -285,7 +300,8 @@ fn every_account_proof_roundtrips() {
     let cases = [
         (AccountField::Balance, a1),
         (AccountField::Balance, a2),
-        (AccountField::Balance, a3),
+        // GEN-7 P2: a3's ZERO balance is deliberately absent from the list —
+        // pinned separately below (no leaf, no index, no proof)
         (AccountField::Locked, a1),
         (AccountField::Locked, a3),
         (AccountField::Nonce, a1),
@@ -293,6 +309,17 @@ fn every_account_proof_roundtrips() {
         (AccountField::Pubkey, a1),
         (AccountField::Pubkey, a2),
     ];
+    // P2 pin: the zero balance is unprovable on the live face...
+    assert_eq!(account_leaf_index(&st, AccountField::Balance, &a3), None);
+    assert!(prove_account(&st, AccountField::Balance, &a3).is_err());
+    // ...but the LEGACY face still proves it (the auditor's pre-activation
+    // replay needs exactly this) — a3's zero leaf sits at legacy index 2
+    let legacy_root = state_root_v03_legacy(&st);
+    let legacy_leaves = state_leaves_legacy(&st);
+    assert_eq!(legacy_leaves.len(), 23, "the legacy face keeps the zero leaf");
+    assert_eq!(legacy_leaves[2], balance_leaf(&a3, 0));
+    let legacy_proof = account_proof(&legacy_leaves, 2).unwrap();
+    assert!(verify_proof(&legacy_root, &legacy_proof));
     for (field, addr) in cases {
         let idx = account_leaf_index(&st, field, &addr)
             .unwrap_or_else(|| panic!("index must resolve for {field:?}"));
