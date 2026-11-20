@@ -709,6 +709,9 @@ fn replay_check_add(
 }
 
 fn load_chain(data: &Path) -> Chain {
+    // batch 34f: sweep marker crash-residue on EVERY boot path (ledger,
+    // marker, empty) — placed first so no branch can skip it
+    sweep_snapshot_marker_tmp(data);
     let mut c = Chain {
         rows: vec![],
         hashes: vec![],
@@ -802,6 +805,7 @@ fn load_chain(data: &Path) -> Chain {
         c.rows.len(),
         c.tip_height()
     );
+    sweep_snapshot_marker_tmp(data);
     if snapshot_marker_path(data).exists() {
         panic!(
             "both a ledger and a snapshot marker exist in {} — a snapshot \
@@ -819,7 +823,69 @@ fn snapshot_marker_path(data: &Path) -> PathBuf {
     data.join("snapshot_state.json")
 }
 
+/// Batch 34f (F2, from the batch-32f protocol table): the marker write is
+/// ATOMIC — `<marker>.tmp` (create+truncate) → write_all → sync_all → drop →
+/// rename onto the final path. BOTH marker paths (single-shot apply and
+/// chunked commit) go through this ONE function; a crash mid-write can only
+/// leave a `.tmp` residue (swept loudly at boot), never torn bytes at the
+/// final path.
+///
+/// "Already exists" is an explicit check, not create_new: the atomic replace
+/// IS a rename, and a rename would silently overwrite. The callers'
+/// one-install gates normally catch this first; the writer defends its own
+/// contract anyway. The check and the rename are not atomic together
+/// (TOCTOU) — accepted by design: a data dir is owned by exactly one node
+/// process (a second boot fail-closes on the listeners), so there is no
+/// concurrent writer to race with.
+///
+/// Durability honesty: NTFS gives the rename atomic VISIBILITY (a reader
+/// sees the old or the new file, never a torn one), but the rename's
+/// PERSISTENCE across power loss is not guaranteed by sync_all — that is
+/// directory-fsync territory, and Windows has no API for it (the documented
+/// house idiom, see the reorg replace). The rename's power-loss window is
+/// UNTESTED here; what IS guaranteed: the final path never holds torn bytes.
+pub fn write_snapshot_marker_atomic(marker: &Path, record: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+    if marker.exists() {
+        return Err(format!(
+            "marker create: {} already exists on disk (atomic writer refuses overwrite)",
+            marker.display()
+        ));
+    }
+    let tmp = marker.with_extension("tmp");
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&tmp)
+        .map_err(|e| format!("marker create: {e}"))?;
+    f.write_all(record)
+        .map_err(|e| format!("marker write: {e}"))?;
+    f.sync_all()
+        .map_err(|e| format!("marker fsync: {e}"))?;
+    drop(f);
+    std::fs::rename(&tmp, marker).map_err(|e| format!("marker rename: {e}"))
+}
+
+/// Boot hygiene for the atomic marker (batch 34f): a crash mid-marker-write
+/// can leave `snapshot_state.tmp` behind — residue, never a marker (the
+/// final path is only ever renamed into place). Sweep it loudly so it can
+/// neither be mistaken for a marker nor linger. Called from BOTH boot paths
+/// (ledger boot and marker boot).
+fn sweep_snapshot_marker_tmp(data: &Path) {
+    let tmp = snapshot_marker_path(data).with_extension("tmp");
+    if tmp.exists() {
+        eprintln!(
+            "snapshot marker: removing crash residue {} (the final marker is only \
+             ever renamed into place)",
+            tmp.display()
+        );
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 fn install_snapshot_marker(data: &Path) -> Chain {
+    sweep_snapshot_marker_tmp(data);
     let path = snapshot_marker_path(data);
     let raw =
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("snapshot marker read: {e}"));
@@ -5032,37 +5098,25 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                                     "err": format!("anchor height {} != envelope height {}",
                                         a_height, dec.height)}}));
                             }
-                            {
-                                use std::io::Write as _;
-                                let mut f = std::fs::OpenOptions::new()
-                                    .create_new(true)
-                                    .write(true)
-                                    .open(&marker)
-                                    .map_err(|e| {
-                                        serde_json::json!({"snapshot_apply": {"ok": false,
-                                            "err": format!("marker create: {e}")}})
-                                    })?;
-                                let record = serde_json::json!({
+                            let record = serde_json::json!({
+                                "height": dec.height,
+                                "root": hexs(&dec.state_root),
+                                "envelope": hexs(&env),
+                                "anchor": {
                                     "height": dec.height,
-                                    "root": hexs(&dec.state_root),
-                                    "envelope": hexs(&env),
-                                    "anchor": {
-                                        "height": dec.height,
-                                        "hash": hexs(&a_hash),
-                                        "ts": a_ts,
-                                        "bits": a_bits,
-                                        "face": hexs(&a_face_raw),
-                                    },
-                                });
-                                f.write_all(record.to_string().as_bytes()).map_err(|e| {
+                                    "hash": hexs(&a_hash),
+                                    "ts": a_ts,
+                                    "bits": a_bits,
+                                    "face": hexs(&a_face_raw),
+                                },
+                            });
+                            // batch 34f: atomic marker write (tmp+fsync+rename,
+                            // one shared writer) — F2 from the 32f protocol table
+                            write_snapshot_marker_atomic(&marker, record.to_string().as_bytes())
+                                .map_err(|e| {
                                     serde_json::json!({"snapshot_apply": {"ok": false,
-                                        "err": format!("marker write: {e}")}})
+                                        "err": e}})
                                 })?;
-                                f.sync_all().map_err(|e| {
-                                    serde_json::json!({"snapshot_apply": {"ok": false,
-                                        "err": format!("marker fsync: {e}")}})
-                                })?;
-                            }
                             let h = dec.height;
                             let root_out = hexs(&dec.state_root);
                             c.state = dec.state;
@@ -5814,39 +5868,28 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                                         envelope height {}", a_height, dec.height)}}));
                             }
                             // marker: byte-identical format to the single-shot
-                            // apply (same json literal, same write sequence)
-                            {
-                                use std::io::Write as _;
-                                let mut f = std::fs::OpenOptions::new()
-                                    .create_new(true)
-                                    .write(true)
-                                    .open(snapshot_marker_path(&ctx.data))
-                                    .map_err(|e| {
-                                        serde_json::json!({"snapshot_chunk_commit":
-                                            {"ok": false, "err": format!("marker create: \
-                                                {e}")}})
-                                    })?;
-                                let record = serde_json::json!({
+                            // apply (same json literal, same shared atomic
+                            // writer — batch 34f)
+                            let record = serde_json::json!({
+                                "height": dec.height,
+                                "root": hexs(&dec.state_root),
+                                "envelope": hexs(&env),
+                                "anchor": {
                                     "height": dec.height,
-                                    "root": hexs(&dec.state_root),
-                                    "envelope": hexs(&env),
-                                    "anchor": {
-                                        "height": dec.height,
-                                        "hash": hexs(&a_hash),
-                                        "ts": a_ts,
-                                        "bits": a_bits,
-                                        "face": hexs(&a_face_raw),
-                                    },
-                                });
-                                f.write_all(record.to_string().as_bytes()).map_err(|e| {
-                                    serde_json::json!({"snapshot_chunk_commit": {"ok": false,
-                                        "err": format!("marker write: {e}")}})
-                                })?;
-                                f.sync_all().map_err(|e| {
-                                    serde_json::json!({"snapshot_chunk_commit": {"ok": false,
-                                        "err": format!("marker fsync: {e}")}})
-                                })?;
-                            }
+                                    "hash": hexs(&a_hash),
+                                    "ts": a_ts,
+                                    "bits": a_bits,
+                                    "face": hexs(&a_face_raw),
+                                },
+                            });
+                            write_snapshot_marker_atomic(
+                                &snapshot_marker_path(&ctx.data),
+                                record.to_string().as_bytes(),
+                            )
+                            .map_err(|e| {
+                                serde_json::json!({"snapshot_chunk_commit": {"ok": false,
+                                    "err": e}})
+                            })?;
                             // the installed height is the envelope's own (P1
                             // fix): shadow the request height here — the
                             // anchor triple below is the face-derived truth.
@@ -8254,6 +8297,75 @@ mod mempool_wal_group_tests {
         wal.append_add(&face_c, &id_c).unwrap();
         let (pool2, _w2) = replay_mempool_wal_at(&path, MEMPOOL_CAP);
         assert_eq!(pool2.len(), 2, "A stays tombstoned; B and C live");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Batch 34f (F2): the atomic marker writer's own contract — the final path
+/// never holds torn bytes, no `.tmp` residue survives a successful write,
+/// and an existing marker is refused (never silently overwritten).
+#[cfg(test)]
+mod snapshot_marker_atomic_tests {
+    use super::*;
+
+    #[test]
+    fn atomic_writer_zero_residue_parses_and_refuses_overwrite() {
+        let dir = std::env::temp_dir().join(format!(
+            "vidi_marker_atomic_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let marker = dir.join("snapshot_state.json");
+        let _ = std::fs::remove_file(&marker);
+        let record = br#"{"height":50,"root":"aa","envelope":"bb","anchor":{}}"#;
+
+        // first write: lands atomically, no .tmp residue, content byte-exact
+        write_snapshot_marker_atomic(&marker, record).expect("first write");
+        assert_eq!(
+            std::fs::read(&marker).unwrap(),
+            record,
+            "the final path holds the record byte-exact"
+        );
+        assert!(
+            !marker.with_extension("tmp").exists(),
+            "a successful write leaves no .tmp residue"
+        );
+        // and the written bytes are parseable marker JSON (the boot reads them)
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&marker).unwrap())
+            .expect("the written marker must parse");
+        assert_eq!(v["height"].as_u64(), Some(50));
+
+        // second write: REFUSED — the atomic writer never overwrites
+        let err = write_snapshot_marker_atomic(&marker, b"{}")
+            .expect_err("an existing marker must refuse");
+        assert!(
+            err.contains("already exists on disk"),
+            "the refusal must cite the existing marker: {err}"
+        );
+        // and the refused write changed nothing
+        assert_eq!(std::fs::read(&marker).unwrap(), record);
+        assert!(!marker.with_extension("tmp").exists(), "no residue from the refusal");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sweep_removes_crash_residue_but_not_a_marker() {
+        let dir = std::env::temp_dir().join(format!(
+            "vidi_marker_sweep_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let marker = dir.join("snapshot_state.json");
+        let tmp = dir.join("snapshot_state.tmp");
+        // a real marker + crash residue beside it
+        std::fs::write(&marker, br#"{"height":50}"#).unwrap();
+        std::fs::write(&tmp, b"torn bytes from a dead process").unwrap();
+        sweep_snapshot_marker_tmp(&dir);
+        assert!(!tmp.exists(), "crash residue must be swept");
+        assert!(marker.exists(), "the real marker must survive the sweep");
+        // a marker must NEVER be swept (the sweep targets only the .tmp name)
+        sweep_snapshot_marker_tmp(&dir);
+        assert!(marker.exists(), "the sweep must be idempotent and marker-safe");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

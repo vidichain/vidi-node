@@ -1480,6 +1480,139 @@ fn chunked_quota_and_ttl_hygiene() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Batch 34f (F2) marker-atomicity drill — REAL processes, not unit mocks:
+/// (a) NEGATIVE CONTROL pinning today's behavior: a zero-byte marker at the
+///     final path makes boot fail LOUDLY (parse panic) — the node never
+///     silently treats garbage as "no marker";
+/// (b) an honest install through the atomic writer leaves zero `.tmp`
+///     residue, the marker parses across a restart, and a second apply is
+///     refused;
+/// (c) a hand-placed `snapshot_state.tmp` (crash residue) is swept at boot
+///     and the node boots fresh — residue can never be mistaken for a marker.
+#[test]
+fn marker_atomicity_drill() {
+    let _lock = common::FleetLock::acquire("marker_atomicity_drill");
+    let uniq = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+
+    // ---- (a) negative control: zero-byte marker → loud boot failure ----
+    let dir_a = std::env::temp_dir().join(format!("markerzero_{uniq}"));
+    std::fs::create_dir_all(&dir_a).expect("data dir");
+    std::fs::write(dir_a.join("snapshot_state.json"), b"").expect("zero-byte marker");
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve gossip");
+    let gossip = format!("127.0.0.1:{}", l.local_addr().unwrap().port());
+    drop(l);
+    let stderr_path = dir_a.join("probe-stderr.log");
+    let stdout_path = dir_a.join("probe-stdout.log");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_vidid-genesis"));
+    cmd.arg("--mode")
+        .arg("ordering")
+        .arg("--data")
+        .arg(&dir_a)
+        .arg("--gossip")
+        .arg(&gossip)
+        .env("TN_TEST_SKIP_GPU", "1")
+        .stdout(Stdio::from(std::fs::File::create(&stdout_path).expect("stdout log")))
+        .stderr(Stdio::from(std::fs::File::create(&stderr_path).expect("stderr log")));
+    let mut probe = cmd.spawn().expect("spawn zero-marker probe");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if probe.try_wait().expect("wait probe").is_some() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            probe.kill().expect("kill stuck probe");
+            panic!("the zero-byte marker must fail boot within 30s (it never did)");
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let code = probe.wait().expect("probe status").code();
+    assert_ne!(code, Some(0), "a zero-byte marker must fail boot loudly");
+    let err = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    assert!(
+        err.contains("snapshot marker parse"),
+        "the panic must name the marker parse (fail-closed boot): {err}"
+    );
+    println!("drill (a): zero-byte marker → boot refused loudly, pinned");
+    let _ = std::fs::remove_dir_all(&dir_a);
+
+    // ---- (c)+(b): residue sweep + honest install through the atomic writer ----
+    let dir_b = std::env::temp_dir().join(format!("markeratom_{uniq}"));
+    std::fs::create_dir_all(&dir_b).expect("data dir");
+    // hand-placed crash residue: a torn .tmp from a dead process, no marker
+    std::fs::write(dir_b.join("snapshot_state.tmp"), b"torn bytes from a dead process")
+        .expect("crash residue");
+
+    let guard = common::reserve_port();
+    let addr = format!("127.0.0.1:{}", guard.port());
+    let mut rep = Kid { node: None };
+    drop(guard);
+    rep.spawn(&dir_b, &addr, None);
+    wait_rpc_ready(&addr);
+    assert!(
+        !dir_b.join("snapshot_state.tmp").exists(),
+        "boot must sweep the crash residue"
+    );
+    assert!(
+        !dir_b.join("snapshot_state.json").exists(),
+        "the sweep must not conjure a marker"
+    );
+
+    // honest single-shot install of a small synthetic checkpoint
+    let st = synthetic_big_state(10);
+    let env = snapshot::encode_snapshot(50, &st).expect("encode");
+    let root = state_root_v03(&st);
+    let anchor = synthetic_anchor(50, root);
+    let apply = rpc_raw(
+        &addr,
+        &format!(
+            r#"{{"snapshot_apply":{{"envelope":"{}","root":"{}","anchor":{}}}}}"#,
+            to_hex(&env),
+            to_hex(&root),
+            anchor
+        ),
+    );
+    assert_eq!(
+        apply["snapshot_apply"]["ok"].as_bool(),
+        Some(true),
+        "honest install through the atomic writer: {apply}"
+    );
+    assert!(
+        !dir_b.join("snapshot_state.tmp").exists(),
+        "the atomic write leaves no .tmp residue"
+    );
+    let marker_bytes = std::fs::read(dir_b.join("snapshot_state.json")).expect("marker");
+    serde_json::from_slice::<Value>(&marker_bytes).expect("the installed marker parses");
+
+    // restart: the marker parses at boot (the atomic write is boot-clean)
+    rep.kill();
+    rep.spawn(&dir_b, &addr, None);
+    wait_rpc_ready(&addr);
+    let acct = rpc_raw(&addr, r#"{"status":null}"#);
+    assert!(acct.get("status").is_some(), "boot after the atomic write: {acct}");
+
+    // re-apply refused (one-install gates — the writer's own refuse is
+    // defense-in-depth behind them, pinned by the unit test)
+    let r = rpc_raw(
+        &addr,
+        &format!(
+            r#"{{"snapshot_apply":{{"envelope":"{}","root":"{}","anchor":{}}}}}"#,
+            to_hex(&env),
+            to_hex(&root),
+            anchor
+        ),
+    );
+    assert_eq!(
+        r["snapshot_apply"]["ok"].as_bool(),
+        Some(false),
+        "second apply must refuse: {r}"
+    );
+    rep.kill();
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
+
 fn sha256_of(b: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let d = Sha256::digest(b);
