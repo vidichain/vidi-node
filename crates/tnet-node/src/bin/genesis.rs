@@ -495,7 +495,9 @@ impl MempoolWal {
 
     /// Persist one del (tombstone) record. A del for an id the WAL does not
     /// hold is a no-op — block txs that were never pooled write nothing.
-    /// Degenerate form of [`MempoolWal::append_dels`] (batch 34b).
+    /// Degenerate form of [`MempoolWal::append_dels`] (batch 34b). Test-only
+    /// since 34b: every product write path goes through the group form.
+    #[cfg(test)]
     fn append_del(&self, id_hex: &str) -> Result<(), String> {
         self.append_dels(std::slice::from_ref(&id_hex.to_string()))
     }
