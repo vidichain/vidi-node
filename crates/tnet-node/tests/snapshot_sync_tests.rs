@@ -24,6 +24,8 @@ mod common;
 
 #[path = "../src/snapshot.rs"]
 mod snapshot;
+#[path = "../src/limits.rs"]
+mod limits;
 
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
@@ -32,7 +34,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tnet_core::state_v03::state_root_v03;
+use tnet_core::state_v03::{state_root_v03, StateV03};
 use tnet_core::tx;
 use tnet_core::v03::{
     assemble_block, block_hash_v03, decode_block_v03, encode_block_v03, genesis_header,
@@ -903,4 +905,579 @@ fn chunked_transfer_audit_regressions() {
         Some(false),
         "re-commit must refuse after the install: {r}"
     );
+}
+
+// ---------------- batch 34a T5: the rest of the 33e matrix ----------------
+//
+// These tests need a MULTI-CHUNK transfer, which the honest testnet state
+// (a few KB) cannot produce — batch 14C's synthetic-state technique instead:
+// build a fully valid VSNAP1 envelope over a synthetic state test-side and
+// feed it through the real put/commit/apply faces. The staging faces accept
+// any self-consistent binding by design (the trust boundary is the header
+// chain, not the staging area), and decode re-verifies everything at commit,
+// so a synthetic envelope exercises the real path end to end.
+
+/// A synthetic state big enough for a ≥3-chunk transfer (4,000 addresses ≈
+/// ~590 KiB payload → 3 chunks at the ratified 256 KiB size) — the I3/I4
+/// scenarios need a MIDDLE chunk to be missing.
+fn synthetic_big_state(addrs: usize) -> StateV03 {
+    let mut st = StateV03::default();
+    for i in 0..addrs {
+        let mut a = [0u8; 33];
+        a[0] = 0x01;
+        a[1] = (i >> 16) as u8;
+        a[2] = (i >> 8) as u8;
+        a[3] = i as u8;
+        st.balances.insert(a, 1_000 + i as u64);
+        st.nonces.insert(a, (i % 7) as u64);
+    }
+    st
+}
+
+/// A synthetic checkpoint anchor for the commit/apply faces: an empty-body
+/// carrier block assembled over the given root (the faces cross-check the
+/// readable triple against the face itself — self-consistent by
+/// construction, exactly as hostile-or-honest servers may present).
+fn synthetic_anchor(height: u64, root: [u8; 32]) -> Value {
+    let params = AssembleParams {
+        height,
+        prev: [0u8; 32],
+        ts: 1_700_000_000 + height,
+        bits: 4,
+        miner: [1u8; 33],
+        state_root: Some(root),
+        base_fee: 0,
+        fee_burned: 0,
+    };
+    let mut block = assemble_block(
+        &params,
+        &BodyV03 {
+            txs: vec![],
+            seals: vec![],
+            vouches: vec![],
+        },
+    )
+    .expect("synthetic anchor block");
+    block.header.unit.seed = pow_seed_v03(&block.header, block.header.unit.nonce).expect("seed");
+    let face = encode_block_v03(&block).expect("anchor face encode");
+    let hash = block_hash_v03(&block).expect("anchor hash");
+    serde_json::json!({
+        "height": height,
+        "hash": to_hex(&hash),
+        "ts": block.header.ts,
+        "bits": block.header.bits as u64,
+        "face": to_hex(&face),
+    })
+}
+
+/// Shared chunked-transfer material at checkpoint height `height`, over a
+/// synthetic state of `addrs` addresses. I1 uses 3,000 (2 chunks, still
+/// small enough for the single-shot apply face's 512 KiB envelope cap);
+/// the resume tests use 4,000 (≥3 chunks, so a MIDDLE chunk can be missing).
+fn chunk_material(height: u64, addrs: usize) -> (Vec<u8>, [u8; 32], Vec<Vec<u8>>, Vec<[u8; 32]>, [u8; 32], Value) {
+    let st = synthetic_big_state(addrs);
+    let env = snapshot::encode_snapshot(height, &st).expect("encode synthetic envelope");
+    let root = state_root_v03(&st);
+    let (chunks, manifest) =
+        snapshot::chunk_envelope(&env, limits::SNAPSHOT_CHUNK_MAX_BYTES).expect("chunk envelope");
+    assert!(
+        chunks.len() >= 2,
+        "the synthetic state must produce a multi-chunk transfer (got {})",
+        chunks.len()
+    );
+    let croot = snapshot::chunk_root(&manifest, &root, height);
+    let anchor = synthetic_anchor(height, root);
+    (env, root, chunks, manifest, croot, anchor)
+}
+
+fn manifest_json(manifest: &[[u8; 32]]) -> String {
+    let arr: Vec<String> = manifest.iter().map(|m| to_hex(m)).collect();
+    serde_json::to_string(&arr).expect("manifest json")
+}
+
+fn put_request(height: u64, root_hex: &str, croot_hex: &str, index: u64, total: u64, chunk_hex: &str, manifest: Option<&str>) -> String {
+    let m = manifest.map(|m| format!(r#","manifest":{m}"#)).unwrap_or_default();
+    format!(
+        r#"{{"snapshot_chunk_put":{{"height":{height},"root":"{root_hex}","chunk_root":"{croot_hex}","index":{index},"total":{total},"chunk":"{chunk_hex}"{m}}}}}"#
+    )
+}
+
+fn commit_request(height: u64, root_hex: &str, croot_hex: &str, anchor: &Value) -> String {
+    format!(
+        r#"{{"snapshot_chunk_commit":{{"height":{height},"root":"{root_hex}","chunk_root":"{croot_hex}","anchor":{anchor}}}}}"#
+    )
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_secs()
+}
+
+/// I1 (33e matrix): the chunked install and the single-shot apply, fed the
+/// SAME envelope on two fresh replicas, must write BYTE-IDENTICAL markers —
+/// chunking is transport-only, down to the last byte of the durable record.
+#[test]
+fn chunked_install_marker_bytes_equal_single_shot() {
+    let _lock = common::FleetLock::acquire("chunked_marker_i1");
+    let uniq = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let (env, root, chunks, manifest, croot, anchor) = chunk_material(50, 3_000);
+    // the single-shot apply face caps envelopes at 512 KiB binary (the 1 MiB
+    // hex input cap / 2) — the I1 material must ride BOTH faces
+    assert!(
+        env.len() <= 512 * 1024,
+        "I1 material must fit the single-shot apply face ({} B)",
+        env.len()
+    );
+    let root_hex = to_hex(&root);
+    let croot_hex = to_hex(&croot);
+    let total = chunks.len() as u64;
+
+    // replica A: the chunked path — every chunk staged, then commit
+    let dir_a = std::env::temp_dir().join(format!("chunki1_{uniq}"));
+    std::fs::create_dir_all(&dir_a).expect("chunked replica dir");
+    let guard_a = common::reserve_port();
+    let addr_a = format!("127.0.0.1:{}", guard_a.port());
+    let mut a = Kid { node: None };
+    drop(guard_a);
+    a.spawn(&dir_a, &addr_a, None);
+    wait_rpc_ready(&addr_a);
+    let mf = manifest_json(&manifest);
+    for (i, c) in chunks.iter().enumerate() {
+        let r = rpc_raw(&addr_a, &put_request(50, &root_hex, &croot_hex, i as u64, total, &to_hex(c), if i == 0 { Some(&mf) } else { None }));
+        assert_eq!(
+            r["snapshot_chunk_put"]["ok"].as_bool(),
+            Some(true),
+            "chunk {i} put: {r}"
+        );
+    }
+    let r = rpc_raw(&addr_a, &commit_request(50, &root_hex, &croot_hex, &anchor));
+    assert_eq!(
+        r["snapshot_chunk_commit"]["ok"].as_bool(),
+        Some(true),
+        "chunked commit: {r}"
+    );
+    a.kill();
+
+    // replica B: the single-shot path — same envelope, same anchor, one apply
+    let dir_b = std::env::temp_dir().join(format!("chunki1ss_{uniq}"));
+    std::fs::create_dir_all(&dir_b).expect("single-shot replica dir");
+    let guard_b = common::reserve_port();
+    let addr_b = format!("127.0.0.1:{}", guard_b.port());
+    let mut b = Kid { node: None };
+    drop(guard_b);
+    b.spawn(&dir_b, &addr_b, None);
+    wait_rpc_ready(&addr_b);
+    let r = rpc_raw(
+        &addr_b,
+        &format!(
+            r#"{{"snapshot_apply":{{"envelope":"{}","root":"{root_hex}","anchor":{anchor}}}}}"#,
+            to_hex(&env)
+        ),
+    );
+    assert_eq!(
+        r["snapshot_apply"]["ok"].as_bool(),
+        Some(true),
+        "single-shot apply: {r}"
+    );
+    assert_eq!(r["snapshot_apply"]["height"].as_u64(), Some(50));
+    b.kill();
+
+    // THE invariant: byte-identical durable records
+    let marker_a = std::fs::read(dir_a.join("snapshot_state.json")).expect("chunked marker");
+    let marker_b = std::fs::read(dir_b.join("snapshot_state.json")).expect("apply marker");
+    assert_eq!(
+        marker_a, marker_b,
+        "I1: the chunked install and the single-shot apply must write byte-identical \
+         markers (chunking is transport-only)"
+    );
+    let mv: Value = serde_json::from_slice(&marker_a).expect("marker json");
+    assert_eq!(mv["height"].as_u64(), Some(50));
+    assert_eq!(mv["root"].as_str(), Some(root_hex.as_str()));
+    assert_eq!(
+        mv["envelope"].as_str(),
+        Some(to_hex(&env).as_str()),
+        "the marker carries the full envelope, chunks reassembled byte-exact"
+    );
+}
+
+/// I2/I3/I4 + resume queries + the one-install gate (33e matrix): a
+/// multi-chunk transfer on one replica — missing-chunk commit refuses by
+/// name, status tracks the real .part set (exact and multi-match), staging
+/// survives a mid-transfer kill and resumes, a tampered part is caught by
+/// the manifest hash at commit (and at put), the honest transfer installs,
+/// and the one-install gate then refuses put and commit alike.
+#[test]
+fn chunked_resume_crash_tamper_and_gates() {
+    let _lock = common::FleetLock::acquire("chunked_resume_i24");
+    let uniq = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("chunkres_{uniq}"));
+    std::fs::create_dir_all(&dir).expect("replica dir");
+    let guard = common::reserve_port();
+    let addr = format!("127.0.0.1:{}", guard.port());
+    let (_, root, chunks, manifest, croot, anchor) = chunk_material(50, 4_000);
+    assert!(
+        chunks.len() >= 3,
+        "the resume scenario needs a MIDDLE chunk to be missing (got {})",
+        chunks.len()
+    );
+    let root_hex = to_hex(&root);
+    let croot_hex = to_hex(&croot);
+    let total = chunks.len() as u64;
+    let mf = manifest_json(&manifest);
+
+    let mut rep = Kid { node: None };
+    drop(guard);
+    rep.spawn(&dir, &addr, None);
+    wait_rpc_ready(&addr);
+
+    // ---- I3: commit with the MIDDLE chunks missing -> typed refusal ----
+    // chunk 0 must come first (it stages the manifest — an index>0 put
+    // without it is correctly refused); then the last chunk. The commit
+    // must name the missing middle set and write nothing.
+    let last = total - 1;
+    let r = rpc_raw(
+        &addr,
+        &put_request(50, &root_hex, &croot_hex, 0, total, &to_hex(&chunks[0]), Some(&mf)),
+    );
+    assert_eq!(r["snapshot_chunk_put"]["ok"].as_bool(), Some(true), "chunk 0 put: {r}");
+    let r = rpc_raw(
+        &addr,
+        &put_request(50, &root_hex, &croot_hex, last, total, &to_hex(&chunks[last as usize]), None),
+    );
+    assert_eq!(r["snapshot_chunk_put"]["ok"].as_bool(), Some(true), "last-chunk put: {r}");
+    let r = rpc_raw(&addr, &commit_request(50, &root_hex, &croot_hex, &anchor));
+    assert_eq!(
+        r["snapshot_chunk_commit"]["ok"].as_bool(),
+        Some(false),
+        "missing-chunk commit must refuse: {r}"
+    );
+    let err = r["snapshot_chunk_commit"]["err"].as_str().unwrap_or("");
+    let expect_missing: Vec<u64> = (1..last).collect();
+    assert!(
+        err.contains("missing chunk indexes")
+            && err.contains(&format!("{expect_missing:?}")),
+        "refusal must name the missing middle set {expect_missing:?}: {r}"
+    );
+    assert!(
+        !dir.join("snapshot_state.json").exists(),
+        "a refused commit writes no marker"
+    );
+
+    // ---- status accuracy + multi-match refusal ----
+    // a second staged directory with the same (height, root), a different
+    // chunk_root — fresh stamp so the sweep keeps it
+    let croot_other = to_hex(&snapshot::chunk_root(&manifest, &root, 51));
+    let other_dir = dir
+        .join("snapshot_parts")
+        .join(format!("50-{root_hex}-{croot_other}"));
+    std::fs::create_dir_all(&other_dir).expect("second staging dir");
+    std::fs::write(
+        other_dir.join("stamp.json"),
+        format!("{{\"ts\":{}}}", unix_now()),
+    )
+    .expect("stamp");
+    let r = rpc_raw(
+        &addr,
+        &format!(r#"{{"snapshot_chunk_status":{{"height":50,"root":"{root_hex}"}}}}"#),
+    );
+    assert_eq!(
+        r["snapshot_chunk_status"]["ok"].as_bool(),
+        Some(false),
+        "ambiguous (height, root) status must refuse: {r}"
+    );
+    assert!(
+        r["snapshot_chunk_status"]["err"]
+            .as_str()
+            .unwrap_or("")
+            .contains("multiple staged transfers"),
+        "multi-match refusal text: {r}"
+    );
+    // the exact query resolves one transfer and reports the real part set
+    let r = rpc_raw(
+        &addr,
+        &format!(
+            r#"{{"snapshot_chunk_status":{{"height":50,"root":"{root_hex}","chunk_root":"{croot_hex}"}}}}"#
+        ),
+    );
+    assert_eq!(r["snapshot_chunk_status"]["ok"].as_bool(), Some(true), "exact status: {r}");
+    assert_eq!(r["snapshot_chunk_status"]["total"].as_u64(), Some(total));
+    let have: Vec<u64> = r["snapshot_chunk_status"]["have"]
+        .as_array()
+        .expect("have")
+        .iter()
+        .map(|v| v.as_u64().expect("have idx"))
+        .collect();
+    let missing: Vec<u64> = r["snapshot_chunk_status"]["missing"]
+        .as_array()
+        .expect("missing")
+        .iter()
+        .map(|v| v.as_u64().expect("missing idx"))
+        .collect();
+    assert_eq!(have, vec![0, last], "have must mirror the real .part set");
+    let middle: Vec<u64> = (1..last).collect();
+    assert_eq!(missing, middle, "missing must be the exact complement");
+
+    // ---- I4: kill mid-transfer, restart, resume to success ----
+    rep.kill();
+    rep.spawn(&dir, &addr, None);
+    wait_rpc_ready(&addr);
+    let r = rpc_raw(
+        &addr,
+        &format!(
+            r#"{{"snapshot_chunk_status":{{"height":50,"root":"{root_hex}","chunk_root":"{croot_hex}"}}}}"#,
+        ),
+    );
+    assert_eq!(
+        r["snapshot_chunk_status"]["have"]
+            .as_array()
+            .expect("have after restart")
+            .len(),
+        2,
+        "staging must survive the restart (fresh stamps): chunk 0 + last"
+    );
+    assert!(
+        !dir.join("snapshot_state.json").exists(),
+        "a restart with staged chunks but no marker boots as a fresh replica"
+    );
+    // resume: stage everything but chunk 0 and chunk 1
+    for i in 1..total {
+        if i == last {
+            continue; // already staged
+        }
+        let r = rpc_raw(
+            &addr,
+            &put_request(50, &root_hex, &croot_hex, i, total, &to_hex(&chunks[i as usize]), None),
+        );
+        assert_eq!(r["snapshot_chunk_put"]["ok"].as_bool(), Some(true), "resume put {i}: {r}");
+    }
+
+    // ---- I2: tamper a staged part on disk -> commit catches it by index ----
+    let part1 = dir
+        .join("snapshot_parts")
+        .join(format!("50-{root_hex}-{croot_hex}"))
+        .join("1.part");
+    let mut bytes = std::fs::read(&part1).expect("part 1");
+    let flip = bytes.len() - 1;
+    bytes[flip] ^= 0x01;
+    std::fs::write(&part1, &bytes).expect("tamper part 1");
+    let r = rpc_raw(&addr, &commit_request(50, &root_hex, &croot_hex, &anchor));
+    assert_eq!(
+        r["snapshot_chunk_commit"]["ok"].as_bool(),
+        Some(false),
+        "tampered part must refuse at commit: {r}"
+    );
+    assert!(
+        r["snapshot_chunk_commit"]["err"]
+            .as_str()
+            .unwrap_or("")
+            .contains("chunk 1 fails its manifest hash"),
+        "tamper refusal names the index: {r}"
+    );
+    assert!(!dir.join("snapshot_state.json").exists(), "tamper commit writes no marker");
+    // the put face also catches tampered bytes on the way in
+    let mut bad = chunks[0].clone();
+    let n = bad.len() - 1;
+    bad[n] ^= 0x01;
+    let r = rpc_raw(
+        &addr,
+        &put_request(50, &root_hex, &croot_hex, 0, total, &to_hex(&bad), Some(&mf)),
+    );
+    assert_eq!(
+        r["snapshot_chunk_put"]["ok"].as_bool(),
+        Some(false),
+        "tampered put must refuse: {r}"
+    );
+    assert!(
+        r["snapshot_chunk_put"]["err"]
+            .as_str()
+            .unwrap_or("")
+            .contains("fails its manifest hash"),
+        "put-time tamper refusal names the manifest hash: {r}"
+    );
+    // repair: the honest re-put overwrites the tampered part (idempotent)
+    let r = rpc_raw(
+        &addr,
+        &put_request(50, &root_hex, &croot_hex, 1, total, &to_hex(&chunks[1]), None),
+    );
+    assert_eq!(r["snapshot_chunk_put"]["ok"].as_bool(), Some(true), "repair put 1: {r}");
+    // chunk 0 was never successfully staged (tampered request refused) — stage it
+    let r = rpc_raw(
+        &addr,
+        &put_request(50, &root_hex, &croot_hex, 0, total, &to_hex(&chunks[0]), Some(&mf)),
+    );
+    assert_eq!(r["snapshot_chunk_put"]["ok"].as_bool(), Some(true), "honest put 0: {r}");
+
+    // ---- the complete transfer commits ----
+    let r = rpc_raw(&addr, &commit_request(50, &root_hex, &croot_hex, &anchor));
+    assert_eq!(
+        r["snapshot_chunk_commit"]["ok"].as_bool(),
+        Some(true),
+        "resumed commit: {r}"
+    );
+    assert!(dir.join("snapshot_state.json").exists(), "marker after resume");
+
+    // ---- one-install gate: put AND commit both refuse afterwards ----
+    let r = rpc_raw(
+        &addr,
+        &put_request(50, &root_hex, &croot_hex, 0, total, &to_hex(&chunks[0]), Some(&mf)),
+    );
+    assert_eq!(
+        r["snapshot_chunk_put"]["ok"].as_bool(),
+        Some(false),
+        "put after install must refuse: {r}"
+    );
+    assert!(
+        r["snapshot_chunk_put"]["err"]
+            .as_str()
+            .unwrap_or("")
+            .contains("already installed"),
+        "post-install put refusal cites the one-install rule: {r}"
+    );
+    let r = rpc_raw(&addr, &commit_request(50, &root_hex, &croot_hex, &anchor));
+    assert_eq!(
+        r["snapshot_chunk_commit"]["ok"].as_bool(),
+        Some(false),
+        "commit after install must refuse: {r}"
+    );
+    assert!(
+        r["snapshot_chunk_commit"]["err"]
+            .as_str()
+            .unwrap_or("")
+            .contains("already installed"),
+        "post-install commit refusal cites the one-install rule: {r}"
+    );
+}
+
+/// Quota and TTL hygiene (33e matrix I8): an over-quota put clears the
+/// staging area and refuses typed; expired directories are swept; fresh
+/// ones survive; an in-flight transfer's stamp is refreshed by its puts.
+#[test]
+fn chunked_quota_and_ttl_hygiene() {
+    let _lock = common::FleetLock::acquire("chunked_quota_ttl");
+    let uniq = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("chunkq_{uniq}"));
+    std::fs::create_dir_all(&dir).expect("replica dir");
+    let guard = common::reserve_port();
+    let addr = format!("127.0.0.1:{}", guard.port());
+    let mut rep = Kid { node: None };
+    drop(guard);
+    rep.spawn(&dir, &addr, None);
+    wait_rpc_ready(&addr);
+
+    let root_hex = "ab".repeat(32);
+    let croot_hex = "cd".repeat(32);
+
+    // ---- over-quota: junk up to the cap, then any put clears + refuses ----
+    let junk = dir.join("snapshot_parts").join("junkdir");
+    std::fs::create_dir_all(&junk).expect("junk dir");
+    // a fresh stamp: the sweep must leave the junk alone so the QUOTA fires
+    // (a stampless directory is crash residue and is swept before the check)
+    std::fs::write(junk.join("stamp.json"), format!("{{\"ts\":{}}}", unix_now())).expect("stamp");
+    let file_bytes = 13 * 1024 * 1024usize; // 11 x 13 MiB = 143 MiB > 128 MiB cap
+    let buf = vec![0u8; file_bytes];
+    for i in 0..11 {
+        std::fs::write(junk.join(format!("{i}.bin")), &buf).expect("junk file");
+    }
+    let r = rpc_raw(
+        &addr,
+        &put_request(50, &root_hex, &croot_hex, 1, 2, "aa", None),
+    );
+    assert_eq!(
+        r["snapshot_chunk_put"]["ok"].as_bool(),
+        Some(false),
+        "over-quota put must refuse: {r}"
+    );
+    assert!(
+        r["snapshot_chunk_put"]["err"]
+            .as_str()
+            .unwrap_or("")
+            .contains("staging quota exceeded"),
+        "quota refusal text: {r}"
+    );
+    assert!(
+        !dir.join("snapshot_parts").exists() || {
+            std::fs::read_dir(dir.join("snapshot_parts"))
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(true)
+        },
+        "an over-quota refusal clears the staging area"
+    );
+
+    // ---- TTL: an expired directory is swept, a fresh one survives ----
+    let stale = dir.join("snapshot_parts").join("50-x-expired");
+    std::fs::create_dir_all(&stale).expect("stale dir");
+    std::fs::write(
+        stale.join("stamp.json"),
+        format!("{{\"ts\":{}}}", unix_now().saturating_sub(2 * limits::SNAPSHOT_PARTS_TTL_SECS)),
+    )
+    .expect("stale stamp");
+    let fresh = dir.join("snapshot_parts").join("50-y-fresh");
+    std::fs::create_dir_all(&fresh).expect("fresh dir");
+    std::fs::write(fresh.join("stamp.json"), format!("{{\"ts\":{}}}", unix_now())).expect("fresh stamp");
+    let r = rpc_raw(
+        &addr,
+        &format!(r#"{{"snapshot_chunk_status":{{"height":50,"root":"nope{}","chunk_root":"{}"}}}}"#, "0".repeat(64 - 4), "ff".repeat(32)),
+    );
+    assert_eq!(
+        r["snapshot_chunk_status"]["exists"].as_bool(),
+        Some(false),
+        "status on an unknown transfer: {r}"
+    );
+    assert!(!stale.exists(), "expired directory must be swept");
+    assert!(fresh.exists(), "fresh directory must survive the sweep");
+
+    // ---- stamp refresh: a staged transfer's put bumps its stamp forward ----
+    // hand-stage a valid transfer: the manifest entries are the REAL chunk
+    // hashes, the binding is recomputed from them, and the stamp is
+    // back-dated but still fresh (TTL 24h)
+    let c0 = vec![1u8; 32];
+    let c1 = vec![2u8; 32];
+    let m0 = sha256_of(&c0);
+    let m1 = sha256_of(&c1);
+    let mf_arr = [m0, m1];
+    let real_root = [9u8; 32];
+    let real_croot = snapshot::chunk_root(&mf_arr, &real_root, 50);
+    let tdir_name = format!("50-{}-{}", to_hex(&real_root), to_hex(&real_croot));
+    let tdir = dir.join("snapshot_parts").join(&tdir_name);
+    std::fs::create_dir_all(&tdir).expect("staged dir");
+    let mv = serde_json::json!({
+        "total": 2,
+        "chunk_root": to_hex(&real_croot),
+        "manifest": mf_arr.iter().map(|m| to_hex(m)).collect::<Vec<_>>(),
+    });
+    std::fs::write(tdir.join("manifest.json"), mv.to_string()).expect("manifest");
+    let backdated = unix_now() - 3_600; // fresh (TTL 24h) but visibly old
+    std::fs::write(tdir.join("stamp.json"), format!("{{\"ts\":{backdated}}}")).expect("stamp");
+    let r = rpc_raw(
+        &addr,
+        &put_request(50, &to_hex(&real_root), &to_hex(&real_croot), 1, 2, &to_hex(&c1), None),
+    );
+    assert_eq!(r["snapshot_chunk_put"]["ok"].as_bool(), Some(true), "refresh put: {r}");
+    let stamp_raw = std::fs::read_to_string(tdir.join("stamp.json")).expect("stamp after put");
+    let stamp_v: Value = serde_json::from_str(&stamp_raw).expect("stamp json");
+    let new_ts = stamp_v["ts"].as_u64().expect("ts");
+    assert!(
+        new_ts > backdated,
+        "an index>0 put must refresh the stamp (in-flight transfers are never swept): \
+         {backdated} -> {new_ts}"
+    );
+}
+
+fn sha256_of(b: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let d = Sha256::digest(b);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&d);
+    out
 }
