@@ -1103,6 +1103,8 @@ fn chunked_install_marker_bytes_equal_single_shot() {
         Some(to_hex(&env).as_str()),
         "the marker carries the full envelope, chunks reassembled byte-exact"
     );
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
 }
 
 /// I2/I3/I4 + resume queries + the one-install gate (33e matrix): a
@@ -1354,6 +1356,8 @@ fn chunked_resume_crash_tamper_and_gates() {
             .contains("already installed"),
         "post-install commit refusal cites the one-install rule: {r}"
     );
+    rep.kill();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Quota and TTL hygiene (33e matrix I8): an over-quota put clears the
@@ -1472,6 +1476,8 @@ fn chunked_quota_and_ttl_hygiene() {
         "an index>0 put must refresh the stamp (in-flight transfers are never swept): \
          {backdated} -> {new_ts}"
     );
+    rep.kill();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn sha256_of(b: &[u8]) -> [u8; 32] {
