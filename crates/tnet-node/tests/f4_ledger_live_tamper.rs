@@ -395,10 +395,10 @@ fn f4_external_ledger_tampering_while_live_is_bounded() {
     let err_text = fs::read_to_string(dir_a.join("refused-restart-stderr.log")).unwrap_or_default();
     let out_text = fs::read_to_string(dir_a.join("refused-restart-stdout.log")).unwrap_or_default();
     assert!(
-        (err_text.clone() + &out_text).contains("mid-file corruption"),
+        (err_text.clone() + &out_text).contains("a mid-file replay failure is fail-closed"),
         "f4lt: the refusal must name the fail-closed rule; stderr: {err_text:?} stdout: {out_text:?}"
     );
-    println!("f4lt: phase A restart face: refuse-to-start, loud mid-file corruption");
+    println!("f4lt: phase A restart face: refuse-to-start, loud mid-file replay failure");
 
     // ================= Phase B: ledger truncated while live =================
     let dir_b = unique_temp_dir("truncate-live");

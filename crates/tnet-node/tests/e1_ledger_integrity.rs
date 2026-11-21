@@ -10,7 +10,7 @@
 //! the ledger. The replay contract:
 //!   - final line failing  -> quarantine to genesis_ledger.jsonl.corrupt,
 //!     truncate the ledger to the good prefix, LOUD log, replay proceeds
-//!   - any earlier failing -> panic (mid-file corruption is fail-closed)
+//!   - any earlier failing -> panic (a mid-file replay failure is fail-closed)
 //!   - the index is rebuilt from the replayed prefix on every start, so a
 //!     damaged/stale .idx self-heals
 
@@ -357,7 +357,7 @@ fn e1_ledger_torn_tail_and_index_self_heal() {
     let combined = err_text.clone();
     let out_text = fs::read_to_string(dir2.join("mc-stdout.log")).unwrap();
     assert!(
-        (err_text + &out_text).contains("mid-file corruption"),
+        (err_text + &out_text).contains("a mid-file replay failure is fail-closed"),
         "e1: the panic must name the fail-closed rule; stderr: {combined} stdout: {out_text}"
     );
 

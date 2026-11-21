@@ -49,7 +49,7 @@ const RULES: &[(&str, &str)] = &[
     ("R-LEDGER-ATOMIC", "a refused ledger append fails before any in-memory mutation: tip and ledger untouched, the error names the ledger"),
     ("R-LEDGER-QUARANTINE", "a foreign tail truncation quarantines the corrupt bytes (preserved in .corrupt), rewinds the tip honestly to the surviving prefix, and replays clean after"),
     ("R-LEDGER-RECOVERY", "once the write refusal clears, the SAME block commits cleanly and a restart replays the ledger with no quarantine"),
-    ("R-LEDGER-TAMPER-MID", "foreign garbage appended behind a live node is ignored at runtime, then refuses start fail-closed as mid-file corruption"),
+    ("R-LEDGER-TAMPER-MID", "foreign garbage appended behind a live node is ignored at runtime, then refuses start fail-closed as a mid-file replay failure"),
     ("R-NO-MEMPOOL-CATCHUP", "MEASURED LIMITATION: there is no mempool catch-up on reconnect, so txs pooled during a partition legitimately strand on the ordering"),
     ("R-PARTITION-SERVE", "while a follower is cut away the ordering keeps accepting txs and blocks"),
     ("R-PROOF-FOLD", "lying merkle proofs (usize::MAX index, duplicates, tampered claims, stripped/zero paths) fold to verified:false, never panic"),

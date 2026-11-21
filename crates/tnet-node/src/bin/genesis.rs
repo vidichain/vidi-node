@@ -772,7 +772,7 @@ fn load_chain(data: &Path) -> Chain {
                     quarantined = Some((*off, line.clone(), e));
                 } else {
                     panic!(
-                        "ledger line {} replay failed: {e} (mid-file corruption is fail-closed)",
+                        "ledger line {} replay failed: {e} (a mid-file replay failure is fail-closed)",
                         i + 1
                     );
                 }
