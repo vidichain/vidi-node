@@ -133,7 +133,12 @@ pub fn check_header_fee_burned(header: &HeaderV03, txs: &[TxV03]) -> Result<(), 
 pub const CHAIN_ID_TESTNET: u64 = keys::CHAIN_ID;
 /// Forks-table placeholders (spec §6.2/§6.4/§7.2): until the genesis params file
 /// activates them, fee and vouch surfaces are fail-closed to zero.
-pub const FEES_ACTIVE: bool = false;
+/// Fees are ACTIVE (batch 34i M2b coordinated flip, 2026-11-21): the header
+/// base_fee follows the §6.2 schedule (h=1 carries FEE_BASE_INITIAL, h>=2
+/// the adjusted value), apply_tx charges base_fee × weight, and the base
+/// walks with block weight. FEES_ACTIVE=false before this commit kept every
+/// fee surface at 0.
+pub const FEES_ACTIVE: bool = true;
 pub const VOUCHES_ACTIVE: bool = false;
 
 /// Standalone tx wire cap (RPC submit / gossip MSG_TXS transport boundary) —
@@ -3341,7 +3346,10 @@ mod tests {
         println!("v0.3 genesis anchor = {}", hash_str(&a1));
     }
 
-    /// Genesis fail-closed surfaces (fees/vouches inactive) + ts rule KAT.
+    /// Genesis fail-closed surfaces + ts rule KAT. Batch 34i M2b: FEES_ACTIVE
+    /// is now true — the assemble fee gate is OPEN (nonzero fees assemble;
+    /// the schedule check and apply_tx charge do the gating), and the
+    /// vouches surface stays fail-closed until the Forks table.
     #[test]
     fn genesis_fail_closed_and_ts_rule() {
         let mut body = sample_body();
@@ -3370,8 +3378,8 @@ mod tests {
                 },
                 &body
             )
-            .is_err(),
-            "nonzero fee rejected while fees inactive"
+            .is_ok(),
+            "fees active: nonzero-fee txs assemble (charge gating lives in apply_tx)"
         );
         let mut body2 = sample_body();
         body2.vouches.push(VouchV03 {

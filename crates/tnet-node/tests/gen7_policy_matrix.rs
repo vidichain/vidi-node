@@ -11,8 +11,14 @@
 //! change this round); the P2 root-semantics change activates together with
 //! the fees/Forks table — once a registration fee prices every tx, zero
 //! entries stop being free and the root formula stops witnessing them (a
-//! coordinated-release change, see P2's contract below). P2's test stays
-//! `#[ignore]`d until that activation; P1 stays as the decision record.
+//! coordinated-release change, see P2's contract below). P1 stays as the
+//! decision record.
+//!
+//! FLIPPED (batch 34i M2b, 2026-11-21): the P2 root semantics landed in
+//! `state_root_v03` (batch 34i M2a) and `FEES_ACTIVE` is now true — the
+//! candidate-P2 test below is ACTIVE, and the former ACTIVE pin was flipped
+//! to `pin_zero_sends_commit_tx_effects_but_the_live_root_stops_witnessing_them`
+//! per the flip protocol.
 //!
 //! THE FINDING (behavior as it stands today, pinned ACTIVE below):
 //! `StateV03::apply_single`'s SEND arm reads the sender balance with
@@ -309,7 +315,6 @@ fn policy_p1_reject_zero_amount_sends() {
 ///    sensitivity assert (2) inverts — removing zero entries would no
 ///    longer move the root.
 #[test]
-#[ignore = "policy candidate P2 (zero entries out of the root leaf set) - SELECTED 2026-11-19, activation deferred until fees/Forks activate; the ACTIVE pin test carries today's behavior until then"]
 fn policy_p2_zero_entries_out_of_the_root_leaf_set() {
     let pk = keypair(0xC7);
     let from = addr_bytes_of_pk(&pk);
@@ -339,33 +344,29 @@ fn policy_p2_zero_entries_out_of_the_root_leaf_set() {
         "precondition: the zero entries exist in the map today"
     );
 
-    // the root semantics P2 changes: today the zero entries are leaves
+    // P2 LANDED (batch 34i M2a): the zero entries hold NO leaf — pruning
+    // them leaves the root unchanged
     let root_with = state_root_v03(&st);
     let mut pruned = st.clone();
     pruned.balances.remove(&from);
     pruned.balances.remove(&rcpt);
     let root_pruned = state_root_v03(&pruned);
-    assert_ne!(
+    assert_eq!(
         root_with, root_pruned,
-        "precondition TODAY: zero-valued entries are witnessed leaves (this flips to equality when P2 lands)"
+        "P2: zero-valued Balances entries contribute NO leaf to the state root"
+    );
+    // the pre-P2 face still witnesses them (the auditor's frozen surface)
+    assert_ne!(
+        state_root_v03_legacy(&st),
+        state_root_v03_legacy(&pruned),
+        "the LEGACY face still witnesses the zero entries (frozen audit surface)"
     );
 
-    // The policy assertions live below the return. Activate them when P2 is
-    // ruled in (see FLIP PROTOCOL in the module docs).
-    return;
-
-    // ---- ACTIVE WHEN POLICY P2 IS CHOSEN (delete the `return;` above) ----
-    // assert_eq!(
-    //     root_with, root_pruned,
-    //     "P2: zero-valued Balances entries contribute NO leaf to the state root"
-    // );
-    // (tx-level acceptance is already asserted by the unchanged preconditions
-    // above: accepted, nonce consumed, pk registered, zero entries in the map)
-    // and the explicit consequence: a nonzero credit re-enters the leaf set
-    // st.balances.insert(from, 1);
-    // assert_ne!(
-    //     state_root_v03(&st),
-    //     root_with,
-    //     "P2: a nonzero balance re-enters the leaf set (the root flips back)"
-    // );
+    // the explicit consequence: a nonzero credit re-enters the leaf set
+    st.balances.insert(from, 1);
+    assert_ne!(
+        state_root_v03(&st),
+        root_with,
+        "P2: a nonzero balance re-enters the leaf set (the root flips back)"
+    );
 }
