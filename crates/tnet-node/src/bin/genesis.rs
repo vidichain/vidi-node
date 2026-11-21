@@ -374,6 +374,17 @@ struct Chain {
     /// both dormant until M2b.
     fee_prev_base: u64,
     fee_prev_weight: u64,
+    /// Batch 34k M2 (34g §2, D-g2): hash → height over the HELD rows — the
+    /// pure in-memory cache behind {"block":{"hash":…}}. Rebuilt at boot by
+    /// the ledger replay (replay_row), kept exact at the only live row
+    /// insertion site (commit_row); a reorg rebuilds the whole chain through
+    /// load_chain, so rolled-back hashes drop out with their rows. Never
+    /// persisted (the .idx philosophy: pure cache, boot-time rebuild —
+    /// D-g2 ruling) and it indexes only rows this node HOLDS: a
+    /// snapshot-booted chain does not map its anchor (the anchor is not a
+    /// held row; below-horizon by-height queries already answer the typed
+    /// miss, and the by-hash face stays consistent with that).
+    hash_to_height: HashMap<[u8; 32], u64>,
 }
 
 /// See [`Chain::snapshot_anchor`].
@@ -408,6 +419,11 @@ impl Chain {
     }
     fn anchor(&self) -> [u8; 32] {
         genesis_anchor().unwrap_or([0u8; 32])
+    }
+    /// Batch 34k M2: the by-hash face of the block index (pure cache read;
+    /// only hashes of HELD rows can hit — see the field doc).
+    fn height_of_hash(&self, hash: &[u8; 32]) -> Option<u64> {
+        self.hash_to_height.get(hash).copied()
     }
 }
 
@@ -740,6 +756,7 @@ fn load_chain(data: &Path) -> Chain {
         snapshot_anchor: None,
         fee_prev_base: 0,
         fee_prev_weight: 0,
+        hash_to_height: HashMap::new(),
     };
     let path = ledger_path(data);
     if !path.exists() {
@@ -1006,6 +1023,7 @@ fn install_snapshot_marker(data: &Path) -> Chain {
             ts: anchor_ts,
             bits: anchor_bits,
         }),
+        hash_to_height: HashMap::new(),
     }
 }
 
@@ -1249,6 +1267,9 @@ fn replay_row(c: &mut Chain, block: BlockV03, hash: [u8; 32], gpu: bool) -> Resu
         .map_err(|e| format!("fee_burned replay check failed: {e}"))?;
     c.state = proj;
     c.hashes.push(hash);
+    // batch 34k M2: the by-hash index rides every row the replay builds —
+    // this is the boot-time rebuild path (D-g2: rebuilt, never persisted)
+    c.hash_to_height.insert(hash, block.header.height);
     c.rows.push(Row {
         block,
         hash,
@@ -1272,6 +1293,7 @@ fn replay_rows_upto(rows: &[Row], upto: u64) -> Result<StateV03, String> {
         snapshot_anchor: None,
         fee_prev_base: 0,
         fee_prev_weight: 0,
+        hash_to_height: HashMap::new(),
     };
     for row in rows.iter().take(upto as usize) {
         replay_row(&mut c, row.block.clone(), row.hash, row.gpu_verified)?;
@@ -1823,6 +1845,9 @@ fn commit_row(
             .any(|t| t.from == m.from && t.nonce == m.nonce)
     });
     c.hashes.push(hash);
+    // batch 34k M2: the by-hash index tracks the live commit (the only
+    // non-replay row insertion site)
+    c.hash_to_height.insert(hash, b.header.height);
     c.rows.push(Row {
         block: b.clone(),
         hash,
@@ -2227,6 +2252,23 @@ fn row_at<'a>(c: &'a Chain, h: u64) -> Option<&'a Row> {
     c.rows
         .get((h - 1) as usize)
         .filter(|r| r.block.header.height == h)
+}
+
+/// The {"block"} face response for a HELD height — the single body both the
+/// by-height path and the 34k M2 by-hash path resolve through (one surface,
+/// no drift).
+fn block_face_response(c: &Chain, h: u64) -> serde_json::Value {
+    match row_at(c, h) {
+        Some(row) => match tnet_core::v03::encode_block_v03(&row.block) {
+            Ok(face) => serde_json::json!({"block": {"h": h, "face": hexs(&face)}}),
+            Err(e) => serde_json::json!({"err": format!("encode: {e}")}),
+        },
+        None => serde_json::json!({"err": format!(
+            "block h={h} is not held by this node (tip={}; fast-sync \
+                replicas answer only their held tail)",
+            c.tip_height()
+        )}),
+    }
 }
 
 fn send_frame(w: &mut TcpStream, mtype: u8, payload: &[u8]) -> Result<(), String> {
@@ -3827,6 +3869,10 @@ fn execute_reorg(
         snapshot_anchor: rebuilt.snapshot_anchor,
         fee_prev_base: rebuilt.fee_prev_base,
         fee_prev_weight: rebuilt.fee_prev_weight,
+        // batch 34k M2: the kept prefix's map from the rebuild — rolled-back
+        // branch hashes drop out with their rows, the new branch re-enters
+        // through commit_row below
+        hash_to_height: rebuilt.hash_to_height,
     };
     for b in &plan.apply {
         let (releases, offenders) = accept_phase1(c, b, target_check)
@@ -4865,29 +4911,56 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                         // C4/P3-4: face of the block at height h — the chain-
                         // authoritative query surface (catch-up sync feeds on
                         // the same verb). Read-only, fail-closed bounds.
-                        let h = req["block"]["h"].as_u64().unwrap_or(0);
-                        let c = lock_ok(&ctx.chain);
-                        if h == 0 || h > c.tip_height() {
-                            serde_json::json!({
-                                "err": format!("no block at h={h} (tip={})", c.tip_height())
-                            })
-                        } else {
-                            match row_at(&c, h) {
-                                Some(row) => {
-                                    match tnet_core::v03::encode_block_v03(&row.block) {
-                                        Ok(face) => {
-                                            serde_json::json!({"block": {"h": h, "face": hexs(&face)}})
-                                        }
-                                        Err(e) => {
-                                            serde_json::json!({"err": format!("encode: {e}")})
+                        // Batch 34k M2 (34g §2): the SAME face by HEADER HASH
+                        // ({"block":{"hash":"<64 hex>"}}) — resolved through
+                        // the boot-rebuilt pure cache (hash_to_height, D-g2:
+                        // never persisted). Only held rows are indexed, so a
+                        // hash hit always lands on a row this node can serve;
+                        // an unknown/bad hash is a typed err, and giving h
+                        // AND hash is refused as ambiguous.
+                        let h_req = req["block"]["h"].as_u64();
+                        let hash_req = req["block"]["hash"].as_str();
+                        match (h_req, hash_req) {
+                            (Some(_), Some(_)) => serde_json::json!({
+                                "err": "ambiguous block query: give h or hash, not both"
+                            }),
+                            (None, Some(hash_hex)) => {
+                                match unhex(hash_hex)
+                                    .map_err(|e| format!("bad block hash hex: {e}"))
+                                    .and_then(|b| {
+                                        <[u8; 32]>::try_from(b).map_err(|_| {
+                                            format!(
+                                                "block hash must be 64 hex chars (got {})",
+                                                hash_hex.len()
+                                            )
+                                        })
+                                    }) {
+                                    Err(e) => serde_json::json!({"err": e}),
+                                    Ok(hash) => {
+                                        let c = lock_ok(&ctx.chain);
+                                        match c.height_of_hash(&hash) {
+                                            Some(h) => block_face_response(&c, h),
+                                            None => serde_json::json!({
+                                                "err": format!(
+                                                    "unknown block hash {}… (not held by this node; tip={})",
+                                                    &hash_hex[..hash_hex.len().min(16)],
+                                                    c.tip_height()
+                                                )
+                                            }),
                                         }
                                     }
                                 }
-                                None => serde_json::json!({"err": format!(
-                                    "block h={h} is not held by this node (tip={}; fast-sync \
-                                        replicas answer only their held tail)",
-                                    c.tip_height()
-                                )}),
+                            }
+                            _ => {
+                                let h = h_req.unwrap_or(0);
+                                let c = lock_ok(&ctx.chain);
+                                if h == 0 || h > c.tip_height() {
+                                    serde_json::json!({
+                                        "err": format!("no block at h={h} (tip={})", c.tip_height())
+                                    })
+                                } else {
+                                    block_face_response(&c, h)
+                                }
                             }
                         }
                     }
@@ -7137,6 +7210,7 @@ mod e5_status_tests {
             snapshot_anchor: None,
             fee_prev_base: 0,
             fee_prev_weight: 0,
+            hash_to_height: HashMap::new(),
         };
         let (cur, next) = fee_intake_face(&empty);
         assert_eq!(cur, 0, "an empty chain's current base fee is the genesis 0");
@@ -7156,6 +7230,7 @@ mod e5_status_tests {
             snapshot_anchor: None,
             fee_prev_base: 1000,
             fee_prev_weight: 0,
+            hash_to_height: HashMap::new(),
         };
         let (_cur, next2) = fee_intake_face(&snap);
         assert_eq!(
@@ -8900,6 +8975,7 @@ mod fee_schedule_tests {
             snapshot_anchor: None,
             fee_prev_base: 1000,
             fee_prev_weight: 0,
+            hash_to_height: HashMap::new(),
         };
         // batch 34i M2b flip: the check is LIVE. The schedule's demand at
         // h=51 walks from the carry-in base (1000 underweight -> 875); the
@@ -8942,6 +9018,7 @@ mod mempool_fee_floor_tests {
             snapshot_anchor: None,
             fee_prev_base: 0,
             fee_prev_weight: 0,
+            hash_to_height: HashMap::new(),
         }
     }
 
@@ -8981,6 +9058,7 @@ mod mempool_fee_floor_tests {
             gpu_verified: false,
         });
         c.hashes.push(hash);
+        c.hash_to_height.insert(hash, 1);
         c
     }
 
@@ -9172,5 +9250,75 @@ mod mempool_fee_floor_tests {
         let (got1, _tx1) = replay_check_add(&hexs(&f1), MEMPOOL_CAP, &[])
             .expect("nonzero-fee add restores");
         assert_eq!(got1, id1);
+    }
+}
+
+/// Batch 34k M2 — the hash→height block index. In-crate face: the map is
+/// exact at the two row-insertion sites (replay_row, commit_row) and the
+/// accessor answers exactly the held rows.
+#[cfg(test)]
+mod block_index_tests {
+    use super::*;
+
+    /// Two blocks replayed through replay_row (the boot path) map both
+    /// hashes to their heights; a miss is a clean None.
+    #[test]
+    fn replay_row_builds_the_hash_index_and_accessor_answers() {
+        let anchor = genesis_anchor().expect("anchor");
+        // the header base_fee walks the REAL schedule (the boot replay
+        // re-checks it): h=1 carries FEE_BASE_INITIAL, h=2 adjusts from the
+        // h=1 header's base_fee and its (empty = underweight) body weight
+        let base1 = expected_base_fee(1, 0, 0);
+        let base2 = expected_base_fee(2, base1, 0);
+        let mk = |h: u64, prev: [u8; 32], base_fee: u64| {
+            let params = AssembleParams {
+                height: h,
+                prev,
+                ts: 1_700_000_000 + h,
+                bits: 4,
+                miner: [1u8; 33],
+                state_root: None,
+                base_fee,
+                fee_burned: 0,
+            };
+            let mut blk = assemble_block(
+                &params,
+                &BodyV03 {
+                    txs: vec![],
+                    seals: vec![],
+                    vouches: vec![],
+                },
+            )
+            .expect("assemble index block");
+            blk.header.unit.seed =
+                pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
+            blk
+        };
+        let mut c = Chain {
+            rows: vec![],
+            hashes: vec![],
+            state: StateV03::default(),
+            mempool: vec![],
+            mempool_ids: HashSet::new(),
+            snapshot_at: None,
+            snapshot_anchor: None,
+            fee_prev_base: 0,
+            fee_prev_weight: 0,
+            hash_to_height: HashMap::new(),
+        };
+        let b1 = mk(1, anchor, base1);
+        let h1 = block_hash_v03(&b1).expect("hash1");
+        let b2 = mk(2, h1, base2);
+        let h2 = block_hash_v03(&b2).expect("hash2");
+        replay_row(&mut c, b1, h1, false).expect("replay 1");
+        replay_row(&mut c, b2, h2, false).expect("replay 2");
+        assert_eq!(c.height_of_hash(&h1), Some(1));
+        assert_eq!(c.height_of_hash(&h2), Some(2));
+        assert_eq!(c.height_of_hash(&[0xab; 32]), None, "miss is a None");
+        assert_eq!(c.hash_to_height.len(), 2, "the map is exact, not growing");
+        // the by-hash answer lands on the row the by-height path serves
+        let got = c.height_of_hash(&h2).expect("h2 indexed");
+        assert!(row_at(&c, got).is_some(), "an indexed hash is held");
+        assert_eq!(got, c.tip_height());
     }
 }
