@@ -16,9 +16,10 @@
 //!             {"status"} face (fee_from_status, 2 blocks of headroom),
 //!             signs LAST, submits; the tx pools with fee > 0
 //!   phase M — the tx is mined at h=6 through the template (echo face);
-//!             header fee_burned == the wallet's stamped fee
+//!             burn == landing base × weight, tip = fee - burn > 0 (W mines)
 //!   phase A — per-atom accounting: recipient == amount, payer ==
-//!             funded - amount - fee, global conservation over minted atoms
+//!             funded - amount - fee + tip, global conservation over the
+//!             ACTUAL burn
 //!   phase R — RESTART: the node is killed and respawned on the SAME data
 //!             dir; the boot IS the replay (a red replay fails readiness),
 //!             and tip/balances must come back identical
