@@ -149,10 +149,26 @@ fn rpc_call(addr: &str, body: &str) -> serde_json::Value {
     let mut writer = stream.try_clone().expect("f4mp: try_clone");
     writeln!(writer, "{body}").expect("f4mp: rpc send");
     writer.flush().unwrap();
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut reader = BufReader::new(stream);
     let mut line = String::new();
-    BufReader::new(stream)
+    reader
         .read_line(&mut line)
         .expect("f4mp: rpc read");
+    // 34m: drain to EOF before dropping - the node then closes first, so
+    // this client never lands in TIME_WAIT on its ephemeral port (Windows
+    // reuses the same source port for the next connect to the same node
+    // port -> WSAEADDRINUSE under gate pressure; 34l-fix doctrine).
+    {
+        use std::io::Read as _;
+        loop {
+            let mut sink = [0u8; 4096];
+            match reader.read(&mut sink) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    }
     serde_json::from_str(line.trim()).expect("f4mp: rpc decode")
 }
 
@@ -177,7 +193,22 @@ fn raw_line_then_read(addr: &str, line: &str, cap_secs: u64) -> Option<String> {
     let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut reader = BufReader::new(stream);
     let mut buf = String::new();
-    match reader.read_line(&mut buf) {
+    let n = reader.read_line(&mut buf);
+    // 34m: drain to EOF before dropping - the node then closes first, so
+    // this client never lands in TIME_WAIT on its ephemeral port (Windows
+    // reuses the same source port for the next connect to the same node
+    // port -> WSAEADDRINUSE under gate pressure; 34l-fix doctrine).
+    {
+        use std::io::Read as _;
+        loop {
+            let mut sink = [0u8; 4096];
+            match reader.read(&mut sink) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    }
+    match n {
         Ok(0) | Err(_) => None,
         Ok(_) => Some(buf.trim().to_string()),
     }
@@ -354,6 +385,18 @@ fn f4_malicious_peers_cannot_disrupt_a_live_node() {
             Some(0),
             "f4mp: a garbage rpc line must not poison the session or the tip: {resp}"
         );
+        // 34m: bounded session done — shutdown + drain so the client never
+        // TIME_WAITs on its ephemeral port (same doctrine as the rpc_raw
+        // helpers; the session-survival face above is unchanged).
+        let _ = r.get_ref().shutdown(std::net::Shutdown::Write);
+        use std::io::Read as _;
+        loop {
+            let mut sink = [0u8; 4096];
+            match r.read(&mut sink) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
     }
     node.assert_alive("rpc garbage line");
     println!("f4mp: rpc face 1b ok (UTF-8 garbage line, session survives)");

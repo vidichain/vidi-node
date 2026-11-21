@@ -6814,9 +6814,25 @@ mod s2_wal_tests {
         s.set_read_timeout(Some(timeout)).ok()?;
         let mut w = &s;
         writeln!(w, "{req}").ok()?;
+        let _ = s.shutdown(std::net::Shutdown::Write);
         let mut r = BufReader::new(s);
         let mut resp = String::new();
-        match r.read_line(&mut resp) {
+        let n = r.read_line(&mut resp);
+        // 34m: drain to EOF before dropping - the node then closes first, so
+        // this client never lands in TIME_WAIT on its ephemeral port (Windows
+        // reuses the same source port for the next connect to the same node
+        // port -> WSAEADDRINUSE under gate pressure; 34l-fix doctrine).
+        {
+            use std::io::Read as _;
+            loop {
+                let mut sink = [0u8; 4096];
+                match r.read(&mut sink) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        }
+        match n {
             Ok(0) | Err(_) => return None,
             Ok(_) => {}
         }
@@ -8097,9 +8113,25 @@ mod batch14_binding_fleet_tests {
         s.set_read_timeout(Some(timeout)).ok()?;
         let mut w = &s;
         writeln!(w, "{req}").ok()?;
+        let _ = s.shutdown(std::net::Shutdown::Write);
         let mut r = BufReader::new(s);
         let mut resp = String::new();
-        match r.read_line(&mut resp) {
+        let n = r.read_line(&mut resp);
+        // 34m: drain to EOF before dropping - the node then closes first, so
+        // this client never lands in TIME_WAIT on its ephemeral port (Windows
+        // reuses the same source port for the next connect to the same node
+        // port -> WSAEADDRINUSE under gate pressure; 34l-fix doctrine).
+        {
+            use std::io::Read as _;
+            loop {
+                let mut sink = [0u8; 4096];
+                match r.read(&mut sink) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        }
+        match n {
             Ok(0) | Err(_) => None,
             Ok(_) => Some(resp),
         }

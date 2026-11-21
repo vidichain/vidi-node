@@ -142,10 +142,26 @@ fn rpc_call(addr: &str, body: &str) -> serde_json::Value {
     let mut writer = stream.try_clone().expect("e1: try_clone");
     writeln!(writer, "{body}").expect("e1: rpc send");
     writer.flush().unwrap();
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut reader = BufReader::new(stream);
     let mut line = String::new();
-    BufReader::new(stream)
+    reader
         .read_line(&mut line)
         .expect("e1: rpc read");
+    // 34m: drain to EOF before dropping - the node then closes first, so
+    // this client never lands in TIME_WAIT on its ephemeral port (Windows
+    // reuses the same source port for the next connect to the same node
+    // port -> WSAEADDRINUSE under gate pressure; 34l-fix doctrine).
+    {
+        use std::io::Read as _;
+        loop {
+            let mut sink = [0u8; 4096];
+            match reader.read(&mut sink) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    }
     serde_json::from_str(line.trim()).expect("e1: rpc decode")
 }
 

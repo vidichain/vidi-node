@@ -161,6 +161,20 @@ fn rpc_raw(addr: &str, request: &str) -> Value {
     reader
         .read_line(&mut line)
         .unwrap_or_else(|e| panic!("read rpc response for {request}: {e}"));
+    // 34m: drain to EOF before dropping - the node then closes first, so
+    // this client never lands in TIME_WAIT on its ephemeral port (Windows
+    // reuses the same source port for the next connect to the same node
+    // port -> WSAEADDRINUSE under gate pressure; 34l-fix doctrine).
+    {
+        use std::io::Read as _;
+        loop {
+            let mut sink = [0u8; 4096];
+            match reader.read(&mut sink) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    }
     let line = line.trim();
     if line.is_empty() {
         panic!("empty rpc response for {request}");
@@ -869,7 +883,17 @@ fn mine_verb_on_fast_sync_replica_answers_typed_not_panic() {
     let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
-    match reader.read_line(&mut line) {
+    let probed = reader.read_line(&mut line);
+    // 34m: drain to EOF before dropping (client TIME_WAIT doctrine, 34l-fix)
+    use std::io::Read as _;
+    loop {
+        let mut sink = [0u8; 4096];
+        match reader.read(&mut sink) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    match probed {
         Ok(0) | Err(_) => {
             // FINDING: no typed answer — the handler thread died. Pull the
             // node's own stderr tail so the report carries the panic
