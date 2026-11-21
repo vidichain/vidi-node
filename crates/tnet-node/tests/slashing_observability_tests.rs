@@ -26,7 +26,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tnet_core::keys;
 use tnet_core::tx;
@@ -111,19 +111,6 @@ fn rpc_raw(addr: &str, request: &str) -> Value {
         }
     }
     serde_json::from_str(line.trim()).expect("json")
-}
-
-fn wait_rpc_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("rpc {addr} not ready");
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
 }
 
 fn u64_field(v: &Value, key: &str, ctx: &str) -> u64 {
@@ -264,12 +251,16 @@ fn cross_block_double_seal_is_logged_counted_and_restart_consistent() {
     let dir = std::env::temp_dir().join(format!("slashobs_{}_{}", std::process::id(), uniq));
     std::fs::create_dir_all(&dir).expect("tmp dir");
 
-    let guard_rpc = common::reserve_port();
-    let rpc = format!("127.0.0.1:{}", guard_rpc.port());
+    // batch 34n 2b-i: `:0` + learn the real address off the node's own
+    // listening line (bind precedes the print — the learn IS the readiness;
+    // the reserve->drop->spawn window is gone by construction)
     let mut ord = Kid::default();
-    drop(guard_rpc);
-    ord.spawn(&dir, &rpc, "ord-1");
-    wait_rpc_ready(&rpc);
+    let stdout1 = ord.spawn(&dir, "127.0.0.1:0", "ord-1");
+    let rpc = common::wait_listening_port(
+        &stdout1,
+        "node rpc listening on ",
+        &dir.join("ord-1-stderr.log"),
+    );
 
     let anchor = genesis_anchor().expect("anchor");
     let mut prev: [u8; 32] = anchor;
@@ -387,8 +378,12 @@ fn cross_block_double_seal_is_logged_counted_and_restart_consistent() {
     // boot replay reconstructs them exactly — no replay-side counting.
     ord.kill();
     let mut ord2 = Kid::default();
-    ord2.spawn(&dir, &rpc, "ord-2");
-    wait_rpc_ready(&rpc);
+    let stdout2 = ord2.spawn(&dir, "127.0.0.1:0", "ord-2");
+    let rpc = common::wait_listening_port(
+        &stdout2,
+        "node rpc listening on ",
+        &dir.join("ord-2-stderr.log"),
+    );
     let st = rpc_raw(&rpc, r#"{"status":null}"#)
         .get("status")
         .cloned()
