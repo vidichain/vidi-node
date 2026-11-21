@@ -2384,7 +2384,10 @@ fn template_placeholder_miner() -> [u8; 33] {
 /// — no second state machine). Pure with respect to the chain: runs on a
 /// state clone. Seal releases/slash offenders flow into the transition
 /// exactly like acceptance, so the checkpoint state root the template hands
-/// out already includes them. Err = a seal was rejected or a tx failed.
+/// out already includes them. Err = a seal was rejected or a tx failed. Ok
+/// carries the projected state PLUS the draft fee face it validated
+/// (base_fee, fee_burned) — the template echoes that face verbatim, one
+/// computation, no second guess (batch 34i M2b review P2-3).
 #[allow(clippy::too_many_arguments)]
 fn template_transition(
     c: &Chain,
@@ -2395,7 +2398,7 @@ fn template_transition(
     miner: [u8; 33],
     txs: &[TxV03],
     seals: &[SealV03],
-) -> Result<StateV03, String> {
+) -> Result<(StateV03, u64, u64), String> {
     // batch 34i M2b: the draft header's base_fee is the SCHEDULE's demand for
     // this height (FEES_ACTIVE-gated; 0 while fees are off), and fee_burned
     // claims exactly the Σ base charges of the txs riding in this draft —
@@ -2442,7 +2445,7 @@ fn template_transition(
     check_fee_schedule(c, &draft)?;
     let mut proj = c.state.clone();
     state_transition(&mut proj, &draft, &releases, &offenders)?;
-    Ok(proj)
+    Ok((proj, draft_base_fee, draft_fee_burned))
 }
 
 /// Seal admission gate for the template (runs ONCE, before the tx-prefix
@@ -2549,9 +2552,14 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
     // honest maximum); acceptance re-validates whatever a miner assembles,
     // so no consensus surface moves.
     let mut prefix: Vec<TxV03> = c.mempool.iter().take(MAX_TXS).cloned().collect();
-    let (pinned_len, pinned_proj, evicted) =
+    let (pinned_len, pinned_proj, evicted, draft_face) =
         match template_transition(&c, &view, h, prev, bits as u8, miner, &prefix, &seals) {
-            Ok(proj) => (prefix.len(), Some(proj), Vec::<[u8; 32]>::new()),
+            Ok((proj, bf, fb)) => (
+                prefix.len(),
+                Some(proj),
+                Vec::<[u8; 32]>::new(),
+                Some((bf, fb)),
+            ),
             Err(_) => {
                 // binary search the pass/fail boundary: prefix[..lo] passes,
                 // prefix[..hi] fails (lo=0 is safe: the seal gate above already
@@ -2577,15 +2585,21 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
                 // releases/slashes, so a checkpoint state root stays a real
                 // root (never null) even when every pooled tx is doomed.
                 let mut keep: Vec<TxV03> = prefix[..lo].to_vec();
-                let mut proj =
-                    template_transition(&c, &view, h, prev, bits as u8, miner, &keep, &seals)
-                        .ok();
+                let (mut proj, mut face): (Option<StateV03>, Option<(u64, u64)>) =
+                    match template_transition(&c, &view, h, prev, bits as u8, miner, &keep, &seals)
+                    {
+                        Ok((p, bf, fb)) => (Some(p), Some((bf, fb))),
+                        Err(_) => (None, None),
+                    };
                 let mut doomed: Vec<[u8; 32]> = Vec::new();
                 for j in lo..prefix.len() {
                     keep.push(prefix[j].clone());
                     match template_transition(&c, &view, h, prev, bits as u8, miner, &keep, &seals)
                     {
-                        Ok(p) => proj = Some(p),
+                        Ok((p, bf, fb)) => {
+                            proj = Some(p);
+                            face = Some((bf, fb));
+                        }
                         Err(_) => {
                             keep.pop();
                             if let Ok(id) = tx_id_v03(&prefix[j]) {
@@ -2594,7 +2608,7 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
                         }
                     }
                 }
-                (keep.len(), proj, doomed)
+                (keep.len(), proj, doomed, face)
             }
         };
     if !evicted.is_empty() {
@@ -2633,22 +2647,12 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
     } else {
         None
     };
-    // batch 34i M2b: the template face carries the schedule demand and the
-    // header's fee_burned claim — the miner echoes both into its header
-    let (draft_base_fee, draft_fee_burned) = if FEES_ACTIVE {
-        let (prev_base, prev_w) = match c.rows.last() {
-            Some(r) => (r.block.header.base_fee, body_weight(&r.block.body.txs).unwrap_or(0)),
-            None => (c.fee_prev_base, c.fee_prev_weight),
-        };
-        let bf = expected_base_fee(h, prev_base, prev_w);
-        let mut fb: u64 = 0;
-        for t in &prefix {
-            fb = fb.saturating_add(bf.saturating_mul(tx_weight(t).unwrap_or(0)));
-        }
-        (bf, fb)
-    } else {
-        (0u64, 0u64)
-    };
+    // batch 34i M2b (review P2-3): the template ECHOES the draft fee face the
+    // transition already validated (template_transition returns it) — one
+    // computation, no second guess with silent unwrap_or(0) fallbacks. The
+    // None arm is unreachable in practice: the seal gate above proved the
+    // empty-tx transition passes, so at least one Ok has fired.
+    let (draft_base_fee, draft_fee_burned) = draft_face.unwrap_or((0, 0));
     let txs_hex: Vec<String> = prefix
         .iter()
         .map(|t| match encode_tx_v03(t) {

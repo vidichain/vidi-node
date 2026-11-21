@@ -181,6 +181,8 @@ fn mine_one(rpc: &str, miner_hex: &str, prev: &mut [u8; 32], prev_ts: &mut u64, 
     .try_into()
     .expect("33B");
     let ts = *prev_ts + 1;
+    // batch 34i M2b: the template carries the schedule's demand and the
+    // header's fee_burned claim — echo both into the assembled header
     let params = AssembleParams {
         height: h,
         prev: tprev,
@@ -188,8 +190,8 @@ fn mine_one(rpc: &str, miner_hex: &str, prev: &mut [u8; 32], prev_ts: &mut u64, 
         bits,
         miner,
         state_root,
-        base_fee: 0,
-        fee_burned: 0,
+        base_fee: tpl.get("base_fee").and_then(Value::as_u64).unwrap_or(0),
+        fee_burned: tpl.get("fee_burned").and_then(Value::as_u64).unwrap_or(0),
     };
     let mut block = assemble_block(
         &params,

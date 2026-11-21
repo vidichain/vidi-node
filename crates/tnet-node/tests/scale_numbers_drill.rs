@@ -373,7 +373,9 @@ fn sync_replay_10k() {
             bits,
             miner: m_addr,
             state_root,
-            base_fee: 0,
+            // batch 34i M2b: the offline walk must carry the REAL schedule
+            // demand per height (the node's replay checks it on import)
+            base_fee: common::drill_base_fee(h),
             fee_burned: 0,
         };
         let mut block = assemble_block(&params, &BodyV03 {
@@ -983,8 +985,9 @@ fn seal_dense_1000_max() {
             bits,
             miner: m_addr,
             state_root,
-            base_fee: 0,
-            fee_burned: 0,
+            // batch 34i M2b: echo the template's fee face
+            base_fee: tpl.get("base_fee").and_then(Value::as_u64).unwrap_or(0),
+            fee_burned: tpl.get("fee_burned").and_then(Value::as_u64).unwrap_or(0),
         };
         let mut block = assemble_block(&params, &BodyV03 {
             txs: vec![],

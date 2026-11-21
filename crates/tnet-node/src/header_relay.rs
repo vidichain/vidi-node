@@ -69,7 +69,8 @@ use std::collections::VecDeque;
 
 use tnet_core::v03::{
     block_hash_v03, bits_for_height_v03, hash_str, pow_seed_v03, validate_state_root_rule,
-    validate_ts_v03, BodyV03, HeaderV03, BlockV03, FEE_BASE_INITIAL, MAX_SEALS, MAX_TXS,
+    validate_ts_v03, BodyV03, HeaderV03, BlockV03, FEE_BASE_CAP, FEE_BASE_INITIAL, MAX_SEALS,
+    MAX_TXS,
     MAX_VOUCHES,
     TS_FUTURE_SKEW_S, VOUCHES_ACTIVE,
 };
@@ -555,6 +556,16 @@ pub fn validate_window(
                     });
                 }
             }
+        }
+        // cheap fee-face bound for EVERY window (deep backfill included —
+        // batch 34i M2b review P2): no header may claim a base fee above the
+        // schedule cap; the schedule's own clamp, checked without any chain
+        // context
+        if h.base_fee > FEE_BASE_CAP {
+            return reject(RelayError::Malformed {
+                at_height: at,
+                reason: format!("base_fee {} above the schedule cap {FEE_BASE_CAP}", h.base_fee),
+            });
         }
         if h1_base_fee == Some(0) && (h.base_fee != 0 || h.fee_burned != 0) {
             return reject(RelayError::Malformed {

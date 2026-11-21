@@ -222,8 +222,9 @@ fn mine_one(
             .try_into()
             .expect("33B"),
         state_root: tpl.get("state_root").and_then(Value::as_str).map(hex32),
-        base_fee: 0,
-        fee_burned: 0,
+        // batch 34i M2b: echo the template's fee face
+        base_fee: tpl.get("base_fee").and_then(Value::as_u64).unwrap_or(0),
+        fee_burned: tpl.get("fee_burned").and_then(Value::as_u64).unwrap_or(0),
     };
     let mut block = assemble_block(
         &params,
@@ -401,7 +402,9 @@ fn soak(role_rotation: u32) {
             bits: tnet_core::START_BITS as u8,
             miner: synth_addr(0xD3),
             state_root: None,
-            base_fee: 0,
+            // batch 34i M2b: the direct degraded build still owes the REAL
+            // schedule demand for its height (replay checks it)
+            base_fee: common::drill_block_base_fee(h),
             fee_burned: 0,
         };
         let mut block = assemble_block(
@@ -443,7 +446,8 @@ fn soak(role_rotation: u32) {
         bits: tnet_core::START_BITS as u8,
         miner: m_addr,
         state_root: None,
-        base_fee: 0,
+        // batch 34i M2b: h=1 carries the schedule's activation demand
+        base_fee: common::drill_block_base_fee(1),
         fee_burned: 0,
     };
     let mut block = assemble_block(
