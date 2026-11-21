@@ -6574,7 +6574,7 @@ fn main() {
     // V2-3b: the self-nomination allowlist is a pure function of the boot
     // flags — computed once here, never mutated, never hot-reloaded.
     let verify_allow_hosts = build_verify_allow_hosts(&miner_rpc, &verify_pool, &verify_allow_extra);
-    let ctx = GossipCtx {
+    let mut ctx = GossipCtx {
         chain: chain.clone(),
         data: data.clone(),
         mode,
@@ -6610,6 +6610,17 @@ fn main() {
                 std::process::exit(2);
             }
         };
+        // batch 34n stage 1: the status listeners face must name the port the
+        // bind actually DECIDED — under `--gossip 127.0.0.1:0` the request
+        // string says port 0, and the clone below would otherwise freeze that
+        // lie into every later status answer. The explicit-address case is
+        // unchanged (local_addr() == the request string); ctx.gossip_addr has
+        // no reader between here and the clones, so the in-place overwrite is
+        // exact. (The rpc face already reports its resolved local_addr —
+        // run_node_rpc derives it from the listener at :4396.)
+        if let Ok(a) = listener.local_addr() {
+            ctx.gossip_addr = Some(a.to_string());
+        }
         let ctx2 = ctx.clone();
         std::thread::spawn(move || run_gossip_listener(ctx2, listener));
     }

@@ -74,6 +74,52 @@ pub fn reserve_port() -> ReservedPort {
     }
 }
 
+/// Learn a node's REAL bound address from its own stdout listening line
+/// (batch 34n stage 1). The node prints `node rpc listening on <addr>` /
+/// `gossip listening on <addr>` from `listener.local_addr()` AFTER the bind
+/// succeeded (genesis.rs:2959-2963/:4396-4400), so a line match implies the
+/// port is bound and connectable — this is readiness AND address discovery
+/// in one wait, with no reserve→drop→spawn window for the kernel to lose.
+///
+/// Deadline-bounded with the stdout/stderr tails on timeout (the 34i
+/// lesson: a bare wait hangs the gate and a bare panic names nothing).
+/// `marker` is the full line prefix, e.g. `"node rpc listening on "`.
+pub fn wait_listening_port(stdout_path: &PathBuf, marker: &str, stderr_path: &PathBuf) -> String {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(stdout_path) {
+            for line in text.lines() {
+                if let Some(addr) = line.strip_prefix(marker) {
+                    let addr = addr.trim();
+                    if !addr.is_empty() {
+                        return addr.to_string();
+                    }
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            let tail = |p: &PathBuf| -> String {
+                std::fs::read_to_string(p)
+                    .unwrap_or_default()
+                    .lines()
+                    .rev()
+                    .take(20)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            panic!(
+                "'{marker}' never appeared in stdout within 60s — stdout tail:\n{}\n--- stderr tail:\n{}",
+                tail(stdout_path),
+                tail(stderr_path)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 static FLEET_HELD_IN_PROCESS: AtomicBool = AtomicBool::new(false);
 
 /// Cross-invocation fleet lock: at most one cargo-test process may run a
