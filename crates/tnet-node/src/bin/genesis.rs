@@ -9285,6 +9285,61 @@ mod mempool_fee_floor_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 34l L2: the floor at a VARINT STEP. Two fees straddling 16383/16384
+    /// carry different weights, so the SAME base draws different `required`
+    /// values (the floor prices the submitted fee's true weight) — and the
+    /// message's `minimum`, quoted from either rejection, sits inside its
+    /// own varint class and clears the floor when filled and re-signed.
+    #[test]
+    fn fee_floor_prices_the_varint_step_of_the_submitted_fee() {
+        let dir = floor_dir("step");
+        let mut c = chain_empty();
+        // below the step: fee 16383 (2-byte varint)
+        let (_t_lo, _id_lo, face_lo) = signed_send_with_fee(0x71, 1_000, 16_383);
+        let err_lo = admit(&mut c, &face_lo, &dir).unwrap_err();
+        // just above the step: fee 16384 (3-byte varint, weight +1)
+        let (t_hi, _id_hi, face_hi) = signed_send_with_fee(0x71, 1_000, 16_384);
+        let err_hi = admit(&mut c, &face_hi, &dir).unwrap_err();
+        // the two requireds differ by exactly the base x the step growth —
+        // this is what makes `required` submission-fee-dependent
+        let w_lo = {
+            let (tl, _i, _f) = signed_send_with_fee(0x71, 1_000, 16_383);
+            tx_weight(&tl).expect("weight at 16383")
+        };
+        let w_hi = tx_weight(&t_hi).expect("weight at 16384");
+        assert_eq!(
+            w_hi,
+            w_lo + 1,
+            "16383/16384 flips the fee varint length"
+        );
+        let req_lo = 1_000u64 * w_lo;
+        let req_hi = 1_000u64 * w_hi;
+        assert!(
+            err_lo.contains(&format!("required {req_lo}"))
+                && err_hi.contains(&format!("required {req_hi}")),
+            "each side of the step must draw its own weight-priced required:\n{err_lo}\n{err_hi}"
+        );
+        // both quote the SAME minimum (the fixed point — self-consistent
+        // across the step), and filling it admits
+        let (t_min, _id_m, _f_m) = signed_send_with_fee(0x71, 1_000, 0);
+        let min = tnet_core::v03::min_fee_at(
+            tnet_core::v03::FEE_BASE_INITIAL,
+            &t_min,
+        )
+        .expect("fixed point");
+        assert!(
+            err_lo.contains(&format!("minimum {min}"))
+                && err_hi.contains(&format!("minimum {min}")),
+            "both rejections quote the same usable minimum:\n{err_lo}\n{err_hi}"
+        );
+        let (_t_f, id_f, face_f) = signed_send_with_fee(0x72, 1_000, min);
+        assert_eq!(
+            admit(&mut c, &face_f, &dir).expect("the quoted minimum admits across the step"),
+            Some(id_f),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The pre-activation admission rule's live faces: since the 34i flip
     /// the `!FEES_ACTIVE && t.fee != 0` arm is compile-time dead, so what is
     /// runtime-pinned today is that replay_check_add restores BOTH a zero-fee

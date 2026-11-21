@@ -532,7 +532,12 @@ pub fn min_fee_at(base: u64, t: &TxV03) -> Result<u64, String> {
         let mut probe = t.clone();
         probe.fee = fee;
         let w = tx_weight(&probe)?;
-        let charge = base.saturating_mul(w);
+        // batch 34l L1: overflow is an ERR, never a saturation — a hostile
+        // status face (base_fee near u64::MAX) must not silently price a
+        // u64::MAX fee; the caller reports the overflow instead of paying it
+        let charge = base.checked_mul(w).ok_or_else(|| {
+            format!("min fee overflow: base {base} x weight {w}")
+        })?;
         if charge == fee {
             return Ok(fee);
         }
@@ -3746,5 +3751,75 @@ mod fee_adjustment_tests {
         // zero-fee scaffold: empty txs with a zero claim pass trivially
         let zero = assembled_header(0, 0, None);
         check_header_fee_burned(&zero, &[]).expect("the FEES_ACTIVE=false scaffold");
+    }
+
+    // batch 34l L1/L2: the minimum-fee fixed point — self-consistent, and
+    // its growth over the naive single-pass is the VARINT STEP (fee 0 is a
+    // 1-byte varint; any payable fee for a real shape is multi-byte), NOT an
+    // identity: at base 0 the minimum is 0 and nothing grows.
+    #[test]
+    fn min_fee_at_fixed_point_and_varint_step() {
+        let (_sk, pk) = keys::keypair_from_seed(&[0x42u8; 32]);
+        let tx = TxV03 {
+            kind: TX_KIND_SEND,
+            from: addr_bytes_of_pk(&pk),
+            nonce: 0,
+            fee: 0,
+            to: [7u8; 33],
+            amount: 1_000,
+            ops: vec![],
+            first_pk: Some(pk.clone()),
+            sig: Vec::new(),
+        };
+        // self-consistency: the quoted minimum pays its own weight exactly
+        let min = min_fee_at(1_000, &tx).unwrap();
+        let w_min = tx_weight(&TxV03 {
+            fee: min,
+            ..tx.clone()
+        })
+        .unwrap();
+        assert_eq!(
+            min,
+            1_000u64.checked_mul(w_min).unwrap(),
+            "the fixed point pays its own weight"
+        );
+        // the step, not an identity: fee 0 is a 1-byte varint, the minimum is
+        // multi-byte, so its weight is heavier — and at base 0 nothing grows
+        let w0 = tx_weight(&tx).unwrap();
+        assert!(
+            min > 1_000u64.checked_mul(w0).unwrap(),
+            "the fixed point crosses the varint step ({min} vs base x w0)"
+        );
+        assert_eq!(
+            min_fee_at(0, &tx).unwrap(),
+            0,
+            "at base 0 there is no floor and no growth"
+        );
+        // the step is real: crossing 127 grows the fee varint by one byte,
+        // and the fixed point sits INSIDE its own varint class (for this
+        // shape) — one atom less does not change the weight
+        let mut lo = tx.clone();
+        lo.fee = 127;
+        let mut hi = tx.clone();
+        hi.fee = 128;
+        assert_eq!(
+            tx_weight(&hi).unwrap(),
+            tx_weight(&lo).unwrap() + 1,
+            "127/128 flips the fee varint length"
+        );
+        let mut just_below = tx.clone();
+        just_below.fee = min - 1;
+        assert_eq!(
+            tx_weight(&just_below).unwrap(),
+            w_min,
+            "the fixed point sits inside its varint class"
+        );
+        // L1: overflow is an Err, never a saturation — a hostile status face
+        // (base near u64::MAX) must not silently price u64::MAX
+        let err = min_fee_at(u64::MAX, &tx).unwrap_err();
+        assert!(
+            err.contains("min fee overflow"),
+            "typed overflow refusal: {err}"
+        );
     }
 }

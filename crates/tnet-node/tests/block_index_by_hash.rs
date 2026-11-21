@@ -176,8 +176,10 @@ fn rpc_call(addr: &str, request: &str) -> Value {
     let mut stream = stream;
     stream
         .write_all(request.as_bytes())
-        .expect("write rpc request");
-    stream.write_all(b"\n").expect("write rpc newline");
+        .unwrap_or_else(|e| panic!("write rpc request [{}…]: {e}", &request[..request.len().min(60)]));
+    stream
+        .write_all(b"\n")
+        .unwrap_or_else(|e| panic!("write rpc newline [{}…]: {e}", &request[..request.len().min(60)]));
     stream.flush().expect("flush rpc request");
     let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut reader = BufReader::new(stream);
@@ -398,6 +400,95 @@ fn block_index_by_hash_matches_height_and_survives_restart() {
         "the fail-closed probes must not disturb the index: {still}"
     );
     println!("blkidx: phase 3 unknown/bad-hex/ambiguous all typed-rejected");
+
+    // ---- phase 3b: the adversarial battery (34l L4) ----
+    // every hostile input must draw a typed {"err":...}, never a panic,
+    // never a silent success — and the verb must keep serving afterwards
+    let battery: Vec<(&str, Value, String)> = vec![
+        (
+            "non-ASCII bytes in the hash",
+            serde_json::json!({"block": {"hash": "中文测试"}}),
+            "bad block hash hex".into(),
+        ),
+        (
+            "emoji in the hash",
+            serde_json::json!({"block": {"hash": "🦀🦀"}}),
+            "bad block hash hex".into(),
+        ),
+        (
+            "63 hex (one short — odd length dies in unhex)",
+            serde_json::json!({"block": {"hash": "ab".repeat(31) + "a"}}),
+            "bad block hash hex".into(),
+        ),
+        (
+            "66 hex (even length, not 32 bytes)",
+            serde_json::json!({"block": {"hash": "ab".repeat(32) + "aa"}}),
+            "64 hex chars".into(),
+        ),
+        (
+            "64 non-hex chars",
+            serde_json::json!({"block": {"hash": "zz".repeat(32)}}),
+            "bad block hash hex".into(),
+        ),
+        (
+            "empty hash string",
+            serde_json::json!({"block": {"hash": ""}}),
+            "64 hex chars".into(),
+        ),
+        (
+            "h as a string",
+            serde_json::json!({"block": {"h": "1"}}),
+            "no block at h=0".into(),
+        ),
+        (
+            "h as a float",
+            serde_json::json!({"block": {"h": 1.5}}),
+            "no block at h=0".into(),
+        ),
+        (
+            "h negative",
+            serde_json::json!({"block": {"h": -1}}),
+            "no block at h=0".into(),
+        ),
+        (
+            "hash: null (falls back to the h face, h absent)",
+            serde_json::json!({"block": {"hash": null}}),
+            "no block at h=0".into(),
+        ),
+    ];
+    for (label, req, want) in &battery {
+        let resp = rpc_call(&rpc, &req.to_string());
+        let err = resp["err"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{label}: must be a typed err, got {resp}"));
+        assert!(
+            err.contains(want.as_str()),
+            "{label}: err must name the real shape (want '{want}', got '{err}')"
+        );
+    }
+    // near the rpc line cap (limits::RPC_LINE_MAX_BYTES = 1_048_576,
+    // strictly-greater): a ~1 MiB hash string must still be ANSWERED (the
+    // line parses; only lines OVER the cap are dropped connection-side) —
+    // typed err, no panic ("ab" is two chars: repeat n/2 times for n bytes)
+    let near_cap_len = (1_048_576usize - 4_096) / 2;
+    let huge = format!("{{\"block\":{{\"hash\":\"{}\"}}}}", "ab".repeat(near_cap_len));
+    let huge_resp = rpc_call(&rpc, &huge);
+    assert!(
+        huge_resp["err"]
+            .as_str()
+            .unwrap_or("")
+            .contains("64 hex chars"),
+        "a near-cap hash line must be typed-rejected, not dropped: {}",
+        serde_json::to_string(&huge_resp).map(|s| s.chars().take(120).collect::<String>()).unwrap_or_default()
+    );
+    // the verb still serves after every hostile input
+    let alive = rpc_call(&rpc, &format!(r#"{{"block":{{"hash":"{}"}}}}"#, hashes[&3]));
+    assert_eq!(
+        alive.pointer("/block/h").and_then(Value::as_u64),
+        Some(3),
+        "legal queries must survive the battery: {alive}"
+    );
+    println!("blkidx: phase 3b adversarial battery — {} inputs, all typed, verb alive", battery.len() + 1);
 
     // ---- phase 4: RESTART — the map is boot-rebuilt, not persisted ----
     kill_and_reap(&mut kids, 0, "ord-1");

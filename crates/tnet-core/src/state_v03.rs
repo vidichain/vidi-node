@@ -758,6 +758,56 @@ mod tests {
         assert_eq!(st.nonces.get(&sender).copied(), Some(1), "rejected tx must not burn a nonce");
     }
 
+    /// batch 34l L3: the ACCEPTANCE-side floor. An UNDERPRICED tx (fee <
+    /// base_charge) inside a block is rejected by the state machine itself
+    /// with zero mutation — apply_tx's fee pre-check sits in the pure,
+    /// read-only section before any projection exists. The mempool admission
+    /// floor (34k M1) does NOT replace this face: admission gates the door,
+    /// acceptance gates the block, and both must stand (a tx that pooled
+    /// legally under an older floor still dies here, e.g. replayed into a
+    /// block whose base fee rose). The differential-engine counterpart is
+    /// pinned in f1-diff scenarios (undercharged fees reject cleanly, no
+    /// residue); this pins the consensus state machine's own.
+    #[test]
+    fn underpriced_tx_in_a_block_rejects_with_zero_mutation() {
+        let (_sk, pk) = keys::keypair_from_seed(&[0x43u8; 32]);
+        let sender = addr_bytes_of_pk(&pk);
+        let miner = fixed_addr(0x10);
+        let mut st = StateV03::default();
+        st.balances.insert(sender, 1_000_000);
+        let base_fee = 50u64;
+        let tx = crate::v03::TxV03 {
+            kind: crate::v03::TX_KIND_SEND,
+            from: sender,
+            nonce: 0,
+            fee: 0, // the underpriced face: anything < base_fee x weight
+            to: fixed_addr(0x98),
+            amount: 1_000,
+            ops: vec![],
+            first_pk: Some(pk.clone()),
+            sig: Vec::new(),
+        };
+        let charge = base_fee * crate::v03::tx_weight(&tx).unwrap();
+        assert!(charge > 0, "precondition: a real base charge to fall short of");
+        let before_bal = st.balances.get(&sender).copied();
+        let before_burn = st.fee_burned_total;
+        let err = st
+            .advance_block_v03(1, miner, &[tx], base_fee, &[])
+            .expect_err("an underpriced tx must be rejected by acceptance");
+        assert!(
+            err.contains("below base charge"),
+            "typed undercharge refusal: {err}"
+        );
+        // zero mutation: the pure pre-check ran, nothing else did
+        assert_eq!(st.balances.get(&sender).copied(), before_bal, "balance untouched");
+        assert_eq!(st.fee_burned_total, before_burn, "burn untouched");
+        assert_eq!(
+            st.nonces.get(&sender).copied(),
+            None,
+            "no nonce burned"
+        );
+    }
+
 
     /// Regression (FC-7 node drill): zero-amount ops from addresses with NO
     /// balance entry must apply/reject cleanly — the old
