@@ -503,7 +503,11 @@ fn tombstone_group_commit_drill() {
 
     // ---- phase 4: the eviction path tombstones as its own group ----
     // an unfunded sender passes admission but fails the template transition:
-    // the batch eviction tombstones it (1-element group)
+    // the batch eviction tombstones it (1-element group). 34k M1: the tx
+    // still stamps its fee (None would be the legacy zero-fee face, which
+    // the admission floor now refuses) — the tip here is CONSUME_H, so the
+    // landing face for CONSUME_H+1 IS the current floor; the doom stays the
+    // unfunded sender, never the fee.
     let seed_u: [u8; 32] = std::array::from_fn(|i| i as u8 + 200);
     let (u_sk, u_pk) = keys::keypair_from_seed(&seed_u);
     let doomed = signed_send(
@@ -513,7 +517,7 @@ fn tombstone_group_commit_drill() {
         0,
         synth_addr(0x200),
         5_000_000,
-        None,
+        Some(CONSUME_H + 1),
     );
     let (doomed_face, doomed_id) = submit_tx_ok(&rpc_a, &doomed, "unfunded send");
     assert_eq!(pool_size(&rpc_a), 1, "the unfunded send must pool (admission only)");

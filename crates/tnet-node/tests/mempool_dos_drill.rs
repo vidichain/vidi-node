@@ -7,7 +7,8 @@
 //! honest transition:
 //!
 //!   1. TEMPLATE POISON — the mempool holds MEMPOOL_CAP junk txs that pass
-//!      admission (canonical decode, fee rule, tx_id dedupe, cap) but FAIL
+//!      admission (canonical decode, fee rule + fee floor [34k M1: the junk
+//!      carries JUNK_FEE], tx_id dedupe, cap) but FAIL
 //!      the acceptance transition (garbage ML-DSA witness / unregistered
 //!      sender / same-nonce cluster). Admission does not run the transition,
 //!      so the pool is seeded deterministically through the mempool WAL
@@ -71,6 +72,15 @@ const LCG_SEED: u64 = 0xD055_EED0_0001;
 
 /// MEMPOOL_CAP in the node (genesis.rs) — the poison fills the pool to cap.
 const POISON_TXS: usize = 4096;
+/// Batch 34k M1: the junk fee — junk must still PASS ADMISSION (the fee-era
+/// floor refuses fee=0 txs at the door) so the drill keeps testing its
+/// actual subject, the TEMPLATE face under a poisoned prefix. The poison is
+/// never mined (the transition evicts it), so the fee never burns; 1e12
+/// atoms clear any floor this drill can produce (the h=1 face tops out at
+/// 1000 x ~7.4K weight ≈ 7.4e6 for the heavy witness class) by orders of
+/// magnitude. A constant, not LCG bytes: the seed's determinism contract
+/// stays byte-for-byte intact.
+const JUNK_FEE: u64 = 1_000_000_000_000;
 /// The template prefix cap (tnet-core MAX_TXS) — one hardened template call
 /// batch-evicts exactly this many doomed txs off a fully-poisoned head.
 const PREFIX_CAP: usize = 32;
@@ -279,7 +289,9 @@ fn to_hex(bytes: &[u8]) -> String {
 
 // ---------------- junk generation (deterministic) ----------------
 
-/// One junk tx: canonical face, fee 0, real shape — doomed by the acceptance
+/// One junk tx: canonical face, fee JUNK_FEE (34k M1: the fee-era admission
+/// floor refuses fee=0 txs — the poison must clear the DOOR to keep testing
+/// the template), real shape — doomed by the acceptance
 /// transition, never by admission. Class by `i % 4`:
 ///   0/1 — garbage ML-DSA witness (inline 2592B pk + 4627B sig): the heavy
 ///         class; every transition probe pays real ML-DSA-87 verifies for it;
@@ -303,7 +315,7 @@ fn junk_tx(rng: &mut Lcg, i: usize) -> TxV03 {
         kind: TX_KIND_SEND,
         from,
         nonce: 0,
-        fee: 0,
+        fee: JUNK_FEE,
         to,
         amount: rng.next() % 1_000_000,
         ops: vec![],
@@ -328,8 +340,9 @@ fn junk_addr(rng: &mut Lcg) -> [u8; 33] {
 }
 
 /// Seed `dir/mempool.wal` with `n` junk add records. The node's boot replay
-/// runs the same admission surface as the live gate (decode + fee rule +
-/// tx_id dedupe + cap) — these txs pass all of it and land in the pool.
+/// runs the same admission surface as the live gate MINUS the fee floor
+/// (34k M1: replay is floor-independent — the poison lands via the WAL
+/// either way; these txs carry JUNK_FEE and would pass the live floor too).
 /// Returns the generated txs (index-aligned with the WAL order).
 fn seed_poison_wal(dir: &Path, n: usize) -> Vec<TxV03> {
     let mut rng = Lcg(LCG_SEED);

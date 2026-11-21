@@ -63,6 +63,9 @@ use tnet_core::v03::{
     TX_KIND_SEND,
 };
 
+// shared fleet-drill helpers (FleetLock / fee_for): tests/common/mod.rs
+mod common;
+
 const RPC_A: &str = "127.0.0.1:19520";
 const GOSSIP_A: &str = "127.0.0.1:19521";
 const RPC_B: &str = "127.0.0.1:19522";
@@ -221,6 +224,11 @@ fn signed_send(sk: &[u8], pk: &[u8]) -> TxV03 {
         first_pk: Some(pk.to_vec()),
         sig: Vec::new(),
     };
+    // batch 34k M1: the admission fee floor refuses fee=0 txs — stamp the
+    // exact charge off the h=1 intake face (a fresh node) BEFORE signing;
+    // the tx is doomed at the transition anyway (zero balance), admission
+    // must still take it.
+    t.fee = common::fee_for(tnet_core::v03::FEE_BASE_INITIAL, &t);
     let msg = tx_sign_msg(&t).expect("tx sign msg");
     t.sig = keys::sign_checked(sk, pk, &msg).expect("sign tx");
     t

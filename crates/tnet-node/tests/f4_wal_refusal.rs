@@ -237,6 +237,11 @@ fn wait_pool_ids(addr: &str, want: &[&str], cap_secs: u64) -> Vec<String> {
 
 /// Build and properly sign one v0.3 zero-amount lock tx from a fresh
 /// deterministic key (admits with zero balance, same shape tx_pool drills).
+/// Batch 34k M1: the fee floor refuses fee=0 txs — stamp the exact h=1-face
+/// charge before signing (the fee is preimage input). The txs only ride the
+/// pool/WAL; the fee never meets a block. CRITICAL for phase 2: the first
+/// submit must get PAST the floor to reach the WAL open failure it exists to
+/// exercise.
 fn signed_lock0(seed_byte: u8) -> (String, String) {
     let mut seed = [0u8; 32];
     seed[..8].copy_from_slice(&[seed_byte; 8]);
@@ -252,6 +257,7 @@ fn signed_lock0(seed_byte: u8) -> (String, String) {
         first_pk: Some(pk.clone()),
         sig: Vec::new(),
     };
+    t.fee = common::fee_for(tnet_core::v03::FEE_BASE_INITIAL, &t);
     let msg = tx_sign_msg(&t).expect("f4wr: tx sign msg");
     t.sig = keys::sign_checked(&sk, &pk, &msg).expect("f4wr: sign tx");
     let face_hex = to_hex(&encode_tx_v03(&t).expect("f4wr: encode tx"));

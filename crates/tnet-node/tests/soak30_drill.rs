@@ -267,7 +267,19 @@ fn make_seal(sk: &[u8], pk: &[u8], miner: &[u8; 33], range: &BTreeMap<u64, [u8; 
     seal
 }
 
-fn signed_send(sk: &[u8], pk: &[u8], nonce: u64, to: [u8; 33], amount: u64, first: bool) -> TxV03 {
+/// Exact-integer signed SEND. 34k M1: `landing_h` stamps the fee for that
+/// height's schedule demand BEFORE signing (the fee is preimage input; the
+/// admission floor at tip h-1 prices the same base, so the stamp clears both
+/// the door and the landing charge exactly — zero tip).
+fn signed_send(
+    sk: &[u8],
+    pk: &[u8],
+    nonce: u64,
+    to: [u8; 33],
+    amount: u64,
+    first: bool,
+    landing_h: u64,
+) -> TxV03 {
     let mut t = TxV03 {
         kind: TX_KIND_SEND,
         from: addr_bytes_of_pk(pk),
@@ -279,6 +291,7 @@ fn signed_send(sk: &[u8], pk: &[u8], nonce: u64, to: [u8; 33], amount: u64, firs
         first_pk: if first { Some(pk.to_vec()) } else { None },
         sig: Vec::new(),
     };
+    common::stamp_drill_fee(landing_h, &mut t);
     let msg = tx_sign_msg(&t).expect("msg");
     t.sig = keys::sign_checked(sk, pk, &msg).expect("sign");
     t
@@ -491,6 +504,11 @@ fn soak(role_rotation: u32) {
     let mining_started = Instant::now();
     let mut h: u64 = 1;
     let mut last_report = Instant::now();
+    // 34k M1: the running Σ of the stamped send fees — each stamped fee IS
+    // the exact burn of its landing block (zero tip), and the sender M is
+    // also the miner of every block here, so the balance identity carries
+    // the whole fee as burn
+    let mut burned_total: u64 = 0;
     let mut rss_peak = (0u64, 0usize);
     let mut rss_last = (0u64, 0usize);
     while mining_started.elapsed() < Duration::from_secs(MINE_SECONDS) {
@@ -517,7 +535,10 @@ fn soak(role_rotation: u32) {
             // the congruence) — the schedule keeps both event classes off
             // checkpoint heights.
             let to = if (h / 100) % 2 == 0 { r1 } else { r2 };
-            let t = signed_send(&m_sk, &m_pk, nonce_m, to, 1_000_000 + h, nonce_m == 0);
+            let t = signed_send(&m_sk, &m_pk, nonce_m, to, 1_000_000 + h, nonce_m == 0, h);
+            // 34k M1: the stamped fee IS the exact charge at h (zero tip —
+            // M mines this block too), so the burn ledger accumulates t.fee
+            burned_total += t.fee;
             // the pinned prefix comes from the node's mempool: submit first
             let face = to_hex(&encode_tx_v03(&t).expect("tx enc"));
             let id = to_hex(&tx_id_v03(&t).expect("tx id"));
@@ -733,8 +754,10 @@ fn soak(role_rotation: u32) {
     }
 
     // conservation off the RPC surface: the miner's balance + outstanding
-    // escrow == released-by-seals minus sends (tips are zero on this chain —
-    // no fees), asserted to the atom.
+    // escrow == released-by-seals minus sends minus burned fees (34k M1:
+    // every send carries its exact landing charge — zero tip, and M mines
+    // the consuming block, so the fee leaves M's balance as pure burn),
+    // asserted to the atom.
     let a = acct(&rpc_o, &miner_hex);
     let bal = u64f(&a, "balance");
     let esc = u64f(&a, "escrow");
@@ -752,8 +775,8 @@ fn soak(role_rotation: u32) {
     let fresh_escrow: u64 = (1..=mined_blocks).map(|h_| coinbase_for(h_).0).sum::<u64>();
     assert_eq!(
         bal,
-        released - sent,
-        "miner balance must be releases minus sends, atom-exact"
+        released - sent - burned_total,
+        "miner balance must be releases minus sends minus burns, atom-exact"
     );
     assert!(
         esc <= fresh_escrow,

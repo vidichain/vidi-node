@@ -287,6 +287,11 @@ fn tx_pool_rpc_submit_gossip_relay_and_dedupe() {
     );
 
     // ---- phase 2: two signed txs submitted via the ordering rpc ----
+    // batch 34k M1: the node's admission fee floor refuses fee=0 txs, so
+    // fleet txs stamp the exact charge off the h=1 schedule face (a fresh
+    // node's intake face is FEE_BASE_INITIAL; the shared fixed-point helper
+    // absorbs the fee's own varint growth). These txs only ever ride the
+    // pool — the overpay face never meets a block.
     let seed: [u8; 32] = std::array::from_fn(|i| i as u8);
     let (sk, pk) = keys::keypair_from_seed(&seed);
     let from = addr_bytes_of_pk(&pk);
@@ -302,6 +307,7 @@ fn tx_pool_rpc_submit_gossip_relay_and_dedupe() {
         first_pk: Some(pk.clone()),
         sig: Vec::new(),
     };
+    tx1.fee = common::fee_for(tnet_core::v03::FEE_BASE_INITIAL, &tx1);
     signed_tx(&sk, &pk, &mut tx1);
     let mut tx2 = TxV03 {
         kind: TX_KIND_LOCK,
@@ -314,6 +320,7 @@ fn tx_pool_rpc_submit_gossip_relay_and_dedupe() {
         first_pk: None,
         sig: Vec::new(),
     };
+    tx2.fee = common::fee_for(tnet_core::v03::FEE_BASE_INITIAL, &tx2);
     signed_tx(&sk, &pk, &mut tx2);
 
     let id1 = to_hex(&tx_id_v03(&tx1).expect("tx1 id"));
@@ -515,6 +522,9 @@ fn duplicate_submit_sequence_never_mutates_the_pool() {
             first_pk: Some(pk.clone()),
             sig: Vec::new(),
         };
+        // batch 34k M1: stamp the admission floor's exact charge (fresh node
+        // -> the h=1 intake face) BEFORE signing — the fee is preimage input
+        t.fee = common::fee_for(tnet_core::v03::FEE_BASE_INITIAL, &t);
         signed_tx(&sk, &pk, &mut t);
         (
             to_hex(&tx_id_v03(&t).expect("tx id")),

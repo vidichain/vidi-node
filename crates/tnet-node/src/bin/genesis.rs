@@ -697,6 +697,15 @@ fn replay_mempool_wal_at(path: &Path, cap: usize) -> (Vec<TxV03>, Arc<MempoolWal
 
 /// Admission-surface checks for one replayed add record: canonical decode,
 /// genesis fee rule, duplicate tx_id, remaining pool capacity. Ok = (id_hex, tx).
+///
+/// Batch 34k M1: DELIBERATELY no fee floor here. The WAL records the fact
+/// "this tx was admitted under the floor of its time"; replay must stay
+/// tip/floor-INDEPENDENT — at restart the floor may have moved (blocks
+/// landed, the schedule walked), and a replay that re-checked the CURRENT
+/// floor would renege on txs the pre-restart node legitimately admitted
+/// (worse: on a tip-dependent rule the restored pool would depend on how
+/// far the chain moved while the process was down). The pinned test is
+/// `wal_replay_does_not_renege_on_a_risen_floor` (mempool_fee_floor_tests).
 fn replay_check_add(
     add_hex: &str,
     cap: usize,
@@ -1637,6 +1646,18 @@ fn body_weight(txs: &[TxV03]) -> Result<u64, String> {
     Ok(w)
 }
 
+/// The height the fee schedule prices NEXT: one past the tip row — or, on a
+/// snapshot-booted chain with no rows, one past the SNAPSHOT (the anchor
+/// face is the retained "previous block", so h=51 follows the anchor's base
+/// fee — NOT h=1, whose FEE_BASE_INITIAL face only exists on a true
+/// genesis). Single source for every consumer that names the next height.
+fn fee_next_height(c: &Chain) -> u64 {
+    match c.rows.last() {
+        Some(r) => r.block.header.height + 1,
+        None => c.snapshot_at.map_or(1, |s| s + 1),
+    }
+}
+
 /// Batch 34i M2b fix ①: the producer's fee intake face — the current base
 /// fee (tip header; the anchor carry-in on a snapshot-booted chain) and the
 /// fee the schedule DEMANDS for the next height via `expected_base_fee`
@@ -1644,25 +1665,16 @@ fn body_weight(txs: &[TxV03]) -> Result<u64, String> {
 /// consensus face is FEE_BASE_INITIAL — the M2a bug made a wallet read 0,
 /// sign fee 0, and the launch chain's first tx die at acceptance).
 fn fee_intake_face(c: &Chain) -> (u64, u64) {
-    // the NEXT height: one past the tip row — or, on a snapshot-booted
-    // chain with no rows, one past the SNAPSHOT (the anchor face is the
-    // retained "previous block", so h=51 follows the anchor's base fee —
-    // NOT h=1, whose FEE_BASE_INITIAL face only exists on a true genesis)
-    let (next_height, current, w) = match c.rows.last() {
+    let (current, w) = match c.rows.last() {
         Some(r) => (
-            r.block.header.height + 1,
             r.block.header.base_fee,
             body_weight(&r.block.body.txs),
         ),
-        None if c.snapshot_at.is_some() => (
-            c.snapshot_at.expect("checked above") + 1,
-            c.fee_prev_base,
-            Ok(c.fee_prev_weight),
-        ),
-        None => (1, 0, Ok(0)),
+        None if c.snapshot_at.is_some() => (c.fee_prev_base, Ok(c.fee_prev_weight)),
+        None => (0, Ok(0)),
     };
     let w = w.unwrap_or(0);
-    (current, expected_base_fee(next_height, current, w))
+    (current, expected_base_fee(fee_next_height(c), current, w))
 }
 
 /// Batch 34i M2a: the header's base_fee must follow the adjustment schedule
@@ -2344,6 +2356,31 @@ fn admit_tx_locked(c: &mut Chain, wal: &MempoolWal, face: &[u8]) -> Result<Optio
     // every pool mutation site (see the mempool_ids field doc).
     if c.mempool_ids.contains(&id) {
         return Ok(None);
+    }
+    // Batch 34k M1: the fee-era admission floor. A tx whose fee cannot pay
+    // the NEXT height's base charge (base_fee x tx_weight) is refused at the
+    // door — without this, fee=0 txs pool freely, the MEMPOOL_CAP fills with
+    // junk that only dies at assemble/accept, and every junk admission pays
+    // a WAL fsync on its way to a doomed template. The floor reads the SAME
+    // intake face the miners and the status verb use (fee_intake_face: h=1
+    // carries FEE_BASE_INITIAL, a snapshot-booted chain carries the anchor
+    // carry-in) — never a second schedule. Dedupe runs FIRST on purpose: an
+    // already-pooled tx answers the no-news Ok(None) even if the floor has
+    // since risen past its fee (the pool records "admitted then"; the floor
+    // is an admission gate, not a re-admission gate).
+    if FEES_ACTIVE {
+        let (base, next_base) = fee_intake_face(c);
+        let w = tx_weight(&t)?;
+        let Some(required) = next_base.checked_mul(w) else {
+            return Err(format!("fee floor overflow: base {next_base} x weight {w}"));
+        };
+        if t.fee < required {
+            let h = fee_next_height(c);
+            return Err(format!(
+                "below the fee floor: fee {} < required {required} at next height {h} (base {base} x weight {w})",
+                t.fee
+            ));
+        }
     }
     if c.mempool.len() >= MEMPOOL_CAP {
         return Err(format!("mempool at cap ({MEMPOOL_CAP}); tx rejected"));
@@ -3248,7 +3285,8 @@ fn classify_block_reject(err: &str) -> metrics::BlockRejectReason {
 
 /// E5: the tx-admission vocabulary. Decode shapes (size cap, truncation,
 /// varint faults) are DecodeFailed; the pool cap is PoolCap; everything else
-/// (fee fail-closed, WAL refusals — our disk, not the peer's fault) is Other.
+/// (fee fail-closed, the 34k M1 fee floor, WAL refusals — our disk, not the
+/// peer's fault) is Other.
 fn classify_tx_reject(err: &str) -> metrics::TxRejectReason {
     use metrics::TxRejectReason as R;
     if err.contains("exceeds TX_MAX_BYTES")
@@ -6552,9 +6590,31 @@ mod s2_wal_tests {
     };
     use tnet_core::START_BITS;
 
+    /// The exact charge at `base` — the fee's own varint length feeds
+    /// tx_weight, so the value iterates to the fixed point (mirrors
+    /// tests/common::fee_for; the test modules are separate compile units).
+    fn fee_at(base: u64, t: &TxV03) -> u64 {
+        let mut fee = 0u64;
+        for _ in 0..4 {
+            let mut probe = t.clone();
+            probe.fee = fee;
+            let w = tx_weight(&probe)
+                .unwrap_or_else(|e| panic!("fee_at: invalid tx shape: {e}"));
+            let charge = base.saturating_mul(w);
+            if charge == fee {
+                return fee;
+            }
+            fee = charge;
+        }
+        fee
+    }
+
     /// Deterministic test key + a real ML-DSA-87-signed zero-amount lock tx
     /// (passes admission, the template transition and block apply with zero
     /// balance). Returns the decoded tx, its canonical face hex and tx_id hex.
+    /// Batch 34k M1: the tx stamps the exact h=1-face charge (a fresh chain's
+    /// admission floor) before signing — the fee is preimage input. WAL-only
+    /// consumers are unaffected (replay carries no floor).
     fn make_signed_lock0(seed: [u8; 32], nonce: u64) -> (TxV03, String, String) {
         let (sk, pk) = keys::keypair_from_seed(&seed);
         let mut t = TxV03 {
@@ -6568,6 +6628,7 @@ mod s2_wal_tests {
             first_pk: Some(pk.clone()),
             sig: vec![],
         };
+        t.fee = fee_at(tnet_core::v03::FEE_BASE_INITIAL, &t);
         let msg = tx_sign_msg(&t).expect("tx sign msg");
         t.sig = keys::sign(&sk, &msg).expect("sign");
         let face_hex = hexs(&encode_tx_v03(&t).expect("encode tx"));
@@ -6861,8 +6922,9 @@ mod s2_wal_tests {
         // debits base_fee × weight from the sender's balance, which only a
         // seal-released coinbase escrow can fund. S mines two empty blocks,
         // the h=3 seal releases their escrow, and the h=4 block carries the
-        // stamped tx0. tx1/tx2 stay legacy zero-fee: they only ever ride the
-        // pool (submit -> WAL -> restore), never a block.
+        // stamped tx0. tx1/tx2 (make_signed_lock0, 34k M1: h=1-face fee
+        // stamps) only ever ride the pool (submit -> WAL -> restore), never
+        // a block.
         let (s_sk, s_pk) = keys::keypair_from_seed(&seeded(41));
         let s_addr = addr_bytes_of_pk(&s_pk);
         let tx0 = {
@@ -6877,9 +6939,13 @@ mod s2_wal_tests {
                 first_pk: Some(s_pk.clone()),
                 sig: vec![],
             };
-            // stamp the h=4 charge BEFORE signing — the fee is preimage input
-            let (_base, burned) = drill_fee_face(4, std::slice::from_ref(&t));
-            t.fee = burned; // exactly one tx: the Σ IS its base charge
+            // batch 34k M1: stamp the ADMISSION face before signing — the
+            // fee is preimage input and the submit happens on the EMPTY
+            // chain, whose floor is the h=1 schedule demand (FEE_BASE_INITIAL
+            // x weight). The h=4 landing charge is lower (the schedule decays
+            // while underweight), so the surplus rides as the miner's tip —
+            // acceptance needs fee >= charge, which this comfortably holds.
+            t.fee = fee_at(tnet_core::v03::FEE_BASE_INITIAL, &t);
             let msg = tx_sign_msg(&t).expect("tx0 sign msg");
             t.sig = keys::sign(&s_sk, &msg).expect("tx0 sign");
             if FEES_ACTIVE {
@@ -6948,7 +7014,9 @@ mod s2_wal_tests {
         );
 
         // seal release: the h=3 seal covers S's h1..h2 escrow, funding S's
-        // balance exactly enough to pay tx0's stamped h=4 fee
+        // balance (two coinbase miner shares) comfortably past tx0's stamped
+        // fee — the h=1-face admission stamp (34k M1) is a few orders of
+        // magnitude under the released escrow
         let seal = make_drill_seal(&s_sk, &s_pk, &s_addr, &hashes);
         {
             let (face, hash) = drill_block_face(3, prev, ts, s_addr, vec![], vec![seal]);
@@ -7452,6 +7520,14 @@ mod e4_e5_wiring_tests {
             R::Other
         );
         assert_eq!(classify_tx_reject("WAL append failed: disk full"), R::Other);
+        // batch 34k M1: the fee floor stays an honest Other (same family as
+        // the fee fail-closed) — no metrics-face change for one error text
+        assert_eq!(
+            classify_tx_reject(
+                "below the fee floor: fee 0 < required 138000 at next height 1 (base 1000 x weight 138)"
+            ),
+            R::Other
+        );
     }
 
     #[test]
@@ -8364,7 +8440,7 @@ mod mempool_wal_idempotency_tests {
 
         // replay 1: exactly one live tx (A); B was added then deleted, the
         // final re-add of A is deduped by replay_check_add
-        let (pool, wal) = replay_mempool_wal_at(&path, MEMPOOL_CAP);
+        let (pool, _wal) = replay_mempool_wal_at(&path, MEMPOOL_CAP);
         assert_eq!(pool.len(), 1, "redundant WAL history must collapse: {id_a}");
         assert_eq!(hexs(&tx_id_v03(&pool[0]).unwrap()), id_a);
         // the startup compaction rewrote the file down to the live adds
@@ -8814,7 +8890,7 @@ mod fee_schedule_tests {
     #[test]
     fn check_fee_schedule_honors_snapshot_carry_in_and_rows() {
         // snapshot-anchored chain: NO rows, the carry-in from the anchor face
-        let mut c = Chain {
+        let c = Chain {
             rows: vec![],
             hashes: vec![],
             state: StateV03::default(),
@@ -8841,5 +8917,260 @@ mod fee_schedule_tests {
             check_fee_schedule(&c, &bad.block).is_err(),
             "deviation from the carry-in walk is typed-rejected"
         );
+    }
+}
+
+/// Batch 34k M1 — the mempool admission fee floor. In-crate unit face: the
+/// floor tracks `fee_intake_face` (never a second schedule), dedupe wins
+/// over the floor, the WAL never sees a floored tx, and the WAL replay
+/// stays floor-independent (a restart must not renege on the pool the
+/// pre-restart node admitted).
+#[cfg(test)]
+mod mempool_fee_floor_tests {
+    use super::*;
+    use tnet_core::keys;
+    use tnet_core::v03::{addr_bytes_of_pk, tx_sign_msg, TX_KIND_SEND};
+
+    fn chain_empty() -> Chain {
+        Chain {
+            rows: vec![],
+            hashes: vec![],
+            state: StateV03::default(),
+            mempool: vec![],
+            mempool_ids: HashSet::new(),
+            snapshot_at: None,
+            snapshot_anchor: None,
+            fee_prev_base: 0,
+            fee_prev_weight: 0,
+        }
+    }
+
+    /// A chain holding one row at h=1 whose header carries base_fee 8000 and
+    /// an empty body: the underweight arm walks the schedule DOWN
+    /// (8000 − max(1, 8000>>3) = 8000 − 1000 = 7000), so the live floor is
+    /// 7000 x weight — well above the h=1 FEE_BASE_INITIAL face. Built
+    /// through the same assemble path the schedule KAT uses (no hand-made
+    /// headers).
+    fn chain_risen_floor() -> Chain {
+        let params = AssembleParams {
+            height: 1,
+            prev: [0u8; 32],
+            ts: 1_700_000_000,
+            bits: 4,
+            miner: [1u8; 33],
+            state_root: None,
+            base_fee: 8_000,
+            fee_burned: 0,
+        };
+        let mut blk = assemble_block(
+            &params,
+            &BodyV03 {
+                txs: vec![],
+                seals: vec![],
+                vouches: vec![],
+            },
+        )
+        .expect("assemble risen-floor block");
+        blk.header.unit.seed =
+            pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
+        let hash = block_hash_v03(&blk).expect("hash");
+        let mut c = chain_empty();
+        c.rows.push(Row {
+            block: blk,
+            hash,
+            gpu_verified: false,
+        });
+        c.hashes.push(hash);
+        c
+    }
+
+    /// Sign-last discipline: the fee is preimage input, so it is stamped
+    /// BEFORE the signature.
+    fn signed_send_with_fee(seed_byte: u8, amount: u64, fee: u64) -> (TxV03, String, Vec<u8>) {
+        let (sk, pk) = keys::keypair_from_seed(&[seed_byte; 32]);
+        let mut to = [seed_byte; 33];
+        to[0] = 0x01; // address version byte (fail-closed shape check)
+        let mut t = TxV03 {
+            kind: TX_KIND_SEND,
+            from: addr_bytes_of_pk(&pk),
+            nonce: 0,
+            fee,
+            to,
+            amount,
+            ops: vec![],
+            first_pk: Some(pk.clone()),
+            sig: Vec::new(),
+        };
+        let msg = tx_sign_msg(&t).expect("tx sign msg");
+        t.sig = keys::sign_checked(&sk, &pk, &msg).expect("sign tx");
+        let id_hex = hexs(&tx_id_v03(&t).expect("tx id"));
+        let face = encode_tx_v03(&t).expect("encode tx");
+        (t, id_hex, face)
+    }
+
+    fn floor_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "vidi_fee_floor_{tag}_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&d).expect("temp dir");
+        d
+    }
+
+    /// The exact charge at `base` — the fee's own varint length feeds
+    /// tx_weight, so the value iterates to the fixed point (the 34i lesson:
+    /// a single pass at `base x weight(fee=0)` underpays by the varint
+    /// growth and the floor rightly refuses it).
+    fn fee_at(base: u64, seed_byte: u8, amount: u64) -> u64 {
+        let (_t0, _id, _face) = signed_send_with_fee(seed_byte, amount, 0);
+        let mut fee = 0u64;
+        for _ in 0..4 {
+            let (probe, _i, _f) = signed_send_with_fee(seed_byte, amount, fee);
+            let w = tx_weight(&probe).expect("weight");
+            let charge = base.saturating_mul(w);
+            if charge == fee {
+                return fee;
+            }
+            fee = charge;
+        }
+        fee
+    }
+
+    fn admit(c: &mut Chain, face: &[u8], dir: &Path) -> Result<Option<String>, String> {
+        let wal = MempoolWal::new(dir.join("mempool.wal"));
+        admit_tx_locked(c, &wal, face)
+    }
+
+    /// The empty-chain floor IS the h=1 schedule face: FEE_BASE_INITIAL x
+    /// weight, named in the typed error with fee, required and next height.
+    #[test]
+    fn fee_floor_on_an_empty_chain_is_the_h1_face() {
+        let dir = floor_dir("h1");
+        let (t, _id, face) = signed_send_with_fee(0x11, 1_000, 0);
+        let w = tx_weight(&t).expect("weight");
+        let required = tnet_core::v03::FEE_BASE_INITIAL * w;
+        let mut c = chain_empty();
+        let err = admit(&mut c, &face, &dir).unwrap_err();
+        assert!(err.contains("fee floor"), "typed marker missing: {err}");
+        assert!(err.contains(&format!("fee {}", t.fee)), "fee missing: {err}");
+        assert!(
+            err.contains(&format!("required {required}")),
+            "required missing: {err}"
+        );
+        assert!(
+            err.contains("height 1"),
+            "the next height must be named: {err}"
+        );
+        assert_eq!(c.mempool.len(), 0, "a floored tx must not pool");
+        // the junk-fsync motivation, pinned: a floored tx never reaches the
+        // WAL, so the file is not even created
+        assert!(
+            !dir.join("mempool.wal").exists(),
+            "a floored tx must not touch the WAL"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Equal-to-floor admits (exact change, zero tip); above-floor admits.
+    #[test]
+    fn fee_floor_equal_and_above_admit() {
+        let dir = floor_dir("eq");
+        let mut c = chain_empty();
+        // the exact charge at the h=1 face (fixed point — the fee's own
+        // varint growth is absorbed, same as the SDK's fee_from_status)
+        let exact1 = fee_at(tnet_core::v03::FEE_BASE_INITIAL, 0x21, 1_000);
+        let (_t1e, id1e, face1e) = signed_send_with_fee(0x21, 1_000, exact1);
+        assert_eq!(
+            admit(&mut c, &face1e, &dir).expect("equal-to-floor admits"),
+            Some(id1e),
+            "fee == required passes (exact change)"
+        );
+        let exact2 = fee_at(tnet_core::v03::FEE_BASE_INITIAL, 0x22, 2_000);
+        let (_t2a, id2a, face2a) = signed_send_with_fee(0x22, 2_000, exact2 + 7);
+        assert_eq!(
+            admit(&mut c, &face2a, &dir).expect("above-floor admits"),
+            Some(id2a),
+            "fee > required passes (surplus is the miner's tip)"
+        );
+        assert_eq!(c.mempool.len(), 2, "both admitted txs pooled");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The floor reads the LIVE intake face, not a constant: one held row at
+    /// base 8000 walks the schedule down to 7000 — a 7000xw fee admits,
+    /// one atom less refuses.
+    #[test]
+    fn fee_floor_tracks_the_intake_face_after_rise() {
+        let dir = floor_dir("rise");
+        let mut c = chain_risen_floor();
+        // pin the walk the test relies on
+        let (_cur, next_base) = fee_intake_face(&c);
+        assert_eq!(next_base, 7_000, "8000 underweight walks to 7000");
+        // the exact charge at the risen floor, then one atom less — the
+        // off-by-one keeps the fee's varint length, so the weights agree and
+        // the refusal is purely the one missing atom
+        let exact = fee_at(7_000, 0x31, 1_000);
+        let (tb, _ida, face_below) = signed_send_with_fee(0x31, 1_000, exact - 1);
+        let w_below = tx_weight(&tb).expect("weight");
+        let err = admit(&mut c, &face_below, &dir).unwrap_err();
+        assert!(
+            err.contains(&format!("required {}", 7_000 * w_below)),
+            "the risen floor must be the required value: {err}"
+        );
+        let (_tb2, idb, face_eq) = signed_send_with_fee(0x33, 1_000, exact);
+        assert_eq!(
+            admit(&mut c, &face_eq, &dir).expect("exact risen-floor fee admits"),
+            Some(idb)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// THE replay pin: a tx admitted under the h=1 floor restores from the
+    /// WAL even once the live floor has risen past its fee — replay records
+    /// the fact of admission, it does not re-price it (34k M1, the
+    /// tip-independence contract documented on replay_check_add).
+    #[test]
+    fn wal_replay_does_not_renege_on_a_risen_floor() {
+        let dir = floor_dir("replay");
+        let wal_path = dir.join("mempool.wal");
+        // admit at the h=1 floor: the exact FEE_BASE_INITIAL charge
+        let fee0 = fee_at(tnet_core::v03::FEE_BASE_INITIAL, 0x41, 1_000);
+        let (t, id, face0) = signed_send_with_fee(0x41, 1_000, fee0);
+        let mut c = chain_empty();
+        admit(&mut c, &face0, &dir).expect("admits at the h=1 floor");
+        assert!(wal_path.exists(), "an admitted tx is WAL-fsynced");
+        // the floor rises past the tx's fee (a base-8000 block landed)
+        let risen = chain_risen_floor();
+        let (_cur, next_base) = fee_intake_face(&risen);
+        let w = tx_weight(&t).expect("weight");
+        assert!(
+            fee0 < next_base * w,
+            "precondition: the tx is now BELOW the live floor ({fee0} vs base {next_base} x weight {w})"
+        );
+        // replay the SAME WAL: the tx restores untouched
+        let (pool, _wal) = replay_mempool_wal_at(&wal_path, MEMPOOL_CAP);
+        assert_eq!(pool.len(), 1, "the admitted tx must survive replay");
+        assert_eq!(hexs(&tx_id_v03(&pool[0]).expect("id")), id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The pre-activation admission rule's live faces: since the 34i flip
+    /// the `!FEES_ACTIVE && t.fee != 0` arm is compile-time dead, so what is
+    /// runtime-pinned today is that replay_check_add restores BOTH a zero-fee
+    /// and a nonzero-fee add without any floor (paired with
+    /// wal_replay_does_not_renege_on_a_risen_floor this pins the whole
+    /// replay-has-no-floor contract). The two genesis-rule lines in
+    /// admit_tx_locked and replay_check_add are kept textually identical on
+    /// purpose — a future deactivation flips both together.
+    #[test]
+    fn replay_admission_rule_keeps_both_fee_faces() {
+        let (_t0, id0, f0) = signed_send_with_fee(0x51, 1_000, 0);
+        let (_t1, id1, f1) = signed_send_with_fee(0x52, 1_000, 123_456);
+        let (got0, _tx0) = replay_check_add(&hexs(&f0), MEMPOOL_CAP, &[])
+            .expect("zero-fee add restores");
+        assert_eq!(got0, id0);
+        let (got1, _tx1) = replay_check_add(&hexs(&f1), MEMPOOL_CAP, &[])
+            .expect("nonzero-fee add restores");
+        assert_eq!(got1, id1);
     }
 }

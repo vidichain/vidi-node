@@ -334,6 +334,10 @@ fn submit_hit(addr: &str, face: &str) -> Value {
 }
 
 /// Build and properly sign one v0.3 send tx from a fresh deterministic key.
+/// Batch 34k M1: the fee floor refuses fee=0 txs, so the tx stamps the exact
+/// charge off the h=1 schedule face before signing. The schedule DECAYS while
+/// underweight, so the h=1 face clears every floor this drill's tips (2..=4)
+/// produce; the txs only ever ride pools, the overpay never meets a block.
 fn signed_send(seed_byte: u8, nonce: u64) -> (TxV03, String, String) {
     let mut seed = [0u8; 32];
     seed[..8].copy_from_slice(&[seed_byte; 8]);
@@ -349,6 +353,7 @@ fn signed_send(seed_byte: u8, nonce: u64) -> (TxV03, String, String) {
         first_pk: Some(pk.clone()),
         sig: Vec::new(),
     };
+    t.fee = common::fee_for(tnet_core::v03::FEE_BASE_INITIAL, &t);
     let msg = tx_sign_msg(&t).expect("f4pt: tx sign msg");
     t.sig = keys::sign_checked(&sk, &pk, &msg).expect("f4pt: sign tx");
     let face_hex = to_hex(&encode_tx_v03(&t).expect("f4pt: encode tx"));
