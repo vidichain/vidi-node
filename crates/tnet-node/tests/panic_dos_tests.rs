@@ -274,7 +274,10 @@ fn build_block(height: u64, prev: [u8; 32], ts: u64) -> ([u8; 32], Vec<u8>) {
         bits: START_BITS as u8,
         miner,
         state_root: None,
-        base_fee: 0,
+        // batch 34i M2b: the header's fee face follows the same schedule the
+        // node's accept path demands (0 in the legacy era); an empty body
+        // burns nothing
+        base_fee: common::drill_block_base_fee(height),
         fee_burned: 0,
     };
     let mut block = assemble_block(&params, &BodyV03 {
@@ -388,6 +391,8 @@ fn assemble_from_template(tpl: &Value, ts: u64) -> String {
     let prev = hex32(tpl.get("prev").and_then(Value::as_str).expect("template prev"));
     let bits = tpl.get("bits").and_then(Value::as_u64).expect("template bits") as u8;
     let state_root = tpl.get("state_root").and_then(Value::as_str).map(hex32);
+    let base_fee = tpl.get("base_fee").and_then(Value::as_u64).unwrap_or(0);
+    let fee_burned = tpl.get("fee_burned").and_then(Value::as_u64).unwrap_or(0);
     let miner = hex32_miner(tpl.get("miner").and_then(Value::as_str).expect("template miner echo"));
     let params = AssembleParams {
         height,
@@ -396,8 +401,8 @@ fn assemble_from_template(tpl: &Value, ts: u64) -> String {
         bits,
         miner,
         state_root,
-        base_fee: 0,
-        fee_burned: 0,
+        base_fee,
+        fee_burned,
     };
     let mut block = assemble_block(
         &params,

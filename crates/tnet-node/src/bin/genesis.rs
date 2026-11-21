@@ -168,7 +168,7 @@ use tnet_core::v03::{
     decode_block_v03, decode_seal_v03, decode_tx_v03, encode_block_v03, encode_seal_v03,
     encode_tx_v03, genesis_anchor, merkle_root, pow_seed_v03, seal_id_v03, tx_id_v03,
     tx_root_of_body, tx_weight, validate_seal, validate_state_root_rule, validate_ts_v03,
-    vouch_id_v03, expected_base_fee, next_base_fee, AssembleParams, BlockV03, BodyV03, SealCtx, SealRelease,
+    vouch_id_v03, expected_base_fee, AssembleParams, BlockV03, BodyV03, SealCtx, SealRelease,
     SealV03, SealVerdict, SealedRange, TxV03, CHAIN_ID_TESTNET, FEES_ACTIVE, MAX_SEALS, MAX_TXS,
     STATE_ROOT_EVERY, VOUCHES_ACTIVE,
 };
@@ -2396,6 +2396,28 @@ fn template_transition(
     txs: &[TxV03],
     seals: &[SealV03],
 ) -> Result<StateV03, String> {
+    // batch 34i M2b: the draft header's base_fee is the SCHEDULE's demand for
+    // this height (FEES_ACTIVE-gated; 0 while fees are off), and fee_burned
+    // claims exactly the Σ base charges of the txs riding in this draft —
+    // check_header_fee_burned (inside state_transition) verifies the claim.
+    let (prev_base, prev_w) = match c.rows.last() {
+        Some(r) => (r.block.header.base_fee, body_weight(&r.block.body.txs)?),
+        None => (c.fee_prev_base, c.fee_prev_weight),
+    };
+    let draft_base_fee = if FEES_ACTIVE {
+        expected_base_fee(h, prev_base, prev_w)
+    } else {
+        0
+    };
+    let mut draft_fee_burned: u64 = 0;
+    for t in txs {
+        let w = tx_weight(t)?;
+        draft_fee_burned = draft_fee_burned
+            .checked_add(draft_base_fee.checked_mul(w).ok_or_else(|| {
+                "base charge overflow (template draft)".to_string()
+            })?)
+            .ok_or_else(|| "fee_burned sum overflow (template draft)".to_string())?;
+    }
     let params = AssembleParams {
         height: h,
         prev,
@@ -2403,8 +2425,8 @@ fn template_transition(
         bits,
         miner,
         state_root: None,
-        base_fee: 0,
-        fee_burned: 0,
+        base_fee: draft_base_fee,
+        fee_burned: draft_fee_burned,
     };
     let draft = assemble_block(
         &params,
@@ -2611,6 +2633,22 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
     } else {
         None
     };
+    // batch 34i M2b: the template face carries the schedule demand and the
+    // header's fee_burned claim — the miner echoes both into its header
+    let (draft_base_fee, draft_fee_burned) = if FEES_ACTIVE {
+        let (prev_base, prev_w) = match c.rows.last() {
+            Some(r) => (r.block.header.base_fee, body_weight(&r.block.body.txs).unwrap_or(0)),
+            None => (c.fee_prev_base, c.fee_prev_weight),
+        };
+        let bf = expected_base_fee(h, prev_base, prev_w);
+        let mut fb: u64 = 0;
+        for t in &prefix {
+            fb = fb.saturating_add(bf.saturating_mul(tx_weight(t).unwrap_or(0)));
+        }
+        (bf, fb)
+    } else {
+        (0u64, 0u64)
+    };
     let txs_hex: Vec<String> = prefix
         .iter()
         .map(|t| match encode_tx_v03(t) {
@@ -2634,6 +2672,11 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
         "prev_ts": prev_ts,
         "state_root": state_root_hex,
         "txs": txs_hex,
+        // batch 34i M2b: the schedule's demand for this height and the header's
+        // fee_burned claim (Σ base_fee × tx_weight over the selected txs) — the
+        // miner echoes both into its header, byte-exact
+        "base_fee": draft_base_fee,
+        "fee_burned": draft_fee_burned,
         // seals that actually participated in the state root — empty when the
         // request carries none (byte-exact encode_seal_v03 faces)
         "seals_echo": seals_echo,
@@ -4865,7 +4908,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                         // its fans stay empty). `uptime_secs`: process-
                         // local Instant taken once in main — no wall
                         // clock, no persisted state.
-                            let (tip_height, tip_hash, mempool_len, slashing, state_root, state_root_height, base_fee, base_fee_next) = {
+                        let (tip_height, tip_hash, mempool_len, slashing, state_root, state_root_height, base_fee, base_fee_next) = {
                             let c = lock_ok(&ctx.chain);
                             // 31b-a: retained headers only — no recompute
                             let (state_root, state_root_height) =
@@ -6500,7 +6543,9 @@ mod s2_wal_tests {
     use std::collections::BTreeSet;
     use tnet_core::keys;
     use tnet_core::state_v03::zero_addr;
-    use tnet_core::v03::{addr_bytes_of_pk, tx_sign_msg, TX_KIND_LOCK};
+    use tnet_core::v03::{
+        addr_bytes_of_pk, seal_leaf, sign_seal, tx_sign_msg, TX_KIND_LOCK,
+    };
     use tnet_core::START_BITS;
 
     /// Deterministic test key + a real ML-DSA-87-signed zero-amount lock tx
@@ -6548,22 +6593,12 @@ mod s2_wal_tests {
     fn s2_wal_replay_skips_bad_lines_loudly_and_compacts() {
         let path = tmp_dir("badlines").join("mempool.wal");
         let (_t_good, good_face, good_id) = make_signed_lock0(seeded(11), 0);
-        // structurally decodable but fee-gated (fee != 0 while FEES_ACTIVE=false)
-        let (sk, pk) = keys::keypair_from_seed(&seeded(12));
-        let mut t_fee = TxV03 {
-            kind: TX_KIND_LOCK,
-            from: addr_bytes_of_pk(&pk),
-            nonce: 0,
-            fee: 5,
-            to: zero_addr(),
-            amount: 0,
-            ops: vec![],
-            first_pk: Some(pk.clone()),
-            sig: vec![0u8; keys::SIG_LEN],
-        };
-        let msg = tx_sign_msg(&t_fee).unwrap();
-        t_fee.sig = keys::sign(&sk, &msg).unwrap();
-        let fee_face = hexs(&encode_tx_v03(&t_fee).unwrap());
+        // the 5th line is structurally decodable but rejected by an admission
+        // rule: a DUPLICATE of the good add above (same tx_id — the
+        // replay_check_add dup rule). (34i M2b: the old fee-gated line leaned
+        // on the compile-time FEES_ACTIVE gate, which the flip retires; the
+        // duplicate exercises the same "decodable but dropped" shape under
+        // either constant.)
         std::fs::write(
             &path,
             format!(
@@ -6571,7 +6606,7 @@ mod s2_wal_tests {
                  not json at all\n\
                  {{\"add\":\"zz-not-hex\"}}\n\
                  {{\"del\":\"deadbeef\"}}\n\
-                 {{\"add\":\"{fee_face}\"}}\n\
+                 {{\"add\":\"{good_face}\"}}\n\
                  {{\"weird\":1}}\n\n"
             ),
         )
@@ -6685,36 +6720,103 @@ mod s2_wal_tests {
             .expect("spawn vidid-genesis")
     }
 
-    /// A real h=1 block carrying exactly `t`: assembled with the same
-    /// assemble_block the template path uses, unit seed recomputed from the
-    /// envelope (unit excluded from the envelope hash). TN_TEST_SKIP_GPU=1 on
-    /// the node skips the target check and the GPU recompute, so pow_digest /
-    /// toks may stay zeroed.
-    fn block_face_with_tx(t: &TxV03) -> String {
-        let anchor = genesis_anchor().expect("genesis anchor");
+    /// The schedule face for a drill chain: the base fee the block at
+    /// `height` carries (the walk from the h=1 initial through underweight
+    /// bodies) and the fee_burned claim over `txs`. FEES_ACTIVE-gated so the
+    /// same code runs under either constant. (batch 34i M2b)
+    fn drill_fee_face(height: u64, txs: &[TxV03]) -> (u64, u64) {
+        if !FEES_ACTIVE {
+            return (0, 0);
+        }
+        let mut base = 0u64;
+        for h in 1..=height {
+            base = expected_base_fee(h, base, 0);
+        }
+        let mut burned = 0u64;
+        for t in txs {
+            // the fee's own varint feeds the weight — iterate to the fixed
+            // point exactly like the SDK's fee_from_status (a single pass
+            // underpays by base × the varint growth)
+            let mut fee = 0u64;
+            for _ in 0..4 {
+                let mut probe = t.clone();
+                probe.fee = fee;
+                let w = tx_weight(&probe).expect("drill tx weight");
+                let charge = base.checked_mul(w).expect("drill base charge");
+                if charge == fee {
+                    break;
+                }
+                fee = charge;
+            }
+            burned = burned.checked_add(fee).expect("drill fee_burned sum");
+        }
+        (base, burned)
+    }
+
+    /// An honest skip-GPU block face carrying `txs` and `seals`, with the
+    /// schedule's fee face (assemble_block + unit zeroed, seed recomputed
+    /// from the envelope). Returns (face_hex, block_hash).
+    fn drill_block_face(
+        height: u64,
+        prev: [u8; 32],
+        ts: u64,
+        miner: [u8; 33],
+        txs: Vec<TxV03>,
+        seals: Vec<SealV03>,
+    ) -> (String, [u8; 32]) {
+        let (base_fee, fee_burned) = drill_fee_face(height, &txs);
         let params = AssembleParams {
-            height: 1,
-            prev: anchor,
-            ts: now_s(),
+            height,
+            prev,
+            ts,
             bits: START_BITS as u8,
-            miner: template_placeholder_miner(),
+            miner,
             state_root: None,
-            base_fee: 0,
-            fee_burned: 0,
+            base_fee,
+            fee_burned,
         };
         let mut blk = assemble_block(
             &params,
             &BodyV03 {
-                txs: vec![t.clone()],
-                seals: vec![],
+                txs,
+                seals,
                 vouches: vec![],
             },
         )
-        .expect("assemble block");
+        .expect("assemble drill block");
         blk.header.unit.nonce = 0;
         blk.header.unit.toks = vec![0, 0, 0, 0];
         blk.header.unit.seed = pow_seed_v03(&blk.header, 0).expect("pow seed");
-        hexs(&encode_block_v03(&blk).expect("encode block"))
+        let hash = block_hash_v03(&blk).expect("drill block hash");
+        (hexs(&encode_block_v03(&blk).expect("encode block")), hash)
+    }
+
+    /// One fc7/tombstone-style seal: leaves = seal_leaf(h, hash) per covered
+    /// height, merkle root, inline pk, signed by the miner key.
+    fn make_drill_seal(
+        sk: &[u8],
+        pk: &[u8],
+        miner: &[u8; 33],
+        hashes: &std::collections::BTreeMap<u64, [u8; 32]>,
+    ) -> SealV03 {
+        let first = *hashes.keys().next().expect("non-empty seal range");
+        let last = *hashes.keys().next_back().expect("non-empty seal range");
+        let leaves: Vec<[u8; 32]> = hashes
+            .iter()
+            .map(|(h, hash)| seal_leaf(*h, hash))
+            .collect();
+        let mut seal = SealV03 {
+            carries_pk: true,
+            miner: *miner,
+            first_height: first,
+            last_height: last,
+            count: hashes.len() as u32,
+            block_root: merkle_root(&leaves),
+            pk: Some(pk.to_vec()),
+            sig: Vec::new(),
+        };
+        sign_seal(sk, pk, &mut seal).expect("seal signs");
+        seal
     }
 
     /// THE S2 GATE (real kill-9 restart): submit 3 real signed txs -> hard-kill
@@ -6750,15 +6852,52 @@ mod s2_wal_tests {
         let rpc = "127.0.0.1:19810";
         let ready = std::time::Instant::now() + Duration::from_secs(30);
 
-        let (tx0, tx0_face, tx0_id) = make_signed_lock0(seeded(41), 0);
+        // funding identity (batch 34i M2b): tx0's sender S doubles as the
+        // preamble miner — a fresh key has NO balance, and a fee-bearing tx
+        // debits base_fee × weight from the sender's balance, which only a
+        // seal-released coinbase escrow can fund. S mines two empty blocks,
+        // the h=3 seal releases their escrow, and the h=4 block carries the
+        // stamped tx0. tx1/tx2 stay legacy zero-fee: they only ever ride the
+        // pool (submit -> WAL -> restore), never a block.
+        let (s_sk, s_pk) = keys::keypair_from_seed(&seeded(41));
+        let s_addr = addr_bytes_of_pk(&s_pk);
+        let tx0 = {
+            let mut t = TxV03 {
+                kind: TX_KIND_LOCK,
+                from: s_addr,
+                nonce: 0,
+                fee: 0,
+                to: zero_addr(),
+                amount: 0,
+                ops: vec![],
+                first_pk: Some(s_pk.clone()),
+                sig: vec![],
+            };
+            // stamp the h=4 charge BEFORE signing — the fee is preimage input
+            let (_base, burned) = drill_fee_face(4, std::slice::from_ref(&t));
+            t.fee = burned; // exactly one tx: the Σ IS its base charge
+            let msg = tx_sign_msg(&t).expect("tx0 sign msg");
+            t.sig = keys::sign(&s_sk, &msg).expect("tx0 sign");
+            if FEES_ACTIVE {
+                assert!(t.fee > 0, "the active schedule must price tx0's fee");
+            }
+            t
+        };
+        let tx0_face = hexs(&encode_tx_v03(&tx0).expect("tx0 encode"));
+        let tx0_id = hexs(&tx_id_v03(&tx0).expect("tx0 id"));
         let (_, tx1_face, tx1_id) = make_signed_lock0(seeded(42), 0);
         let (_, tx2_face, tx2_id) = make_signed_lock0(seeded(43), 0);
         let want3: BTreeSet<String> = [tx0_id.clone(), tx1_id.clone(), tx2_id.clone()]
             .into_iter()
             .collect();
         let want2: BTreeSet<String> = [tx1_id.clone(), tx2_id.clone()].into_iter().collect();
+        // chain cursor for the funding preamble (continues across the kills)
+        let anchor = genesis_anchor().expect("genesis anchor");
+        let mut prev: [u8; 32] = anchor;
+        let mut ts = now_s() + 10;
+        let mut hashes: std::collections::BTreeMap<u64, [u8; 32]> = std::collections::BTreeMap::new();
 
-        // gen 1: three real submits, then the hard kill
+        // gen 1: three real submits + the two escrow blocks, then the hard kill
         let mut child = spawn_node(&bin, &data, &work, 1);
         assert!(wait_rpc_ready(rpc, ready), "gen1 rpc never came up");
         for face in [&tx0_face, &tx1_face, &tx2_face] {
@@ -6776,6 +6915,19 @@ mod s2_wal_tests {
             mempool_wal_path(&data).exists(),
             "WAL file must live in the data dir"
         );
+        for h in 1..=2u64 {
+            let (face, hash) = drill_block_face(h, prev, ts, s_addr, vec![], vec![]);
+            let resp = rpc_line(
+                rpc,
+                &format!("{{\"hit\":{{\"face\":\"{face}\"}}}}"),
+                Duration::from_secs(60),
+            )
+            .expect("escrow block hit answered");
+            assert!(resp.contains("\"ok\":true"), "escrow block h{h} rejected: {resp}");
+            hashes.insert(h, hash);
+            prev = hash;
+            ts += 1;
+        }
         child.kill().expect("kill gen1 (TerminateProcess)");
         child.wait().expect("reap gen1");
 
@@ -6791,15 +6943,33 @@ mod s2_wal_tests {
             "replay summary missing: {log}"
         );
 
+        // seal release: the h=3 seal covers S's h1..h2 escrow, funding S's
+        // balance exactly enough to pay tx0's stamped h=4 fee
+        let seal = make_drill_seal(&s_sk, &s_pk, &s_addr, &hashes);
+        {
+            let (face, hash) = drill_block_face(3, prev, ts, s_addr, vec![], vec![seal]);
+            let resp = rpc_line(
+                rpc,
+                &format!("{{\"hit\":{{\"face\":\"{face}\"}}}}"),
+                Duration::from_secs(60),
+            )
+            .expect("seal block hit answered");
+            assert!(resp.contains("\"ok\":true"), "seal release h3 rejected: {resp}");
+            prev = hash;
+            ts += 1;
+        }
+
         // convergence: tx0 mined into a real accepted block via {"hit"}
-        let face = block_face_with_tx(&tx0);
-        let resp = rpc_line(
-            rpc,
-            &format!("{{\"hit\":{{\"face\":\"{face}\"}}}}"),
-            Duration::from_secs(120),
-        )
-        .expect("hit answered");
-        assert!(resp.contains("\"ok\":true"), "hit rejected: {resp}");
+        {
+            let (face, _hash) = drill_block_face(4, prev, ts, s_addr, vec![tx0.clone()], vec![]);
+            let resp = rpc_line(
+                rpc,
+                &format!("{{\"hit\":{{\"face\":\"{face}\"}}}}"),
+                Duration::from_secs(120),
+            )
+            .expect("hit answered");
+            assert!(resp.contains("\"ok\":true"), "hit rejected: {resp}");
+        }
         let got: BTreeSet<String> = pool_ids(rpc).into_iter().collect();
         assert_eq!(got, want2, "mined tx must leave the pool immediately");
         child.kill().expect("kill gen2");
@@ -7698,7 +7868,9 @@ mod batch14_binding_fleet_tests {
                 bits: START_BITS as u8,
                 miner: template_placeholder_miner(),
                 state_root: None,
-                base_fee: 0,
+                // batch 34i M2b: the header fee face follows the same
+                // schedule the accept path demands (0 in the legacy era)
+                base_fee: fleet::drill_block_base_fee(1),
                 fee_burned: 0,
             },
             &BodyV03 {
@@ -8649,12 +8821,21 @@ mod fee_schedule_tests {
             fee_prev_base: 1000,
             fee_prev_weight: 0,
         };
-        let blk_row = row(0, 51, &[]); // a post-snapshot block carrying base_fee 0
-        // FEES_ACTIVE=false: dormant (returns Ok regardless — pinned so the
-        // M2b flip is what turns this typed rejection on)
+        // batch 34i M2b flip: the check is LIVE. The schedule's demand at
+        // h=51 walks from the carry-in base (1000 underweight -> 875); the
+        // honest face passes and any deviation is typed-rejected — the
+        // carry-in is honored, never skipped.
+        let want = expected_base_fee(51, 1000, 0);
+        assert_eq!(want, 875, "the carry-in walk: 1000 - max(1, 1000>>3)");
+        let good = row(want, 51, &[]);
         assert!(
-            check_fee_schedule(&c, &blk_row.block).is_ok(),
-            "dormant while fees are off"
+            check_fee_schedule(&c, &good.block).is_ok(),
+            "the schedule's demand passes on a snapshot-anchored chain"
+        );
+        let bad = row(want.saturating_add(1), 51, &[]);
+        assert!(
+            check_fee_schedule(&c, &bad.block).is_err(),
+            "deviation from the carry-in walk is typed-rejected"
         );
     }
 }

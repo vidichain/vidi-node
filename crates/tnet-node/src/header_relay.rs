@@ -69,7 +69,8 @@ use std::collections::VecDeque;
 
 use tnet_core::v03::{
     block_hash_v03, bits_for_height_v03, hash_str, pow_seed_v03, validate_state_root_rule,
-    validate_ts_v03, BodyV03, HeaderV03, BlockV03, FEES_ACTIVE, MAX_SEALS, MAX_TXS, MAX_VOUCHES,
+    validate_ts_v03, BodyV03, HeaderV03, BlockV03, FEE_BASE_INITIAL, MAX_SEALS, MAX_TXS,
+    MAX_VOUCHES,
     TS_FUTURE_SKEW_S, VOUCHES_ACTIVE,
 };
 use tnet_core::validate::check_target_v2;
@@ -432,6 +433,13 @@ pub fn validate_window(
     let mut prev_hash = anchor.hash;
     let mut prev_height = anchor.height;
     let mut prev_ts = anchor.ts;
+    // batch 34i M2b: a window that reaches h=1 learns the chain's fee
+    // ruleset from its own declaration (0 = pre-activation: the legacy zero
+    // fee face is enforced window-wide; FEE_BASE_INITIAL = activated).
+    // Deeper backfill windows cannot see h=1, so they get only the cheap
+    // bound — the full schedule and claim checks live at accept and in the
+    // auditor. Never a compile-time constant.
+    let mut h1_base_fee: Option<u64> = None;
     for (idx, h) in headers.iter().enumerate() {
         let at = h.height;
         // 1. well-formedness (header-level caps and unit shape)
@@ -533,11 +541,25 @@ pub fn validate_window(
                 reason,
             });
         }
-        // 7. genesis fail-closed surfaces (auto-relax with the fork consts)
-        if !FEES_ACTIVE && (h.base_fee != 0 || h.fee_burned != 0) {
+        // 7. genesis fee-face rule (ruleset-driven, never a compile-time
+        // constant — batch 34i M2b review P1/P2)
+        if at == 1 {
+            match h.base_fee {
+                0 | FEE_BASE_INITIAL => h1_base_fee = Some(h.base_fee),
+                other => {
+                    return reject(RelayError::Malformed {
+                        at_height: at,
+                        reason: format!(
+                            "fee surfaces are fail-closed to the declared ruleset: h=1 base_fee {other} declares no known ruleset (want 0 or {FEE_BASE_INITIAL})"
+                        ),
+                    });
+                }
+            }
+        }
+        if h1_base_fee == Some(0) && (h.base_fee != 0 || h.fee_burned != 0) {
             return reject(RelayError::Malformed {
                 at_height: at,
-                reason: "fee surfaces are fail-closed to zero until fees activate".into(),
+                reason: "fee surfaces are fail-closed to zero on a pre-activation window (h=1 declared the legacy ruleset)".into(),
             });
         }
         if !VOUCHES_ACTIVE && h.vouches_count != 0 {

@@ -16,7 +16,7 @@
 //!   5. Resubmitting tx1 (ordering AND follower) answers an error and pools
 //!      stay at 2 — duplicates never double-count and never re-relay.
 //!   6. Negatives fail closed with {"err":...}: bad hex, truncated wire,
-//!      over-cap buffer, nonzero fee while fees are inactive.
+//!      over-cap buffer, a duplicate re-submit of a pooled tx.
 //!   7. All children stopped — on every exit path, via a Drop guard (a leaked
 //!      vidid-genesis exe would lock the target binary on Windows).
 
@@ -456,28 +456,21 @@ fn tx_pool_rpc_submit_gossip_relay_and_dedupe() {
         "over-cap wire must err: {}",
         over_resp
     );
-    let mut fee_tx = TxV03 {
-        kind: TX_KIND_LOCK,
-        from,
-        nonce: 2,
-        fee: 1, // fees are inactive (FEES_ACTIVE=false) -> must be rejected
-        to: [0u8; 33],
-        amount: 1,
-        ops: vec![],
-        first_pk: None,
-        sig: Vec::new(),
-    };
-    signed_tx(&sk, &pk, &mut fee_tx);
-    let fee_face = encode_tx_v03(&fee_tx).expect("encode fee tx");
-    let fee_resp = rpc_call(
+    // batch 34i M2b: the old negative here was a nonzero fee leaning on the
+    // compile-time inactive gate, which the flip retires (and a bad-signature
+    // tx is not an admission negative — signatures die at apply, admission
+    // pools them; a bad version byte cannot even build a sign message). The
+    // surviving negative in the same family: re-submitting a pooled tx —
+    // admission-rejected with a typed duplicate err under either constant,
+    // and none of the negatives touch the pool.
+    let dup_resp = rpc_call(
         &rpc_o,
-        &format!(r#"{{"submit":{{"tx":"{}"}}}}"#, to_hex(&fee_face)),
+        &format!(r#"{{"submit":{{"tx":"{}"}}}}"#, to_hex(&face1)),
     );
-    let fee_err = fee_resp.get("err").and_then(Value::as_str).unwrap_or("");
     assert!(
-        fee_err.contains("fee"),
-        "nonzero fee must be rejected with a fee reason while fees are inactive (response: {})",
-        fee_resp
+        dup_resp.get("err").is_some(),
+        "a duplicate submit must be rejected with an err (response: {})",
+        dup_resp
     );
     assert_eq!(
         pool_of(&rpc_o).get("size").and_then(Value::as_u64),

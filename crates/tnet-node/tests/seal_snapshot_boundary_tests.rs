@@ -304,6 +304,10 @@ fn template_to_face(tpl: &Value, seals: Vec<SealV03>, ts: u64) -> (String, [u8; 
         .expect("miner hex")
         .try_into()
         .expect("miner 33B");
+    // batch 34i M2b: the template carries the schedule's demand and the
+    // header's fee_burned claim — echo both into the assembled header
+    let base_fee = tpl.get("base_fee").and_then(Value::as_u64).unwrap_or(0);
+    let fee_burned = tpl.get("fee_burned").and_then(Value::as_u64).unwrap_or(0);
     let params = AssembleParams {
         height,
         prev,
@@ -311,8 +315,8 @@ fn template_to_face(tpl: &Value, seals: Vec<SealV03>, ts: u64) -> (String, [u8; 
         bits,
         miner,
         state_root,
-        base_fee: 0,
-        fee_burned: 0,
+        base_fee,
+        fee_burned,
     };
     let mut block = assemble_block(
         &params,

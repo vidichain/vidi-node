@@ -171,6 +171,10 @@ fn mine_with_seals(
     .try_into()
     .expect("33B");
     let ts = *prev_ts + 1;
+    // batch 34i M2b: the template carries the schedule's demand and the
+    // header's fee_burned claim — echo both into the assembled header
+    let base_fee = tpl.get("base_fee").and_then(Value::as_u64).unwrap_or(0);
+    let fee_burned = tpl.get("fee_burned").and_then(Value::as_u64).unwrap_or(0);
     let params = AssembleParams {
         height: h,
         prev: tprev,
@@ -178,8 +182,8 @@ fn mine_with_seals(
         bits,
         miner,
         state_root,
-        base_fee: 0,
-        fee_burned: 0,
+        base_fee,
+        fee_burned,
     };
     let mut block = assemble_block(
         &params,
@@ -302,6 +306,10 @@ fn cross_block_double_seal_is_logged_counted_and_restart_consistent() {
             .cloned()
             .expect("plain template");
         let ts = prev_ts + 1;
+        // batch 34i M2b: the template carries the schedule's demand and the
+        // header's fee_burned claim — echo both into the assembled header
+        let base_fee = tpl.get("base_fee").and_then(Value::as_u64).unwrap_or(0);
+        let fee_burned = tpl.get("fee_burned").and_then(Value::as_u64).unwrap_or(0);
         let params = AssembleParams {
             height: 10,
             prev: hex32(tpl.get("prev").and_then(Value::as_str).expect("prev")),
@@ -309,8 +317,8 @@ fn cross_block_double_seal_is_logged_counted_and_restart_consistent() {
             bits: tpl.get("bits").and_then(Value::as_u64).expect("bits") as u8,
             miner: m_addr,
             state_root: tpl.get("state_root").and_then(Value::as_str).map(hex32),
-            base_fee: 0,
-            fee_burned: 0,
+            base_fee,
+            fee_burned,
         };
         let mut block = assemble_block(
             &params,

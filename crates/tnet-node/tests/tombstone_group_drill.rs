@@ -197,6 +197,10 @@ fn template_to_face(tpl: &Value, txs: Vec<TxV03>, seals: Vec<SealV03>, ts: u64) 
         .expect("miner hex")
         .try_into()
         .expect("miner 33B");
+    // batch 34i M2b: the template carries the schedule's demand and the
+    // header's fee_burned claim — echo both into the assembled header
+    let base_fee = tpl.get("base_fee").and_then(Value::as_u64).unwrap_or(0);
+    let fee_burned = tpl.get("fee_burned").and_then(Value::as_u64).unwrap_or(0);
     let params = AssembleParams {
         height,
         prev,
@@ -204,8 +208,8 @@ fn template_to_face(tpl: &Value, txs: Vec<TxV03>, seals: Vec<SealV03>, ts: u64) 
         bits,
         miner,
         state_root,
-        base_fee: 0,
-        fee_burned: 0,
+        base_fee,
+        fee_burned,
     };
     let mut block = assemble_block(
         &params,
@@ -320,8 +324,19 @@ fn make_seal(sk: &[u8], pk: &[u8], miner: &[u8; 33], hashes: &BTreeMap<u64, [u8;
     seal
 }
 
-/// One properly signed v0.3 send tx.
-fn signed_send(sk: &[u8], pk: &[u8], from: [u8; 33], nonce: u64, to: [u8; 33], amount: u64) -> TxV03 {
+/// One properly signed v0.3 send tx. `landing_h = Some(h)` stamps the fee
+/// the block at `h` will charge (before signing — the fee is preimage
+/// input); `None` leaves the legacy zero-fee face for txs that must FAIL
+/// the transition (the eviction-path probe below).
+fn signed_send(
+    sk: &[u8],
+    pk: &[u8],
+    from: [u8; 33],
+    nonce: u64,
+    to: [u8; 33],
+    amount: u64,
+    landing_h: Option<u64>,
+) -> TxV03 {
     let mut t = TxV03 {
         kind: TX_KIND_SEND,
         from,
@@ -333,6 +348,9 @@ fn signed_send(sk: &[u8], pk: &[u8], from: [u8; 33], nonce: u64, to: [u8; 33], a
         first_pk: Some(pk.to_vec()),
         sig: Vec::new(),
     };
+    if let Some(h) = landing_h {
+        common::stamp_drill_fee(h, &mut t);
+    }
     let msg = tx_sign_msg(&t).expect("tx sign msg");
     t.sig = keys::sign_checked(sk, pk, &msg).expect("sign tx");
     t
@@ -426,6 +444,7 @@ fn tombstone_group_commit_drill() {
             n,
             synth_addr(0x100 + n as u16),
             1_000_000 + n,
+            Some(CONSUME_H),
         );
         let (face, id) = submit_tx_ok(&rpc_a, &t, &format!("send nonce {n}"));
         faces.push(face);
@@ -494,6 +513,7 @@ fn tombstone_group_commit_drill() {
         0,
         synth_addr(0x200),
         5_000_000,
+        None,
     );
     let (doomed_face, doomed_id) = submit_tx_ok(&rpc_a, &doomed, "unfunded send");
     assert_eq!(pool_size(&rpc_a), 1, "the unfunded send must pool (admission only)");

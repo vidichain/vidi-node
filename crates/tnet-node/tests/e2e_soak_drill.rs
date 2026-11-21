@@ -343,9 +343,19 @@ fn synth_addr(tag: u8) -> [u8; 33] {
 
 // ---------------- tx / seal / block construction (honest miner flow) ----------------
 
-/// Exact-integer signed SEND (fee 0: fail-closed until fees activate). The
-/// wallet accounting is u64 atoms — nothing here goes near a float.
-fn signed_send(sk: &[u8], pk: &[u8], nonce: u64, to: [u8; 33], amount: u64, first: bool) -> TxV03 {
+/// Exact-integer signed SEND. `landing_h` stamps the fee for that height's
+/// schedule demand BEFORE signing — the fee is preimage input (34i M2b; the
+/// legacy era stamps 0). The wallet accounting is u64 atoms — nothing here
+/// goes near a float.
+fn signed_send(
+    sk: &[u8],
+    pk: &[u8],
+    nonce: u64,
+    to: [u8; 33],
+    amount: u64,
+    first: bool,
+    landing_h: u64,
+) -> TxV03 {
     let mut t = TxV03 {
         kind: TX_KIND_SEND,
         from: addr_bytes_of_pk(pk),
@@ -357,6 +367,7 @@ fn signed_send(sk: &[u8], pk: &[u8], nonce: u64, to: [u8; 33], amount: u64, firs
         first_pk: if first { Some(pk.to_vec()) } else { None },
         sig: Vec::new(),
     };
+    common::stamp_drill_fee(landing_h, &mut t);
     let msg = tx_sign_msg(&t).expect("tx sign msg");
     t.sig = keys::sign_checked(sk, pk, &msg).expect("sign tx");
     t
@@ -420,6 +431,10 @@ fn template_to_face(
         .expect("miner hex")
         .try_into()
         .expect("miner 33B");
+    // batch 34i M2b: the template carries the schedule's demand and the
+    // header's fee_burned claim — echo both into the assembled header
+    let base_fee = tpl.get("base_fee").and_then(Value::as_u64).unwrap_or(0);
+    let fee_burned = tpl.get("fee_burned").and_then(Value::as_u64).unwrap_or(0);
     let params = AssembleParams {
         height,
         prev,
@@ -427,8 +442,8 @@ fn template_to_face(
         bits,
         miner,
         state_root,
-        base_fee: 0,
-        fee_burned: 0,
+        base_fee,
+        fee_burned,
     };
     let mut block = assemble_block(
         &params,
@@ -715,7 +730,7 @@ fn e2e_soak_drill_full_fleet() {
     );
 
     // ---- phase 3: tx surface + mine to the h=50 checkpoint and past it ----
-    let tx1 = signed_send(&m_sk, &m_pk, 0, r1, A1, true);
+    let tx1 = signed_send(&m_sk, &m_pk, 0, r1, A1, true, TX1_H);
     submit_tx_ok(&rpc_a, &tx1, "tx1");
     assert_eq!(u64_field(&pool_obj(&rpc_a), "size", "pool (tx1)"), 1);
     let tx1_wire = to_hex(&encode_tx_v03(&tx1).expect("tx1 encode"));
@@ -739,8 +754,8 @@ fn e2e_soak_drill_full_fleet() {
     let acct_m = acct_obj(&rpc_a, &miner_hex);
     assert_eq!(
         u64_field(&acct_m, "balance", "acct M (post tx1)"),
-        released_1_32 - A1,
-        "sender debited the exact integer amount (fee 0)"
+        released_1_32 - A1 - tx1.fee,
+        "sender debited the exact integer amount plus the stamped fee (0 in the legacy era)"
     );
     assert_eq!(u64_field(&acct_m, "nonce", "acct M (post tx1)"), 1);
     // 35..=50 plain; the h=50 template carries the checkpoint root
@@ -860,8 +875,8 @@ fn e2e_soak_drill_full_fleet() {
     println!("soak: phase 4 ok — snapshot installed (byte-identical serve), replica caught up to h={JOIN_H}");
 
     // ---- phase 5: pool 2 txs, kill the ordering, restart on the SAME ports ----
-    let tx2 = signed_send(&m_sk, &m_pk, 1, r2, A2, false);
-    let tx3 = signed_send(&m_sk, &m_pk, 2, r1, A3, false);
+    let tx2 = signed_send(&m_sk, &m_pk, 1, r2, A2, false, FLUSH_H);
+    let tx3 = signed_send(&m_sk, &m_pk, 2, r1, A3, false, FLUSH_H);
     let id2 = submit_tx_ok(&rpc_a, &tx2, "tx2");
     let id3 = submit_tx_ok(&rpc_a, &tx3, "tx3");
     let pool = pool_obj(&rpc_a);
@@ -956,7 +971,7 @@ fn e2e_soak_drill_full_fleet() {
         );
         hashes.insert(h, hash);
     }
-    let tx4 = signed_send(&m_sk, &m_pk, 3, r2, A4, false);
+    let tx4 = signed_send(&m_sk, &m_pk, 3, r2, A4, false, 70);
     let tx4_wire = to_hex(&encode_tx_v03(&tx4).expect("tx4 encode"));
     submit_tx_ok(&rpc_a, &tx4, "tx4");
     let (h70, _) = mine_from_template(
@@ -969,7 +984,7 @@ fn e2e_soak_drill_full_fleet() {
         );
         hashes.insert(h, hash);
     }
-    let tx5 = signed_send(&m_sk, &m_pk, 4, r1, A5, false);
+    let tx5 = signed_send(&m_sk, &m_pk, 4, r1, A5, false, 90);
     let tx5_wire = to_hex(&encode_tx_v03(&tx5).expect("tx5 encode"));
     submit_tx_ok(&rpc_a, &tx5, "tx5");
     let (h90, _) = mine_from_template(
@@ -1063,10 +1078,11 @@ fn e2e_soak_drill_full_fleet() {
         "escrow identity: claimed + outstanding + burned == coinbase_miner_total"
     );
     let sent_total = A1 + A2 + A3 + A4 + A5;
+    let fees_total = tx1.fee + tx2.fee + tx3.fee + tx4.fee + tx5.fee;
     assert_eq!(
         u64_field(&acct_m_ord, "balance", "acct M (final)"),
-        released - sent_total,
-        "M's balance = released shares minus the five exact sends (fee 0)"
+        released - sent_total - fees_total,
+        "M's balance = released shares minus the five exact sends minus the stamped fees (0 in the legacy era)"
     );
     assert_eq!(
         u64_field(&acct_m_ord, "escrow", "acct M (final)"),
@@ -1102,16 +1118,23 @@ fn e2e_soak_drill_full_fleet() {
         u64_field(&acct_obj(&rpc_a, &r2_hex), "locked", "acct R2 (final)"),
         0
     );
-    // fleet-observable conservation: balances + escrow + burned == the 70% side
+    // fleet-observable conservation: balances + escrow + escrow-expiry burn
+    // + fee burn == the 70% side — stamped fees leave supply entirely
+    // (34i M2b), so they are their own accounting term
     let balances_total = u64_field(&acct_m_ord, "balance", "x")
         + u64_field(&acct_obj(&rpc_a, &r1_hex), "balance", "x")
         + u64_field(&acct_obj(&rpc_a, &r2_hex), "balance", "x");
+    let fees_burned = tx1.fee + tx2.fee + tx3.fee + tx4.fee + tx5.fee;
     assert_eq!(
-        balances_total + outstanding_expected + burned_expected,
+        balances_total + outstanding_expected + burned_expected + fees_burned,
         sum_miner,
-        "every minted miner-share atom is accounted: balances + escrow + burned"
+        "every minted miner-share atom is accounted: balances + escrow + escrow-expiry burn + fee burn"
     );
-    assert_eq!(balances_total, released, "tx amounts net to zero inside balances");
+    assert_eq!(
+        balances_total,
+        released - fees_burned,
+        "tx amounts net to zero inside balances; the stamped fees burned out"
+    );
     // mempool drained; both nodes alive and answering
     assert_eq!(u64_field(&pool_obj(&rpc_a), "size", "pool (final)"), 0);
     assert!(rpc_raw(&rpc_a, r#"{"status":{}}"#).get("status").is_some());

@@ -184,7 +184,10 @@ fn build_block(height: u64, tip_hash: &str) -> (String, String) {
         bits: START_BITS as u8,
         miner: miner_addr(0x34),
         state_root: None,
-        base_fee: 0,
+        // batch 34i M2b: the header's fee face follows the same schedule the
+        // node's accept path demands (0 in the legacy era); an empty body
+        // burns nothing
+        base_fee: common::drill_block_base_fee(height),
         fee_burned: 0,
     };
     let body = BodyV03 {

@@ -218,7 +218,10 @@ fn build_empty_face(height: u64, prev: [u8; 32], ts: u64, miner: [u8; 33]) -> St
         miner,
         // heights stay < STATE_ROOT_EVERY (= 50), so no state root is required
         state_root: None,
-        base_fee: 0,
+        // batch 34i M2b: the header's fee face follows the same schedule the
+        // node's accept path demands (0 in the legacy era); an empty body
+        // burns nothing
+        base_fee: common::drill_block_base_fee(height),
         fee_burned: 0,
     };
     let body = BodyV03 {

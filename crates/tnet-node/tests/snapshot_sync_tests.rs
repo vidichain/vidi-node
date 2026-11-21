@@ -171,6 +171,8 @@ fn assemble_from_template(tpl: &Value, ts: u64) -> String {
     let prev = hex32(tpl.get("prev").and_then(Value::as_str).expect("template prev"));
     let bits = tpl.get("bits").and_then(Value::as_u64).expect("template bits") as u8;
     let state_root = tpl.get("state_root").and_then(Value::as_str).map(hex32);
+    let base_fee = tpl.get("base_fee").and_then(Value::as_u64).unwrap_or(0);
+    let fee_burned = tpl.get("fee_burned").and_then(Value::as_u64).unwrap_or(0);
     let miner = hex32_miner(tpl.get("miner").and_then(Value::as_str).expect("template miner echo"));
     let params = AssembleParams {
         height,
@@ -179,8 +181,8 @@ fn assemble_from_template(tpl: &Value, ts: u64) -> String {
         bits,
         miner,
         state_root,
-        base_fee: 0,
-        fee_burned: 0,
+        base_fee,
+        fee_burned,
     };
     let mut block = assemble_block(
         &params,

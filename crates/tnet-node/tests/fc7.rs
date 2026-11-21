@@ -221,19 +221,32 @@ fn wait_tips_match(a: &str, b: &str, want_height: u64, secs: u64) {
     }
 }
 
-/// Signed zero-amount SEND tx (first-spend registration carries `first_pk`).
-fn make_send(sk: &[u8], pk: &[u8], from: [u8; 33], nonce: u64, to: [u8; 33], first: bool) -> TxV03 {
+/// Signed zero-amount (or funded) SEND tx. `first` marks a registry first
+/// spend (first_pk witness). `landing_h` stamps the fee for that height's
+/// schedule demand BEFORE signing — the fee is preimage input (34i M2b).
+#[allow(clippy::too_many_arguments)]
+fn make_send(
+    sk: &[u8],
+    pk: &[u8],
+    from: [u8; 33],
+    nonce: u64,
+    to: [u8; 33],
+    amount: u64,
+    first: bool,
+    landing_h: u64,
+) -> TxV03 {
     let mut t = TxV03 {
         kind: TX_KIND_SEND,
         from,
         nonce,
         fee: 0,
         to,
-        amount: 0,
+        amount,
         ops: Vec::new(),
         first_pk: if first { Some(pk.to_vec()) } else { None },
         sig: Vec::new(),
     };
+    common::stamp_drill_fee(landing_h, &mut t);
     let msg = tx_sign_msg(&t).expect("tx sign message builds");
     t.sig = keys::sign(sk, &msg).expect("tx signature");
     t
@@ -258,8 +271,11 @@ fn build_block(
         bits: tnet_core::START_BITS as u8,
         miner,
         state_root: None,
-        base_fee: 0,
-        fee_burned: 0,
+        // batch 34i M2b: the header's fee face follows the same schedule the
+        // node's accept path demands (0 in the legacy era); fee_burned
+        // claims the Σ base charge of the txs riding this block
+        base_fee: common::drill_block_base_fee(height),
+        fee_burned: common::drill_fee_burned(height, &txs),
     };
     let body = BodyV03 {
         txs,
@@ -295,12 +311,10 @@ fn fc7_reorg_semantics() {
     let addr_c = synth_addr(0xC3);
     let addr_r = synth_addr(0x52);
     let addr_q = synth_addr(0x51);
-    // M2: the ordering-branch miner, a fixed identity distinct from M.
-    let mut m2 = [0u8; 33];
-    m2[0] = 0x01;
-    for b in m2.iter_mut().skip(1) {
-        *b = 0xB2;
-    }
+    // M2: the ordering-branch miner, a real identity distinct from M (it
+    // signs the o-branch seal that funds its own spend under fees).
+    let (m2_sk, m2_pk) = keys::keypair_from_seed(&[3u8; 32]);
+    let m2 = addr_bytes_of_pk(&m2_pk);
 
     // Ports are HELD reservations (common::reserve_port): the ordering ports
     // in particular must survive the whole degraded-mode sequence below
@@ -363,48 +377,30 @@ fn fc7_reorg_semantics() {
     wait_file_contains(&follower_err, "TEST MODE", 10);
     wait_file_contains(&follower_err, "NEVER deploy", 10);
 
-    // ---- phase 1: degraded branch d1..d4 on the follower rpc ----
-    println!("phase 1: degraded branch d1..d4 (miner = M)");
-    // d1: M's first spend (nonce 0, zero amount, registers M via first_pk).
-    let m_tx_a = make_send(&m_sk, &m_pk, m_addr, 0, addr_a, true);
-    ts_clock += 5;
-    let (face_d1, hash_d1) = build_block(1, anchor, ts_clock, m_addr, vec![m_tx_a.clone()], vec![]);
-    submit_hit(&follower_rpc, &face_d1, 1, true, "d1");
-    wait_file_contains(&follower_err, "DEGRADED local acceptance", 15);
-
-    // d2: M's nonce 1 -> B, plus P's first spend (nonce 0) -> R.
-    // Every M tx carries its pk witness: after the authority override the
-    // surviving chain has NEVER seen the degraded registration, so the flush
-    // block must be able to (re-)register M from its own body.
-    let m_tx_b = make_send(&m_sk, &m_pk, m_addr, 1, addr_b, true);
-    let p_tx_r = make_send(&p_sk, &p_pk, p_addr, 0, addr_r, true);
-    ts_clock += 5;
-    let (face_d2, hash_d2) = build_block(
-        2,
-        hash_d1,
-        ts_clock,
-        m_addr,
-        vec![m_tx_b.clone(), p_tx_r.clone()],
-        vec![],
-    );
-    submit_hit(&follower_rpc, &face_d2, 2, true, "d2");
-    wait_file_contains(&follower_err, "DEGRADED local acceptance", 15);
-
-    // d3: M's nonce 2 -> C.
-    let m_tx_c = make_send(&m_sk, &m_pk, m_addr, 2, addr_c, true);
-    ts_clock += 5;
-    let (face_d3, hash_d3) =
-        build_block(3, hash_d2, ts_clock, m_addr, vec![m_tx_c.clone()], vec![]);
-    submit_hit(&follower_rpc, &face_d3, 3, true, "d3");
-    wait_file_contains(&follower_err, "DEGRADED local acceptance", 15);
+    // ---- phase 1: degraded branch d1..d5 on the follower rpc ----
+    // (batch 34i M2b: a fee-bearing tx debits the sender's balance, which
+    // only a seal-released escrow can fund — so M first mines three empty
+    // blocks, d4's seal releases their escrow, and d5 carries the txs.)
+    println!("phase 1: degraded branch d1..d5 (miner = M)");
+    let mut d_prev = anchor;
+    let mut hash_d = [anchor, [0u8; 32], [0u8; 32], [0u8; 32], [0u8; 32]];
+    for h in 1..=3u64 {
+        ts_clock += 5;
+        let (face, hash) = build_block(h, d_prev, ts_clock, m_addr, vec![], vec![]);
+        submit_hit(&follower_rpc, &face, h, true, "d-empty");
+        wait_file_contains(&follower_err, "DEGRADED local acceptance", 15);
+        hash_d[h as usize] = hash;
+        d_prev = hash;
+    }
 
     // d4: the seal block. The seal covers heights 1..3, all mined by M on this
     // branch; count = 3, last_height < carrying block height (strict), signed
-    // by M with the inline pk (carries_pk).
+    // by M with the inline pk (carries_pk). The release funds M's balance
+    // exactly enough to pay the fees the d5 txs carry.
     let leaves = vec![
-        seal_leaf(1, &hash_d1),
-        seal_leaf(2, &hash_d2),
-        seal_leaf(3, &hash_d3),
+        seal_leaf(1, &hash_d[1]),
+        seal_leaf(2, &hash_d[2]),
+        seal_leaf(3, &hash_d[3]),
     ];
     let seal_root = merkle_root(&leaves);
     let mut seal = SealV03 {
@@ -419,9 +415,11 @@ fn fc7_reorg_semantics() {
     };
     sign_seal(&m_sk, &m_pk, &mut seal).expect("seal signs");
     ts_clock += 5;
-    let (face_d4, hash_d4) = build_block(4, hash_d3, ts_clock, m_addr, vec![], vec![seal]);
+    let (face_d4, hash_d4) = build_block(4, d_prev, ts_clock, m_addr, vec![], vec![seal]);
     submit_hit(&follower_rpc, &face_d4, 4, true, "d4");
     wait_file_contains(&follower_err, "DEGRADED local acceptance", 15);
+    hash_d[4] = hash_d4;
+    d_prev = hash_d4;
 
     {
         let (fh, fhash) = tip_of(&follower_rpc);
@@ -441,6 +439,40 @@ fn fc7_reorg_semantics() {
         "seal over 1..3 must release the miner shares of coinbase_for(1)+coinbase_for(2)+coinbase_for(3)"
     );
 
+    // d5: the funded txs. Every M tx carries its pk witness: after the
+    // authority override the surviving chain has NEVER seen the degraded
+    // registration, so the flush block must be able to (re-)register M from
+    // its own body. Body order matters — P's funding send lands BEFORE P's
+    // first spend, so the sequential in-block apply credits P's balance
+    // before p_tx_r's fee debit.
+    let m_tx_a = make_send(&m_sk, &m_pk, m_addr, 0, addr_a, 0, true, 5);
+    let m_tx_b = make_send(&m_sk, &m_pk, m_addr, 1, addr_b, 0, true, 5);
+    let m_fund_p = make_send(&m_sk, &m_pk, m_addr, 2, p_addr, 2_000_000, false, 5);
+    let m_tx_c = make_send(&m_sk, &m_pk, m_addr, 3, addr_c, 0, true, 5);
+    let p_tx_r = make_send(&p_sk, &p_pk, p_addr, 0, addr_r, 0, true, 5);
+    ts_clock += 5;
+    let (face_d5, hash_d5) = build_block(
+        5,
+        d_prev,
+        ts_clock,
+        m_addr,
+        vec![
+            m_tx_a.clone(),
+            m_tx_b.clone(),
+            m_fund_p.clone(),
+            m_tx_c.clone(),
+            p_tx_r.clone(),
+        ],
+        vec![],
+    );
+    submit_hit(&follower_rpc, &face_d5, 5, true, "d5");
+    wait_file_contains(&follower_err, "DEGRADED local acceptance", 15);
+    {
+        let (fh, fhash) = tip_of(&follower_rpc);
+        assert_eq!(fh, 5, "follower tip height after d5");
+        assert_eq!(fhash, to_hex(&hash_d5[..]), "follower tip hash after d5");
+    }
+
     // ---- phase 3: spawn the ordering node; build the competing branch ----
     println!("phase 3: spawn ordering node (rpc {ordering_rpc}, gossip {ordering_gossip})");
     let ordering_args = vec![
@@ -459,35 +491,65 @@ fn fc7_reorg_semantics() {
     wait_rpc_ready(&ordering_rpc, &ordering_err);
     wait_file_contains(&ordering_err, "TEST MODE", 10);
 
-    println!("phase 4: ordering branch o1..o4 (miner = M2; equal sum-of-work)");
+    println!("phase 4: ordering branch o1..o5 (miner = M2; equal sum-of-work)");
+    // o1..o3 empty (escrow grows), o4's seal releases M2's escrow, o5 funds
+    // P and M on the SURVIVING chain (body order: P's funding lands BEFORE
+    // P's first spend so the sequential apply credits P before its fee).
+    let mut o_prev = anchor;
+    let mut hash_o = [anchor, [0u8; 32], [0u8; 32], [0u8; 32]];
+    for h in 1..=3u64 {
+        ts_clock += 5;
+        let (face, hash) = build_block(h, o_prev, ts_clock, m2, vec![], vec![]);
+        submit_hit(&ordering_rpc, &face, h, false, "o-empty");
+        hash_o[h as usize] = hash;
+        o_prev = hash;
+    }
+    let leaves_o = vec![
+        seal_leaf(1, &hash_o[1]),
+        seal_leaf(2, &hash_o[2]),
+        seal_leaf(3, &hash_o[3]),
+    ];
+    let mut seal_o = SealV03 {
+        carries_pk: true,
+        miner: m2,
+        first_height: 1,
+        last_height: 3,
+        count: 3,
+        block_root: merkle_root(&leaves_o),
+        pk: Some(m2_pk.clone()),
+        sig: Vec::new(),
+    };
+    sign_seal(&m2_sk, &m2_pk, &mut seal_o).expect("ordering seal signs");
     ts_clock += 5;
-    let (face_o1, hash_o1) = build_block(1, anchor, ts_clock, m2, vec![], vec![]);
-    submit_hit(&ordering_rpc, &face_o1, 1, false, "o1");
-
-    // o2: P's first spend on the SURVIVING chain (nonce 0 -> Q). This is what
-    // later makes P's rolled-back degraded tx un-requeueable.
-    let p_tx_q = make_send(&p_sk, &p_pk, p_addr, 0, addr_q, true);
-    ts_clock += 5;
-    let (face_o2, hash_o2) = build_block(2, hash_o1, ts_clock, m2, vec![p_tx_q.clone()], vec![]);
-    submit_hit(&ordering_rpc, &face_o2, 2, false, "o2");
-
-    ts_clock += 5;
-    let (face_o3, hash_o3) = build_block(3, hash_o2, ts_clock, m2, vec![], vec![]);
-    submit_hit(&ordering_rpc, &face_o3, 3, false, "o3");
-
-    ts_clock += 5;
-    let (face_o4, hash_o4) = build_block(4, hash_o3, ts_clock, m2, vec![], vec![]);
+    let (face_o4, hash_o4) = build_block(4, o_prev, ts_clock, m2, vec![], vec![seal_o]);
     submit_hit(&ordering_rpc, &face_o4, 4, false, "o4");
+    o_prev = hash_o4;
+
+    // o5: P's first spend on the SURVIVING chain (nonce 0 -> Q). This is what
+    // later makes P's rolled-back degraded tx un-requeueable.
+    let m2_fund_p = make_send(&m2_sk, &m2_pk, m2, 0, p_addr, 10_000_000, false, 5);
+    let m2_fund_m = make_send(&m2_sk, &m2_pk, m2, 1, m_addr, 10_000_000, false, 5);
+    let p_tx_q = make_send(&p_sk, &p_pk, p_addr, 0, addr_q, 0, true, 5);
+    ts_clock += 5;
+    let (face_o5, hash_o5) = build_block(
+        5,
+        o_prev,
+        ts_clock,
+        m2,
+        vec![m2_fund_p, m2_fund_m, p_tx_q.clone()],
+        vec![],
+    );
+    submit_hit(&ordering_rpc, &face_o5, 5, false, "o5");
 
     {
         let (oh, ohash) = tip_of(&ordering_rpc);
-        assert_eq!(oh, 4, "ordering tip height after o4");
-        assert_eq!(ohash, to_hex(&hash_o4[..]), "ordering tip hash after o4");
+        assert_eq!(oh, 5, "ordering tip height after o5");
+        assert_eq!(ohash, to_hex(&hash_o5[..]), "ordering tip hash after o5");
     }
 
     // ---- phase 5: authority-override convergence + post-reorg assertions ----
     println!("phase 5: wait for the follower to converge to the ordering branch");
-    wait_tips_match(&follower_rpc, &ordering_rpc, 4, 90);
+    wait_tips_match(&follower_rpc, &ordering_rpc, 5, 90);
 
     // The follower must have logged the pure sum-of-work comparison and the
     // authority-override decision.
@@ -504,23 +566,24 @@ fn fc7_reorg_semantics() {
     }
 
     // (a) no residue: the stale seal's release must NOT survive the reorg.
-    //     The surviving branch has no M-mined blocks and no seal, so M's
-    //     spendable balance must be exactly 0.
+    //     The surviving chain funds M exactly once — o5's m2_fund_m carries
+    //     10M atoms; a stale-seal residue would be billions of released
+    //     coinbase atoms on top of that.
     let acct_m = acct_of(&follower_rpc, &m_addr);
     assert_eq!(
         u64_field(&acct_m, "balance", "acct M (after reorg)"),
-        0,
-        "stale seal release must leave no residue after the override"
+        10_000_000,
+        "surviving balance must be exactly the o5 funding — the stale seal release left no residue"
     );
 
-    // (b)+(c) mempool requeue: M's three txs in original block order; P's
-    // nonce-0 tx is dropped because o2 already applied (P, nonce 0) on the
-    // surviving chain.
+    // (b)+(c) mempool requeue: M's four rolled-back txs in original block
+    // order; P's nonce-0 tx is dropped because o5 already applied
+    // (P, nonce 0) on the surviving chain.
     let pool = pool_of(&follower_rpc);
     assert_eq!(
         u64_field(&pool, "size", "pool (after reorg)"),
-        3,
-        "exactly M's three rolled-back txs must be requeued"
+        4,
+        "exactly M's four rolled-back txs must be requeued"
     );
     let ids: Vec<String> = pool["ids"]
         .as_array()
@@ -530,11 +593,17 @@ fn fc7_reorg_semantics() {
         .collect();
     let id_a = tx_id_v03(&m_tx_a).expect("tx id (M n0)");
     let id_b = tx_id_v03(&m_tx_b).expect("tx id (M n1)");
-    let id_c = tx_id_v03(&m_tx_c).expect("tx id (M n2)");
-    let want_ids = vec![to_hex(&id_a[..]), to_hex(&id_b[..]), to_hex(&id_c[..])];
+    let id_fund = tx_id_v03(&m_fund_p).expect("tx id (M n2 fund)");
+    let id_c = tx_id_v03(&m_tx_c).expect("tx id (M n3)");
+    let want_ids = vec![
+        to_hex(&id_a[..]),
+        to_hex(&id_b[..]),
+        to_hex(&id_fund[..]),
+        to_hex(&id_c[..]),
+    ];
     assert_eq!(
         ids, want_ids,
-        "requeue must preserve original block order: M n0 (d1), M n1 (d2), M n2 (d3)"
+        "requeue must preserve original block order: M n0 (d5), M n1 (d5), M n2 fund (d5), M n3 (d5)"
     );
     let id_p = tx_id_v03(&p_tx_r).expect("tx id (P n0 degraded)");
     assert!(
@@ -542,45 +611,50 @@ fn fc7_reorg_semantics() {
         "P's nonce-0 tx must NOT be requeued: (from, nonce) already applied on the surviving chain"
     );
 
-    // ---- phase 6: flush o5 with the requeued txs; drain + registry checks ----
-    println!("phase 6: flush o5 carrying the three requeued M txs");
+    // ---- phase 6: flush o6 with the requeued txs; drain + registry checks ----
+    println!("phase 6: flush o6 carrying the four requeued M txs");
     ts_clock += 5;
-    let (face_o5, hash_o5) = build_block(
-        5,
-        hash_o4,
+    let (face_o6, hash_o6) = build_block(
+        6,
+        hash_o5,
         ts_clock,
         m2,
-        vec![m_tx_a.clone(), m_tx_b.clone(), m_tx_c.clone()],
+        vec![
+            m_tx_a.clone(),
+            m_tx_b.clone(),
+            m_fund_p.clone(),
+            m_tx_c.clone(),
+        ],
         vec![],
     );
-    submit_hit(&ordering_rpc, &face_o5, 5, false, "o5");
+    submit_hit(&ordering_rpc, &face_o6, 6, false, "o6");
     {
         let (oh, ohash) = tip_of(&ordering_rpc);
-        assert_eq!(oh, 5, "ordering tip height after o5");
-        assert_eq!(ohash, to_hex(&hash_o5[..]), "ordering tip hash after o5");
+        assert_eq!(oh, 6, "ordering tip height after o6");
+        assert_eq!(ohash, to_hex(&hash_o6[..]), "ordering tip hash after o6");
     }
-    wait_tips_match(&follower_rpc, &ordering_rpc, 5, 90);
+    wait_tips_match(&follower_rpc, &ordering_rpc, 6, 90);
 
     let pool = pool_of(&follower_rpc);
     assert_eq!(
-        u64_field(&pool, "size", "pool (after o5)"),
+        u64_field(&pool, "size", "pool (after o6)"),
         0,
-        "the mempool must drain once o5 applies the requeued txs"
+        "the mempool must drain once o6 applies the requeued txs"
     );
     let acct_m = acct_of(&follower_rpc, &m_addr);
     assert_eq!(
-        u64_field(&acct_m, "nonce", "acct M (after o5)"),
-        3,
-        "M's three txs must have applied in array order inside o5"
+        u64_field(&acct_m, "nonce", "acct M (after o6)"),
+        4,
+        "M's four txs must have applied in array order inside o6"
     );
     // registration is a SENDER concept (first-spend pk registry): P spent on
-    // the surviving chain via o2, so P — not the recipient Q — must be
+    // the surviving chain via o5, so P — not the recipient Q — must be
     // registered; Q only carries a zero-value balance entry
     let acct_p = acct_of(&follower_rpc, &p_addr);
     assert_eq!(
         acct_p["registered"],
         serde_json::Value::Bool(true),
-        "P must be registered via its first spend on the surviving chain (o2)"
+        "P must be registered via its first spend on the surviving chain (o5)"
     );
     let acct_r = acct_of(&follower_rpc, &addr_r);
     assert_eq!(

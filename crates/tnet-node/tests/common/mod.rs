@@ -138,3 +138,78 @@ impl Drop for FleetLock {
         FLEET_HELD_IN_PROCESS.store(false, AtomicOrdering::SeqCst);
     }
 }
+
+/// Batch 34i M2b — the shared tx-fee helper the dispatcher ordered: the fee a
+/// fleet-drill tx must carry to be acceptable in a block whose header base
+/// fee is `base_fee`. FEES_ACTIVE=false → 0 (the legacy byte-identical era);
+/// FEES_ACTIVE=true → the exact base charge at the FIXED POINT — the fee's
+/// own varint length feeds tx_weight (the body embeds the fee), so the value
+/// is iterated until it stops moving, exactly like the SDK's
+/// `fee_from_status` (converges in <= 3 steps; a single pass underpays by
+/// base × the varint growth and the node's exact check rejects it). Fleet
+/// txs are stamped with this so the same drill binary runs under either
+/// constant.
+pub fn fee_for(base_fee: u64, tx: &tnet_core::v03::TxV03) -> u64 {
+    if !tnet_core::v03::FEES_ACTIVE {
+        return 0;
+    }
+    let mut fee = 0u64;
+    for _ in 0..4 {
+        let mut probe = tx.clone();
+        probe.fee = fee;
+        let w = tnet_core::v03::tx_weight(&probe)
+            .unwrap_or_else(|e| panic!("fee_for: invalid tx shape: {e}"));
+        let charge = base_fee.saturating_mul(w);
+        if charge == fee {
+            return fee;
+        }
+        fee = charge;
+    }
+    fee
+}
+
+/// Batch 34i M2b — the drill-level schedule: the base fee a block at
+/// `height` carries, walking from FEE_BASE_INITIAL at h=1 with the drill
+/// bodies' (underweight) weight. Fleet drills mine sequentially, so the
+/// walk from a zero-prior through underweight blocks is exactly what the
+/// node's check_fee_schedule demands.
+pub fn drill_base_fee(height: u64) -> u64 {
+    let mut f = 0u64; // the genesis header's base_fee
+    for h in 1..=height {
+        f = tnet_core::v03::expected_base_fee(h, f, 0);
+    }
+    f
+}
+
+/// Stamp a drill tx with its block's fee (the shared helper's mut form):
+/// sets `tx.fee = fee_for(drill_base_fee(height), tx)` in place.
+pub fn stamp_drill_fee(height: u64, tx: &mut tnet_core::v03::TxV03) {
+    let base = drill_base_fee(height);
+    tx.fee = fee_for(base, tx);
+}
+
+/// Batch 34i M2b — the base_fee a drill-ASSEMBLED block at `height` carries:
+/// the schedule's demand under the active regime, 0 in the legacy era
+/// (byte-identical pre-fee blocks). The walk (`drill_base_fee`) matches the
+/// node's own schedule check exactly for drill chains: every drill body is
+/// underweight, and the underweight arm moves the base by max(1, base>>3)
+/// regardless of the body's exact weight.
+pub fn drill_block_base_fee(height: u64) -> u64 {
+    if !tnet_core::v03::FEES_ACTIVE {
+        return 0;
+    }
+    drill_base_fee(height)
+}
+
+/// The header's fee_burned claim for `txs` landing at `height` (Σ base
+/// charge per tx, saturating; 0 in the legacy era — matches what the node's
+/// own template and accept paths compute under the same constant).
+pub fn drill_fee_burned(height: u64, txs: &[tnet_core::v03::TxV03]) -> u64 {
+    if !tnet_core::v03::FEES_ACTIVE {
+        return 0;
+    }
+    let base = drill_base_fee(height);
+    txs.iter()
+        .map(|t| fee_for(base, t))
+        .fold(0u64, |a, f| a.saturating_add(f))
+}
