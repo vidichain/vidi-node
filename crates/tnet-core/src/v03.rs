@@ -517,6 +517,30 @@ pub fn tx_weight(t: &TxV03) -> Result<u64, String> {
     Ok(tx_body_bytes(t)?.len() as u64 + FEE_WEIGHT_PER_OP * op_count)
 }
 
+/// The minimum fee satisfying `fee >= base * tx_weight(tx carrying that fee)`
+/// for this tx shape. The fee's own varint length feeds the weight, so a
+/// single pass at `base * weight(fee=0)` underpays by base * the varint
+/// growth — the value is iterated from 0 to the fixed point instead
+/// (converges in <= 3 steps for any realistic base; 8 rounds is a generous
+/// cap, and the last iterate is returned if it were somehow reached). ONE
+/// implementation for both sides of the wire: the node's admission-floor
+/// error face (34k M1: the client fills `minimum`, re-signs, admits) and
+/// the SDK's `fee_from_status` pricing — no client/server drift.
+pub fn min_fee_at(base: u64, t: &TxV03) -> Result<u64, String> {
+    let mut fee = 0u64;
+    for _ in 0..8 {
+        let mut probe = t.clone();
+        probe.fee = fee;
+        let w = tx_weight(&probe)?;
+        let charge = base.saturating_mul(w);
+        if charge == fee {
+            return Ok(fee);
+        }
+        fee = charge;
+    }
+    Ok(fee)
+}
+
 fn encode_tx_witness(w: &mut Writer, t: &TxV03) -> Result<(), String> {
     match &t.first_pk {
         Some(p) => {

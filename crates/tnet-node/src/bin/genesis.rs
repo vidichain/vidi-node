@@ -2411,15 +2411,23 @@ fn admit_tx_locked(c: &mut Chain, wal: &MempoolWal, face: &[u8]) -> Result<Optio
     // since risen past its fee (the pool records "admitted then"; the floor
     // is an admission gate, not a re-admission gate).
     if FEES_ACTIVE {
-        let (base, next_base) = fee_intake_face(c);
+        let (_tip_base, next_base) = fee_intake_face(c);
         let w = tx_weight(&t)?;
         let Some(required) = next_base.checked_mul(w) else {
             return Err(format!("fee floor overflow: base {next_base} x weight {w}"));
         };
         if t.fee < required {
+            // 34k-fix F1: the error face quotes the CLIENT-usable minimum —
+            // the fixed-point charge (the fee's own varint growth absorbed),
+            // not `required`, which was computed at the submitted fee's
+            // weight and would under-price the re-signed tx by one varint
+            // step. `next base` names the schedule face honestly (the old
+            // text's `base` was the TIP's base_fee — a bogus multiplication
+            // on display); the weight is labeled as the submitted fee's.
+            let min = tnet_core::v03::min_fee_at(next_base, &t)?;
             let h = fee_next_height(c);
             return Err(format!(
-                "below the fee floor: fee {} < required {required} at next height {h} (base {base} x weight {w})",
+                "below the fee floor: fee {} < required {required} at next height {h} (next base {next_base} x weight {w} at the submitted fee; minimum {min})",
                 t.fee
             ));
         }
@@ -7597,9 +7605,11 @@ mod e4_e5_wiring_tests {
         assert_eq!(classify_tx_reject("WAL append failed: disk full"), R::Other);
         // batch 34k M1: the fee floor stays an honest Other (same family as
         // the fee fail-closed) — no metrics-face change for one error text
+        // (34k-fix F1: the string is the REAL message shape — next base,
+        // submitted-fee weight label, client-usable minimum)
         assert_eq!(
             classify_tx_reject(
-                "below the fee floor: fee 0 < required 138000 at next height 1 (base 1000 x weight 138)"
+                "below the fee floor: fee 136000 < required 138000 at next height 1 (next base 1000 x weight 138 at the submitted fee; minimum 138000)"
             ),
             R::Other
         );
@@ -9120,20 +9130,35 @@ mod mempool_fee_floor_tests {
     }
 
     /// The empty-chain floor IS the h=1 schedule face: FEE_BASE_INITIAL x
-    /// weight, named in the typed error with fee, required and next height.
+    /// weight, named in the typed error with fee, the client-usable MINIMUM
+    /// (the varint-absorbed fixed point — 34k-fix F1) and next height.
     #[test]
     fn fee_floor_on_an_empty_chain_is_the_h1_face() {
         let dir = floor_dir("h1");
         let (t, _id, face) = signed_send_with_fee(0x11, 1_000, 0);
         let w = tx_weight(&t).expect("weight");
         let required = tnet_core::v03::FEE_BASE_INITIAL * w;
+        let min = tnet_core::v03::min_fee_at(tnet_core::v03::FEE_BASE_INITIAL, &t)
+            .expect("min fee at the h=1 face");
         let mut c = chain_empty();
         let err = admit(&mut c, &face, &dir).unwrap_err();
         assert!(err.contains("fee floor"), "typed marker missing: {err}");
         assert!(err.contains(&format!("fee {}", t.fee)), "fee missing: {err}");
+        // 34k-fix F1: the message quotes the CLIENT-usable minimum (the
+        // fixed point), which strictly exceeds the naive required — the
+        // fee's own varint growth is absorbed, so a client filling
+        // `required` would be rejected a second time
         assert!(
-            err.contains(&format!("required {required}")),
-            "required missing: {err}"
+            err.contains(&format!("minimum {min}")),
+            "the client-usable minimum is missing: {err}"
+        );
+        assert!(
+            min > required,
+            "the fixed point must absorb the varint growth ({min} vs {required})"
+        );
+        assert!(
+            err.contains("next base 1000"),
+            "the NEXT base must be named honestly (not the tip's base 0): {err}"
         );
         assert!(
             err.contains("height 1"),
@@ -9145,6 +9170,32 @@ mod mempool_fee_floor_tests {
         assert!(
             !dir.join("mempool.wal").exists(),
             "a floored tx must not touch the WAL"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 34k-fix F1 loop closure: a client that fills the quoted `minimum`,
+    /// re-signs and resubmits is ADMITTED — the guidance number is usable,
+    /// not decorative.
+    #[test]
+    fn client_following_the_quoted_minimum_re_signs_and_admits() {
+        let dir = floor_dir("loop");
+        let mut c = chain_empty();
+        // first attempt: underpriced (zero fee) — refused with guidance
+        let (t0, _id0, face0) = signed_send_with_fee(0x61, 1_000, 0);
+        let err = admit(&mut c, &face0, &dir).unwrap_err();
+        // parse `minimum {n}` out of the message the way a client would
+        let marker = "minimum ";
+        let pos = err.find(marker).expect("minimum quoted in the error") + marker.len();
+        let digits: String = err[pos..].chars().take_while(|ch| ch.is_ascii_digit()).collect();
+        let min: u64 = digits.parse().expect("minimum is a u64");
+        assert!(min > 0, "the quoted minimum must be non-zero: {err}");
+        // re-sign the SAME shape with the quoted fee: admitted
+        let (_t1, id1, face1) = signed_send_with_fee(0x61, 1_000, min);
+        assert_eq!(
+            admit(&mut c, &face1, &dir).expect("the quoted minimum admits"),
+            Some(id1),
+            "filling the message's minimum and re-signing must clear the floor"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -9189,11 +9240,13 @@ mod mempool_fee_floor_tests {
         // the refusal is purely the one missing atom
         let exact = fee_at(7_000, 0x31, 1_000);
         let (tb, _ida, face_below) = signed_send_with_fee(0x31, 1_000, exact - 1);
-        let w_below = tx_weight(&tb).expect("weight");
+        // 34k-fix F1: the message guides with the client-usable MINIMUM at
+        // the risen floor, not the submitted-fee-weight `required`
+        let min_rise = tnet_core::v03::min_fee_at(7_000, &tb).expect("min at the risen floor");
         let err = admit(&mut c, &face_below, &dir).unwrap_err();
         assert!(
-            err.contains(&format!("required {}", 7_000 * w_below)),
-            "the risen floor must be the required value: {err}"
+            err.contains(&format!("minimum {min_rise}")),
+            "the risen floor's minimum must be quoted: {err}"
         );
         let (_tb2, idb, face_eq) = signed_send_with_fee(0x33, 1_000, exact);
         assert_eq!(

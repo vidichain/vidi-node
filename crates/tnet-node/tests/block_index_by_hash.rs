@@ -64,6 +64,7 @@ fn to_hex(bytes: &[u8]) -> String {
 struct NodeProc {
     child: Child,
     stdout_path: PathBuf,
+    stderr_path: PathBuf,
 }
 
 /// Owns every spawned node; Drop kills and reaps them all, so a panic
@@ -79,8 +80,14 @@ impl Kids {
     }
     fn spawn(&mut self, data_dir: &Path, rpc_addr: &str, tag: &str) -> usize {
         let stdout_path = data_dir.join(format!("node_{tag}.out.log"));
+        // 34k-fix F2: stderr lands in a FILE, not the null device — a node
+        // that never comes up must leave its panic/bind error behind for
+        // the readiness timeout to print (cross_tool stderr-tail pattern)
+        let stderr_path = data_dir.join(format!("node_{tag}.err.log"));
         let out_file = std::fs::File::create(&stdout_path)
             .unwrap_or_else(|e| panic!("create stdout log {:?}: {}", stdout_path, e));
+        let err_file = std::fs::File::create(&stderr_path)
+            .unwrap_or_else(|e| panic!("create stderr log {:?}: {}", stderr_path, e));
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_vidid-genesis"));
         cmd.arg("--mode")
             .arg("ordering")
@@ -96,13 +103,14 @@ impl Kids {
         cmd.arg("--gossip").arg(g);
         cmd.env("TN_TEST_SKIP_GPU", "1");
         cmd.stdout(Stdio::from(out_file));
-        cmd.stderr(Stdio::null());
+        cmd.stderr(Stdio::from(err_file));
         let child = cmd
             .spawn()
             .unwrap_or_else(|e| panic!("spawn vidid-genesis (ordering): {}", e));
         self.nodes.push(NodeProc {
             child,
             stdout_path,
+            stderr_path,
         });
         self.nodes.len() - 1
     }
@@ -130,14 +138,31 @@ fn kill_and_reap(kids: &mut Kids, i: usize, tag: &str) {
 
 // ---------------- readiness / rpc helpers ----------------
 
-fn wait_rpc_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
+/// 34k-fix F2: deadline-bounded readiness with the node's stderr tail on
+/// timeout (the cross_tool pattern — "rpc not ready" alone tells nothing;
+/// the bind failure / panic that kept the port closed does).
+fn wait_rpc_ready(addr: &str, stderr_path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if TcpStream::connect(addr).is_ok() {
             return;
         }
         if Instant::now() >= deadline {
-            panic!("rpc {} not ready within 30s", addr);
+            let tail = std::fs::read_to_string(stderr_path).unwrap_or_default();
+            let tail = tail
+                .lines()
+                .rev()
+                .take(20)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!(
+                "rpc {} not ready within 60s — node stderr tail:\n{}",
+                addr,
+                if tail.is_empty() { "<stderr empty>" } else { &tail }
+            );
         }
         thread::sleep(Duration::from_millis(200));
     }
@@ -286,8 +311,8 @@ fn block_index_by_hash_matches_height_and_survives_restart() {
     let rpc_r = common::reserve_port();
     let rpc = addr_of(rpc_r.port());
     drop(rpc_r);
-    let _io = kids.spawn(&dir, &rpc, "ord-1");
-    wait_rpc_ready(&rpc);
+    let io = kids.spawn(&dir, &rpc, "ord-1");
+    wait_rpc_ready(&rpc, &kids.nodes[io].stderr_path);
 
     // ---- phase 1: mine three blocks from live templates ----
     let mut prev = genesis_anchor().expect("genesis anchor");
@@ -380,7 +405,7 @@ fn block_index_by_hash_matches_height_and_survives_restart() {
     let rpc2 = addr_of(rpc2_r.port());
     drop(rpc2_r);
     let io2 = kids.spawn(&dir, &rpc2, "ord-2");
-    wait_rpc_ready(&rpc2);
+    wait_rpc_ready(&rpc2, &kids.nodes[io2].stderr_path);
     // the boot replay line proves the ledger reloaded (the map's only source)
     let out = std::fs::read_to_string(&kids.nodes[io2].stdout_path).expect("ord-2 stdout");
     assert!(
