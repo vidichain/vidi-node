@@ -576,7 +576,10 @@ fn snapshot_100k_leaf_install() {
             bits: bits_for_height_v03(50, |hh| hh) as u8,
             miner: m_addr,
             state_root: Some(*root),
-            base_fee: 0,
+            // batch 34i M2b: a checkpoint header carries the schedule's
+            // demand for its height — the marker face must be a shape a
+            // real node would accept (empty-body walk, burned 0)
+            base_fee: common::drill_base_fee(50),
             fee_burned: 0,
         };
         let mut carrier = assemble_block(&params, &BodyV03 {

@@ -324,7 +324,9 @@ fn fees_live_wallet_pays_per_status_and_the_ledger_replays() {
         status.pointer("/status/base_fee").and_then(serde_json::Value::as_u64).unwrap_or(0) > 0,
         "fees must be ACTIVE on this chain (the whole point of the drill)"
     );
-    let amount: u64 = 1_000_000_000_000; // 1000 tVIDI, exact in atoms
+    // funded ≈ 81M atoms (~0.081 tVIDI — the v0.3 ramp starts small): the
+    // spend must fit the released escrow with room for its own fee
+    let amount: u64 = 40_000_000; // 0.04 tVIDI, exact in atoms
     assert!(amount < funded, "the spend must fit the released escrow");
     let wallet_exe = exe_of("VIDID_WALLET_EXE", "the wallet CLI");
     let out = Command::new(wallet_exe)
@@ -332,7 +334,7 @@ fn fees_live_wallet_pays_per_status_and_the_ledger_replays() {
         .arg(&key_file)
         .arg(&rpc)
         .arg(&r_disp)
-        .arg("1000")
+        .arg("0.04")
         .output()
         .expect("run vidi-wallet send");
     println!("W: vidi-wallet stdout:\n{}", String::from_utf8_lossy(&out.stdout));
@@ -362,11 +364,25 @@ fn fees_live_wallet_pays_per_status_and_the_ledger_replays() {
     assert_eq!(pay_tx.nonce, 0, "first spend of W");
     println!("W: payment pooled with fee {} (stamped by the wallet CLI)", pay_tx.fee);
 
-    // ---- phase M: the payment is mined at h=6 through the template
+    // ---- phase M: the payment is mined at h=6 through the template. The
+    // wallet prices with TWO blocks of compound headroom (fee_from_status
+    // margin 2) against a DECAYING schedule, so the stamped fee OVERPAYS the
+    // landing charge — the overpay is the miner's tip, and W mines h=6
+    // itself, so the tip lands right back in W's balance (the c9 lesson,
+    // batch 34i M2b)
     let (_hash6, base6, burned6) =
         mine_from_template(&rpc, &miner_hex, 6, &mut prev, &mut prev_ts, vec![], &faces, "pay block");
-    assert_eq!(burned6, pay_tx.fee, "the header's fee_burned claim == the wallet's fee");
-    println!("M: h=6 mined, base_fee {base6}, burned {burned6}");
+    let tip = pay_tx.fee - burned6;
+    assert_eq!(
+        burned6,
+        base6.saturating_mul(tnet_core::v03::tx_weight(&pay_tx).expect("pay weight")),
+        "the burn is exactly the landing base × the tx weight (node-verified face)"
+    );
+    assert!(
+        tip > 0,
+        "the margin-2 wallet fee must overpay the decaying schedule (tip > 0)"
+    );
+    println!("M: h=6 mined, base_fee {base6}, fee {} = burn {burned6} + tip {tip}", pay_tx.fee);
 
     // ---- phase A: per-atom accounting
     let bal_w = u64_field(&acct(&rpc, &w_hex66), "/balance", "W after");
@@ -374,8 +390,8 @@ fn fees_live_wallet_pays_per_status_and_the_ledger_replays() {
     assert_eq!(bal_r, amount, "recipient holds the exact amount");
     assert_eq!(
         bal_w,
-        funded - amount - pay_tx.fee,
-        "payer = funded - amount - fee (the burn leaves the supply)"
+        funded - amount - pay_tx.fee + tip,
+        "payer = funded - amount - fee + the tip it mined back (W is the miner)"
     );
     assert_eq!(u64_field(&acct(&rpc, &w_hex66), "/nonce", "W nonce"), 1);
     // global conservation: everything minted at 1..=6 is exactly the balances
@@ -383,11 +399,13 @@ fn fees_live_wallet_pays_per_status_and_the_ledger_replays() {
     let escrow_w = u64_field(&acct(&rpc, &w_hex66), "/escrow", "W outstanding");
     let minted: u64 = (1..=6u64).map(|h| coinbase_for(h).0).sum();
     assert_eq!(
-        bal_w + bal_r + pay_tx.fee + escrow_w,
+        bal_w + bal_r + burned6 + escrow_w,
         minted,
-        "minted(1..=6) == balances + burn + outstanding escrow, atom-exact"
+        "minted(1..=6) == balances + ACTUAL burn + outstanding escrow, atom-exact \
+         (the tip is already inside bal_w — burned6, not the stamped fee, is \
+         what leaves the supply)"
     );
-    println!("A: bal_w {bal_w} + bal_r {bal_r} + burn {} + escrow {escrow_w} == minted {minted}", pay_tx.fee);
+    println!("A: bal_w {bal_w} + bal_r {bal_r} + burn {burned6} + escrow {escrow_w} == minted {minted}");
 
     // ---- phase R: RESTART — kill, respawn the SAME data dir; the boot IS
     // the replay (a red replay fails readiness with the stderr tail)
@@ -402,7 +420,7 @@ fn fees_live_wallet_pays_per_status_and_the_ledger_replays() {
     assert_eq!(u64_field(&acct(&rpc, &tx::hex(&r_addr)), "/balance", "R replayed"), amount);
     assert_eq!(
         u64_field(&acct(&rpc, &w_hex66), "/balance", "W replayed"),
-        funded - amount - pay_tx.fee
+        funded - amount - pay_tx.fee + tip
     );
     assert_eq!(
         u64_field(&acct(&rpc, &w_hex66), "/escrow", "W escrow replayed"),
