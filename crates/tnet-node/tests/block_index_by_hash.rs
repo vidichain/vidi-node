@@ -24,8 +24,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tnet_core::v03::{
     block_hash_v03, decode_block_v03, encode_block_v03, genesis_anchor, pow_seed_v03,
     assemble_block, AssembleParams, BodyV03,
@@ -51,9 +50,6 @@ fn unique_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn addr_of(port: u16) -> String {
-    format!("127.0.0.1:{}", port)
-}
 
 fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
@@ -95,12 +91,11 @@ impl Kids {
             .arg(data_dir)
             .arg("--rpc")
             .arg(rpc_addr);
-        // an ordering node without --gossip would bind the hardcoded
-        // 127.0.0.1:9212 default and race a coexisting fleet — reserve one
-        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve gossip port");
-        let g = format!("127.0.0.1:{}", l.local_addr().expect("gossip addr").port());
-        drop(l);
-        cmd.arg("--gossip").arg(g);
+        // batch 34n 2a: both listeners ride `:0` — the kernel picks the port
+        // atomically at bind, and the drill learns the REAL addresses from
+        // the node's own listening lines (wait_listening_port). The old
+        // reserve->drop->spawn handoff window is gone by construction.
+        cmd.arg("--gossip").arg("127.0.0.1:0");
         cmd.env("TN_TEST_SKIP_GPU", "1");
         cmd.stdout(Stdio::from(out_file));
         cmd.stderr(Stdio::from(err_file));
@@ -137,36 +132,6 @@ fn kill_and_reap(kids: &mut Kids, i: usize, tag: &str) {
 }
 
 // ---------------- readiness / rpc helpers ----------------
-
-/// 34k-fix F2: deadline-bounded readiness with the node's stderr tail on
-/// timeout (the cross_tool pattern — "rpc not ready" alone tells nothing;
-/// the bind failure / panic that kept the port closed does).
-fn wait_rpc_ready(addr: &str, stderr_path: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            let tail = std::fs::read_to_string(stderr_path).unwrap_or_default();
-            let tail = tail
-                .lines()
-                .rev()
-                .take(20)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>()
-                .join("\n");
-            panic!(
-                "rpc {} not ready within 60s — node stderr tail:\n{}",
-                addr,
-                if tail.is_empty() { "<stderr empty>" } else { &tail }
-            );
-        }
-        thread::sleep(Duration::from_millis(200));
-    }
-}
 
 /// One JSON-line rpc call: connect, write one line, read one line back.
 fn rpc_call(addr: &str, request: &str) -> Value {
@@ -324,11 +289,14 @@ fn block_index_by_hash_matches_height_and_survives_restart() {
     let _fleet = common::FleetLock::acquire("block_index_by_hash");
     let mut kids = Kids::new();
     let dir = unique_dir("ordering");
-    let rpc_r = common::reserve_port();
-    let rpc = addr_of(rpc_r.port());
-    drop(rpc_r);
-    let io = kids.spawn(&dir, &rpc, "ord-1");
-    wait_rpc_ready(&rpc, &kids.nodes[io].stderr_path);
+    // batch 34n 2a: `:0` + learn the real address off the node's own
+    // listening line — the learn IS the readiness (bind precedes the print)
+    let io = kids.spawn(&dir, "127.0.0.1:0", "ord-1");
+    let rpc = common::wait_listening_port(
+        &kids.nodes[io].stdout_path,
+        "node rpc listening on ",
+        &kids.nodes[io].stderr_path,
+    );
 
     // ---- phase 1: mine three blocks from live templates ----
     let mut prev = genesis_anchor().expect("genesis anchor");
@@ -506,11 +474,12 @@ fn block_index_by_hash_matches_height_and_survives_restart() {
 
     // ---- phase 4: RESTART — the map is boot-rebuilt, not persisted ----
     kill_and_reap(&mut kids, 0, "ord-1");
-    let rpc2_r = common::reserve_port();
-    let rpc2 = addr_of(rpc2_r.port());
-    drop(rpc2_r);
-    let io2 = kids.spawn(&dir, &rpc2, "ord-2");
-    wait_rpc_ready(&rpc2, &kids.nodes[io2].stderr_path);
+    let io2 = kids.spawn(&dir, "127.0.0.1:0", "ord-2");
+    let rpc2 = common::wait_listening_port(
+        &kids.nodes[io2].stdout_path,
+        "node rpc listening on ",
+        &kids.nodes[io2].stderr_path,
+    );
     // the boot replay line proves the ledger reloaded (the map's only source)
     let out = std::fs::read_to_string(&kids.nodes[io2].stdout_path).expect("ord-2 stdout");
     assert!(

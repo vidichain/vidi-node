@@ -55,10 +55,6 @@ fn unique_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn addr_of(port: u16) -> String {
-    format!("127.0.0.1:{}", port)
-}
-
 fn read_file_to_string(path: &Path) -> String {
     std::fs::read_to_string(path)
         .unwrap_or_else(|e| panic!("failed to read log file {:?}: {}", path, e))
@@ -142,19 +138,6 @@ impl Drop for Kids {
 }
 
 // ---------------- readiness / rpc helpers ----------------
-
-fn wait_rpc_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("rpc {} not ready within 30s", addr);
-        }
-        thread::sleep(Duration::from_millis(200));
-    }
-}
 
 /// Poll the ordering stdout until the follower handshake is registered (the
 /// fan writer exists from that moment on, so later tx broadcasts reach it).
@@ -271,23 +254,29 @@ fn tx_pool_rpc_submit_gossip_relay_and_dedupe() {
     let mut kids = Kids::new();
 
     // ---- phase 1: ordering + follower up, follower connected BEFORE submits ----
+    // batch 34n 2a: every listener rides `:0` and the REAL addresses are
+    // learned off the node's own listening lines (bind precedes the print,
+    // so the learn is the readiness). The follower's --peer target is the
+    // ordering's LEARNED gossip address — spawning order makes it exact.
     let dir_o = unique_dir("ordering");
     let dir_f = unique_dir("follower");
-    // HELD reservations; guards drop immediately before each node's spawn.
-    let rpc_o_r = common::reserve_port();
-    let gossip_o_r = common::reserve_port();
-    let rpc_f_r = common::reserve_port();
-    let rpc_o = addr_of(rpc_o_r.port());
-    let gossip_o = addr_of(gossip_o_r.port());
-    let rpc_f = addr_of(rpc_f_r.port());
-
-    drop(rpc_o_r);
-    drop(gossip_o_r);
-    let io = kids.spawn("ordering", &dir_o, &rpc_o, Some(&gossip_o), None);
-    wait_rpc_ready(&rpc_o);
-    drop(rpc_f_r);
-    let _if = kids.spawn("follower", &dir_f, &rpc_f, None, Some(&gossip_o));
-    wait_rpc_ready(&rpc_f);
+    let io = kids.spawn("ordering", &dir_o, "127.0.0.1:0", Some("127.0.0.1:0"), None);
+    let rpc_o = common::wait_listening_port(
+        &kids.nodes[io].stdout_path,
+        "node rpc listening on ",
+        &kids.nodes[io].stderr_path,
+    );
+    let gossip_o = common::wait_listening_port(
+        &kids.nodes[io].stdout_path,
+        "gossip listening on ",
+        &kids.nodes[io].stderr_path,
+    );
+    let _if = kids.spawn("follower", &dir_f, "127.0.0.1:0", None, Some(&gossip_o));
+    let rpc_f = common::wait_listening_port(
+        &kids.nodes[_if].stdout_path,
+        "node rpc listening on ",
+        &kids.nodes[_if].stderr_path,
+    );
     wait_follower_connected(&kids, io);
     let o_out = kids.stdout_of(io);
     assert!(
@@ -515,11 +504,12 @@ fn duplicate_submit_sequence_never_mutates_the_pool() {
     let _fleet = common::FleetLock::acquire("tx_pool");
     let mut kids = Kids::new();
     let dir_o = unique_dir("ordering-dupseq");
-    let rpc_o_r = common::reserve_port();
-    let rpc_o = addr_of(rpc_o_r.port());
-    drop(rpc_o_r);
-    kids.spawn("ordering", &dir_o, &rpc_o, None, None);
-    wait_rpc_ready(&rpc_o);
+    let io = kids.spawn("ordering", &dir_o, "127.0.0.1:0", None, None);
+    let rpc_o = common::wait_listening_port(
+        &kids.nodes[io].stdout_path,
+        "node rpc listening on ",
+        &kids.nodes[io].stderr_path,
+    );
 
     let seed: [u8; 32] = std::array::from_fn(|i| (i as u8) + 7);
     let (sk, pk) = keys::keypair_from_seed(&seed);

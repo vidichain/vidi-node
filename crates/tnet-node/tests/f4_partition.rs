@@ -81,10 +81,6 @@ fn unique_temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn addr_of(port: u16) -> String {
-    format!("127.0.0.1:{port}")
-}
-
 // ---------------- node process handling (kill on every exit path) ----------------
 
 struct NodeProc {
@@ -170,19 +166,6 @@ fn kill_and_reap(kids: &mut Kids, i: usize, tag: &str) {
 }
 
 // ---------------- readiness / rpc helpers ----------------
-
-fn wait_rpc_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("f4pt: rpc {addr} not ready within 30s");
-        }
-        thread::sleep(Duration::from_millis(200));
-    }
-}
 
 /// Poll the node's rpc port until connects FAIL (the process is gone), 10s cap.
 fn wait_rpc_down(addr: &str) {
@@ -383,22 +366,28 @@ fn f4_partition_follower_cut_ordering_unaffected_rejoin_catches_up() {
     let mut kids = Kids::new();
 
     // ---- phase 1: ordering + follower up and connected ----
+    // batch 34n 2a: `:0` + learn from the listening lines. The follower's
+    // --peer is the ordering's LEARNED gossip address; spawn order makes
+    // the handoff exact (no reserve->drop->spawn window anywhere).
     let dir_o = unique_temp_dir("ordering");
     let dir_f = unique_temp_dir("follower");
-    let rpc_o_r = common::reserve_port();
-    let gossip_o_r = common::reserve_port();
-    let rpc_f_r = common::reserve_port();
-    let rpc_o = addr_of(rpc_o_r.port());
-    let gossip_o = addr_of(gossip_o_r.port());
-    let rpc_f = addr_of(rpc_f_r.port());
-
-    drop(rpc_o_r);
-    drop(gossip_o_r);
-    let io = kids.spawn("ordering", &dir_o, &rpc_o, Some(&gossip_o), None, "ordering");
-    wait_rpc_ready(&rpc_o);
-    drop(rpc_f_r);
-    let ifol = kids.spawn("follower", &dir_f, &rpc_f, None, Some(&gossip_o), "follower");
-    wait_rpc_ready(&rpc_f);
+    let io = kids.spawn("ordering", &dir_o, "127.0.0.1:0", Some("127.0.0.1:0"), None, "ordering");
+    let rpc_o = common::wait_listening_port(
+        &kids.nodes[io].stdout_path,
+        "node rpc listening on ",
+        &dir_o.join("ordering-stderr.log"),
+    );
+    let gossip_o = common::wait_listening_port(
+        &kids.nodes[io].stdout_path,
+        "gossip listening on ",
+        &dir_o.join("ordering-stderr.log"),
+    );
+    let ifol = kids.spawn("follower", &dir_f, "127.0.0.1:0", None, Some(&gossip_o), "follower");
+    let rpc_f = common::wait_listening_port(
+        &kids.nodes[ifol].stdout_path,
+        "node rpc listening on ",
+        &dir_f.join("follower-stderr.log"),
+    );
     // the fan writer must exist on the ordering before any relayed traffic
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -497,11 +486,12 @@ fn f4_partition_follower_cut_ordering_unaffected_rejoin_catches_up() {
     );
 
     // ---- phase 5: REJOIN — respawn the follower from its own data dir ----
-    let rpc_f2_r = common::reserve_port();
-    let rpc_f2 = addr_of(rpc_f2_r.port());
-    drop(rpc_f2_r);
-    let ifol2 = kids.spawn("follower", &dir_f, &rpc_f2, None, Some(&gossip_o), "follower-rejoin");
-    wait_rpc_ready(&rpc_f2);
+    let ifol2 = kids.spawn("follower", &dir_f, "127.0.0.1:0", None, Some(&gossip_o), "follower-rejoin");
+    let rpc_f2 = common::wait_listening_port(
+        &kids.nodes[ifol2].stdout_path,
+        "node rpc listening on ",
+        &dir_f.join("follower-rejoin-stderr.log"),
+    );
     let f_out = fs::read_to_string(&kids.nodes[ifol2].stdout_path).unwrap_or_default();
     assert!(
         f_out.contains("genesis ledger replay: 2 blocks ok (tip=2)"),
