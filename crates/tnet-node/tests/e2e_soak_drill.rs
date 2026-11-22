@@ -134,8 +134,10 @@ impl Kid {
 
     /// Spawn one vidid-genesis process with redirected logs `<tag>-stdout.log`
     /// / `<tag>-stderr.log` inside the data dir (distinct tags per spawn keep
-    /// same-dir restarts' logs apart). Returns both log paths.
-    #[allow(clippy::too_many_arguments)]
+    /// same-dir restarts' logs apart). Returns both log paths. The rpc
+    /// address stays a parameter because the phase-5 restart is a SAME-PORT
+    /// restart (fc8 class): it must rebind the LEARNED pair, not a fresh
+    /// `:0` — ordinary spawns pass "127.0.0.1:0".
     fn spawn(
         &mut self,
         mode: &str,
@@ -156,14 +158,11 @@ impl Kid {
         if let Some(g) = gossip {
             cmd.arg("--gossip").arg(g);
         } else {
-            // batch 15 M2 follow-up: an ordering node without --gossip would
-            // bind the hardcoded 127.0.0.1:9212 default, and two coexisting
-            // nodes race it — the loser now exits 2 (fail-fast listeners).
-            // Reserve an ephemeral port per spawn; followers ignore the flag.
-            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve gossip port");
-            let g = format!("127.0.0.1:{}", l.local_addr().expect("gossip addr").port());
-            drop(l);
-            cmd.arg("--gossip").arg(g);
+            // batch 15 M2 follow-up: a node without --gossip would bind the
+            // hardcoded 127.0.0.1:9212 default, and two coexisting nodes race
+            // it — the loser now exits 2 (fail-fast listeners).
+            // batch 34n 2b-i: the no-consumer case rides `:0` directly.
+            cmd.arg("--gossip").arg("127.0.0.1:0");
         }
         if let Some(p) = peer {
             cmd.arg("--peer").arg(p);
@@ -233,19 +232,6 @@ fn rpc_raw(addr: &str, request: &str) -> Value {
     }
     serde_json::from_str(line)
         .unwrap_or_else(|e| panic!("bad rpc json for {request}: {e} ({line})"))
-}
-
-fn wait_rpc_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("rpc {addr} not ready within 30s");
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
 }
 
 /// Block until the address stops accepting connections (fc6 same-port
@@ -611,12 +597,6 @@ fn make_seal(
     seal
 }
 
-/// Path of the ordering restart's stdout log (distinct tag keeps it separate
-/// from the first spawn's log in the same data dir).
-fn ord_restart_stdout(dir_ord: &Path) -> PathBuf {
-    dir_ord.join("ord-restart-stdout.log")
-}
-
 // ---------------- the drill ----------------
 
 #[test]
@@ -647,15 +627,11 @@ fn e2e_soak_drill_full_fleet() {
     std::fs::create_dir_all(&dir_ord).expect("ordering data dir");
     std::fs::create_dir_all(&dir_rep).expect("replica data dir");
 
-    // HELD reservations (common::reserve_port): each guard drops at the
-    // statement immediately before its node's spawn (batch-6 TOCTOU lesson).
-    let guard_rpc_a = common::reserve_port();
-    let guard_gos_a = common::reserve_port();
-    let guard_rpc_r = common::reserve_port();
-    let rpc_a = format!("127.0.0.1:{}", guard_rpc_a.port());
-    let gossip_a = format!("127.0.0.1:{}", guard_gos_a.port());
-    let rpc_r = format!("127.0.0.1:{}", guard_rpc_r.port());
-
+    // batch 34n 2b-i: the ordering rides `:0` on both ports and BOTH
+    // addresses are learned off its own listening lines (bind precedes the
+    // print — the learn IS the readiness). the learned pair has two real
+    // consumers below: rep-follow's --peer, and the phase-5 same-port
+    // restart.
     let anchor = genesis_anchor().expect("genesis anchor");
     let mut prev: [u8; 32] = anchor;
     let mut prev_ts: u64 = 0;
@@ -665,11 +641,16 @@ fn e2e_soak_drill_full_fleet() {
 
     // ---- phase 1: ordering up, mine h=1..=32 (the seal's full run) ----
     let mut ord = Kid::new();
-    drop(guard_rpc_a);
-    drop(guard_gos_a);
-    let (_ord_out, _ord_err) =
-        ord.spawn("ordering", &dir_ord, &rpc_a, Some(&gossip_a), None, "ord-1");
-    wait_rpc_ready(&rpc_a);
+    let (ord_out, ord_err) = ord.spawn(
+        "ordering",
+        &dir_ord,
+        "127.0.0.1:0",
+        Some("127.0.0.1:0"),
+        None,
+        "ord-1",
+    );
+    let rpc_a = common::wait_listening_port(&ord_out, "node rpc listening on ", &ord_err);
+    let gossip_a = common::wait_listening_port(&ord_out, "gossip listening on ", &ord_err);
     assert_eq!(
         tip_of(&rpc_a),
         (0, to_hex(&anchor)),
@@ -840,10 +821,12 @@ fn e2e_soak_drill_full_fleet() {
     );
     // replica: install on an EMPTY chain, then prove cross-process serve
     // equality at the checkpoint before any tail replay happens.
+    // batch 34n 2b-i: the replica's rpc rides `:0` and is learned; gossip
+    // None rides `:0` (no consumer in the install phase)
     let mut rep = Kid::new();
-    drop(guard_rpc_r);
-    rep.spawn("ordering", &dir_rep, &rpc_r, None, None, "rep-install");
-    wait_rpc_ready(&rpc_r);
+    let (rep_out, rep_err) =
+        rep.spawn("ordering", &dir_rep, "127.0.0.1:0", None, None, "rep-install");
+    let rpc_r = common::wait_listening_port(&rep_out, "node rpc listening on ", &rep_err);
     let apply_req = format!(
         r#"{{"snapshot_apply":{{"envelope":"{envelope}","root":"{root50_hex}","anchor":{anchor50}}}}}"#
     );
@@ -876,10 +859,19 @@ fn e2e_soak_drill_full_fleet() {
         Some(root50_hex.as_str()),
         "cross-process state equality at the h=50 checkpoint"
     );
-    // restart as a follower pinned to the ordering: BLKS catch-up to the tip
+    // restart as a follower pinned to the ordering: BLKS catch-up to the tip.
+    // batch 34n 2b-i: second spawn on the same data dir — a fresh `:0` rpc
+    // port, learned anew; --peer is the ordering's LEARNED gossip address.
     rep.kill();
-    rep.spawn("follower", &dir_rep, &rpc_r, None, Some(&gossip_a), "rep-follow");
-    wait_rpc_ready(&rpc_r);
+    let (rep_out2, rep_err2) = rep.spawn(
+        "follower",
+        &dir_rep,
+        "127.0.0.1:0",
+        None,
+        Some(&gossip_a),
+        "rep-follow",
+    );
+    let rpc_r = common::wait_listening_port(&rep_out2, "node rpc listening on ", &rep_err2);
     let rep_hash = wait_tip(&rpc_r, JOIN_H, 90, "replica BLKS catch-up to the ordering tip");
     assert_eq!(
         rep_hash,
@@ -906,9 +898,25 @@ fn e2e_soak_drill_full_fleet() {
     wait_port_closed(&rpc_a);
     wait_port_closed(&gossip_a);
     println!("soak: phase 5 — ordering killed at h={pre_h}, ports released");
-    let (ord_out2, _ord_err2) =
+    // batch 34n 2b-i exception (34n design §7, the fc8/fc6 class): rep-follow
+    // is still alive and dials gossip_a, and every later phase keeps using
+    // rpc_a — the restart rebinds the SAME learned ports explicitly, it does
+    // not take fresh `:0` binds. This is a same-port restart, not a
+    // reserve->drop->spawn window (the port was released by the dead
+    // process, pinned by wait_port_closed above). The listening-line learn
+    // is the restart's readiness gate and is pinned to equal the pair.
+    let (ord_out2, ord_err2) =
         ord.spawn("ordering", &dir_ord, &rpc_a, Some(&gossip_a), None, "ord-restart");
-    wait_rpc_ready(&rpc_a);
+    let rpc_a2 = common::wait_listening_port(&ord_out2, "node rpc listening on ", &ord_err2);
+    assert_eq!(
+        rpc_a2, rpc_a,
+        "the same-port restart must rebind the learned rpc address"
+    );
+    let gossip_a2 = common::wait_listening_port(&ord_out2, "gossip listening on ", &ord_err2);
+    assert_eq!(
+        gossip_a2, gossip_a,
+        "the same-port restart must rebind the learned gossip address"
+    );
     let replay_text = wait_file_contains(&ord_out2, "genesis ledger replay:", 15);
     let replay_line = replay_text
         .lines()
