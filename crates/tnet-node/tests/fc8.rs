@@ -33,7 +33,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tnet_core::v03::{assemble_block, encode_block_v03, AssembleParams, BodyV03};
 use tnet_core::{tx, START_BITS};
 
-// shared fleet-drill helpers (reserve_port / FleetLock): tests/common/mod.rs
+// shared fleet-drill helpers (FleetLock / wait_listening_port): tests/common/mod.rs
 mod common;
 
 // ---------------- small utilities ----------------
@@ -57,10 +57,6 @@ fn unique_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("fc8_{}_{}_{}", label, std::process::id(), nanos));
     std::fs::create_dir_all(&dir).expect("create temp data dir");
     dir
-}
-
-fn addr_of(port: u16) -> String {
-    format!("127.0.0.1:{}", port)
 }
 
 fn read_file_to_string(path: &Path) -> String {
@@ -130,20 +126,6 @@ fn kill_node(node: &mut NodeProc) {
 }
 
 // ---------------- readiness / rpc helpers ----------------
-
-/// Poll the node's rpc port with plain TCP connects until it accepts (30s cap).
-fn wait_rpc_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("rpc {} not ready within 30s", addr);
-        }
-        thread::sleep(Duration::from_millis(200));
-    }
-}
 
 /// Poll the node's rpc port until connects FAIL (the process is gone), 10s cap.
 fn wait_rpc_down(addr: &str) {
@@ -358,22 +340,23 @@ fn fc8_three_replica_disconnect_drill() {
     let dir_f1 = unique_dir("follower1");
     let dir_f2 = unique_dir("follower2");
 
-    // HELD reservations (common::reserve_port): guards drop immediately
-    // before each node's spawn; the follower rpc ports stay reserved through
-    // the ordering's readiness checks.
-    let rpc_o_r = common::reserve_port();
-    let gossip_o_r = common::reserve_port();
-    let rpc_f1_r = common::reserve_port();
-    let rpc_f2_r = common::reserve_port();
-    let rpc_o = addr_of(rpc_o_r.port());
-    let gossip_o = addr_of(gossip_o_r.port());
-    let rpc_f1 = addr_of(rpc_f1_r.port());
-    let rpc_f2 = addr_of(rpc_f2_r.port());
-
-    drop(rpc_o_r);
-    drop(gossip_o_r);
-    let mut ordering = spawn_node("ordering", &dir_o, &rpc_o, Some(&gossip_o), None);
-    wait_rpc_ready(&rpc_o);
+    // batch 34n 2b-i: the ordering rides `:0` on BOTH ports and BOTH
+    // addresses are learned off its own listening lines (bind precedes the
+    // print — the learn IS the readiness). both followers' --peer will point
+    // at the learned gossip, and the phase-6 restart REUSES this learned
+    // pair (same-port restart, 34n design §7 — the fc6 class, NOT a
+    // reserve->drop->spawn window).
+    let mut ordering = spawn_node("ordering", &dir_o, "127.0.0.1:0", Some("127.0.0.1:0"), None);
+    let rpc_o = common::wait_listening_port(
+        &ordering.stdout_path,
+        "node rpc listening on ",
+        &ordering.stderr_path,
+    );
+    let gossip_o = common::wait_listening_port(
+        &ordering.stdout_path,
+        "gossip listening on ",
+        &ordering.stderr_path,
+    );
 
     let o_err = read_file_to_string(&ordering.stderr_path);
     assert!(
@@ -398,12 +381,21 @@ fn fc8_three_replica_disconnect_drill() {
     );
 
     // ---- phase 2: two followers join via --peer to the ordering gossip addr ----
-    drop(rpc_f1_r);
-    let mut f1 = spawn_node("follower", &dir_f1, &rpc_f1, None, Some(&gossip_o));
-    drop(rpc_f2_r);
-    let mut f2 = spawn_node("follower", &dir_f2, &rpc_f2, None, Some(&gossip_o));
-    wait_rpc_ready(&rpc_f1);
-    wait_rpc_ready(&rpc_f2);
+    // batch 34n 2b-i: the followers' rpc ports ride `:0` and are learned off
+    // their own listening lines; `--peer` is the ordering's LEARNED gossip
+    // address (learned in phase 1, before the followers spawn).
+    let mut f1 = spawn_node("follower", &dir_f1, "127.0.0.1:0", None, Some(&gossip_o));
+    let rpc_f1 = common::wait_listening_port(
+        &f1.stdout_path,
+        "node rpc listening on ",
+        &f1.stderr_path,
+    );
+    let mut f2 = spawn_node("follower", &dir_f2, "127.0.0.1:0", None, Some(&gossip_o));
+    let rpc_f2 = common::wait_listening_port(
+        &f2.stdout_path,
+        "node rpc listening on ",
+        &f2.stderr_path,
+    );
 
     for (label, node) in [("F1", &f1), ("F2", &f2)] {
         let err = read_file_to_string(&node.stderr_path);
@@ -529,9 +521,33 @@ fn fc8_three_replica_disconnect_drill() {
         t1.0, t1.1, t2.0, t2.1
     );
 
-    // ---- phase 6: reconnect — respawn ordering from the same data dir ----
+    // ---- phase 6: reconnect — respawn ordering on the SAME learned ports ----
+    // batch 34n 2b-i exception (34n design §7, the fc6 class): both followers
+    // are still alive and dial the OLD gossip port to converge; a fresh `:0`
+    // bind would hand the ordering a new port their --peer can never reach
+    // and phase 7 would hang. this is a same-port restart on the LEARNED
+    // addresses — not a reserve->drop->spawn window (nothing is reserved and
+    // dropped). the listening-line learn doubles as the readiness gate and
+    // is pinned to equal the learned pair.
     let mut ordering2 = spawn_node("ordering", &dir_o, &rpc_o, Some(&gossip_o), None);
-    wait_rpc_ready(&rpc_o);
+    let rpc_o2 = common::wait_listening_port(
+        &ordering2.stdout_path,
+        "node rpc listening on ",
+        &ordering2.stderr_path,
+    );
+    assert_eq!(
+        rpc_o2, rpc_o,
+        "the same-port restart must rebind the learned rpc address"
+    );
+    let gossip_o2 = common::wait_listening_port(
+        &ordering2.stdout_path,
+        "gossip listening on ",
+        &ordering2.stderr_path,
+    );
+    assert_eq!(
+        gossip_o2, gossip_o,
+        "the same-port restart must rebind the learned gossip address"
+    );
     let o_out2 = read_file_to_string(&ordering2.stdout_path);
     assert!(
         o_out2.contains("genesis ledger replay:"),
