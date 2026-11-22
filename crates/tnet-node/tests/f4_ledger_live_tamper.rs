@@ -79,10 +79,6 @@ fn unique_temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn addr_of(port: u16) -> String {
-    format!("127.0.0.1:{port}")
-}
-
 fn ledger_of(dir: &Path) -> PathBuf {
     dir.join("genesis_ledger.jsonl")
 }
@@ -105,7 +101,10 @@ impl Kids {
     fn new() -> Kids {
         Kids { nodes: Vec::new() }
     }
-    fn spawn(&mut self, data_dir: &Path, rpc_addr: &str, gossip_addr: &str, tag: &str) -> usize {
+    // batch 34n 2b-ii: rpc and gossip both ride `:0` — the old
+    // reserve->drop->spawn handoff windows are gone by construction, and
+    // this drill has no gossip-address consumer.
+    fn spawn(&mut self, data_dir: &Path, tag: &str) -> usize {
         let stdout_path = data_dir.join(format!("{tag}-stdout.log"));
         let stderr_path = data_dir.join(format!("{tag}-stderr.log"));
         let out_file = std::fs::File::create(&stdout_path)
@@ -118,9 +117,9 @@ impl Kids {
             .arg("--data")
             .arg(data_dir)
             .arg("--rpc")
-            .arg(rpc_addr)
+            .arg("127.0.0.1:0")
             .arg("--gossip")
-            .arg(gossip_addr);
+            .arg("127.0.0.1:0");
         cmd.env("TN_TEST_SKIP_GPU", "1");
         cmd.stdout(Stdio::from(out_file));
         cmd.stderr(Stdio::from(err_file));
@@ -132,6 +131,9 @@ impl Kids {
             stdout_path,
         });
         self.nodes.len() - 1
+    }
+    fn stdout_path_of(&self, i: usize) -> &PathBuf {
+        &self.nodes[i].stdout_path
     }
 }
 
@@ -157,7 +159,9 @@ fn kill_and_reap(kids: &mut Kids, i: usize, tag: &str) {
 
 /// Spawn a node that must REFUSE to start (replay panic). Returns when the
 /// process has exited; the caller asserts the exit status and the logs.
-fn spawn_expect_refusal(data_dir: &Path, rpc_addr: &str, gossip_addr: &str, tag: &str) -> Child {
+/// batch 34n 2b-ii: this probe asserts a STARTUP FAILURE, so it needs no
+/// learned address at all — both ports ride the `:0` literal.
+fn spawn_expect_refusal(data_dir: &Path, tag: &str) -> Child {
     let stdout_log = data_dir.join(format!("{tag}-stdout.log"));
     let stderr_log = data_dir.join(format!("{tag}-stderr.log"));
     let out_f = File::create(&stdout_log).unwrap_or_else(|e| panic!("f4lt: create stdout: {e}"));
@@ -168,9 +172,9 @@ fn spawn_expect_refusal(data_dir: &Path, rpc_addr: &str, gossip_addr: &str, tag:
         .arg("--data")
         .arg(data_dir)
         .arg("--rpc")
-        .arg(rpc_addr)
+        .arg("127.0.0.1:0")
         .arg("--gossip")
-        .arg(gossip_addr)
+        .arg("127.0.0.1:0")
         .env("TN_TEST_SKIP_GPU", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::from(out_f))
@@ -197,19 +201,6 @@ fn wait_exit(mut child: Child, tag: &str) -> std::process::ExitStatus {
 }
 
 // ---------------- rpc helpers ----------------
-
-fn wait_rpc_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("f4lt: rpc {addr} not ready within 30s");
-        }
-        thread::sleep(Duration::from_millis(200));
-    }
-}
 
 fn rpc_call(addr: &str, request: &str) -> Value {
     let stream =
@@ -347,14 +338,14 @@ fn f4_external_ledger_tampering_while_live_is_bounded() {
 
     // ================= Phase A: tail garbage appended while live ============
     let dir_a = unique_temp_dir("tail-garbage");
-    let rpc_a_r = common::reserve_port();
-    let gossip_a_r = common::reserve_port();
-    let rpc_a = addr_of(rpc_a_r.port());
-    let gossip_a = addr_of(gossip_a_r.port());
-    drop(rpc_a_r);
-    drop(gossip_a_r);
-    let ia = kids.spawn(&dir_a, &rpc_a, &gossip_a, "ordering");
-    wait_rpc_ready(&rpc_a);
+    // batch 34n 2b-ii: rpc rides `:0`; the address is learned off the node's
+    // own listening line (bind precedes the print — the learn IS readiness)
+    let ia = kids.spawn(&dir_a, "ordering");
+    let rpc_a = common::wait_listening_port(
+        kids.stdout_path_of(ia),
+        "node rpc listening on ",
+        &dir_a.join("ordering-stderr.log"),
+    );
     commit_blocks(&rpc_a, 2);
     assert_eq!(fs::read(ledger_of(&dir_a)).unwrap().lines().count(), 2);
 
@@ -400,7 +391,7 @@ fn f4_external_ledger_tampering_while_live_is_bounded() {
 
     // restart: the garbage line is now MID-FILE -> fail-closed refusal
     kill_and_reap(&mut kids, ia, "ordering");
-    let refused = spawn_expect_refusal(&dir_a, &rpc_a, &gossip_a, "refused-restart");
+    let refused = spawn_expect_refusal(&dir_a, "refused-restart");
     let st = wait_exit(refused, "refused-restart");
     assert!(
         !st.success(),
@@ -416,14 +407,13 @@ fn f4_external_ledger_tampering_while_live_is_bounded() {
 
     // ================= Phase B: ledger truncated while live =================
     let dir_b = unique_temp_dir("truncate-live");
-    let rpc_b_r = common::reserve_port();
-    let gossip_b_r = common::reserve_port();
-    let rpc_b = addr_of(rpc_b_r.port());
-    let gossip_b = addr_of(gossip_b_r.port());
-    drop(rpc_b_r);
-    drop(gossip_b_r);
-    let ib = kids.spawn(&dir_b, &rpc_b, &gossip_b, "ordering");
-    wait_rpc_ready(&rpc_b);
+    // batch 34n 2b-ii: rpc rides `:0` and is learned
+    let ib = kids.spawn(&dir_b, "ordering");
+    let rpc_b = common::wait_listening_port(
+        kids.stdout_path_of(ib),
+        "node rpc listening on ",
+        &dir_b.join("ordering-stderr.log"),
+    );
     let hashes_b = commit_blocks(&rpc_b, 3);
     let good = fs::read(ledger_of(&dir_b)).expect("f4lt: ledger before truncation");
     assert_eq!(good.lines().count(), 3);
@@ -462,9 +452,16 @@ fn f4_external_ledger_tampering_while_live_is_bounded() {
     println!("f4lt: phase B runtime face measured: foreign truncation, in-memory tip kept, h4 committed after line 1");
 
     // restart: the h4 line fails prev-mismatch AS THE LAST LINE -> quarantine
+    // batch 34n 2b-ii: the restart chain (ib2/ib3) has no external peer and
+    // no same-port consumer — the PLAIN class: each restart takes a fresh
+    // `:0` and relearns (learning = readiness), overwriting rpc_b, no pin.
     kill_and_reap(&mut kids, ib, "ordering");
-    let ib2 = kids.spawn(&dir_b, &rpc_b, &gossip_b, "restart");
-    wait_rpc_ready(&rpc_b);
+    let ib2 = kids.spawn(&dir_b, "restart");
+    let rpc_b = common::wait_listening_port(
+        kids.stdout_path_of(ib2),
+        "node rpc listening on ",
+        &dir_b.join("restart-stderr.log"),
+    );
     let out2 = wait_file_contains(
         &kids.nodes[ib2].stdout_path,
         "genesis ledger replay:",
@@ -501,8 +498,12 @@ fn f4_external_ledger_tampering_while_live_is_bounded() {
 
     // second restart: the same prefix replays clean, no quarantine
     kill_and_reap(&mut kids, ib2, "restart");
-    let ib3 = kids.spawn(&dir_b, &rpc_b, &gossip_b, "restart-clean");
-    wait_rpc_ready(&rpc_b);
+    let ib3 = kids.spawn(&dir_b, "restart-clean");
+    let rpc_b = common::wait_listening_port(
+        kids.stdout_path_of(ib3),
+        "node rpc listening on ",
+        &dir_b.join("restart-clean-stderr.log"),
+    );
     let out3 = wait_file_contains(
         &kids.nodes[ib3].stdout_path,
         "genesis ledger replay:",
