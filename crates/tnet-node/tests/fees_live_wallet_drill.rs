@@ -34,7 +34,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tnet_core::keys;
 use tnet_core::tx;
@@ -60,17 +60,23 @@ struct NodeGuard(Option<std::process::Child>);
 
 impl NodeGuard {
     fn spawn(dir: &Path, rpc: &str, tag: &str) -> (NodeGuard, PathBuf) {
-        let stderr_path = dir.join(format!("{tag}-stderr.log"));
-        let out = std::fs::File::create(dir.join(format!("{tag}-stdout.log"))).expect("stdout log");
-        let err = std::fs::File::create(&stderr_path).expect("stderr log");
+        let stdout_path = dir.join(format!("{tag}-stdout.log"));
+        let out = std::fs::File::create(&stdout_path).expect("stdout log");
+        let err = std::fs::File::create(dir.join(format!("{tag}-stderr.log"))).expect("stderr log");
         let mut cmd = Command::new(exe_of("VIDID_GENESIS_EXE", "the node"));
         cmd.arg("--mode").arg("ordering").arg("--data").arg(dir);
+        // batch 34n 2b-ii: the gossip side previously rode the hardcoded
+        // 127.0.0.1:9212 default (no --gossip was passed at all) — the
+        // no-consumer case rides `:0` directly. the rpc address stays a
+        // parameter: the phase-R restart is a SAME-PORT restart (fc8 class)
+        // and rebinds the LEARNED address explicitly.
+        cmd.arg("--gossip").arg("127.0.0.1:0");
         cmd.arg("--rpc").arg(rpc);
         cmd.env("TN_TEST_SKIP_GPU", "1");
         cmd.stdout(Stdio::from(out));
         cmd.stderr(Stdio::from(err));
         let child = cmd.spawn().expect("spawn vidid-genesis");
-        (NodeGuard(Some(child)), stderr_path)
+        (NodeGuard(Some(child)), stdout_path)
     }
 
     fn stop_now(&mut self) {
@@ -84,28 +90,6 @@ impl NodeGuard {
 impl Drop for NodeGuard {
     fn drop(&mut self) {
         self.stop_now();
-    }
-}
-
-/// Deadline-bounded readiness: a node that never comes up turns into a RED
-/// test with its stderr tail, never an indefinitely hanging drill.
-fn wait_rpc_ready(addr: &str, stderr_log: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            let tail = std::fs::read_to_string(stderr_log)
-                .map(|s| {
-                    let lines: Vec<&str> = s.lines().collect();
-                    let start = lines.len().saturating_sub(15);
-                    lines[start..].join("\n")
-                })
-                .unwrap_or_else(|_| "<no stderr log yet>".into());
-            panic!("rpc {addr} not ready within 60s; node stderr tail:\n{tail}");
-        }
-        std::thread::sleep(Duration::from_millis(200));
     }
 }
 
@@ -300,11 +284,15 @@ fn fees_live_wallet_pays_per_status_and_the_ledger_replays() {
     }
 
     // ---- fleet: the REAL node
-    let guard_rpc = common::reserve_port();
-    let rpc = format!("127.0.0.1:{}", guard_rpc.port());
-    drop(guard_rpc);
-    let (mut node, stderr_log) = NodeGuard::spawn(&dir, &rpc, "ord-1");
-    wait_rpc_ready(&rpc, &stderr_log);
+    // batch 34n 2b-ii: rpc rides `:0` and the address is learned off the
+    // node's own listening line (bind precedes the print — the learn IS the
+    // readiness); gossip rides `:0` via the spawn-side literal
+    let (mut node, stdout1) = NodeGuard::spawn(&dir, "127.0.0.1:0", "ord-1");
+    let rpc = common::wait_listening_port(
+        &stdout1,
+        "node rpc listening on ",
+        &dir.join("ord-1-stderr.log"),
+    );
     let anchor = genesis_anchor().expect("genesis anchor");
     assert_eq!(
         u64_field(&rpc_raw(&rpc, r#"{"tip":null}"#), "/tip/height", "tip"),
@@ -423,10 +411,22 @@ fn fees_live_wallet_pays_per_status_and_the_ledger_replays() {
     println!("A: bal_w {bal_w} + bal_r {bal_r} + burn {burned6} + escrow {escrow_w} == minted {minted}");
 
     // ---- phase R: RESTART — kill, respawn the SAME data dir; the boot IS
-    // the replay (a red replay fails readiness with the stderr tail)
+    // the replay (a red replay fails readiness with the stderr tail).
+    // batch 34n 2b-ii: SAME-PORT restart (fc8 class) — every later assertion
+    // keeps using rpc, so the respawn rebinds the LEARNED address
+    // explicitly; the listening-line learn doubles as the readiness gate
+    // and is pinned to equal it.
     node.stop_now();
-    let (mut node2, stderr_log2) = NodeGuard::spawn(&dir, &rpc, "ord-2");
-    wait_rpc_ready(&rpc, &stderr_log2);
+    let (mut node2, stdout2) = NodeGuard::spawn(&dir, &rpc, "ord-2");
+    let rpc2 = common::wait_listening_port(
+        &stdout2,
+        "node rpc listening on ",
+        &dir.join("ord-2-stderr.log"),
+    );
+    assert_eq!(
+        rpc2, rpc,
+        "the same-port restart must rebind the learned rpc address"
+    );
     assert_eq!(
         u64_field(&rpc_raw(&rpc, r#"{"tip":null}"#), "/tip/height", "tip after restart"),
         6,
@@ -443,5 +443,4 @@ fn fees_live_wallet_pays_per_status_and_the_ledger_replays() {
     );
     println!("R: restart replay green — tip 6, balances/escrow byte-identical");
     node2.stop_now();
-    let _ = stderr_log;
 }
