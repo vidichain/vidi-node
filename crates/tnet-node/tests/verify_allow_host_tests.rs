@@ -175,19 +175,6 @@ impl Drop for ChildGuard {
     }
 }
 
-fn wait_rpc_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("vah: rpc {addr} not ready within 30s (node may have panicked at startup)");
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
 fn wait_file_contains(path: &Path, needle: &str, cap_secs: u64) -> String {
     let deadline = Instant::now() + Duration::from_secs(cap_secs);
     loop {
@@ -283,17 +270,17 @@ impl Drop for FakeMiner {
     }
 }
 
-/// Bind the reserved port and serve one canned verify answer per request
-/// until the guard drops. Takes the reservation guard itself: the held
-/// listener drops on THIS thread immediately before the bind (the fc6-
-/// accepted shape) — an inline `reserve_port().port()` argument would keep
-/// the guard alive to the end of the statement and the bind would hit 10048.
-fn spawn_fake_miner(port_r: common::ReservedPort, cfg: Arc<Mutex<FakeCfg>>) -> FakeMiner {
-    let port = port_r.port();
-    drop(port_r);
-    let listener = TcpListener::bind(("127.0.0.1", port))
-        .unwrap_or_else(|e| panic!("vah: fake miner bind {port}: {e}"));
-    let addr = format!("127.0.0.1:{port}");
+/// Direct-bind a free `:0` port and serve one canned verify answer per
+/// request until the guard drops. batch 34n 2b-ii: the reserve->drop->bind
+/// handoff is gone — the bound socket IS the address (an in-process fake
+/// endpoint, nothing to race).
+fn spawn_fake_miner(cfg: Arc<Mutex<FakeCfg>>) -> FakeMiner {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .unwrap_or_else(|e| panic!("vah: fake miner bind: {e}"));
+    let addr = listener
+        .local_addr()
+        .expect("vah: fake miner local_addr")
+        .to_string();
     let requests = Arc::new(AtomicUsize::new(0));
     let req_c = requests.clone();
     let cfg_t = cfg.clone();
@@ -325,13 +312,16 @@ fn spawn_fake_miner(port_r: common::ReservedPort, cfg: Arc<Mutex<FakeCfg>>) -> F
     FakeMiner { addr, requests }
 }
 
-/// An address that (almost certainly) refuses connections: reserve an
-/// ephemeral port, then release it. Used as the configured fallback the
-/// drills must never need.
+/// An address that (almost certainly) refuses connections: bind a listener
+/// on `:0`, read the port, then DROP the listener — nothing listens there
+/// afterwards, and that is the point (this is the configured fallback the
+/// drills must never need). A semantic dead address, not a spawn port — the
+/// release race is the feature, implemented locally instead of via the
+/// fleet reserve helper (batch 34n 2b-ii).
 fn dead_port() -> String {
-    let r = common::reserve_port();
-    let addr = format!("127.0.0.1:{}", r.port());
-    drop(r);
+    let l = TcpListener::bind("127.0.0.1:0").expect("vah: dead-port bind");
+    let addr = l.local_addr().expect("vah: dead-port addr").to_string();
+    drop(l);
     addr
 }
 
@@ -478,24 +468,21 @@ fn rig(exe: &str, fallback: Option<&FakeMiner>) -> Rig {
 
 /// Rig variant with extra CLI args (`--verify-pool`, `--verify-allow-host`)
 /// and an optional TN_TEST_SKIP_GPU=1 node.
+/// batch 34n 2b-ii: rpc rides `:0` and the address is learned off the node's
+/// own listening line (the learn IS the readiness); gossip has no consumer
+/// and rides `:0`.
 fn rig_with(exe: &str, fallback: Option<&FakeMiner>, extra: &[String], skip_gpu: bool) -> Rig {
     let dir = unique_temp_dir("ordering");
-    let rpc_r = common::reserve_port();
-    let gossip_r = common::reserve_port();
-    let rpc = format!("127.0.0.1:{}", rpc_r.port());
-    let gossip = format!("127.0.0.1:{}", gossip_r.port());
     let mut args = vec![
         "--mode".to_string(),
         "ordering".to_string(),
         "--data".to_string(),
         dir.to_string_lossy().into_owned(),
         "--rpc".to_string(),
-        rpc.clone(),
+        "127.0.0.1:0".to_string(),
         "--gossip".to_string(),
-        gossip,
+        "127.0.0.1:0".to_string(),
     ];
-    drop(rpc_r);
-    drop(gossip_r);
     match fallback {
         Some(m) => {
             args.push("--miner-rpc".to_string());
@@ -508,7 +495,11 @@ fn rig_with(exe: &str, fallback: Option<&FakeMiner>, extra: &[String], skip_gpu:
     }
     args.extend_from_slice(extra);
     let node = spawn_ordering(exe, &args, &dir, "ordering", skip_gpu);
-    wait_rpc_ready(&rpc);
+    let rpc = common::wait_listening_port(
+        &dir.join("ordering-stdout.log"),
+        "node rpc listening on ",
+        &dir.join("ordering-stderr.log"),
+    );
     let stdout_log = dir.join("ordering-stdout.log");
     let log = wait_file_contains(&stdout_log, "vidid-genesis v0.3 mode=ordering", 15);
     if skip_gpu {
@@ -532,27 +523,26 @@ fn rig_with(exe: &str, fallback: Option<&FakeMiner>, extra: &[String], skip_gpu:
 
 /// Row 6 rig: NO --miner-rpc flag at all — the node runs on the built-in
 /// default (127.0.0.1:9222), and the allowlist must still admit 127.0.0.1
-/// nominees via that default.
+/// nominees via that default. (batch 34n 2b-ii: the rpc/gossip ports ride
+/// `:0` + learn like every other rig; the 9222 MINER default is untouched.)
 fn rig_no_miner_flag(exe: &str) -> Rig {
     let dir = unique_temp_dir("ordering-nominer");
-    let rpc_r = common::reserve_port();
-    let gossip_r = common::reserve_port();
-    let rpc = format!("127.0.0.1:{}", rpc_r.port());
-    let gossip = format!("127.0.0.1:{}", gossip_r.port());
     let args = vec![
         "--mode".to_string(),
         "ordering".to_string(),
         "--data".to_string(),
         dir.to_string_lossy().into_owned(),
         "--rpc".to_string(),
-        rpc.clone(),
+        "127.0.0.1:0".to_string(),
         "--gossip".to_string(),
-        gossip,
+        "127.0.0.1:0".to_string(),
     ];
-    drop(rpc_r);
-    drop(gossip_r);
     let node = spawn_ordering(exe, &args, &dir, "ordering", false);
-    wait_rpc_ready(&rpc);
+    let rpc = common::wait_listening_port(
+        &dir.join("ordering-stdout.log"),
+        "node rpc listening on ",
+        &dir.join("ordering-stderr.log"),
+    );
     let stdout_log = dir.join("ordering-stdout.log");
     let log = wait_file_contains(&stdout_log, "vidid-genesis v0.3 mode=ordering", 15);
     assert!(
@@ -593,7 +583,7 @@ fn vah_row1_miner_rpc_host_nominee_is_accepted() {
     let _fleet = common::FleetLock::acquire("vah");
     let exe = env!("CARGO_BIN_EXE_vidid-genesis");
     let cfg = honest_slot();
-    let primary = spawn_fake_miner(common::reserve_port(), cfg.clone());
+    let primary = spawn_fake_miner(cfg.clone());
     let rig = rig(exe, Some(&primary)); // --miner-rpc = primary.addr (127.0.0.1)
 
     let (tip_height, tip_hash) =
@@ -642,7 +632,7 @@ fn vah_row2_verify_pool_host_nominee_is_accepted() {
     let _fleet = common::FleetLock::acquire("vah");
     let exe = env!("CARGO_BIN_EXE_vidid-genesis");
     let cfg = honest_slot();
-    let pool_fake = spawn_fake_miner(common::reserve_port(), cfg.clone());
+    let pool_fake = spawn_fake_miner(cfg.clone());
     let rig = rig_with(
         exe,
         None, // fallback dead: must never be needed
@@ -687,7 +677,7 @@ fn vah_row3_foreign_host_nominee_dropped_with_pinned_loud_line() {
     let _fleet = common::FleetLock::acquire("vah");
     let exe = env!("CARGO_BIN_EXE_vidid-genesis");
     let cfg = honest_slot();
-    let fallback = spawn_fake_miner(common::reserve_port(), cfg.clone());
+    let fallback = spawn_fake_miner(cfg.clone());
     let rig = rig(exe, Some(&fallback)); // allow set = {127.0.0.1}
 
     let (tip_height, tip_hash) =
@@ -741,7 +731,7 @@ fn vah_row4_malformed_nominee_keeps_existing_path() {
     let _fleet = common::FleetLock::acquire("vah");
     let exe = env!("CARGO_BIN_EXE_vidid-genesis");
     let cfg = honest_slot();
-    let fallback = spawn_fake_miner(common::reserve_port(), cfg.clone());
+    let fallback = spawn_fake_miner(cfg.clone());
     let rig = rig(exe, Some(&fallback));
 
     let (tip_height, tip_hash) =
@@ -791,7 +781,7 @@ fn vah_row5_verify_allow_host_flag_admits_nominee() {
     let _fleet = common::FleetLock::acquire("vah");
     let exe = env!("CARGO_BIN_EXE_vidid-genesis");
     let cfg = honest_slot();
-    let fallback = spawn_fake_miner(common::reserve_port(), cfg.clone());
+    let fallback = spawn_fake_miner(cfg.clone());
     let rig = rig_with(
         exe,
         Some(&fallback),
@@ -848,7 +838,7 @@ fn vah_row6_default_miner_rpc_host_is_in_set_without_any_flag() {
     let _fleet = common::FleetLock::acquire("vah");
     let exe = env!("CARGO_BIN_EXE_vidid-genesis");
     let cfg = honest_slot();
-    let primary = spawn_fake_miner(common::reserve_port(), cfg.clone());
+    let primary = spawn_fake_miner(cfg.clone());
     let rig = rig_no_miner_flag(exe);
 
     let (tip_height, tip_hash) =
@@ -925,8 +915,8 @@ fn vah_row8_same_host_other_port_passes() {
     let exe = env!("CARGO_BIN_EXE_vidid-genesis");
     let nominee_cfg = honest_slot();
     let fallback_cfg = honest_slot();
-    let nominee = spawn_fake_miner(common::reserve_port(), nominee_cfg.clone());
-    let fallback = spawn_fake_miner(common::reserve_port(), fallback_cfg.clone());
+    let nominee = spawn_fake_miner(nominee_cfg.clone());
+    let fallback = spawn_fake_miner(fallback_cfg.clone());
     let rig = rig(exe, Some(&fallback)); // allow set = {127.0.0.1}
 
     let (tip_height, tip_hash) =
@@ -973,7 +963,7 @@ fn vah_row9_foreign_nominee_block_still_adjudicated_and_rejected() {
     let _fleet = common::FleetLock::acquire("vah");
     let exe = env!("CARGO_BIN_EXE_vidid-genesis");
     let cfg = honest_slot();
-    let fallback = spawn_fake_miner(common::reserve_port(), cfg.clone());
+    let fallback = spawn_fake_miner(cfg.clone());
     let rig = rig(exe, Some(&fallback));
 
     let (tip_height, tip_hash) =
@@ -1029,7 +1019,7 @@ fn vah_row11_status_counter_counts_dropped_nominees() {
     let _fleet = common::FleetLock::acquire("vah");
     let exe = env!("CARGO_BIN_EXE_vidid-genesis");
     let cfg = honest_slot();
-    let fallback = spawn_fake_miner(common::reserve_port(), cfg.clone());
+    let fallback = spawn_fake_miner(cfg.clone());
     let rig = rig(exe, Some(&fallback)); // allow set = {127.0.0.1}
 
     let counter = |rig: &Rig| -> u64 {
@@ -1140,7 +1130,7 @@ fn vah_row12_malformed_counter_counts_shape_failures_only() {
     let _fleet = common::FleetLock::acquire("vah");
     let exe = env!("CARGO_BIN_EXE_vidid-genesis");
     let cfg = honest_slot();
-    let fallback = spawn_fake_miner(common::reserve_port(), cfg.clone());
+    let fallback = spawn_fake_miner(cfg.clone());
     let rig = rig(exe, Some(&fallback)); // allow set = {127.0.0.1}
 
     let counters = |rig: &Rig| -> (u64, u64) {
@@ -1251,7 +1241,7 @@ fn vah_row13_same_host_variant_sequence_never_poisons_the_gate() {
     let _fleet = common::FleetLock::acquire("vah");
     let exe = env!("CARGO_BIN_EXE_vidid-genesis");
     let cfg = honest_slot();
-    let fallback = spawn_fake_miner(common::reserve_port(), cfg.clone());
+    let fallback = spawn_fake_miner(cfg.clone());
     let rig = rig(exe, Some(&fallback)); // allow set = {127.0.0.1}
 
     let counters = |rig: &Rig| -> (u64, u64) {
