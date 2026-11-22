@@ -69,10 +69,6 @@ fn unique_temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn addr_of(port: u16) -> String {
-    format!("127.0.0.1:{port}")
-}
-
 fn set_readonly(path: &Path, ro: bool) {
     let mut perms = fs::metadata(path)
         .unwrap_or_else(|e| panic!("f4wr: metadata {}: {e}", path.display()))
@@ -100,7 +96,7 @@ impl Kids {
     fn new() -> Kids {
         Kids { nodes: Vec::new() }
     }
-    fn spawn(&mut self, data_dir: &Path, rpc_addr: &str, gossip_addr: &str, tag: &str) -> usize {
+    fn spawn(&mut self, data_dir: &Path, tag: &str) -> usize {
         let stdout_path = data_dir.join(format!("{tag}-stdout.log"));
         let stderr_path = data_dir.join(format!("{tag}-stderr.log"));
         let out_file = std::fs::File::create(&stdout_path)
@@ -108,14 +104,17 @@ impl Kids {
         let err_file = std::fs::File::create(&stderr_path)
             .unwrap_or_else(|e| panic!("f4wr: create stderr log: {e}"));
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_vidid-genesis"));
+        // batch 34n 2b-i: rpc and gossip both ride `:0` — the old
+        // reserve->drop->spawn handoff windows are gone by construction, and
+        // this drill never needs the gossip address (no peer, no consumer).
         cmd.arg("--mode")
             .arg("ordering")
             .arg("--data")
             .arg(data_dir)
             .arg("--rpc")
-            .arg(rpc_addr)
+            .arg("127.0.0.1:0")
             .arg("--gossip")
-            .arg(gossip_addr);
+            .arg("127.0.0.1:0");
         cmd.env("TN_TEST_SKIP_GPU", "1");
         cmd.stdout(Stdio::from(out_file));
         cmd.stderr(Stdio::from(err_file));
@@ -127,6 +126,9 @@ impl Kids {
             stdout_path,
         });
         self.nodes.len() - 1
+    }
+    fn stdout_path_of(&self, i: usize) -> &PathBuf {
+        &self.nodes[i].stdout_path
     }
     fn stdout_of(&self, i: usize) -> String {
         fs::read_to_string(&self.nodes[i].stdout_path).unwrap_or_default()
@@ -154,19 +156,6 @@ fn kill_and_reap(kids: &mut Kids, i: usize, tag: &str) {
 }
 
 // ---------------- rpc helpers ----------------
-
-fn wait_rpc_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("f4wr: rpc {addr} not ready within 30s");
-        }
-        thread::sleep(Duration::from_millis(200));
-    }
-}
 
 fn rpc_call(addr: &str, request: &str) -> Value {
     let stream =
@@ -296,14 +285,15 @@ fn f4_mempool_wal_write_refusal_is_loud_and_recoverable() {
     File::create(&wal).unwrap_or_else(|e| panic!("f4wr: pre-create wal: {e}"));
     set_readonly(&wal, true);
 
-    let rpc_r = common::reserve_port();
-    let gossip_r = common::reserve_port();
-    let rpc = addr_of(rpc_r.port());
-    let gossip = addr_of(gossip_r.port());
-    drop(rpc_r);
-    drop(gossip_r);
-    let inode = kids.spawn(&dir, &rpc, &gossip, "ordering");
-    wait_rpc_ready(&rpc);
+    // batch 34n 2b-i: `:0` + learn the real address off the node's own
+    // listening line (bind precedes the print — the learn IS the readiness;
+    // the reserve->drop->spawn window is gone by construction)
+    let inode = kids.spawn(&dir, "ordering");
+    let rpc = common::wait_listening_port(
+        kids.stdout_path_of(inode),
+        "node rpc listening on ",
+        &dir.join("ordering-stderr.log"),
+    );
 
     // startup: the read-only WAL is tolerated (empty replay, compaction
     // cannot replace a read-only target and logs it, node starts alive)
@@ -360,14 +350,14 @@ fn f4_mempool_wal_write_refusal_is_loud_and_recoverable() {
 
     // ---- restart: the WAL replays exactly, pool restored ----
     kill_and_reap(&mut kids, inode, "ordering");
-    let rpc2_r = common::reserve_port();
-    let gossip2_r = common::reserve_port();
-    let rpc2 = addr_of(rpc2_r.port());
-    let gossip2 = addr_of(gossip2_r.port());
-    drop(rpc2_r);
-    drop(gossip2_r);
-    let inode2 = kids.spawn(&dir, &rpc2, &gossip2, "restart");
-    wait_rpc_ready(&rpc2);
+    let inode2 = kids.spawn(&dir, "restart");
+    // the restart rebinds a fresh `:0` port — learning the listening line
+    // IS the readiness gate
+    let rpc2 = common::wait_listening_port(
+        kids.stdout_path_of(inode2),
+        "node rpc listening on ",
+        &dir.join("restart-stderr.log"),
+    );
     let out2 = kids.stdout_of(inode2);
     assert!(
         out2.contains("mempool WAL: 2 line(s) replayed, 2 tx(s) live, 0 skipped"),
