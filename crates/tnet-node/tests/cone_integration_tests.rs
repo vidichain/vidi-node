@@ -116,6 +116,11 @@ impl Kid {
     /// Spawn one vidid-genesis process with redirected logs `<tag>-stdout.log`
     /// / `<tag>-stderr.log` inside the data dir. Returns the log paths so
     /// assertions can pin stdout/stderr lines (REORG banners, refusals).
+    /// batch 34n 2b-i: the rpc address STAYS a parameter because this drill
+    /// has three same-port restarts (rep-follow-1, rep-follow-2, fol-reorg)
+    /// whose followers' tip assertions keep using the learned rpc — the
+    /// restarts pass the LEARNED address explicitly, ordinary spawns pass
+    /// "127.0.0.1:0" and learn the real one off the listening line.
     fn spawn(
         &mut self,
         mode: &str,
@@ -136,14 +141,11 @@ impl Kid {
         if let Some(g) = gossip {
             cmd.arg("--gossip").arg(g);
         } else {
-            // batch 15 M2 follow-up: an ordering node without --gossip would
-            // bind the hardcoded 127.0.0.1:9212 default, and two coexisting
-            // nodes race it — the loser now exits 2 (fail-fast listeners).
-            // Reserve an ephemeral port per spawn; followers ignore the flag.
-            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve gossip port");
-            let g = format!("127.0.0.1:{}", l.local_addr().expect("gossip addr").port());
-            drop(l);
-            cmd.arg("--gossip").arg(g);
+            // batch 15 M2 follow-up: a node without --gossip would bind the
+            // hardcoded 127.0.0.1:9212 default, and two coexisting nodes race
+            // it (the loser now exits 2, fail-fast listeners).
+            // batch 34n 2b-i: the no-consumer case rides `:0` directly.
+            cmd.arg("--gossip").arg("127.0.0.1:0");
         }
         if let Some(p) = peer {
             cmd.arg("--peer").arg(p);
@@ -213,19 +215,6 @@ fn rpc_raw(addr: &str, request: &str) -> Value {
     }
     serde_json::from_str(line)
         .unwrap_or_else(|e| panic!("bad rpc json for {request}: {e} ({line})"))
-}
-
-fn wait_rpc_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("rpc {addr} not ready within 30s");
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
 }
 
 /// Poll the node's rpc port until connects FAIL (the process is gone), 10s
@@ -644,16 +633,14 @@ fn cone_snapshot_tail_reorg_end_to_end() {
     let mb_hex = to_hex(&miner_b);
 
     // ================= phase 1: ordering A baseline (1..=52) =================
-    let guard_rpc_a = common::reserve_port();
-    let guard_gos_a = common::reserve_port();
-    let rpc_a = format!("127.0.0.1:{}", guard_rpc_a.port());
-    let gossip_a = format!("127.0.0.1:{}", guard_gos_a.port());
-
+    // batch 34n 2b-i: ordering A rides `:0` on both ports and BOTH addresses
+    // are learned off its own listening lines (bind precedes the print — the
+    // learn IS the readiness); F and R's --peer point at the learned gossip.
     let mut node_a = Kid::new();
-    drop(guard_rpc_a);
-    drop(guard_gos_a);
-    node_a.spawn("ordering", &dir_a, &rpc_a, Some(&gossip_a), None, "ord-a");
-    wait_rpc_ready(&rpc_a);
+    let (out_a, err_a) =
+        node_a.spawn("ordering", &dir_a, "127.0.0.1:0", Some("127.0.0.1:0"), None, "ord-a");
+    let rpc_a = common::wait_listening_port(&out_a, "node rpc listening on ", &err_a);
+    let gossip_a = common::wait_listening_port(&out_a, "gossip listening on ", &err_a);
     let (h0, anchor_hex) = tip_of(&rpc_a);
     assert_eq!(h0, 0, "fresh ordering must sit at height 0");
 
@@ -739,12 +726,12 @@ fn cone_snapshot_tail_reorg_end_to_end() {
     // tip still equals the checkpoint (genesis.rs state-selection: snapshot
     // state is live while tip <= snapshot height) — this is the cross-process
     // prove window used here.
-    let guard_rpc_r = common::reserve_port();
-    let rpc_r = format!("127.0.0.1:{}", guard_rpc_r.port());
+    // batch 34n 2b-i: the replica's rpc rides `:0` and is learned off its
+    // own listening line; its gossip has no consumer and rides `:0` (None)
     let mut node_r = Kid::new();
-    drop(guard_rpc_r);
-    node_r.spawn("ordering", &dir_r, &rpc_r, None, None, "rep-install");
-    wait_rpc_ready(&rpc_r);
+    let (out_r, err_r) =
+        node_r.spawn("ordering", &dir_r, "127.0.0.1:0", None, None, "rep-install");
+    let rpc_r = common::wait_listening_port(&out_r, "node rpc listening on ", &err_r);
     let apply = rpc_raw(
         &rpc_r,
         &format!(
@@ -793,9 +780,13 @@ fn cone_snapshot_tail_reorg_end_to_end() {
     assert_acct_miner_share(&rpc_r, &ma_hex, CP, "replica install-time conservation");
 
     // ================= phase 3: BLKS tail catch-up to the ordering tip ======
+    // batch 34n 2b-i: SAME-PORT restart (34n design §7, the fc8/fc6 class) —
+    // the later tip assertions keep using rpc_r, so the respawn rebinds the
+    // LEARNED address explicitly; the listening-line learn doubles as the
+    // readiness gate and is pinned to equal it.
     node_r.kill();
     wait_rpc_down(&rpc_r);
-    let (_r_out1, _r_err1) = node_r.spawn(
+    let (r_out1, r_err1) = node_r.spawn(
         "follower",
         &dir_r,
         &rpc_r,
@@ -803,7 +794,11 @@ fn cone_snapshot_tail_reorg_end_to_end() {
         Some(&gossip_a),
         "rep-follow-1",
     );
-    wait_rpc_ready(&rpc_r);
+    let rpc_r1 = common::wait_listening_port(&r_out1, "node rpc listening on ", &r_err1);
+    assert_eq!(
+        rpc_r1, rpc_r,
+        "the same-port restart must rebind the learned rpc address"
+    );
     let rep_hash = wait_tip(&rpc_r, A_BASE_H, 90, "replica BLKS catch-up to A's tip");
     assert_eq!(
         rep_hash,
@@ -824,15 +819,14 @@ fn cone_snapshot_tail_reorg_end_to_end() {
     );
 
     // ================= phase 4: ordering B — shared prefix + divergent tail =
-    let guard_rpc_b = common::reserve_port();
-    let guard_gos_b = common::reserve_port();
-    let rpc_b = format!("127.0.0.1:{}", guard_rpc_b.port());
-    let gossip_b = format!("127.0.0.1:{}", guard_gos_b.port());
+    // batch 34n 2b-i: ordering B rides `:0` on both ports and BOTH addresses
+    // are learned off its own listening lines (after the reorg F dials the
+    // learned gossip_b).
     let mut node_b = Kid::new();
-    drop(guard_rpc_b);
-    drop(guard_gos_b);
-    node_b.spawn("ordering", &dir_b, &rpc_b, Some(&gossip_b), None, "ord-b");
-    wait_rpc_ready(&rpc_b);
+    let (out_b, err_b) =
+        node_b.spawn("ordering", &dir_b, "127.0.0.1:0", Some("127.0.0.1:0"), None, "ord-b");
+    let rpc_b = common::wait_listening_port(&out_b, "node rpc listening on ", &err_b);
+    let gossip_b = common::wait_listening_port(&out_b, "gossip listening on ", &err_b);
     let (bh0, b_anchor_hex) = tip_of(&rpc_b);
     assert_eq!(bh0, 0);
     assert_eq!(
@@ -909,19 +903,18 @@ fn cone_snapshot_tail_reorg_end_to_end() {
     assert_eq!(a_tip_h, A_TIP_H);
     assert_eq!(a_tip_hash, to_hex(&a_hashes[&A_TIP_H]));
 
-    let guard_rpc_f = common::reserve_port();
-    let rpc_f = format!("127.0.0.1:{}", guard_rpc_f.port());
+    // batch 34n 2b-i: F's rpc rides `:0` and is learned off its own
+    // listening line; gossip None rides `:0`; --peer is A's LEARNED gossip.
     let mut node_f = Kid::new();
-    drop(guard_rpc_f);
-    node_f.spawn(
+    let (f_out1, f_err1) = node_f.spawn(
         "follower",
         &dir_f,
-        &rpc_f,
+        "127.0.0.1:0",
         None,
         Some(&gossip_a),
         "fol-join",
     );
-    wait_rpc_ready(&rpc_f);
+    let rpc_f = common::wait_listening_port(&f_out1, "node rpc listening on ", &f_err1);
     let f_hash = wait_tip(&rpc_f, A_TIP_H, 90, "full follower F backfill from A");
     assert_eq!(f_hash, a_tip_hash, "F must hold A's exact tip");
 
@@ -946,7 +939,10 @@ fn cone_snapshot_tail_reorg_end_to_end() {
     // 54-40=14 <= MAX_REORG_DEPTH; authority override executes the reorg.
     node_f.kill();
     wait_rpc_down(&rpc_f);
-    let (f_out2, _f_err2) = node_f.spawn(
+    // batch 34n 2b-i: SAME-PORT restart — the post-reorg tip assertions keep
+    // using rpc_f, so the respawn rebinds the LEARNED address explicitly
+    // (now pointed at B's learned gossip); the learn pins the rebind.
+    let (f_out2, f_err2) = node_f.spawn(
         "follower",
         &dir_f,
         &rpc_f,
@@ -954,7 +950,11 @@ fn cone_snapshot_tail_reorg_end_to_end() {
         Some(&gossip_b),
         "fol-reorg",
     );
-    wait_rpc_ready(&rpc_f);
+    let rpc_f2 = common::wait_listening_port(&f_out2, "node rpc listening on ", &f_err2);
+    assert_eq!(
+        rpc_f2, rpc_f,
+        "the same-port restart must rebind the learned rpc address"
+    );
     let f_hash2 = wait_tip(&rpc_f, B_TIP_H, 90, "F reorg onto B's taller branch");
     assert_eq!(
         f_hash2, b_tip_hash,
@@ -1080,7 +1080,10 @@ fn cone_snapshot_tail_reorg_end_to_end() {
     //       installing B's snapshot — by design.
     node_r.kill();
     wait_rpc_down(&rpc_r);
-    node_r.spawn(
+    // batch 34n 2b-i: SAME-PORT restart — the immobility observations below
+    // keep polling rpc_r, so the respawn rebinds the LEARNED address
+    // explicitly (now pointed at B's learned gossip); the learn pins it.
+    let (r_out2, r_err2) = node_r.spawn(
         "follower",
         &dir_r,
         &rpc_r,
@@ -1088,7 +1091,11 @@ fn cone_snapshot_tail_reorg_end_to_end() {
         Some(&gossip_b),
         "rep-follow-2",
     );
-    wait_rpc_ready(&rpc_r);
+    let rpc_r2 = common::wait_listening_port(&r_out2, "node rpc listening on ", &r_err2);
+    assert_eq!(
+        rpc_r2, rpc_r,
+        "the same-port restart must rebind the learned rpc address"
+    );
     let observe = Instant::now() + Duration::from_secs(12);
     while Instant::now() < observe {
         match tip_of_opt(&rpc_r) {
