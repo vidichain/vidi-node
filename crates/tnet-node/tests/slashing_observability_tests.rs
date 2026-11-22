@@ -58,10 +58,10 @@ impl Kid {
         // batch 15 M2 follow-up: every ordering node binds a gossip socket;
         // without an explicit --gossip two coexisting nodes race the hardcoded
         // 127.0.0.1:9212 default and the loser now exits 2 (fail-fast).
-        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve gossip port");
-        let gossip = format!("127.0.0.1:{}", l.local_addr().expect("gossip addr").port());
-        drop(l);
-        cmd.arg("--gossip").arg(gossip);
+        // batch 34n 2b-i: the gossip side also rides `:0` — the old
+        // reserve->drop->spawn handoff window is gone by construction, and
+        // this drill never needs the gossip address (no peer, no consumer).
+        cmd.arg("--gossip").arg("127.0.0.1:0");
         cmd.env("TN_TEST_SKIP_GPU", "1");
         cmd.stdout(Stdio::from(out));
         cmd.stderr(Stdio::from(err));
