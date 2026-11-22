@@ -150,6 +150,10 @@ pub enum ScoreEvent {
     /// Peer exceeded the gossip MSG_TXS rate cap (per peer ip, per window;
     /// P1-3, batch 13). Volume fault — see WEIGHT_TX_RATE_EXCESS.
     TxRateExcess,
+    /// Peer exceeded the gossip MSG_VOUCH rate cap (per peer ip, per window;
+    /// 34u-2b-i). Same volume-fault magnitude as the TXS backstop — see
+    /// WEIGHT_TX_RATE_EXCESS.
+    VouchRateExcess,
     /// Peer served a verified useful contribution.
     GoodBlock,
 }
@@ -162,6 +166,7 @@ impl ScoreEvent {
             ScoreEvent::StaleTip => WEIGHT_STALE_TIP,
             ScoreEvent::Timeout => WEIGHT_TIMEOUT,
             ScoreEvent::TxRateExcess => WEIGHT_TX_RATE_EXCESS,
+            ScoreEvent::VouchRateExcess => WEIGHT_TX_RATE_EXCESS,
             ScoreEvent::ContradictedAnnouncements => WEIGHT_CONTRADICTION,
             ScoreEvent::GoodBlock => WEIGHT_GOOD_BLOCK,
         }

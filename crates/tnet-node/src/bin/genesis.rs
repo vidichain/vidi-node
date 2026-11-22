@@ -89,6 +89,32 @@ fn gossip_txs_rate_admit_key(key: &[u8]) -> bool {
         .admit(now, key)
 }
 
+/// 34u-2b-i: gossip MSG_VOUCH rate limiter, per peer IP (120/min — the same
+/// magnitude as the MSG_TXS backstop; at 4,692 B/frame that is ~564 KB/min
+/// per peer). Every admitted frame takes the chain lock (verify + buffer),
+/// so the raw wire must be capped before it gets there.
+static GOSSIP_VOUCH_RATE: std::sync::OnceLock<Mutex<limits::RateLimiter>> =
+    std::sync::OnceLock::new();
+
+/// 34u-2b-i: one gossip MSG_VOUCH admission against the per-peer-ip window
+/// cap. False = over cap: the caller answers a typed NAK, scores the peer
+/// (VouchRateExcess), and the frame never reaches the verify/buffer gate.
+fn gossip_vouch_rate_admit(peer: SocketAddr) -> bool {
+    gossip_vouch_rate_admit_key(peer.ip().to_string().as_bytes())
+}
+
+/// 34u-2b-i: the same gate over an explicit key (the follower's single
+/// uplink channel keys on a fixed tag — one connection, so the window cap
+/// there is a per-connection cap by construction).
+fn gossip_vouch_rate_admit_key(key: &[u8]) -> bool {
+    let now = unix_now_s();
+    GOSSIP_VOUCH_RATE
+        .get_or_init(|| Mutex::new(limits::RateLimiter::new(120, 60)))
+        .lock()
+        .expect("gossip vouch rate limiter")
+        .admit(now, key)
+}
+
 // P2-7 (batch 13, B lane): the {"snapshot"} / {"cone"} verbs replay the whole
 // chain under the chain lock, so each carries (a) its own per-peer-IP E7 rate
 // limiter (60/min — a spam backstop, generous against honest sync traffic and
@@ -173,11 +199,11 @@ use tnet_core::v03::{
     vouch_id_v03, decode_vouch_v03, expected_base_fee, AssembleParams, BlockV03,
     BodyV03, SealCtx, SealRelease,
     SealV03, SealVerdict, SealedRange, TxV03, CHAIN_ID_TESTNET, FEES_ACTIVE, MAX_SEALS, MAX_TXS,
-    STATE_ROOT_EVERY, check_vouch_set, vouches_active_at,
+    STATE_ROOT_EVERY, check_vouch_set, vouches_active_at, VouchV03,
 };
 use tnet_core::wire_bin::{
     frame, hello_decode, hello_encode, unframe, MAX_FRAME, MSG_BLKS, MSG_BLOCK, MSG_GET, MSG_HELLO,
-    MSG_HIT, MSG_NAK, MSG_TIP, MSG_TXS, PROTOCOL_VERSION, ROLE_ARCHIVE, ROLE_FOLLOWER,
+    MSG_HIT, MSG_NAK, MSG_TIP, MSG_TXS, MSG_VOUCH, PROTOCOL_VERSION, ROLE_ARCHIVE, ROLE_FOLLOWER,
     ROLE_ORDERING, ROLE_PRUNED, ROLE_SOLO,
 };
 
@@ -2416,6 +2442,129 @@ fn broadcast_tx(ctx: &GossipCtx, face: &[u8]) {
     push_to_accept_peers(ctx, &f);
 }
 
+/// Ordering-side: push one verified vouch face (34u-2b-i) to every live fan
+/// EXCEPT `except` (the peer it arrived from — a vouch re-delivered to its
+/// source would bounce forever between two mutually-fanned orderings if
+/// both relayed blindly; the buffer's key dedup is the second belt).
+/// Receivers re-verify through `vouch_rx_core`, so a replay dies at the
+/// first buffered copy; throttled peers are skipped (E4), like TXS fan-out.
+fn broadcast_vouch(ctx: &GossipCtx, face: &[u8], except: Option<SocketAddr>) {
+    let f = frame(MSG_VOUCH, face);
+    push_to_accept_peers_except(ctx, &f, except);
+}
+
+/// [`push_to_accept_peers`] with an exclusion — the vouch relay must not
+/// echo a frame back to the peer it arrived from.
+fn push_to_accept_peers_except(ctx: &GossipCtx, f: &[u8], except: Option<SocketAddr>) {
+    let now = unix_now_s();
+    let mut fans = lock_ok(&ctx.fans);
+    fans.retain(|(a, w)| {
+        if Some(*a) == except {
+            return true;
+        }
+        if !matches!(
+            lock_ok(&ctx.scores).verdict_at(peer_id_of(*a), now),
+            peer_score::Verdict::Accept
+        ) {
+            return true;
+        }
+        let mut w = lock_ok(w);
+        w.write_all(f).is_ok()
+    });
+}
+
+/// Resolve a vouch target hash against the two carriable ancestors — the
+/// ONE resolution shared by the `{"vouch"}` RPC and the MSG_VOUCH gossip
+/// inbound (34u-2b-i), so the two faces cannot drift. `None` = not an
+/// ancestor this node can carry against.
+fn resolve_vouch_target(c: &Chain, block_hash: [u8; 32]) -> Option<u64> {
+    let tip = c.tip_height();
+    if c.tip_hash() == block_hash {
+        Some(tip)
+    } else if tip >= 1 && c.rows.last().map(|r| r.block.header.prev) == Some(block_hash) {
+        Some(tip - 1)
+    } else {
+        None
+    }
+}
+
+/// The typed refusal for a target [`resolve_vouch_target`] could not place:
+/// a hash the chain HOLDS below the carriable window is `too old`; anything
+/// else is `unknown` (never seen, or beyond a replica's row horizon —
+/// fail-closed either way).
+fn vouch_target_err(c: &Chain, block_hash: &[u8; 32]) -> &'static str {
+    match c.height_of_hash(block_hash) {
+        Some(h) if h < c.tip_height() => "vouch target too old",
+        _ => "vouch target unknown",
+    }
+}
+
+/// Verify one decoded vouch against THIS chain and take it into the
+/// bounded buffer (34u-2a). The single verify+store shared by the RPC and
+/// the gossip inbound. Caller holds the chain lock.
+fn vouch_verify_and_buffer(
+    c: &mut Chain,
+    target_height: u64,
+    v: &VouchV03,
+) -> Result<(usize, bool), String> {
+    let tip = c.tip_height();
+    let tip_hash = c.tip_hash();
+    let prev_of_tip = c.rows.last().map(|r| r.block.header.prev);
+    let Chain { state, vouch_buffer, .. } = &mut *c;
+    let state = &*state;
+    let pk_of = |a: &[u8; 33]| state.pubkeys.get(a).cloned();
+    let hash_at = move |h: u64| {
+        if h == tip {
+            Some(tip_hash)
+        } else if h + 1 == tip {
+            prev_of_tip
+        } else {
+            None
+        }
+    };
+    vouch_buffer.insert(tip, target_height, v, pk_of, hash_at)
+}
+
+/// Outcome of one inbound vouch face (`{"vouch"}` RPC and MSG_VOUCH gossip
+/// share it — 34u-2b-i).
+#[derive(Debug, PartialEq, Eq)]
+enum VouchRxOutcome {
+    /// Verified into the buffer; `count` is the buffered entry count after
+    /// the (idempotent) insert; `fresh == false` marks a duplicate
+    /// re-delivery — relay layers fan out ONLY fresh faces.
+    Buffered { count: usize, fresh: bool },
+    /// Refused — the string is the typed reason (bad vouch face / … too old
+    /// / … unknown / unregistered vouch signer / vouch signature invalid /
+    /// vouch target not within the window).
+    Dropped(String),
+    /// The carrying height (tip+1) is not activated: refused BEFORE any
+    /// parse. Nothing about the frame is read beyond its existence.
+    Inactive,
+}
+
+/// One inbound vouch face, node-side (34u-2b-i): the SAME criteria set for
+/// the `{"vouch"}` RPC and the MSG_VOUCH gossip relay. `active` is the
+/// activation verdict for the carrying height — the callers pass
+/// `vouches_active_at(tip + 1)`; tests inject explicit verdicts (the
+/// shipped constant is None and no test flips it). Caller holds the chain
+/// lock.
+fn vouch_rx_core(c: &mut Chain, active: bool, payload: &[u8]) -> VouchRxOutcome {
+    if !active {
+        return VouchRxOutcome::Inactive;
+    }
+    let v = match decode_vouch_v03(payload) {
+        Ok(v) => v,
+        Err(e) => return VouchRxOutcome::Dropped(format!("bad vouch face: {e}")),
+    };
+    match resolve_vouch_target(c, v.block_hash) {
+        None => VouchRxOutcome::Dropped(vouch_target_err(c, &v.block_hash).to_string()),
+        Some(target_height) => match vouch_verify_and_buffer(c, target_height, &v) {
+            Ok((count, fresh)) => VouchRxOutcome::Buffered { count, fresh },
+            Err(e) => VouchRxOutcome::Dropped(e),
+        },
+    }
+}
+
 /// The single mempool-admission gate for txs (RPC submit and gossip MSG_TXS
 /// share it, contract §3/§4): canonical decode (TX_MAX_BYTES-capped,
 /// trailing/truncation fail-closed), genesis fee rule (fail-closed to zero
@@ -2985,6 +3134,49 @@ fn ordering_conn_loop(mut r: BufReader<TcpStream>, peer: SocketAddr, ctx: Gossip
                         }
                         Ok(None) => {}
                         Err(e) => eprintln!("gossip: tx from {peer} rejected: {e}"),
+                    }
+                }
+            }
+            MSG_VOUCH => {
+                // 34u-2b-i: a relayed vouch face. Rate cap first (same
+                // magnitude as MSG_TXS — every admitted frame takes the
+                // chain lock for verify+buffer), then the SAME receive core
+                // the {"vouch"} RPC uses. ONLY a FRESH verified face relays
+                // onward — never to the source it arrived from (re-relaying
+                // duplicates or echoing the source would ping-pong between
+                // mutually-fanned orderings). Inactive heights drop silently
+                // (counted; no NAK, no parse).
+                if !gossip_vouch_rate_admit(peer) {
+                    {
+                        let mut w = lock_ok(&my_writer);
+                        let _ = send_frame(
+                            &mut w,
+                            MSG_NAK,
+                            b"vouch rate limited: over 120 MSG_VOUCH/min per peer ip",
+                        );
+                    }
+                    score_event(&ctx, peer, peer_score::ScoreEvent::VouchRateExcess);
+                } else {
+                    let outcome = {
+                        let mut c = lock_ok(&ctx.chain);
+                        let active = vouches_active_at(c.tip_height() + 1);
+                        vouch_rx_core(&mut c, active, &payload)
+                    };
+                    match outcome {
+                        VouchRxOutcome::Buffered { count, fresh } => {
+                            println!("gossip: vouch buffered (n={count}, fresh={fresh}) from {peer}");
+                            lock_ok(&ctx.metrics).vouch_rx_buffered();
+                            if fresh {
+                                broadcast_vouch(&ctx, &payload, Some(peer));
+                            }
+                        }
+                        VouchRxOutcome::Dropped(e) => {
+                            lock_ok(&ctx.metrics).vouch_rx_dropped();
+                            eprintln!("gossip: vouch from {peer} dropped: {e}");
+                        }
+                        VouchRxOutcome::Inactive => {
+                            lock_ok(&ctx.metrics).vouch_rx_inactive();
+                        }
                     }
                 }
             }
@@ -4148,6 +4340,39 @@ fn follower_conn_loop(mut r: BufReader<TcpStream>, ctx: GossipCtx) -> String {
                         }
                     }
                 }
+                MSG_VOUCH => {
+                    // 34u-2b-i: vouch relay from the ordering point — the
+                    // SAME receive core as the ordering face; a follower
+                    // never re-broadcasts (it has no fans), so the relay
+                    // chain always ends here. Inactive heights drop silently.
+                    if !gossip_vouch_rate_admit_key(b"uplink") {
+                        let _ = uplink_send(
+                            &ctx,
+                            MSG_NAK,
+                            b"vouch rate limited: over 120 MSG_VOUCH/min per peer ip",
+                        );
+                        score_uplink_event(&ctx, peer_score::ScoreEvent::VouchRateExcess);
+                    } else {
+                        let outcome = {
+                            let mut c = lock_ok(&ctx.chain);
+                            let active = vouches_active_at(c.tip_height() + 1);
+                            vouch_rx_core(&mut c, active, &payload)
+                        };
+                        match outcome {
+                            VouchRxOutcome::Buffered { count, fresh } => {
+                                println!("gossip: vouch buffered (n={count}, fresh={fresh}) from ordering");
+                                lock_ok(&ctx.metrics).vouch_rx_buffered();
+                            }
+                            VouchRxOutcome::Dropped(e) => {
+                                lock_ok(&ctx.metrics).vouch_rx_dropped();
+                                eprintln!("gossip: vouch dropped: {e}");
+                            }
+                            VouchRxOutcome::Inactive => {
+                                lock_ok(&ctx.metrics).vouch_rx_inactive();
+                            }
+                        }
+                    }
+                }
                 MSG_HIT | MSG_GET => {
                     eprintln!("gossip: mtype {mtype} to a follower ignored (Hit/Blk separation)");
                 }
@@ -4964,90 +5189,53 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                         serde_json::json!({"pool": {"size": c.mempool.len(), "ids": ids, "txs": txs}})
                     }
                     Some(k) if k == "vouch" => {
-                        // 34u-2a receive face: fail-closed BEFORE any decode
-                        // work while the carrying height (tip+1) is not
-                        // activated — no pre-warming, no parse of hostile
-                        // bytes on an inactive verb.
+                        // 34u-2a receive face; 34u-2b-i: the SAME core as the
+                        // MSG_VOUCH gossip relay (one criteria set, no
+                        // drift), and a FRESH verified face now fans out to
+                        // peers (the submit->MSG_TXS path's twin; duplicates
+                        // stay local). Fail-closed BEFORE any decode work
+                        // while the carrying height (tip+1) is not activated
+                        // — no pre-warming, no parse of hostile bytes on an
+                        // inactive verb.
                         let mut c = lock_ok(&ctx.chain);
-                        let tip = c.tip_height();
-                        if !vouches_active_at(tip + 1) {
+                        let active = vouches_active_at(c.tip_height() + 1);
+                        if !active {
                             serde_json::json!({
                                 "vouch": {"ok": false, "err": "vouches are not active at this height"}
                             })
                         } else {
                             let face_hex = req["vouch"]["face"].as_str().unwrap_or("");
-                            let parsed = match unhex(face_hex) {
-                                Err(e) => Err(format!("bad vouch face: bad hex: {e}")),
-                                Ok(buf) if buf.is_empty() => {
-                                    Err("bad vouch face: missing face".to_string())
-                                }
-                                Ok(buf) => decode_vouch_v03(&buf)
-                                    .map_err(|e| format!("bad vouch face: {e}")),
-                            };
-                            match parsed {
-                                Err(e) => {
-                                    serde_json::json!({"vouch": {"ok": false, "err": e}})
-                                }
-                                Ok(v) => {
-                                    // resolve the target against the two
-                                    // carriable ancestors (tip, tip-1); the
-                                    // face itself carries no height.
-                                    let tip_hash = c.tip_hash();
-                                    let prev_of_tip =
-                                        c.rows.last().map(|r| r.block.header.prev);
-                                    let resolved = if tip_hash == v.block_hash {
-                                        Some(tip)
-                                    } else if tip >= 1 && prev_of_tip == Some(v.block_hash) {
-                                        Some(tip - 1)
-                                    } else {
-                                        None
-                                    };
-                                    match resolved {
-                                        None => {
-                                            let err = match c.height_of_hash(&v.block_hash) {
-                                                Some(h) if h < tip => "vouch target too old",
-                                                _ => "vouch target unknown",
-                                            };
-                                            serde_json::json!({
-                                                "vouch": {"ok": false, "err": err}
-                                            })
-                                        }
-                                        Some(target_height) => {
-                                            // disjoint field borrows: the
-                                            // registry is read, the buffer is
-                                            // written
-                                            let Chain { state, vouch_buffer, .. } =
-                                                &mut *c;
-                                            let state = &*state;
-                                            let pk_of = |a: &[u8; 33]| {
-                                                state.pubkeys.get(a).cloned()
-                                            };
-                                            let hash_at = move |h: u64| {
-                                                if h == tip {
-                                                    Some(tip_hash)
-                                                } else if h + 1 == tip {
-                                                    prev_of_tip
-                                                } else {
-                                                    None
-                                                }
-                                            };
-                                            match vouch_buffer.insert(
-                                                tip,
-                                                target_height,
-                                                &v,
-                                                pk_of,
-                                                hash_at,
-                                            ) {
-                                                Ok(n) => serde_json::json!({
-                                                    "vouch": {"ok": true, "buffered": n}
-                                                }),
-                                                Err(e) => serde_json::json!({
-                                                    "vouch": {"ok": false, "err": e}
-                                                }),
+                            match unhex(face_hex) {
+                                Err(e) => serde_json::json!({
+                                    "vouch": {"ok": false, "err": format!("bad vouch face: bad hex: {e}")}
+                                }),
+                                Ok(buf) if buf.is_empty() => serde_json::json!({
+                                    "vouch": {"ok": false, "err": "bad vouch face: missing face"}
+                                }),
+                                Ok(buf) => match vouch_rx_core(&mut c, true, &buf) {
+                                    VouchRxOutcome::Buffered { count, fresh } => {
+                                        // fan-out AFTER the chain lock drops
+                                        // (broadcast takes the fans lock;
+                                        // lock-order leaf discipline)
+                                        drop(c);
+                                        if fresh {
+                                            if ctx.mode == Mode::Follower {
+                                                uplink_send(&ctx, MSG_VOUCH, &buf);
+                                            } else {
+                                                broadcast_vouch(&ctx, &buf, None);
                                             }
                                         }
+                                        serde_json::json!({
+                                            "vouch": {"ok": true, "buffered": count}
+                                        })
                                     }
-                                }
+                                    VouchRxOutcome::Dropped(e) => serde_json::json!({
+                                        "vouch": {"ok": false, "err": e}
+                                    }),
+                                    VouchRxOutcome::Inactive => {
+                                        unreachable!("active was true")
+                                    }
+                                },
                             }
                         }
                     }
@@ -9612,5 +9800,175 @@ mod block_index_tests {
         let got = c.height_of_hash(&h2).expect("h2 indexed");
         assert!(row_at(&c, got).is_some(), "an indexed hash is held");
         assert_eq!(got, c.tip_height());
+    }
+}
+
+#[cfg(test)]
+mod vouch_gossip_tests {
+    use super::*;
+    use tnet_core::keys;
+
+    fn signed_vouch(sk: &[u8], pk: &[u8], target: [u8; 32]) -> VouchV03 {
+        let mut v = VouchV03 {
+            signer: tnet_core::v03::addr_bytes_of_pk(pk),
+            block_hash: target,
+            sig: vec![],
+        };
+        tnet_core::v03::sign_vouch(sk, pk, &mut v).expect("vouch sign");
+        v
+    }
+
+    fn dropped_of(o: VouchRxOutcome) -> String {
+        match o {
+            VouchRxOutcome::Dropped(e) => e,
+            other => panic!("expected Dropped, got {other:?}"),
+        }
+    }
+
+    /// A fresh empty chain (tip 0, tip hash = the genesis anchor). Local
+    /// copy — the fee-floor tests' helper is module-private.
+    fn chain_empty() -> Chain {
+        Chain {
+            rows: vec![],
+            hashes: vec![],
+            state: StateV03::default(),
+            mempool: vec![],
+            mempool_ids: HashSet::new(),
+            snapshot_at: None,
+            snapshot_anchor: None,
+            vouch_buffer: Default::default(),
+            fee_prev_base: 0,
+            fee_prev_weight: 0,
+            hash_to_height: HashMap::new(),
+        }
+    }
+
+    /// 34u-2b-i: the receive core's judgments with the activation verdict
+    /// injected — the shipped `VOUCH_ACTIVATION_HEIGHT` stays None and no
+    /// test flips it. Gossip inbound drops with the SAME texts the
+    /// `{"vouch"}` RPC answers, because they are ONE code path. The
+    /// duplicate re-delivery comes back `fresh: false`: the relay layer's
+    /// loop-safety signal (never re-fan a duplicate).
+    #[test]
+    fn vouch_rx_core_judgements() {
+        let mut c = chain_empty();
+        let anchor = genesis_anchor().expect("anchor");
+        // inactive: refuse BEFORE any parse — garbage bytes still Inactive
+        assert!(matches!(
+            vouch_rx_core(&mut c, false, &[0xff; 128]),
+            VouchRxOutcome::Inactive
+        ));
+        // active + garbage: typed decode refusal
+        assert!(
+            dropped_of(vouch_rx_core(&mut c, true, &[1, 2, 3])).starts_with("bad vouch face"),
+            "a garbage face is a typed decode drop"
+        );
+        let (sk, pk) = keys::keypair_from_seed(&[0xE1u8; 32]);
+        // unregistered signer, VALID target (the anchor IS the tip hash at
+        // tip 0): resolution passes, registration refuses
+        let unregistered = signed_vouch(&sk, &pk, anchor);
+        let face = tnet_core::v03::encode_vouch_v03(&unregistered).expect("encode");
+        assert_eq!(
+            dropped_of(vouch_rx_core(&mut c, true, &face)),
+            "unregistered vouch signer"
+        );
+        // unknown target: not the tip hash, not the parent
+        let stray = signed_vouch(&sk, &pk, [9; 32]);
+        let stray_face = tnet_core::v03::encode_vouch_v03(&stray).expect("encode");
+        assert_eq!(
+            dropped_of(vouch_rx_core(&mut c, true, &stray_face)),
+            "vouch target unknown"
+        );
+        // register the signer: the SAME anchor-target face now buffers FRESH
+        c.state.pubkeys.insert(unregistered.signer, pk.clone());
+        assert_eq!(
+            vouch_rx_core(&mut c, true, &face),
+            VouchRxOutcome::Buffered { count: 1, fresh: true }
+        );
+        // loop safety at the buffer: the identical face re-delivered is
+        // idempotent and NOT fresh — the caller must not re-relay it
+        assert_eq!(
+            vouch_rx_core(&mut c, true, &face),
+            VouchRxOutcome::Buffered { count: 1, fresh: false }
+        );
+        // tampered signature: verification refuses before any buffering
+        let mut bad = signed_vouch(&sk, &pk, anchor);
+        bad.sig[0] ^= 0x01;
+        let bad_face = tnet_core::v03::encode_vouch_v03(&bad).expect("encode");
+        assert_eq!(
+            dropped_of(vouch_rx_core(&mut c, true, &bad_face)),
+            "vouch signature invalid"
+        );
+    }
+
+    /// 34u-2b-i: the relay NEVER echoes the frame back to the peer it
+    /// arrived from — the loop-safety invariant for mutually-fanned
+    /// orderings. A loopback fan receives the broadcast when it is not the
+    /// source, and nothing at all when it IS.
+    #[test]
+    fn vouch_relay_never_echoes_the_source() {
+        let dir = std::env::temp_dir().join(format!(
+            "vouchrelay_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let fan_addr = listener.local_addr().expect("addr");
+        let client = std::net::TcpStream::connect(fan_addr).expect("connect");
+        client
+            .set_read_timeout(Some(std::time::Duration::from_millis(700)))
+            .expect("read timeout");
+        let (server, _) = listener.accept().expect("accept");
+        let ctx = GossipCtx {
+            chain: Arc::new(Mutex::new(chain_empty())),
+            data: dir.clone(),
+            mode: Mode::Ordering,
+            miner_rpc: "127.0.0.1:1".to_string(),
+            verify_pool: vec![],
+            verify_allow_hosts: vec![],
+            wal: Arc::new(MempoolWal::new(dir.join("wal.jsonl"))),
+            uplink: Arc::new(Mutex::new(None)),
+            fans: Arc::new(Mutex::new(vec![(fan_addr, Arc::new(Mutex::new(server)))])),
+            gossip_addr: None,
+            scores: Arc::new(Mutex::new(peer_score::PeerScore::new())),
+            metrics: Arc::new(Mutex::new(metrics::NodeMetrics::new())),
+            uplink_peer: Arc::new(Mutex::new(None)),
+            gossip_conns: Arc::new(AtomicUsize::new(0)),
+            gossip_conns_per_addr: Arc::new(Mutex::new(HashMap::new())),
+        };
+        let face = vec![0xAAu8; 16]; // payload content is irrelevant to relay
+
+        // NOT the source: the fan receives the MSG_VOUCH frame
+        broadcast_vouch(&ctx, &face, None);
+        let mut reader = BufReader::new(client.try_clone().expect("clone"));
+        let mut lenb = [0u8; 4];
+        reader.read_exact(&mut lenb).expect("frame arrives");
+        let len = u32::from_le_bytes(lenb) as usize;
+        assert_eq!(len, (2 + face.len()) as usize, "frame carries the face");
+        let mut body = vec![0u8; len];
+        reader.read_exact(&mut body).expect("frame body");
+        assert_eq!(body[1], MSG_VOUCH, "the relayed frame is MSG_VOUCH");
+
+        // the source: nothing at all crosses the wire (read would block
+        // past the timeout if the echo bug existed)
+        broadcast_vouch(&ctx, &face, Some(fan_addr));
+        let mut sink = [0u8; 1];
+        match reader.read(&mut sink) {
+            Ok(0) => {} // closed without bytes: fine
+            Ok(_) => panic!("the source must not receive an echo"),
+            // Windows maps SO_RCVTIMEO expiry to TimedOut (10060); posix to
+            // WouldBlock — both mean "no echo within the window"
+            Err(e) => assert!(
+                matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ),
+                "timeout, not {e}"
+            ),
+        }
     }
 }

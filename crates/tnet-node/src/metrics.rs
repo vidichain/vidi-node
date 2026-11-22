@@ -312,6 +312,17 @@ pub struct NodeMetrics {
     /// check (malformed host:port) — kept distinct from allowlist drops so
     /// ops can tell broken shapes from foreign-endpoint nominations.
     verify_nominee_malformed_total: u64,
+    /// 34u-2b-i: inbound MSG_VOUCH frames dropped because the carrying
+    /// height (tip+1) is not activated — dropped BEFORE any parse.
+    vouch_rx_inactive_total: u64,
+    /// 34u-2b-i: inbound MSG_VOUCH frames that failed verify/resolve/decode
+    /// (bad face, unknown/too-old target, unregistered signer, bad
+    /// signature). Rate excess is a peer-score event, not counted here.
+    vouch_rx_dropped_total: u64,
+    /// 34u-2b-i: inbound MSG_VOUCH frames verified INTO the buffer (duplicate
+    /// re-delivery counts too — idempotent, so the count tracks frames, not
+    /// entries; `buffered` in the RPC answer tracks entries).
+    vouch_rx_buffered_total: u64,
     verify: VerifyHistogram,
     peer_count: u64,
     live_connections: u64,
@@ -341,6 +352,9 @@ impl NodeMetrics {
             tx_rejects: [0u64; TxRejectReason::COUNT],
             verify_nominee_dropped_total: 0,
             verify_nominee_malformed_total: 0,
+            vouch_rx_inactive_total: 0,
+            vouch_rx_dropped_total: 0,
+            vouch_rx_buffered_total: 0,
             verify: VerifyHistogram::new(),
             peer_count: 0,
             live_connections: 0,
@@ -391,6 +405,25 @@ impl NodeMetrics {
     /// here via `bump` — the policy is not bypassable at a call site.
     pub fn verify_nominee_malformed(&mut self) {
         bump(&mut self.verify_nominee_malformed_total);
+    }
+
+    /// One inbound MSG_VOUCH frame dropped by the activation gate — before
+    /// any parse (34u-2b-i). Saturates like every counter here via `bump`.
+    pub fn vouch_rx_inactive(&mut self) {
+        bump(&mut self.vouch_rx_inactive_total);
+    }
+
+    /// One inbound MSG_VOUCH frame that failed decode/resolve/verify
+    /// (34u-2b-i). Saturates like every counter here via `bump`.
+    pub fn vouch_rx_dropped(&mut self) {
+        bump(&mut self.vouch_rx_dropped_total);
+    }
+
+    /// One inbound MSG_VOUCH frame verified into the buffer (34u-2b-i;
+    /// idempotent re-delivery counts — frames, not entries). Saturates like
+    /// every counter here via `bump`.
+    pub fn vouch_rx_buffered(&mut self) {
+        bump(&mut self.vouch_rx_buffered_total);
     }
 
     // -- counters: reads ----------------------------------------------------
@@ -550,6 +583,11 @@ impl NodeMetrics {
                 "accept_total": self.tx_accept_total,
                 "reject_total": self.tx_reject_total(),
                 "reject_by_reason": tx_rejects,
+            },
+            "vouch_rx": {
+                "inactive_total": self.vouch_rx_inactive_total,
+                "dropped_total": self.vouch_rx_dropped_total,
+                "buffered_total": self.vouch_rx_buffered_total,
             },
             "verify_latency_ms": {
                 "bounds_ms": VERIFY_BOUNDS_MS,

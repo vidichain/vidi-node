@@ -407,6 +407,11 @@ fn mixed_sequence_ends_at_exact_numbers() {
                 "other": 0
             }
         },
+        "vouch_rx": {
+            "inactive_total": 0,
+            "dropped_total": 0,
+            "buffered_total": 0
+        },
         "verify_latency_ms": {
             "bounds_ms": [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024],
             "buckets": [1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0],

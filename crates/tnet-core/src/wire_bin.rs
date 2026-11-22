@@ -395,6 +395,11 @@ pub const MSG_HIT: u8 = 5;
 pub const MSG_NAK: u8 = 6;
 pub const MSG_GET: u8 = 7;
 pub const MSG_BLKS: u8 = 8;
+/// One standalone vouch face (batch 34u-2b-i): the exact bytes of
+/// [`crate::v03::encode_vouch_v03`] (fixed 4,692 B). Relayed node-to-node
+/// after a `{"vouch"}` RPC verifies and buffers it; receivers re-verify
+/// through the same criteria set before their own buffer takes it.
+pub const MSG_VOUCH: u8 = 9;
 
 /// Gossip Hello role byte (one per node mode; explicit modes, no inference).
 pub const ROLE_ORDERING: u8 = 0;

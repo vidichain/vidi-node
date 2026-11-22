@@ -19,14 +19,16 @@
 //! RUN MODE: `cargo test --test vouch_rpc_tests` (debug is fine).
 
 use serde_json::Value;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tnet_core::v03::{
-    addr_bytes_of_pk, encode_vouch_v03, genesis_anchor, sign_vouch, VouchV03,
+    addr_bytes_of_pk, encode_vouch_v03, genesis_anchor, sign_vouch, CHAIN_ID_TESTNET, VouchV03,
 };
+use tnet_core::wire_bin::{frame, hello_encode, unframe, MSG_HELLO, MSG_VOUCH,
+    PROTOCOL_VERSION, ROLE_FOLLOWER};
 
 mod common;
 
@@ -206,4 +208,91 @@ fn vouch_rpc_is_fail_closed_while_inactive() {
         "tip must answer after the hostile battery: {tip}"
     );
     println!("vouchrpc: gate precedes decode on all three faces; verb and node healthy");
+}
+
+/// One gossip wire frame reader (mempool_dos_drill's shape): 4-byte LE
+/// length, then the body; unframe splits ver/mtype/payload. A socket read
+/// timeout normalizes to a "silence" error — Windows maps SO_RCVTIMEO to
+/// TimedOut (10060) with a localized message, posix to WouldBlock.
+fn gossip_read_frame(s: &mut TcpStream) -> Result<(u8, Vec<u8>), String> {
+    let mut lenb = [0u8; 4];
+    if let Err(e) = s.read_exact(&mut lenb) {
+        return if matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ) {
+            Err("SILENCE: no frame within the window".into())
+        } else {
+            Err(format!("frame len: {e}"))
+        };
+    }
+    let len = u32::from_le_bytes(lenb) as usize;
+    if len < 2 {
+        return Err("frame length under 2".into());
+    }
+    let mut body = vec![0u8; len + 4];
+    body[..4].copy_from_slice(&lenb);
+    s.read_exact(&mut body[4..])
+        .map_err(|e| format!("frame body: {e}"))?;
+    let (_ver, mtype, payload) = unframe(&body).map_err(|e| format!("frame decode: {e}"))?;
+    Ok((mtype, payload.to_vec()))
+}
+
+/// 34u-2b-i: the gossip face of the same fail-closed shape — a handshaked
+/// peer sends ONE MSG_VOUCH frame while the activation height is None and
+/// the node must drop it SILENTLY (no NAK, no relay, no parse — the gate
+/// precedes decode on the wire face too), keep the connection healthy, and
+/// keep answering RPC. A hostile payload that would fail decode proves the
+/// silence is the GATE, not luck.
+#[test]
+fn vouch_gossip_frame_is_silently_dropped_while_inactive() {
+    let _fleet = common::FleetLock::acquire("vouch_rpc_tests");
+    let mut kids = Kids::new();
+    let dir = unique_dir("ordering-gossip");
+    let io = kids.spawn(&dir, "127.0.0.1:0", "ord-1");
+    let rpc = common::wait_listening_port(
+        &kids.nodes[io].stdout_path,
+        "node rpc listening on ",
+        &kids.nodes[io].stderr_path,
+    );
+    let gossip = common::wait_listening_port(
+        &kids.nodes[io].stdout_path,
+        "gossip listening on ",
+        &kids.nodes[io].stderr_path,
+    );
+
+    // gossip handshake: HELLO out, HELLO back (the ordering loop only
+    // processes frames from registered fans)
+    let mut s = TcpStream::connect(&gossip).expect("connect gossip");
+    s.set_read_timeout(Some(Duration::from_secs(10))).ok();
+    let hello = hello_encode(CHAIN_ID_TESTNET, PROTOCOL_VERSION, ROLE_FOLLOWER);
+    s.write_all(&frame(MSG_HELLO, &hello)).expect("send hello");
+    s.flush().expect("flush hello");
+    let (mtype, _) = gossip_read_frame(&mut s).expect("read hello reply");
+    assert_eq!(mtype, MSG_HELLO, "expected the node's hello reply");
+
+    // the probe frame: a payload that would FAIL decode if the node parsed
+    // it — silence can only come from the activation gate
+    s.write_all(&frame(MSG_VOUCH, &[0xff; 64]))
+        .expect("send vouch frame");
+    s.flush().expect("flush vouch frame");
+    // NO response of any kind within the window (a NAK or any relay would
+    // land here; the gate drops silently, counts, moves on)
+    s.set_read_timeout(Some(Duration::from_millis(1200))).ok();
+    match gossip_read_frame(&mut s) {
+        Err(e) => assert!(
+            e.contains("SILENCE"),
+            "expected a read timeout (silence), got: {e}"
+        ),
+        Ok((m, _)) => panic!("an inactive node must not answer a MSG_VOUCH frame, got mtype {m}"),
+    }
+    println!("vouchgossip: MSG_VOUCH dropped silently — the gate precedes the parse");
+
+    // the node is healthy and the connection still works: {"tip"} via RPC
+    let tip = rpc_call(&rpc, r#"{"tip":null}"#);
+    assert!(
+        tip.get("tip").is_some(),
+        "tip must answer after the silent drop: {tip}"
+    );
+    println!("vouchgossip: node alive after the drop; RPC untouched");
 }

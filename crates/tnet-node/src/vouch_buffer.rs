@@ -83,9 +83,12 @@ impl VouchBuffer {
 
     /// Verify-then-store one vouch. `tip` is the chain tip the vouch
     /// arrived at (the carrying height is `tip + 1`); `target_height` is
-    /// the RPC-resolved height whose hash the vouch signs. Returns the
-    /// buffered count after the call; a duplicate key is idempotent (same
-    /// count, stored entry untouched).
+    /// the RPC-resolved height whose hash the vouch signs. Returns
+    /// `(buffered_count, fresh)`: `fresh == false` marks an idempotent
+    /// re-delivery (same key already buffered — count unchanged, stored
+    /// entry untouched). The relay layer fans out ONLY fresh faces —
+    /// re-relaying duplicates would ping-pong between mutually-fanned
+    /// orderings forever.
     pub fn insert(
         &mut self,
         tip: u64,
@@ -93,11 +96,11 @@ impl VouchBuffer {
         v: &VouchV03,
         pk_of: impl Fn(&[u8; 33]) -> Option<Vec<u8>>,
         hash_at: impl Fn(u64) -> Option<[u8; 32]>,
-    ) -> Result<usize, String> {
+    ) -> Result<(usize, bool), String> {
         check_vouch_one(tip + 1, v, pk_of, hash_at)?;
         let key = (target_height, v.block_hash, v.signer);
         if self.entries.contains_key(&key) {
-            return Ok(self.entries.len());
+            return Ok((self.entries.len(), false));
         }
         if self.entries.len() >= self.cap {
             self.prune(tip);
@@ -110,7 +113,7 @@ impl VouchBuffer {
             }
         }
         self.entries.insert(key, v.clone());
-        Ok(self.entries.len())
+        Ok((self.entries.len(), true))
     }
 }
 
@@ -186,17 +189,24 @@ mod tests {
         // verified insert: two signers vouch for the tip (h=10) at tip=10
         let v1 = mk_vouch(&sk1, &pk1, [10; 32]);
         let v2 = mk_vouch(&sk2, &pk2, [10; 32]);
-        assert_eq!(buf.insert(10, 10, &v1, &pk_of, hash_at).expect("insert 1"), 1);
-        assert_eq!(buf.insert(10, 10, &v2, &pk_of, hash_at).expect("insert 2"), 2);
+        assert_eq!(
+            buf.insert(10, 10, &v1, &pk_of, hash_at).expect("insert 1"),
+            (1, true)
+        );
+        assert_eq!(
+            buf.insert(10, 10, &v2, &pk_of, hash_at).expect("insert 2"),
+            (2, true)
+        );
         assert_eq!(buf.len(), 2);
 
         // dedup: the same signer vouching for the SAME target again is
-        // idempotent — one entry, count unchanged
+        // idempotent — one entry, count unchanged, and NOT fresh (the
+        // relay layer must not re-fan a duplicate)
         let v1_again = mk_vouch(&sk1, &pk1, [10; 32]);
         assert_eq!(
             buf.insert(10, 10, &v1_again, &pk_of, hash_at)
                 .expect("dup insert"),
-            2
+            (2, false)
         );
         assert_eq!(buf.len(), 2);
     }
@@ -265,8 +275,10 @@ mod tests {
         assert_eq!(buf.len(), 2);
         // full: a third entry evicts the LOWEST target height (h=9)
         let vc = mk_vouch(&sk1, &pk1, [10; 32]);
-        let n = buf.insert(10, 10, &vc, &pk_of, hash_at).expect("evicting insert");
-        assert_eq!(n, 2);
+        let (n, fresh) = buf
+            .insert(10, 10, &vc, &pk_of, hash_at)
+            .expect("evicting insert");
+        assert_eq!((n, fresh), (2, true));
         assert_eq!(buf.len(), 2);
         // the survivor set is {h=10 entries}; the h=9 entry is gone.
         // (vc is a distinct signer target, so vb also survives.)
