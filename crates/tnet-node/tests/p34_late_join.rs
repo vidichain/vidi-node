@@ -98,19 +98,6 @@ impl Drop for ChildGuard {
     }
 }
 
-fn wait_rpc_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("p34: rpc {addr} not ready within 30s");
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
 fn rpc_call(addr: &str, body: &str) -> Result<Value, String> {
     let stream = TcpStream::connect(addr).map_err(|e| format!("rpc connect {addr}: {e}"))?;
     stream
@@ -226,27 +213,23 @@ fn p34_late_follower_backfills_then_follows() {
 
     let dir_o = unique_temp_dir("ordering");
     let dir_f = unique_temp_dir("late-follower");
-    let rpc_o_r = common::reserve_port();
-    let rpc_f_r = common::reserve_port();
-    let gossip_o_r = common::reserve_port();
-    let rpc_o = format!("127.0.0.1:{}", rpc_o_r.port());
-    let rpc_f = format!("127.0.0.1:{}", rpc_f_r.port());
-    let gossip_o = format!("127.0.0.1:{}", gossip_o_r.port());
-
+    // batch 34n 2b-ii: the ordering rides `:0` on both ports and BOTH
+    // addresses are learned off its own listening lines (bind precedes the
+    // print — the learn IS the readiness); the follower's --peer points at
+    // the learned gossip.
     let ordering_args: Vec<String> = vec![
         "--mode".into(),
         "ordering".into(),
         "--data".into(),
         dir_o.to_string_lossy().into_owned(),
         "--rpc".into(),
-        rpc_o.clone(),
+        "127.0.0.1:0".into(),
         "--gossip".into(),
-        gossip_o.clone(),
+        "127.0.0.1:0".into(),
     ];
-    drop(rpc_o_r);
-    drop(gossip_o_r);
-    let (ordering, _olog, _oerr) = spawn_node(exe, &ordering_args, &dir_o, "ordering");
-    wait_rpc_ready(&rpc_o);
+    let (ordering, olog, oerr) = spawn_node(exe, &ordering_args, &dir_o, "ordering");
+    let rpc_o = common::wait_listening_port(&olog, "node rpc listening on ", &oerr);
+    let gossip_o = common::wait_listening_port(&olog, "gossip listening on ", &oerr);
 
     // ---- the ordering runs alone for five blocks ----
     for h in 1..=5u64 {
@@ -264,19 +247,24 @@ fn p34_late_follower_backfills_then_follows() {
     assert_eq!(five_h, 5);
 
     // ---- NOW the late follower joins, empty at tip 0 ----
+    // batch 34n 2b-ii: the follower's rpc rides `:0` and is learned off its
+    // own listening line; its gossip listener has no consumer and rides
+    // `:0` explicitly (no hardcoded-default race); --peer is the ordering's
+    // LEARNED gossip address.
     let follower_args: Vec<String> = vec![
         "--mode".into(),
         "follower".into(),
         "--data".into(),
         dir_f.to_string_lossy().into_owned(),
         "--rpc".into(),
-        rpc_f.clone(),
+        "127.0.0.1:0".into(),
+        "--gossip".into(),
+        "127.0.0.1:0".into(),
         "--peer".into(),
         gossip_o.clone(),
     ];
-    drop(rpc_f_r);
     let (follower, _flog, ferr) = spawn_node(exe, &follower_args, &dir_f, "late-follower");
-    wait_rpc_ready(&rpc_f);
+    let rpc_f = common::wait_listening_port(&_flog, "node rpc listening on ", &ferr);
 
     // backfill: TIP cadence -> GET -> BLKS -> parity at 5 with the same hash
     let (h, hash) = wait_tips_equal(&rpc_o, &rpc_f, 5, 60);
