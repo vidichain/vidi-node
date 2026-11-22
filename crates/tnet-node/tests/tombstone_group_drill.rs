@@ -16,7 +16,8 @@
 //! path: an unfunded send passes admission, fails the template transition,
 //! is batch-evicted and tombstoned as its own (1-element) group -> a second
 //! restart keeps the pool empty. Helpers mirror e2e_soak_drill (proven
-//! fleet pattern: FleetLock, held port reservations, kill-on-drop nodes).
+//! fleet pattern: FleetLock, :0 binds with stdout-learned addresses,
+//! kill-on-drop nodes).
 
 mod common;
 
@@ -26,7 +27,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tnet_core::keys;
 use tnet_core::tx;
@@ -59,7 +60,7 @@ impl Kid {
         Kid { node: None }
     }
 
-    fn spawn(&mut self, mode: &str, data_dir: &Path, rpc: &str, gossip: Option<&str>, tag: &str) {
+    fn spawn(&mut self, mode: &str, data_dir: &Path, tag: &str) -> PathBuf {
         let stdout_path = data_dir.join(format!("{tag}-stdout.log"));
         let stderr_path = data_dir.join(format!("{tag}-stderr.log"));
         let out_file = std::fs::File::create(&stdout_path)
@@ -68,17 +69,14 @@ impl Kid {
             .unwrap_or_else(|e| panic!("create stderr log {:?}: {}", stderr_path, e));
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_vidid-genesis"));
         cmd.arg("--mode").arg(mode).arg("--data").arg(data_dir);
-        if let Some(g) = gossip {
-            cmd.arg("--gossip").arg(g);
-        } else {
-            // an ordering node without --gossip would bind the hardcoded
-            // default and race coexisting nodes — reserve an ephemeral port
-            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve gossip port");
-            let g = format!("127.0.0.1:{}", l.local_addr().expect("gossip addr").port());
-            drop(l);
-            cmd.arg("--gossip").arg(g);
-        }
-        cmd.arg("--rpc").arg(rpc);
+        // batch 15 M2 follow-up: every ordering node binds a gossip socket;
+        // without an explicit --gossip two coexisting nodes race the hardcoded
+        // 127.0.0.1:9212 default and the loser now exits 2 (fail-fast).
+        // batch 34n 2b-i: rpc and gossip both ride `:0` — the old
+        // reserve->drop->spawn handoff windows are gone by construction, and
+        // this drill never needs the gossip address (no peer, no consumer).
+        cmd.arg("--rpc").arg("127.0.0.1:0");
+        cmd.arg("--gossip").arg("127.0.0.1:0");
         cmd.env("TN_TEST_SKIP_GPU", "1");
         cmd.stdout(Stdio::from(out_file));
         cmd.stderr(Stdio::from(err_file));
@@ -86,6 +84,7 @@ impl Kid {
             .spawn()
             .unwrap_or_else(|e| panic!("spawn vidid-genesis (mode {mode}, tag {tag}): {e}"));
         self.node = Some(NodeProc { child });
+        stdout_path
     }
 
     fn kill(&mut self) {
@@ -141,19 +140,6 @@ fn rpc_raw(addr: &str, request: &str) -> Value {
     }
     serde_json::from_str(line)
         .unwrap_or_else(|e| panic!("bad rpc json for {request}: {e} ({line})"))
-}
-
-fn wait_rpc_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("rpc {addr} not ready within 30s");
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
 }
 
 fn pool_size(addr: &str) -> u64 {
@@ -408,18 +394,21 @@ fn tombstone_group_commit_drill() {
     let m_addr = addr_bytes_of_pk(&m_pk);
     let miner_hex = to_hex(&m_addr);
 
-    let guard_rpc = common::reserve_port();
-    let rpc_a = format!("127.0.0.1:{}", guard_rpc.port());
-
     let anchor = genesis_anchor().expect("genesis anchor");
     let mut prev: [u8; 32] = anchor;
     let mut prev_ts: u64 = 0;
     let mut hashes: BTreeMap<u64, [u8; 32]> = BTreeMap::new();
 
     let mut ord = Kid::new();
-    drop(guard_rpc);
-    ord.spawn("ordering", &dir_ord, &rpc_a, None, "ord-1");
-    wait_rpc_ready(&rpc_a);
+    // batch 34n 2b-i: `:0` + learn the real address off the node's own
+    // listening line (bind precedes the print — the learn IS the readiness;
+    // the reserve->drop->spawn window is gone by construction)
+    let stdout1 = ord.spawn("ordering", &dir_ord, "ord-1");
+    let rpc_a = common::wait_listening_port(
+        &stdout1,
+        "node rpc listening on ",
+        &dir_ord.join("ord-1-stderr.log"),
+    );
 
     // ---- phase 1: mine the seal run [1..=32], release it at h=33 ----
     for h in 1..=SEAL_LAST {
@@ -507,8 +496,12 @@ fn tombstone_group_commit_drill() {
 
     // ---- phase 3: restart -> the pool replays converged (no resurrects) ----
     ord.kill();
-    ord.spawn("ordering", &dir_ord, &rpc_a, None, "ord-2");
-    wait_rpc_ready(&rpc_a);
+    let stdout2 = ord.spawn("ordering", &dir_ord, "ord-2");
+    let rpc_a = common::wait_listening_port(
+        &stdout2,
+        "node rpc listening on ",
+        &dir_ord.join("ord-2-stderr.log"),
+    );
     assert_eq!(
         pool_size(&rpc_a),
         0,
@@ -561,8 +554,12 @@ fn tombstone_group_commit_drill() {
 
     // ---- phase 5: second restart — the evicted tx stays dead ----
     ord.kill();
-    ord.spawn("ordering", &dir_ord, &rpc_a, None, "ord-3");
-    wait_rpc_ready(&rpc_a);
+    let stdout3 = ord.spawn("ordering", &dir_ord, "ord-3");
+    let rpc_a = common::wait_listening_port(
+        &stdout3,
+        "node rpc listening on ",
+        &dir_ord.join("ord-3-stderr.log"),
+    );
     assert_eq!(
         pool_size(&rpc_a),
         0,
