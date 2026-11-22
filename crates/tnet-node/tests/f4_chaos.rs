@@ -101,19 +101,6 @@ impl Drop for ChildGuard {
     }
 }
 
-fn wait_rpc_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("f4: rpc {addr} not ready within 30s");
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
 fn rpc_call(addr: &str, body: &str) -> serde_json::Value {
     let stream = TcpStream::connect(addr).expect("f4: rpc connect");
     stream
@@ -193,23 +180,27 @@ fn f4_ledger_write_refusal_is_atomic_and_recoverable() {
     let exe = env!("CARGO_BIN_EXE_vidid-genesis");
 
     let dir = unique_temp_dir("ordering");
-    let rpc_r = common::reserve_port();
-    let gossip_r = common::reserve_port();
-    let rpc = format!("127.0.0.1:{}", rpc_r.port());
     let args = vec![
         "--mode".into(),
         "ordering".into(),
         "--data".into(),
         dir.to_string_lossy().into_owned(),
+        // batch 34n 2b-i: rpc and gossip both ride `:0` — the old
+        // reserve->drop->spawn handoff windows are gone by construction, and
+        // this drill never needs the gossip address (no peer, no consumer).
         "--rpc".into(),
-        rpc.clone(),
+        "127.0.0.1:0".into(),
         "--gossip".into(),
-        format!("127.0.0.1:{}", gossip_r.port()),
+        "127.0.0.1:0".into(),
     ];
-    drop(rpc_r);
-    drop(gossip_r);
     let (mut node, log) = spawn_node(exe, &args, &dir, "ordering");
-    wait_rpc_ready(&rpc);
+    // `:0` + learn the real address off the node's own listening line (bind
+    // precedes the print — the learn IS the readiness gate)
+    let rpc = common::wait_listening_port(
+        &log,
+        "node rpc listening on ",
+        &dir.join("ordering-stderr.log"),
+    );
 
     // two clean blocks
     for h in 1..=2u64 {
@@ -277,7 +268,14 @@ fn f4_ledger_write_refusal_is_atomic_and_recoverable() {
     // restart: the recovered ledger replays fully (no quarantine, no loss)
     drop(node);
     let (mut node2, log2) = spawn_node(exe, &args, &dir, "restart");
-    wait_rpc_ready(&rpc);
+    // batch 34n 2b-i: the restart rebinds a fresh `:0` port — learning the
+    // listening line IS the readiness gate; no rpc consumer exists after
+    // the restart, so the learned address is intentionally discarded
+    let _rpc_restart = common::wait_listening_port(
+        &log2,
+        "node rpc listening on ",
+        &dir.join("restart-stderr.log"),
+    );
     let replay = wait_file_contains(&log2, "genesis ledger replay:", 15);
     assert!(
         replay.contains("3 blocks ok (tip=3)"),
