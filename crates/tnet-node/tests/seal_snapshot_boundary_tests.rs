@@ -96,7 +96,6 @@ impl Kid {
         &mut self,
         mode: &str,
         data_dir: &Path,
-        rpc: &str,
         gossip: Option<&str>,
         peer: Option<&str>,
         tag: &str,
@@ -115,16 +114,16 @@ impl Kid {
             // batch 15 M2 follow-up: an ordering node without --gossip would
             // bind the hardcoded 127.0.0.1:9212 default, and two coexisting
             // nodes race it — the loser now exits 2 (fail-fast listeners).
-            // Reserve an ephemeral port per spawn; followers ignore the flag.
-            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve gossip port");
-            let g = format!("127.0.0.1:{}", l.local_addr().expect("gossip addr").port());
-            drop(l);
-            cmd.arg("--gossip").arg(g);
+            // batch 34n 2b-i: the no-consumer case rides `:0` directly.
+            cmd.arg("--gossip").arg("127.0.0.1:0");
         }
         if let Some(p) = peer {
             cmd.arg("--peer").arg(p);
         }
-        cmd.arg("--rpc").arg(rpc);
+        // batch 34n 2b-i: the rpc side always rides `:0` — the caller learns
+        // the real address off the node's own listening line (bind precedes
+        // the print; the reserve->drop->spawn window is gone by construction)
+        cmd.arg("--rpc").arg("127.0.0.1:0");
         cmd.env("TN_TEST_SKIP_GPU", "1");
         cmd.stdout(Stdio::from(out_file));
         cmd.stderr(Stdio::from(err_file));
@@ -189,19 +188,6 @@ fn rpc_raw(addr: &str, request: &str) -> Value {
     }
     serde_json::from_str(line)
         .unwrap_or_else(|e| panic!("bad rpc json for {request}: {e} ({line})"))
-}
-
-fn wait_rpc_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("rpc {addr} not ready within 30s");
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
 }
 
 fn u64_field(v: &Value, key: &str, ctx: &str) -> u64 {
@@ -491,24 +477,20 @@ fn bring_up_fleet(lock_name: &str) -> Fleet {
     std::fs::create_dir_all(&dir_ord).expect("ordering data dir");
     std::fs::create_dir_all(&dir_rep).expect("replica data dir");
 
-    let guard_rpc_a = common::reserve_port();
-    let guard_gos_a = common::reserve_port();
-    let guard_rpc_r = common::reserve_port();
-    let rpc_a = format!("127.0.0.1:{}", guard_rpc_a.port());
-    let gossip_a = format!("127.0.0.1:{}", guard_gos_a.port());
-    let rpc_r = format!("127.0.0.1:{}", guard_rpc_r.port());
-
     let anchor = genesis_anchor().expect("genesis anchor");
     let mut prev: [u8; 32] = anchor;
     let mut prev_ts: u64 = 0;
     let mut hashes: BTreeMap<u64, [u8; 32]> = BTreeMap::new();
 
     // ---- ordering up, mine h=1..=50 with NO seal released ----
+    // batch 34n 2b-i: both ports ride `:0`; BOTH addresses are learned off
+    // the node's own listening lines (bind precedes the print — the learn IS
+    // the readiness). the gossip address has a real consumer below (the
+    // rep-follow `--peer`), so it must be learned, not guessed.
     let mut ord = Kid::new();
-    drop(guard_rpc_a);
-    drop(guard_gos_a);
-    ord.spawn("ordering", &dir_ord, &rpc_a, Some(&gossip_a), None, "ord-1");
-    wait_rpc_ready(&rpc_a);
+    let (stdout_a, stderr_a) = ord.spawn("ordering", &dir_ord, Some("127.0.0.1:0"), None, "ord-1");
+    let rpc_a = common::wait_listening_port(&stdout_a, "node rpc listening on ", &stderr_a);
+    let gossip_a = common::wait_listening_port(&stdout_a, "gossip listening on ", &stderr_a);
     assert_eq!(
         tip_of(&rpc_a),
         (0, to_hex(&anchor)),
@@ -553,10 +535,12 @@ fn bring_up_fleet(lock_name: &str) -> Fleet {
         "ordering tip at fleet hand-off"
     );
 
+    // batch 34n 2b-i: the replica's rpc rides `:0` and is learned off its
+    // own listening line; its gossip listener has no consumer (None rides
+    // `:0`)
     let mut rep = Kid::new();
-    drop(guard_rpc_r);
-    rep.spawn("ordering", &dir_rep, &rpc_r, None, None, "rep-install");
-    wait_rpc_ready(&rpc_r);
+    let (stdout_r, stderr_r) = rep.spawn("ordering", &dir_rep, None, None, "rep-install");
+    let rpc_r = common::wait_listening_port(&stdout_r, "node rpc listening on ", &stderr_r);
     let apply_req = format!(
         r#"{{"snapshot_apply":{{"envelope":"{envelope}","root":"{root50_hex}","anchor":{anchor50}}}}}"#
     );
@@ -569,8 +553,10 @@ fn bring_up_fleet(lock_name: &str) -> Fleet {
         "snapshot_apply must succeed on an empty chain: {applied}"
     );
     rep.kill();
-    rep.spawn("follower", &dir_rep, &rpc_r, None, Some(&gossip_a), "rep-follow");
-    wait_rpc_ready(&rpc_r);
+    // second spawn on the same data dir: a fresh `:0` rpc port, learned
+    // anew; `--peer` is the ordering's LEARNED gossip address from above
+    let (stdout_f, stderr_f) = rep.spawn("follower", &dir_rep, None, Some(&gossip_a), "rep-follow");
+    let rpc_r = common::wait_listening_port(&stdout_f, "node rpc listening on ", &stderr_f);
     // the pre-seal tail [51..=52] must already be catch-up-clean (both drills
     // rely on the replica sitting exactly at JOIN_H before the seal block)
     let rep_hash = wait_tip(&rpc_r, JOIN_H, 90, "replica BLKS catch-up to the pre-seal tip");
