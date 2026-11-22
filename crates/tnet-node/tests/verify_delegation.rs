@@ -124,19 +124,6 @@ impl Drop for ChildGuard {
     }
 }
 
-fn wait_rpc_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("vdel: rpc {addr} not ready within 30s (node may have panicked at startup)");
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
 fn wait_file_contains(path: &Path, needle: &str, cap_secs: u64) -> String {
     let deadline = Instant::now() + Duration::from_secs(cap_secs);
     loop {
@@ -273,32 +260,27 @@ impl Drop for FakeMiner {
     }
 }
 
-/// Bind the reserved port and serve canned verify answers until the guard
-/// drops. Takes the reservation guard itself: the held listener drops on THIS
-/// thread immediately before the bind (microsecond window, the fc6-accepted
-/// shape) — an inline `reserve_port().port()` argument would keep the guard
-/// alive to the end of the statement and the bind would hit 10048.
-fn spawn_fake_miner(
-    port_r: common::ReservedPort,
-    cfg: Arc<Mutex<FakeCfg>>,
-    park: bool,
-) -> FakeMiner {
-    spawn_fake_miner_hb(port_r, cfg, park, 0)
+/// Direct-bind a free `:0` port and serve canned verify answers until the
+/// guard drops. batch 34n 2b-ii: the reserve->drop->bind handoff is gone —
+/// the bound socket IS the address (an in-process fake endpoint, nothing
+/// to race).
+fn spawn_fake_miner(cfg: Arc<Mutex<FakeCfg>>, park: bool) -> FakeMiner {
+    spawn_fake_miner_hb(cfg, park, 0)
 }
 
 /// V2-2 variant: stream `heartbeats` `{"vrb":...}` progress lines before the
 /// canned answer — exercises the ordering's line-loop reader.
 fn spawn_fake_miner_hb(
-    port_r: common::ReservedPort,
     cfg: Arc<Mutex<FakeCfg>>,
     park: bool,
     heartbeats: u32,
 ) -> FakeMiner {
-    let port = port_r.port();
-    drop(port_r);
-    let listener = TcpListener::bind(("127.0.0.1", port))
-        .unwrap_or_else(|e| panic!("vdel: fake miner bind {port}: {e}"));
-    let addr = format!("127.0.0.1:{port}");
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .unwrap_or_else(|e| panic!("vdel: fake miner bind: {e}"));
+    let addr = listener
+        .local_addr()
+        .expect("vdel: fake miner local_addr")
+        .to_string();
     let requests = Arc::new(AtomicUsize::new(0));
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let gate: Arc<Mutex<Option<mpsc::Receiver<()>>>> =
@@ -349,14 +331,17 @@ fn spawn_fake_miner_hb(
     }
 }
 
-/// An address that (almost certainly) refuses connections: reserve an
-/// ephemeral port, then release it. The microsecond re-hand race is
-/// acceptable for a drill; a would-be listener is still caught by the
-/// request-count assertions.
+/// An address that (almost certainly) refuses connections: bind a listener
+/// on `:0`, read the port, then DROP the listener — nothing listens there
+/// afterwards, and that is the point (the configured fallback the drills
+/// must never need). A semantic dead address, not a spawn port — the
+/// release race is the feature, implemented locally instead of via the
+/// fleet reserve helper (batch 34n 2b-ii). A would-be listener is still
+/// caught by the request-count assertions.
 fn dead_port() -> String {
-    let r = common::reserve_port();
-    let addr = format!("127.0.0.1:{}", r.port());
-    drop(r);
+    let l = TcpListener::bind("127.0.0.1:0").expect("vdel: dead-port bind");
+    let addr = l.local_addr().expect("vdel: dead-port addr").to_string();
+    drop(l);
     addr
 }
 
@@ -504,24 +489,21 @@ fn rig(exe: &str, fallback: Option<&FakeMiner>) -> Rig {
 }
 
 /// Rig variant with extra CLI args (V2 drills: `--verify-pool`, env gates).
+/// batch 34n 2b-ii: rpc rides `:0` and the address is learned off the node's
+/// own listening line (the learn IS the readiness); gossip has no consumer
+/// and rides `:0`.
 fn rig_with(exe: &str, fallback: Option<&FakeMiner>, extra: &[String]) -> Rig {
     let dir = unique_temp_dir("ordering");
-    let rpc_r = common::reserve_port();
-    let gossip_r = common::reserve_port();
-    let rpc = format!("127.0.0.1:{}", rpc_r.port());
-    let gossip = format!("127.0.0.1:{}", gossip_r.port());
     let mut args = vec![
         "--mode".to_string(),
         "ordering".to_string(),
         "--data".to_string(),
         dir.to_string_lossy().into_owned(),
         "--rpc".to_string(),
-        rpc.clone(),
+        "127.0.0.1:0".to_string(),
         "--gossip".to_string(),
-        gossip,
+        "127.0.0.1:0".to_string(),
     ];
-    drop(rpc_r);
-    drop(gossip_r);
     match fallback {
         Some(m) => {
             args.push("--miner-rpc".to_string());
@@ -534,7 +516,8 @@ fn rig_with(exe: &str, fallback: Option<&FakeMiner>, extra: &[String]) -> Rig {
     }
     args.extend_from_slice(extra);
     let (node, stdout_log) = spawn_ordering(exe, &args, &dir, "ordering");
-    wait_rpc_ready(&rpc);
+    let stderr_log = dir.join("ordering-stderr.log");
+    let rpc = common::wait_listening_port(&stdout_log, "node rpc listening on ", &stderr_log);
     let log = wait_file_contains(&stdout_log, "vidid-genesis v0.3 mode=ordering", 15);
     assert!(
         log.contains("test_skip_gpu=false"),
@@ -561,7 +544,7 @@ fn vdel_t1_primary_ok_accepts_without_fallback() {
     let toks = base_toks();
 
     let primary_cfg = FakeCfg::honest(Vec::new(), String::new(), String::new()); // filled below
-    let primary = spawn_fake_miner(common::reserve_port(), primary_cfg.clone(), false);
+    let primary = spawn_fake_miner(primary_cfg.clone(), false);
     let mut rig = rig(exe, None); // fallback: dead port — must never be hit
 
     let (tip_height, tip_hash) =
@@ -618,9 +601,9 @@ fn vdel_t1_primary_ok_accepts_without_fallback() {
 fn vdel_t2_semantic_reject_is_final() {
     let _fleet = common::FleetLock::acquire("vdel");
     let exe = env!("CARGO_BIN_EXE_vidid-genesis");
-    let primary = spawn_fake_miner(common::reserve_port(), FakeCfg::reject(), false);
+    let primary = spawn_fake_miner(FakeCfg::reject(), false);
     let fallback_cfg = FakeCfg::honest(Vec::new(), String::new(), String::new());
-    let fallback = spawn_fake_miner(common::reserve_port(), fallback_cfg.clone(), false);
+    let fallback = spawn_fake_miner(fallback_cfg.clone(), false);
     let mut rig = rig(exe, Some(&fallback));
 
     let (tip_height, tip_hash) =
@@ -677,7 +660,7 @@ fn vdel_t3_transport_failure_falls_back() {
     let _fleet = common::FleetLock::acquire("vdel");
     let exe = env!("CARGO_BIN_EXE_vidid-genesis");
     let fallback_cfg = FakeCfg::honest(Vec::new(), String::new(), String::new());
-    let fallback = spawn_fake_miner(common::reserve_port(), fallback_cfg.clone(), false);
+    let fallback = spawn_fake_miner(fallback_cfg.clone(), false);
     let mut rig = rig(exe, Some(&fallback));
 
     let (tip_height, tip_hash) =
@@ -754,7 +737,7 @@ fn vdel_t5_stale_race_loses_after_chain_advances() {
     let toks = base_toks();
 
     let primary_cfg = FakeCfg::honest(Vec::new(), String::new(), String::new());
-    let primary = spawn_fake_miner(common::reserve_port(), primary_cfg.clone(), true);
+    let primary = spawn_fake_miner(primary_cfg.clone(), true);
     let mut rig = rig(exe, None); // fallback dead: race drill must not need it
 
     let (tip_height, tip_hash) =
@@ -776,7 +759,7 @@ fn vdel_t5_stale_race_loses_after_chain_advances() {
     // B needs its own fast fake: block B's verify goes to B's advertised
     // address, so the parked primary never has to multiplex two blocks.
     let b_cfg = FakeCfg::honest(toks_b, ld_b, ps_b);
-    let fast = spawn_fake_miner(common::reserve_port(), b_cfg, false);
+    let fast = spawn_fake_miner(b_cfg, false);
 
     // Submit A in the background; wait until the primary has parked on it.
     let rpc_o = rig.ordering_rpc.clone();
@@ -844,7 +827,7 @@ fn vdel_t6_recompute_divergence_rejects() {
     let _fleet = common::FleetLock::acquire("vdel");
     let exe = env!("CARGO_BIN_EXE_vidid-genesis");
     let primary_cfg = FakeCfg::honest(Vec::new(), String::new(), String::new());
-    let primary = spawn_fake_miner(common::reserve_port(), primary_cfg.clone(), false);
+    let primary = spawn_fake_miner(primary_cfg.clone(), false);
     let mut rig = rig(exe, None);
 
     let (tip_height, tip_hash) =
@@ -889,7 +872,7 @@ fn vdel_t7_pool_endpoint_recovers_dead_primary_and_fallback() {
     let exe = env!("CARGO_BIN_EXE_vidid-genesis");
 
     let pool_cfg = FakeCfg::honest(Vec::new(), String::new(), String::new());
-    let pool = spawn_fake_miner(common::reserve_port(), pool_cfg.clone(), false);
+    let pool = spawn_fake_miner(pool_cfg.clone(), false);
     let extra = vec!["--verify-pool".to_string(), pool.addr.clone()];
     let mut rig = rig_with(exe, None, &extra); // --miner-rpc: dead port
 
@@ -945,7 +928,7 @@ fn vdel_t8_heartbeating_primary_accepts_without_fallback() {
     let toks = base_toks();
 
     let primary_cfg = FakeCfg::honest(Vec::new(), String::new(), String::new());
-    let primary = spawn_fake_miner_hb(common::reserve_port(), primary_cfg.clone(), false, 3);
+    let primary = spawn_fake_miner_hb(primary_cfg.clone(), false, 3);
     let mut rig = rig(exe, None); // fallback: dead port — must never be hit
 
     let (tip_height, tip_hash) =
