@@ -107,7 +107,12 @@ struct Kid {
 }
 
 impl Kid {
-    fn spawn(data_dir: &Path, rpc: &str, tag: &str) -> Kid {
+    /// batch 34n 2b-ii: rpc AND gossip both ride `:0` — the old reserve->drop
+    /// windows are gone by construction; the caller learns the real rpc
+    /// address off `log_path` via `common::wait_listening_port_within`
+    /// (heavy boots use caps of 120-300s). No gossip-address consumer exists
+    /// in this file.
+    fn spawn(data_dir: &Path, tag: &str) -> Kid {
         let log_path = data_dir.join(format!("{tag}-stdout.log"));
         let out = std::fs::File::create(&log_path).expect("stdout log");
         let err_path = data_dir.join(format!("{tag}-stderr.log"));
@@ -115,14 +120,12 @@ impl Kid {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_vidid-genesis"));
         cmd.arg("--mode").arg("ordering");
         cmd.arg("--data").arg(data_dir);
-        cmd.arg("--rpc").arg(rpc);
         // batch 15 M2 follow-up: every ordering node binds a gossip socket;
         // without an explicit --gossip two coexisting nodes race the hardcoded
         // 127.0.0.1:9212 default and the loser now exits 2 (fail-fast).
-        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve gossip port");
-        let gossip = format!("127.0.0.1:{}", l.local_addr().expect("gossip addr").port());
-        drop(l);
-        cmd.arg("--gossip").arg(gossip);
+        // batch 34n 2b-ii: the no-consumer case rides `:0` directly.
+        cmd.arg("--rpc").arg("127.0.0.1:0");
+        cmd.arg("--gossip").arg("127.0.0.1:0");
         cmd.env("TN_TEST_SKIP_GPU", "1");
         cmd.stdout(Stdio::from(out));
         cmd.stderr(Stdio::from(err));
@@ -195,22 +198,6 @@ fn rpc_raw(addr: &str, request: &str) -> Value {
         }
     }
     serde_json::from_str(line.trim()).expect("rpc json")
-}
-
-/// TCP-connect readiness. The node binds RPC only AFTER `load_chain` has
-/// finished (boot order in main(): load_chain -> WAL -> threads -> rpc
-/// bind), so a successful connect is the replay/install-done signal.
-fn wait_rpc_ready(addr: &str, cap_secs: u64) {
-    let deadline = Instant::now() + Duration::from_secs(cap_secs);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("rpc {addr} not ready within {cap_secs}s");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
 }
 
 fn tip_height_opt(addr: &str) -> Option<u64> {
@@ -442,13 +429,18 @@ fn sync_replay_10k() {
     let dir_data = base.join("data");
     std::fs::create_dir_all(&dir_base).expect("dir");
     std::fs::create_dir_all(&dir_data).expect("dir");
-    let rpc_guard = common::reserve_port();
-    let rpc_base = format!("127.0.0.1:{}", rpc_guard.port());
     let t0 = Instant::now();
-    let mut kid = Kid::spawn(&dir_base, &rpc_base, "base");
-    drop(rpc_guard);
+    let mut kid = Kid::spawn(&dir_base, "base");
+    // batch 34n 2b-ii: `:0` + learn the real address off the node's own
+    // listening line (bind precedes the print — the learn IS readiness);
+    // wait_log_line above/below keeps timing the same line for the report.
     let base_log = wait_log_line(&kid, t0, "node rpc listening on", 120);
-    wait_rpc_ready(&rpc_base, 120);
+    let rpc_base = common::wait_listening_port_within(
+        &kid.log_path,
+        "node rpc listening on ",
+        &kid.err_path,
+        120,
+    );
     let base_ready = t0.elapsed();
     assert_eq!(wait_tip(&rpc_base, 0, 30), 0);
     kid.kill();
@@ -484,11 +476,8 @@ fn sync_replay_10k() {
         let write = t0.elapsed();
         write_ms_total += write.as_secs_f64() * 1000.0;
 
-        let rpc_guard = common::reserve_port();
-        let rpc = format!("127.0.0.1:{}", rpc_guard.port());
         let t0 = Instant::now();
-        let mut kid = Kid::spawn(&dir_data, &rpc, &format!("boot{k:02}"));
-        drop(rpc_guard);
+        let mut kid = Kid::spawn(&dir_data, &format!("boot{k:02}"));
         let t_log = wait_log_line(
             &kid,
             t0,
@@ -496,7 +485,12 @@ fn sync_replay_10k() {
             300,
         );
         let t_bind = wait_log_line(&kid, t0, "node rpc listening on", 300);
-        wait_rpc_ready(&rpc, 300);
+        let rpc = common::wait_listening_port_within(
+            &kid.log_path,
+            "node rpc listening on ",
+            &kid.err_path,
+            300,
+        );
         let ready = t0.elapsed();
         let h = wait_tip(&rpc, k * 1000, 120);
         let tip = t0.elapsed();
@@ -659,11 +653,7 @@ fn snapshot_100k_leaf_install() {
     // right after bind) rather than a TCP probe: a connect attempt at a
     // not-yet-bound loopback port can ride a ~0.5s SYN retransmit backoff on
     // this box, which would smear every probe by half a second.
-    let wait_boot = |kid: &mut Kid,
-                     rpc: &str,
-                     t0: Instant|
-     -> Result<Duration, (Duration, String)> {
-        let _ = rpc;
+    let wait_boot = |kid: &mut Kid, t0: Instant| -> Result<Duration, (Duration, String)> {
         loop {
             if let Some(_st) = kid.try_wait() {
                 return Err((t0.elapsed(), kid.stderr_log()));
@@ -680,14 +670,13 @@ fn snapshot_100k_leaf_install() {
     };
 
     // (a) marker install @ 100k: the node must refuse to boot, loudly.
+    // batch 34n 2b-ii: this node never serves an rpc call (the boot must
+    // PANIC), so no address is learned at all.
     let dir_100k = base.join("install100k");
     let marker_bytes_100k = write_marker(&dir_100k, &env, &root);
-    let rpc_guard = common::reserve_port();
-    let rpc_a = format!("127.0.0.1:{}", rpc_guard.port());
     let t0 = Instant::now();
-    let mut kid_a = Kid::spawn(&dir_100k, &rpc_a, "install100k");
-    drop(rpc_guard);
-    let (died_at, stderr_a) = match wait_boot(&mut kid_a, &rpc_a, t0) {
+    let mut kid_a = Kid::spawn(&dir_100k, "install100k");
+    let (died_at, stderr_a) = match wait_boot(&mut kid_a, t0) {
         Ok(_) => panic!("100k marker install unexpectedly came up — cap model wrong"),
         Err(e) => e,
     };
@@ -701,11 +690,14 @@ fn snapshot_100k_leaf_install() {
     // is dropped server-side without a reply; record both ends verbatim.
     let dir_rpc = base.join("installrpc");
     std::fs::create_dir_all(&dir_rpc).expect("dir");
-    let rpc_guard = common::reserve_port();
-    let rpc_b = format!("127.0.0.1:{}", rpc_guard.port());
-    let mut kid_b = Kid::spawn(&dir_rpc, &rpc_b, "rpcinstall");
-    drop(rpc_guard);
+    let mut kid_b = Kid::spawn(&dir_rpc, "rpcinstall");
     let _ = wait_log_line(&mut kid_b, Instant::now(), "node rpc listening on", 120);
+    let rpc_b = common::wait_listening_port_within(
+        &kid_b.log_path,
+        "node rpc listening on ",
+        &kid_b.err_path,
+        120,
+    );
     let req_100k = serde_json::json!({
         "snapshot_apply": {
             "envelope": to_hex(&env),
@@ -736,12 +728,9 @@ fn snapshot_100k_leaf_install() {
         let (e, r) = big_state(k);
         let env_len = e.len() as u64;
         write_marker(&dir_bis, &e, &r);
-        let g = common::reserve_port();
-        let addr = format!("127.0.0.1:{}", g.port());
         let t0 = Instant::now();
-        let mut kid = Kid::spawn(&dir_bis, &addr, &format!("probe{k}"));
-        drop(g);
-        let out = wait_boot(&mut kid, &addr, t0);
+        let mut kid = Kid::spawn(&dir_bis, &format!("probe{k}"));
+        let out = wait_boot(&mut kid, t0);
         kid.kill();
         (out.is_ok(), env_len)
     };
@@ -775,12 +764,9 @@ fn snapshot_100k_leaf_install() {
     let (env_b, root_b) = big_state(lo);
     let dir_bound = base.join("boundary");
     let marker_bytes_b = write_marker(&dir_bound, &env_b, &root_b);
-    let rpc_guard = common::reserve_port();
-    let rpc_d = format!("127.0.0.1:{}", rpc_guard.port());
     let t0 = Instant::now();
-    let mut kid_d = Kid::spawn(&dir_bound, &rpc_d, "boundary");
-    drop(rpc_guard);
-    let t_install = wait_boot(&mut kid_d, &rpc_d, t0)
+    let mut kid_d = Kid::spawn(&dir_bound, "boundary");
+    let t_install = wait_boot(&mut kid_d, t0)
         .unwrap_or_else(|e| panic!("boundary install must come up: {}", e.1));
     assert!(kid_d.stdout_log().contains("snapshot fast-sync state installed at h=50"));
     kid_d.kill();
@@ -794,13 +780,16 @@ fn snapshot_100k_leaf_install() {
     let mut k_dead = lo;
     let k_up = loop {
         let (e, r) = big_state(k_dead);
-        let g = common::reserve_port();
-        let addr = format!("127.0.0.1:{}", g.port());
         let dir = base.join(format!("rpcprobe{k_dead}"));
         std::fs::create_dir_all(&dir).expect("dir");
-        let mut kid = Kid::spawn(&dir, &addr, &format!("rpc{k_dead}"));
-        drop(g);
-        let _ = wait_boot(&mut kid, &addr, Instant::now());
+        let mut kid = Kid::spawn(&dir, &format!("rpc{k_dead}"));
+        let _ = wait_boot(&mut kid, Instant::now());
+        let addr = common::wait_listening_port_within(
+            &kid.log_path,
+            "node rpc listening on ",
+            &kid.err_path,
+            120,
+        );
         let req = serde_json::json!({
             "snapshot_apply": {
                 "envelope": to_hex(&e),
@@ -830,13 +819,16 @@ fn snapshot_100k_leaf_install() {
         k_dead -= 16;
     };
     let (env_e, root_e) = big_state(k_up);
-    let rpc_guard = common::reserve_port();
-    let rpc_e = format!("127.0.0.1:{}", rpc_guard.port());
     let dir_e = base.join(format!("rpcapply{k_up}"));
     std::fs::create_dir_all(&dir_e).expect("dir");
-    let mut kid_e = Kid::spawn(&dir_e, &rpc_e, &format!("apply{k_up}"));
-    drop(rpc_guard);
+    let mut kid_e = Kid::spawn(&dir_e, &format!("apply{k_up}"));
     let _ = wait_log_line(&mut kid_e, Instant::now(), "node rpc listening on", 120);
+    let rpc_e = common::wait_listening_port_within(
+        &kid_e.log_path,
+        "node rpc listening on ",
+        &kid_e.err_path,
+        120,
+    );
     let req_e = serde_json::json!({
         "snapshot_apply": {
             "envelope": to_hex(&env_e),
@@ -988,11 +980,13 @@ fn seal_dense_1000_max() {
 
     let base = uniq_dir("scaleseal");
     std::fs::create_dir_all(&base).expect("dir");
-    let rpc_guard = common::reserve_port();
-    let rpc = format!("127.0.0.1:{}", rpc_guard.port());
-    let mut kid = Kid::spawn(&base, &rpc, "ord");
-    drop(rpc_guard);
-    wait_rpc_ready(&rpc, 120);
+    let mut kid = Kid::spawn(&base, "ord");
+    let rpc = common::wait_listening_port_within(
+        &kid.log_path,
+        "node rpc listening on ",
+        &kid.err_path,
+        120,
+    );
 
     let anchor = genesis_anchor().expect("anchor");
     let mut prev: [u8; 32] = anchor;

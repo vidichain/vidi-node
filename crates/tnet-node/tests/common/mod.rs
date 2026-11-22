@@ -85,7 +85,21 @@ pub fn reserve_port() -> ReservedPort {
 /// lesson: a bare wait hangs the gate and a bare panic names nothing).
 /// `marker` is the full line prefix, e.g. `"node rpc listening on "`.
 pub fn wait_listening_port(stdout_path: &PathBuf, marker: &str, stderr_path: &PathBuf) -> String {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    // 60s covers every standard boot; heavy drills (10k/50k-block replays)
+    // use the explicit-cap variant below (batch 34n 2b-ii).
+    wait_listening_port_within(stdout_path, marker, stderr_path, 60)
+}
+
+/// Additive variant: the same learner with an explicit deadline cap, for
+/// drills whose boot/replay phase legitimately runs longer than the standard
+/// 60s (scale_numbers 10k/50k-block boots, soak30 role rotations).
+pub fn wait_listening_port_within(
+    stdout_path: &PathBuf,
+    marker: &str,
+    stderr_path: &PathBuf,
+    cap_secs: u64,
+) -> String {
+    let deadline = Instant::now() + Duration::from_secs(cap_secs);
     loop {
         if let Ok(text) = std::fs::read_to_string(stdout_path) {
             for line in text.lines() {
@@ -111,7 +125,7 @@ pub fn wait_listening_port(stdout_path: &PathBuf, marker: &str, stderr_path: &Pa
                     .join("\n")
             };
             panic!(
-                "'{marker}' never appeared in stdout within 60s — stdout tail:\n{}\n--- stderr tail:\n{}",
+                "'{marker}' never appeared in stdout within {cap_secs}s — stdout tail:\n{}\n--- stderr tail:\n{}",
                 tail(stdout_path),
                 tail(stderr_path)
             );
