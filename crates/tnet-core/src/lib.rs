@@ -14,6 +14,9 @@
 pub mod fork_choice;
 pub mod keys;
 pub mod stake;
+/// Committee SELECTION for the vouch confidence policy (34u-3): a pure
+/// client/relay strategy — never a consensus rule; see the module docs.
+pub mod committee;
 /// v0.3 native consensus state (A2): bytes-native state machine + native state root.
 pub mod state_v03;
 pub mod tx;
