@@ -56,8 +56,13 @@ struct Kid {
 }
 
 impl Kid {
-    #[allow(clippy::too_many_arguments)]
-    fn spawn(&mut self, mode: &str, data_dir: &Path, rpc: &str, gossip: Option<&str>, peer: Option<&str>) {
+    fn spawn(
+        &mut self,
+        mode: &str,
+        data_dir: &Path,
+        gossip: Option<&str>,
+        peer: Option<&str>,
+    ) -> std::path::PathBuf {
         let stdout_path = data_dir.join("node.out.log");
         let stderr_path = data_dir.join("node.err.log");
         let out_file = std::fs::File::create(&stdout_path)
@@ -69,19 +74,19 @@ impl Kid {
         if let Some(g) = gossip {
             cmd.arg("--gossip").arg(g);
         } else {
-            // batch 15 M2 follow-up: an ordering node without --gossip would
-            // bind the hardcoded 127.0.0.1:9212 default, and two coexisting
-            // nodes race it — the loser now exits 2 (fail-fast listeners).
-            // Reserve an ephemeral port per spawn; followers ignore the flag.
-            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve gossip port");
-            let g = format!("127.0.0.1:{}", l.local_addr().expect("gossip addr").port());
-            drop(l);
-            cmd.arg("--gossip").arg(g);
+            // batch 15 M2 follow-up: a node without --gossip would bind the
+            // hardcoded 127.0.0.1:9212 default, and two coexisting nodes race
+            // it — the loser now exits 2 (fail-fast listeners).
+            // batch 34n 2b-i: the no-consumer case rides `:0` directly.
+            cmd.arg("--gossip").arg("127.0.0.1:0");
         }
         if let Some(p) = peer {
             cmd.arg("--peer").arg(p);
         }
-        cmd.arg("--rpc").arg(rpc);
+        // batch 34n 2b-i: the rpc side always rides `:0` — the caller learns
+        // the real address off the node's own listening line (bind precedes
+        // the print; the reserve->drop->spawn window is gone by construction)
+        cmd.arg("--rpc").arg("127.0.0.1:0");
         cmd.env("TN_TEST_SKIP_GPU", "1");
         cmd.stdout(Stdio::from(out_file));
         cmd.stderr(Stdio::from(err_file));
@@ -89,6 +94,7 @@ impl Kid {
             .spawn()
             .unwrap_or_else(|e| panic!("spawn vidid-genesis: {e}"));
         self.node = Some(NodeProc { child });
+        stdout_path
     }
 
     fn kill(&mut self) {
@@ -145,19 +151,6 @@ fn rpc_raw(addr: &str, request: &str) -> Value {
     }
     serde_json::from_str(line)
         .unwrap_or_else(|e| panic!("bad rpc json for {request}: {e} ({line})"))
-}
-
-fn wait_rpc_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("rpc {addr} not ready within 30s");
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
 }
 
 fn tip_of(addr: &str) -> (u64, String) {
@@ -320,24 +313,28 @@ fn header_first_follower_catchup_drill() {
     let dir_a = fresh_dir("relayord", uniq);
     let dir_f = fresh_dir("relayfol", uniq);
 
-    let guard_a = common::reserve_port();
-    let guard_g = common::reserve_port();
-    let guard_f = common::reserve_port();
-    let addr_a = format!("127.0.0.1:{}", guard_a.port());
-    let gossip_a = format!("127.0.0.1:{}", guard_g.port());
-    let addr_f = format!("127.0.0.1:{}", guard_f.port());
-
     let mut miner = [0u8; 33];
     miner[0] = 0x01;
     miner[1] = 0x5a;
     let miner_hex = to_hex(&miner);
 
-    // ordering mines ahead BEFORE the follower exists (the follower is born behind)
+    // batch 34n 2b-i: the ordering rides `:0` on both ports and BOTH
+    // addresses are learned off its own listening lines (bind precedes the
+    // print — the learn IS the readiness); the followers' --peer points at
+    // the learned gossip below.
     let mut src = Kid { node: None };
-    drop(guard_a);
-    drop(guard_g);
-    src.spawn("ordering", &dir_a, &addr_a, Some(&gossip_a), None);
-    wait_rpc_ready(&addr_a);
+    let stdout_a = src.spawn("ordering", &dir_a, Some("127.0.0.1:0"), None);
+    let addr_a = common::wait_listening_port(
+        &stdout_a,
+        "node rpc listening on ",
+        &dir_a.join("node.err.log"),
+    );
+    let gossip_a = common::wait_listening_port(
+        &stdout_a,
+        "gossip listening on ",
+        &dir_a.join("node.err.log"),
+    );
+    // ordering mines ahead BEFORE the follower exists (the follower is born behind)
     let mut prev_hex = genesis_anchor_hex();
     let mut prev_ts = 0u64;
     for _ in 1..=50u64 {
@@ -349,10 +346,15 @@ fn header_first_follower_catchup_drill() {
     // follower joins 50 behind: its first sync pull runs genesis-anchored
     // (no trusted header yet — per-block acceptance validates everything),
     // then the header-first gate takes over from its first local tip header.
+    // batch 34n 2b-i: the follower's rpc rides `:0` and is learned; gossip
+    // None rides `:0`; each restart relearns its fresh port.
     let mut fol = Kid { node: None };
-    drop(guard_f);
-    fol.spawn("follower", &dir_f, &addr_f, None, Some(&gossip_a));
-    wait_rpc_ready(&addr_f);
+    let stdout_f = fol.spawn("follower", &dir_f, None, Some(&gossip_a));
+    let addr_f = common::wait_listening_port(
+        &stdout_f,
+        "node rpc listening on ",
+        &dir_f.join("node.err.log"),
+    );
     let f_hash = wait_tip(&addr_f, 50, "follower initial sync");
     let a_hash = tip_of(&addr_a).1;
     assert_eq!(f_hash, a_hash, "follower must land on the ordering tip after initial sync");
@@ -365,8 +367,12 @@ fn header_first_follower_catchup_drill() {
         let hash = mine_one(&addr_a, &miner_hex, &prev_hex, &mut prev_ts);
         prev_hex = to_hex(&hash);
     }
-    fol.spawn("follower", &dir_f, &addr_f, None, Some(&gossip_a));
-    wait_rpc_ready(&addr_f);
+    let stdout_f2 = fol.spawn("follower", &dir_f, None, Some(&gossip_a));
+    let addr_f = common::wait_listening_port(
+        &stdout_f2,
+        "node rpc listening on ",
+        &dir_f.join("node.err.log"),
+    );
     let f_hash1 = wait_tip(&addr_f, 58, "gated BLKS batch (clean window)");
     assert_eq!(f_hash1, tip_of(&addr_a).1, "clean window must apply through the gate");
 
@@ -380,8 +386,12 @@ fn header_first_follower_catchup_drill() {
         let hash = mine_one(&addr_a, &miner_hex, &prev_hex, &mut prev_ts);
         prev_hex = to_hex(&hash);
     }
-    fol.spawn("follower", &dir_f, &addr_f, None, Some(&gossip_a));
-    wait_rpc_ready(&addr_f);
+    let stdout_f3 = fol.spawn("follower", &dir_f, None, Some(&gossip_a));
+    let addr_f = common::wait_listening_port(
+        &stdout_f3,
+        "node rpc listening on ",
+        &dir_f.join("node.err.log"),
+    );
     let f_hash2 = wait_tip(&addr_f, 70, "blind-spot fallback window");
     assert_eq!(f_hash2, tip_of(&addr_a).1, "fallback window must still reach the ordering tip");
 }
@@ -399,26 +409,27 @@ fn snapshot_replica_tail_replay_drill() {
     let dir_r = fresh_dir("snaprel_r", uniq);
     let dir_bad = fresh_dir("snaprel_bad", uniq);
 
-    let guard_a = common::reserve_port();
-    let guard_g = common::reserve_port();
-    let guard_r = common::reserve_port();
-    let guard_bad = common::reserve_port();
-    let addr_a = format!("127.0.0.1:{}", guard_a.port());
-    let gossip_a = format!("127.0.0.1:{}", guard_g.port());
-    let addr_r = format!("127.0.0.1:{}", guard_r.port());
-    let addr_bad = format!("127.0.0.1:{}", guard_bad.port());
-
     let mut miner = [0u8; 33];
     miner[0] = 0x01;
     miner[1] = 0x5a;
     let miner_hex = to_hex(&miner);
 
-    // ordering mines to the h=50 checkpoint
+    // batch 34n 2b-i: the ordering rides `:0` on both ports and BOTH
+    // addresses are learned off its own listening lines; the replicas'
+    // --peer points at the learned gossip below.
     let mut src = Kid { node: None };
-    drop(guard_a);
-    drop(guard_g);
-    src.spawn("ordering", &dir_a, &addr_a, Some(&gossip_a), None);
-    wait_rpc_ready(&addr_a);
+    let stdout_a = src.spawn("ordering", &dir_a, Some("127.0.0.1:0"), None);
+    let addr_a = common::wait_listening_port(
+        &stdout_a,
+        "node rpc listening on ",
+        &dir_a.join("node.err.log"),
+    );
+    let gossip_a = common::wait_listening_port(
+        &stdout_a,
+        "gossip listening on ",
+        &dir_a.join("node.err.log"),
+    );
+    // ordering mines to the h=50 checkpoint
     let mut prev_hex = genesis_anchor_hex();
     let mut prev_ts = 0u64;
     let mut h50_hash = [0u8; 32];
@@ -466,9 +477,14 @@ fn snapshot_replica_tail_replay_drill() {
         r#"{{"snapshot_apply":{{"envelope":"{envelope}","root":"{root}","anchor":{anchor}}}}}"#
     );
     let mut rep = Kid { node: None };
-    drop(guard_r);
-    rep.spawn("ordering", &dir_r, &addr_r, None, None);
-    wait_rpc_ready(&addr_r);
+    // batch 34n 2b-i: the replica's rpc rides `:0` and is learned; gossip
+    // None rides `:0` (no consumer in the install phase)
+    let stdout_r = rep.spawn("ordering", &dir_r, None, None);
+    let addr_r = common::wait_listening_port(
+        &stdout_r,
+        "node rpc listening on ",
+        &dir_r.join("node.err.log"),
+    );
     let applied = rpc_raw(&addr_r, &apply_req);
     assert_eq!(
         applied
@@ -485,8 +501,14 @@ fn snapshot_replica_tail_replay_drill() {
         "installed replica must re-serve a byte-identical envelope"
     );
     rep.kill();
-    rep.spawn("ordering", &dir_r, &addr_r, None, None);
-    wait_rpc_ready(&addr_r);
+    // batch 34n 2b-i: the marker-restart rebinds a fresh `:0` port, learned
+    // anew (no external consumer — only this test dials it)
+    let stdout_r2 = rep.spawn("ordering", &dir_r, None, None);
+    let addr_r = common::wait_listening_port(
+        &stdout_r2,
+        "node rpc listening on ",
+        &dir_r.join("node.err.log"),
+    );
     let resnap2 = rpc_raw(&addr_r, r#"{"snapshot":{"height":50}}"#);
     assert_eq!(
         resnap2.pointer("/snapshot/envelope").and_then(Value::as_str),
@@ -503,9 +525,13 @@ fn snapshot_replica_tail_replay_drill() {
         r#"{{"snapshot_apply":{{"envelope":"{envelope}","root":"{root}","anchor":{bad_anchor}}}}}"#
     );
     let mut rep_bad = Kid { node: None };
-    drop(guard_bad);
-    rep_bad.spawn("ordering", &dir_bad, &addr_bad, None, None);
-    wait_rpc_ready(&addr_bad);
+    // batch 34n 2b-i: the tampered replica's install phase is rpc-only
+    let stdout_bad = rep_bad.spawn("ordering", &dir_bad, None, None);
+    let addr_bad = common::wait_listening_port(
+        &stdout_bad,
+        "node rpc listening on ",
+        &dir_bad.join("node.err.log"),
+    );
     let applied_bad = rpc_raw(&addr_bad, &bad_req);
     assert_eq!(
         applied_bad
@@ -554,13 +580,23 @@ fn snapshot_replica_tail_replay_drill() {
         "self-consistent fake anchor installs (detection is the tail binding's job): {applied_fake}"
     );
     rep_bad.kill();
-    rep_bad.spawn("follower", &dir_bad, &addr_bad, None, Some(&gossip_a));
-    wait_rpc_ready(&addr_bad);
+    // batch 34n 2b-i: the follower re-role rides `:0` (learned anew); its
+    // --peer is the ordering's LEARNED gossip address
+    let stdout_bad2 = rep_bad.spawn("follower", &dir_bad, None, Some(&gossip_a));
+    let addr_bad = common::wait_listening_port(
+        &stdout_bad2,
+        "node rpc listening on ",
+        &dir_bad.join("node.err.log"),
+    );
 
     // both replicas connect as followers; ordering mines the tail 51..=100
     rep.kill();
-    rep.spawn("follower", &dir_r, &addr_r, None, Some(&gossip_a));
-    wait_rpc_ready(&addr_r);
+    let stdout_r3 = rep.spawn("follower", &dir_r, None, Some(&gossip_a));
+    let addr_r = common::wait_listening_port(
+        &stdout_r3,
+        "node rpc listening on ",
+        &dir_r.join("node.err.log"),
+    );
 
     for _ in 51..=100u64 {
         let hash = mine_one(&addr_a, &miner_hex, &prev_hex, &mut prev_ts);
