@@ -61,6 +61,11 @@ pub const MAX_BATCH_OPS: usize = 256;
 pub const MAX_SEALS: usize = 4;
 /// Per-vouch body bytes: signer 33 + block_hash 32 + ML-DSA-87 signature 4627.
 pub const VOUCH_WIRE_BYTES: usize = 33 + 32 + keys::SIG_LEN;
+/// Standalone vouch face cap (RPC `{"vouch"}` transport boundary, batch
+/// 34u-2a) — the face is FIXED-SIZE, so the cap is the exact length; a face
+/// over it is refused before any parsing, and `r.done()` closes the
+/// under-length/trailing side at decode.
+pub const VOUCH_MAX_BYTES: usize = VOUCH_WIRE_BYTES;
 /// The vouch face's byte budget inside a block body: 1/4 of [`MAX_BLOCK_BYTES`]
 /// (80 KiB). The remaining 3/4 stays with txs and seals — vouches may not eat
 /// the car (batch 34q; frozen once vouches activate).
@@ -927,6 +932,48 @@ pub fn vouch_id_v03(v: &VouchV03) -> Result<[u8; 32], String> {
     Ok(sha(&vouch_face_bytes(v)?))
 }
 
+/// Standalone vouch wire (batch 34u-2a, the `{"vouch"}` RPC transport):
+/// exactly [`vouch_face_bytes`], length-pinned to [`VOUCH_MAX_BYTES`].
+pub fn encode_vouch_v03(v: &VouchV03) -> Result<Vec<u8>, String> {
+    let face = vouch_face_bytes(v)?;
+    if face.len() != VOUCH_MAX_BYTES {
+        return Err(format!(
+            "vouch face is {} bytes, != VOUCH_MAX_BYTES={VOUCH_MAX_BYTES} (fail-closed)",
+            face.len()
+        ));
+    }
+    Ok(face)
+}
+
+/// Standalone vouch face decode (batch 34u-2a): over-`VOUCH_MAX_BYTES`
+/// buffers are refused before any parsing (no allocation driven by
+/// attacker-declared lengths); the fixed-size parse plus `r.done()` close
+/// the truncated and trailing-byte sides.
+pub fn decode_vouch_v03(buf: &[u8]) -> Result<VouchV03, String> {
+    if buf.len() > VOUCH_MAX_BYTES {
+        return Err(format!(
+            "vouch face {} bytes exceeds VOUCH_MAX_BYTES={VOUCH_MAX_BYTES}",
+            buf.len()
+        ));
+    }
+    let mut r = Reader::new(buf);
+    let signer = take33(&mut r, "vouch signer")?;
+    if signer[0] != 0x01 {
+        return Err("vouch signer ver byte != 0x01 (fail-closed)".into());
+    }
+    let block_hash = take32(&mut r, "vouch block_hash")?;
+    let sig = r
+        .take(keys::SIG_LEN, "vouch sig")
+        .map_err(b2s)?
+        .to_vec();
+    r.done().map_err(b2s)?;
+    Ok(VouchV03 {
+        signer,
+        block_hash,
+        sig,
+    })
+}
+
 /// Vouch signature message: DOMAIN_VOUCH || signer(33B) || block_hash(32B).
 pub fn vouch_msg_bytes(v: &VouchV03) -> Result<Vec<u8>, String> {
     let mut m = DOMAIN_VOUCH.as_bytes().to_vec();
@@ -980,30 +1027,41 @@ pub fn check_vouch_set(
         if !seen.insert(v.signer) {
             return Err("duplicate vouch signer".into());
         }
-        let pk = match pk_of(&v.signer) {
-            Some(pk) => pk,
-            None => return Err("unregistered vouch signer".into()),
-        };
-        match verify_vouch(v, &pk) {
-            Ok(true) => {}
-            Ok(false) => return Err("vouch signature invalid".into()),
-            Err(e) => return Err(format!("vouch signature invalid: {e}")),
-        }
-        let mut in_window = false;
-        for d in 1..=VOUCH_WINDOW {
-            if carrying_height < d {
-                break; // height - d underflows: that ancestor does not exist
-            }
-            if hash_at(carrying_height - d) == Some(v.block_hash) {
-                in_window = true;
-                break;
-            }
-        }
-        if !in_window {
-            return Err("vouch target not within the window".into());
-        }
+        check_vouch_one(carrying_height, v, &pk_of, &hash_at)?;
     }
     Ok(())
+}
+
+/// Single-vouch core of the production verify path (batch 34u-2a): the
+/// registered-signer, signature and window rules of [`check_vouch_set`]
+/// applied to ONE vouch — one implementation, so the block-set path and the
+/// node's vouch buffer cannot drift. The set-level concerns (face cap,
+/// duplicate signers) stay in [`check_vouch_set`]; the buffer-level dedup
+/// is the buffer's own key.
+pub fn check_vouch_one(
+    carrying_height: u64,
+    v: &VouchV03,
+    pk_of: impl Fn(&[u8; 33]) -> Option<Vec<u8>>,
+    hash_at: impl Fn(u64) -> Option<[u8; 32]>,
+) -> Result<(), String> {
+    let pk = match pk_of(&v.signer) {
+        Some(pk) => pk,
+        None => return Err("unregistered vouch signer".into()),
+    };
+    match verify_vouch(v, &pk) {
+        Ok(true) => {}
+        Ok(false) => return Err("vouch signature invalid".into()),
+        Err(e) => return Err(format!("vouch signature invalid: {e}")),
+    }
+    for d in 1..=VOUCH_WINDOW {
+        if carrying_height < d {
+            break; // height - d underflows: that ancestor does not exist
+        }
+        if hash_at(carrying_height - d) == Some(v.block_hash) {
+            return Ok(());
+        }
+    }
+    Err("vouch target not within the window".into())
 }
 
 // ---------------- codec: header / body / block ----------------
@@ -3978,6 +4036,60 @@ mod tests {
         // target (the genesis hash) still verifies; no underflow slips by
         let gen_target = mk_vouch(&sk1, &pk1, [1; 32]);
         assert_eq!(check_vouch_set(1, &[gen_target], &pk_of, &hash_at), Ok(()));
+    }
+
+    /// Batch 34u-2a: the standalone `{"vouch"}` transport codec — the face
+    /// is FIXED-SIZE (VOUCH_MAX_BYTES == the exact length), round-trips
+    /// byte-identically, and every hostile shape is a typed refusal:
+    /// over-long, truncated, trailing bytes (a short sig inside the cap
+    /// leaves unparsed bytes for `done()`), wrong sig length at encode, and
+    /// a wrong signer ver byte.
+    #[test]
+    fn vouch_codec_roundtrip_and_hostile_faces() {
+        let (sk, pk) = keys::keypair_from_seed(&[0xB1u8; 32]);
+        let mut v = VouchV03 {
+            signer: addr_bytes_of_pk(&pk),
+            block_hash: fake_hash(7),
+            sig: vec![],
+        };
+        sign_vouch(&sk, &pk, &mut v).expect("vouch sign");
+        let face = encode_vouch_v03(&v).expect("encode vouch");
+        assert_eq!(face.len(), VOUCH_MAX_BYTES);
+        assert_eq!(face, vouch_face_bytes(&v).expect("face bytes"));
+        assert_eq!(decode_vouch_v03(&face).expect("decode vouch"), v);
+
+        // over the cap: the exact face plus one trailing byte
+        let mut long = face.clone();
+        long.push(0x00);
+        assert!(decode_vouch_v03(&long).is_err(), "over-cap must refuse");
+
+        // truncated: one byte short dies on the sig take
+        assert!(
+            decode_vouch_v03(&face[..face.len() - 1]).is_err(),
+            "truncated face must refuse"
+        );
+
+        // wrong sig length at ENCODE (face bytes != the pinned cap)
+        let mut short_sig = v.clone();
+        short_sig.sig = vec![0u8; keys::SIG_LEN - 1];
+        assert!(encode_vouch_v03(&short_sig).is_err(), "short sig must refuse");
+
+        // trailing bytes INSIDE the cap: a hand-built face with a short sig
+        // parses 33+32+(SIG_LEN-1), then done() sees the buffer ended mid-sig
+        let mut hand = Vec::new();
+        hand.extend_from_slice(&v.signer);
+        hand.extend_from_slice(&v.block_hash);
+        hand.extend_from_slice(&vec![0u8; keys::SIG_LEN - 1]);
+        assert!(
+            decode_vouch_v03(&hand).is_err(),
+            "under-length face must refuse"
+        );
+
+        // wrong signer ver byte: typed refusal, never a parse accident
+        let mut bad_ver = face.clone();
+        bad_ver[0] = 0x02;
+        let err = decode_vouch_v03(&bad_ver).unwrap_err();
+        assert!(err.contains("ver byte"), "ver refusal: {err}");
     }
 
     /// Batch 34t: MAX_TXS=44 is the first-spend byte-fill number (34r

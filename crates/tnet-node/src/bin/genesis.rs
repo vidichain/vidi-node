@@ -50,6 +50,8 @@ mod snapshot;
 mod cone;
 #[path = "../header_relay.rs"]
 mod header_relay;
+#[path = "../vouch_buffer.rs"]
+mod vouch_buffer;
 #[path = "../limits.rs"]
 mod limits;
 // Lane B (2026-11-18): the tx-signature precheck with same-block first-spend
@@ -168,7 +170,8 @@ use tnet_core::v03::{
     decode_block_v03, decode_seal_v03, decode_tx_v03, encode_block_v03, encode_seal_v03,
     encode_tx_v03, genesis_anchor, merkle_root, pow_seed_v03, seal_id_v03, tx_id_v03,
     tx_root_of_body, tx_weight, validate_seal, validate_state_root_rule, validate_ts_v03,
-    vouch_id_v03, expected_base_fee, AssembleParams, BlockV03, BodyV03, SealCtx, SealRelease,
+    vouch_id_v03, decode_vouch_v03, expected_base_fee, AssembleParams, BlockV03,
+    BodyV03, SealCtx, SealRelease,
     SealV03, SealVerdict, SealedRange, TxV03, CHAIN_ID_TESTNET, FEES_ACTIVE, MAX_SEALS, MAX_TXS,
     STATE_ROOT_EVERY, check_vouch_set, vouches_active_at,
 };
@@ -345,6 +348,12 @@ struct Chain {
     hashes: Vec<[u8; 32]>,
     state: StateV03,
     mempool: Vec<TxV03>,
+    /// 34u-2a: the bounded, verified vouch receive buffer behind the
+    /// `{"vouch"}` RPC. Node-local runtime cache — NOT consensus state:
+    /// nothing reads it until 34u-2b wires template feeding, and pruning is
+    /// advisory (an entry past TTL is dead weight, never a correctness
+    /// input). Verified-before-stored by `check_vouch_one`; bounded by cap.
+    vouch_buffer: vouch_buffer::VouchBuffer,
     /// P1-3 (batch 13): incremental tx_id index over `mempool`. Admission
     /// dedupe used to rescan the whole pool (one body re-encode + hash per
     /// pooled tx per submit, O(pool) under the chain lock). Maintained at
@@ -754,6 +763,7 @@ fn load_chain(data: &Path) -> Chain {
         mempool_ids: HashSet::new(),
         snapshot_at: None,
         snapshot_anchor: None,
+        vouch_buffer: Default::default(),
         fee_prev_base: 0,
         fee_prev_weight: 0,
         hash_to_height: HashMap::new(),
@@ -1001,6 +1011,7 @@ fn install_snapshot_marker(data: &Path) -> Chain {
         mempool: vec![],
         mempool_ids: HashSet::new(),
         snapshot_at: Some(dec.height),
+        vouch_buffer: Default::default(),
         // batch 34i M2a: the schedule's carry-in comes from the ANCHOR FACE
         // (the only header a snapshot-booted chain retains): its base_fee and
         // its body weight — the face is an empty-body carrier, so the weight
@@ -1291,6 +1302,7 @@ fn replay_rows_upto(rows: &[Row], upto: u64) -> Result<StateV03, String> {
         mempool_ids: HashSet::new(),
         snapshot_at: None,
         snapshot_anchor: None,
+        vouch_buffer: Default::default(),
         fee_prev_base: 0,
         fee_prev_weight: 0,
         hash_to_height: HashMap::new(),
@@ -1882,6 +1894,11 @@ fn commit_row(
         hash,
         gpu_verified: gpu_flag,
     });
+    // 34u-2a: the tip advanced — drop vouch-buffer entries whose target fell
+    // out of the TTL horizon (node-local cache upkeep, never a correctness
+    // input; cheap at the cap of 1024). Live commit only: the replay path
+    // replays into a fresh, empty buffer.
+    c.vouch_buffer.prune(c.tip_height());
     println!(
         "ACCEPT h={} hash={} txs={} seals={} gpu={gpu_flag}",
         b.header.height,
@@ -3904,6 +3921,7 @@ fn execute_reorg(
         mempool_ids: HashSet::new(),
         snapshot_at: rebuilt.snapshot_at,
         snapshot_anchor: rebuilt.snapshot_anchor,
+        vouch_buffer: Default::default(),
         fee_prev_base: rebuilt.fee_prev_base,
         fee_prev_weight: rebuilt.fee_prev_weight,
         // batch 34k M2: the kept prefix's map from the rebuild — rolled-back
@@ -4415,7 +4433,8 @@ fn status_snapshot(i: &StatusInputs<'_>) -> serde_json::Value {
 /// Node RPC (contract §3): {"tip"} | {"hit"} | {"acct"} | {"pool"} |
 /// {"submit":{"tx":"<hex>"}} (T1-node tx entry) | {"template":{"seals":[...],
 /// "miner":"<hex66>"}} (T1-node miner template; seals/miner optional) |
-/// {"status":null} (E5 read-only snapshot). Hit
+/// {"vouch":{"face":"<hex vouch face>"}} (34u-2a receive face; fail-closed
+/// until the activation height) | {"status":null} (E5 read-only snapshot). Hit
 /// handling: ordering-family accepts through the choke point (then
 /// broadcasts); a follower forwards to its ordering peer when connected, and
 /// only degrades to a local acceptance when the uplink is dead.
@@ -4943,6 +4962,94 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                             })
                             .collect();
                         serde_json::json!({"pool": {"size": c.mempool.len(), "ids": ids, "txs": txs}})
+                    }
+                    Some(k) if k == "vouch" => {
+                        // 34u-2a receive face: fail-closed BEFORE any decode
+                        // work while the carrying height (tip+1) is not
+                        // activated — no pre-warming, no parse of hostile
+                        // bytes on an inactive verb.
+                        let mut c = lock_ok(&ctx.chain);
+                        let tip = c.tip_height();
+                        if !vouches_active_at(tip + 1) {
+                            serde_json::json!({
+                                "vouch": {"ok": false, "err": "vouches are not active at this height"}
+                            })
+                        } else {
+                            let face_hex = req["vouch"]["face"].as_str().unwrap_or("");
+                            let parsed = match unhex(face_hex) {
+                                Err(e) => Err(format!("bad vouch face: bad hex: {e}")),
+                                Ok(buf) if buf.is_empty() => {
+                                    Err("bad vouch face: missing face".to_string())
+                                }
+                                Ok(buf) => decode_vouch_v03(&buf)
+                                    .map_err(|e| format!("bad vouch face: {e}")),
+                            };
+                            match parsed {
+                                Err(e) => {
+                                    serde_json::json!({"vouch": {"ok": false, "err": e}})
+                                }
+                                Ok(v) => {
+                                    // resolve the target against the two
+                                    // carriable ancestors (tip, tip-1); the
+                                    // face itself carries no height.
+                                    let tip_hash = c.tip_hash();
+                                    let prev_of_tip =
+                                        c.rows.last().map(|r| r.block.header.prev);
+                                    let resolved = if tip_hash == v.block_hash {
+                                        Some(tip)
+                                    } else if tip >= 1 && prev_of_tip == Some(v.block_hash) {
+                                        Some(tip - 1)
+                                    } else {
+                                        None
+                                    };
+                                    match resolved {
+                                        None => {
+                                            let err = match c.height_of_hash(&v.block_hash) {
+                                                Some(h) if h < tip => "vouch target too old",
+                                                _ => "vouch target unknown",
+                                            };
+                                            serde_json::json!({
+                                                "vouch": {"ok": false, "err": err}
+                                            })
+                                        }
+                                        Some(target_height) => {
+                                            // disjoint field borrows: the
+                                            // registry is read, the buffer is
+                                            // written
+                                            let Chain { state, vouch_buffer, .. } =
+                                                &mut *c;
+                                            let state = &*state;
+                                            let pk_of = |a: &[u8; 33]| {
+                                                state.pubkeys.get(a).cloned()
+                                            };
+                                            let hash_at = move |h: u64| {
+                                                if h == tip {
+                                                    Some(tip_hash)
+                                                } else if h + 1 == tip {
+                                                    prev_of_tip
+                                                } else {
+                                                    None
+                                                }
+                                            };
+                                            match vouch_buffer.insert(
+                                                tip,
+                                                target_height,
+                                                &v,
+                                                pk_of,
+                                                hash_at,
+                                            ) {
+                                                Ok(n) => serde_json::json!({
+                                                    "vouch": {"ok": true, "buffered": n}
+                                                }),
+                                                Err(e) => serde_json::json!({
+                                                    "vouch": {"ok": false, "err": e}
+                                                }),
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     Some(k) if k == "block" => {
                         // C4/P3-4: face of the block at height h — the chain-
@@ -7272,6 +7379,7 @@ mod e5_status_tests {
             mempool_ids: HashSet::new(),
             snapshot_at: None,
             snapshot_anchor: None,
+            vouch_buffer: Default::default(),
             fee_prev_base: 0,
             fee_prev_weight: 0,
             hash_to_height: HashMap::new(),
@@ -7292,6 +7400,7 @@ mod e5_status_tests {
             mempool_ids: HashSet::new(),
             snapshot_at: Some(50),
             snapshot_anchor: None,
+            vouch_buffer: Default::default(),
             fee_prev_base: 1000,
             fee_prev_weight: 0,
             hash_to_height: HashMap::new(),
@@ -9055,6 +9164,7 @@ mod fee_schedule_tests {
             mempool_ids: HashSet::new(),
             snapshot_at: Some(50),
             snapshot_anchor: None,
+            vouch_buffer: Default::default(),
             fee_prev_base: 1000,
             fee_prev_weight: 0,
             hash_to_height: HashMap::new(),
@@ -9098,6 +9208,7 @@ mod mempool_fee_floor_tests {
             mempool_ids: HashSet::new(),
             snapshot_at: None,
             snapshot_anchor: None,
+            vouch_buffer: Default::default(),
             fee_prev_base: 0,
             fee_prev_weight: 0,
             hash_to_height: HashMap::new(),
@@ -9482,6 +9593,7 @@ mod block_index_tests {
             mempool_ids: HashSet::new(),
             snapshot_at: None,
             snapshot_anchor: None,
+            vouch_buffer: Default::default(),
             fee_prev_base: 0,
             fee_prev_weight: 0,
             hash_to_height: HashMap::new(),
