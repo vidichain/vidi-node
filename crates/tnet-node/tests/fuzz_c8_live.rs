@@ -61,11 +61,13 @@ impl Kid {
     /// (cheap CPU-only acceptance); `gpu_active = true` REMOVES it (the
     /// verify delegation chain runs for real — no GPU work happens, the
     /// recompute is delegated to the scripted endpoints).
+    /// batch 34n 2b-ii: rpc always rides `:0` (the caller learns the real
+    /// address off the returned stdout path); gossip None rides `:0`
+    /// directly (no consumer anywhere in this file).
     fn spawn(
         &mut self,
         mode: &str,
         data: &Path,
-        rpc: &str,
         gossip: Option<&str>,
         miner_rpc: Option<&str>,
         extra: &[String],
@@ -80,9 +82,15 @@ impl Kid {
             File::create(&stderr_log).unwrap_or_else(|e| panic!("create stderr log: {e}"));
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_vidid-genesis"));
         cmd.arg("--mode").arg(mode).arg("--data").arg(data);
-        cmd.arg("--rpc").arg(rpc);
+        cmd.arg("--rpc").arg("127.0.0.1:0");
         if let Some(g) = gossip {
             cmd.arg("--gossip").arg(g);
+        } else {
+            // batch 15 M2 follow-up: a node without --gossip would bind the
+            // hardcoded 127.0.0.1:9212 default, and two coexisting nodes race
+            // it (the loser now exits 2, fail-fast listeners).
+            // batch 34n 2b-ii: the no-consumer case rides `:0` directly.
+            cmd.arg("--gossip").arg("127.0.0.1:0");
         }
         if let Some(m) = miner_rpc {
             cmd.arg("--miner-rpc").arg(m);
@@ -168,17 +176,6 @@ fn rpc_call(addr: &str, body: &str, read_timeout: Duration) -> Value {
         .unwrap_or_else(|e| panic!("rpc {addr}: bad json for {body}: {e} ({line})"))
 }
 
-fn wait_rpc_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        assert!(Instant::now() < deadline, "rpc {addr} not ready within 30s");
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
 fn read_log(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
@@ -206,12 +203,17 @@ fn fresh_dir(label: &str) -> PathBuf {
     d
 }
 
-/// An address that (almost certainly) refuses connections: reserve an
-/// ephemeral port, then release it (the vdel drill's accepted shape).
+/// An address that (almost certainly) refuses connections: bind a listener
+/// on `:0`, read the port, then DROP the listener — nothing listens there
+/// afterwards, and that is the POINT (this is the node's `--miner-rpc` in
+/// the A/B drill: a deliberately-dead upstream the node must survive). This
+/// is a semantic dead address, not a spawn port — the release race is the
+/// feature, so it is implemented locally instead of via the fleet reserve
+/// helper (batch 34n 2b-ii).
 fn dead_port() -> String {
-    let r = common::reserve_port();
-    let addr = format!("127.0.0.1:{}", r.port());
-    drop(r);
+    let l = TcpListener::bind("127.0.0.1:0").expect("dead-port bind");
+    let addr = l.local_addr().expect("dead-port addr").to_string();
+    drop(l);
     addr
 }
 
@@ -254,15 +256,17 @@ impl Drop for EpHandle {
     }
 }
 
-/// Bind the reserved port and serve the scripted answers until the guard
-/// drops. Contract: the held reservation drops on THIS line before the bind
-/// (the fc6-accepted microsecond-window shape).
-fn spawn_endpoint(port_r: common::ReservedPort, cfg: EpCfg) -> EpHandle {
-    let port = port_r.port();
-    drop(port_r);
+/// Direct-bind a free `:0` port and serve the scripted answers until the
+/// guard drops. batch 34n 2b-ii: the reserve->drop->bind handoff is gone —
+/// the bound socket IS the address (an in-process fake endpoint, nothing
+/// to race).
+fn spawn_endpoint(cfg: EpCfg) -> EpHandle {
     let listener =
-        TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|e| panic!("ep bind {port}: {e}"));
-    let addr = format!("127.0.0.1:{port}");
+        TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("ep bind: {e}"));
+    let addr = listener
+        .local_addr()
+        .expect("ep local_addr")
+        .to_string();
     let requests = Arc::new(AtomicUsize::new(0));
     let (rel_tx, rel_rx) = mpsc::channel::<()>();
     let req_c = requests.clone();
@@ -450,24 +454,21 @@ fn get_tip(addr: &str) -> (u64, String) {
 /// every spawned ordering.
 const QUIET: Duration = Duration::from_secs(2);
 
-fn spawn_verify_node(
-    kid: &mut Kid,
-    rpc: &str,
-    gossip: &str,
-    miner_rpc: &str,
-    extra: &[String],
-) -> PathBuf {
+/// batch 34n 2b-ii: the verify node rides `:0` on rpc and `:0` on gossip
+/// (no gossip consumer); the caller learns the rpc address off the
+/// returned (stdout, stderr) pair — the learn IS the readiness gate.
+fn spawn_verify_node(kid: &mut Kid, miner_rpc: &str, extra: &[String]) -> (PathBuf, PathBuf) {
     let dir = fresh_dir(&format!("v{}", now_unix() as u64 % 100_000));
-    kid.spawn(
+    let stdout = kid.spawn(
         "ordering",
         &dir,
-        rpc,
-        Some(gossip),
+        None,
         Some(miner_rpc),
         extra,
         true, // GPU path ACTIVE: the verify delegation chain must run
         &[("TN_VERIFY_QUIET_SECS", QUIET.as_secs().to_string())],
-    )
+    );
+    (stdout, dir.join("node.err.log"))
 }
 
 // ===========================================================================
@@ -482,20 +483,16 @@ fn spawn_verify_node(
 #[test]
 fn c8_verify_chain_walks_hostile_endpoints_to_honest_tail() {
     let _fleet = common::FleetLock::acquire("c8_verify_chain_walks_hostile_endpoints_to_honest_tail");
-    let guard_rpc = common::reserve_port();
-    let guard_g = common::reserve_port();
-    let rpc = format!("127.0.0.1:{}", guard_rpc.port());
-    let gossip = format!("127.0.0.1:{}", guard_g.port());
 
     // hostile primary: accepts, reads, never answers
-    let ep_silent = spawn_endpoint(common::reserve_port(), EpCfg {
+    let ep_silent = spawn_endpoint(EpCfg {
         lines: Vec::new(),
         delay_ms: 0,
         honest: None,
     });
     // hostile fallback: junk lines (non-JSON, unrelated JSON, half JSON)
     // then eternal silence
-    let ep_garbage = spawn_endpoint(common::reserve_port(), EpCfg {
+    let ep_garbage = spawn_endpoint(EpCfg {
         lines: vec![
             l("totally not json"),
             l("{\"nope\":1}"),
@@ -506,33 +503,29 @@ fn c8_verify_chain_walks_hostile_endpoints_to_honest_tail() {
         honest: None,
     });
     // hostile pool[0]: a valid 2 MiB JSON line without vr/vrb keys, then silence
-    let ep_giant = spawn_endpoint(common::reserve_port(), EpCfg {
+    let ep_giant = spawn_endpoint(EpCfg {
         lines: vec![giant_json_line(2)],
         delay_ms: 100,
         honest: None,
     });
     // honest pool[1]: answers once the block under test is known
     let honest_cell: AnswerCell = Arc::new(Mutex::new(None));
-    let ep_honest = spawn_endpoint(common::reserve_port(), EpCfg {
+    let ep_honest = spawn_endpoint(EpCfg {
         lines: Vec::new(),
         delay_ms: 0,
         honest: Some(honest_cell.clone()),
     });
 
     let pool = format!("{},{}", ep_giant.addr, ep_honest.addr);
-    // ReservedPort contract: the held reservations drop on the lines
-    // immediately before the node binds.
-    drop(guard_rpc);
-    drop(guard_g);
     let mut kid = Kid { node: None };
-    let stdout_log = {
-        let r = rpc.clone();
-        let g = gossip.clone();
+    // batch 34n 2b-ii: rpc rides `:0` — the learn IS the readiness gate;
+    // gossip has no consumer and rides `:0` inside the spawn.
+    let (stdout_log, stderr_log) = {
         let m = ep_garbage.addr.clone(); // chain: silent -> garbage -> pool
         let p = pool.clone();
-        spawn_verify_node(&mut kid, &r, &g, &m, &["--verify-pool".to_string(), p])
+        spawn_verify_node(&mut kid, &m, &["--verify-pool".to_string(), p])
     };
-    wait_rpc_ready(&rpc);
+    let rpc = common::wait_listening_port(&stdout_log, "node rpc listening on ", &stderr_log);
 
     let (tip_height, tip_hash) = get_tip(&rpc);
     assert_eq!(tip_height, 0, "the chain must start empty");
@@ -587,37 +580,30 @@ fn c8_verify_chain_walks_hostile_endpoints_to_honest_tail() {
 #[test]
 fn c8_verify_heartbeat_flood_rearms_then_quiet_cuts() {
     let _fleet = common::FleetLock::acquire("c8_verify_heartbeat_flood_rearms_then_quiet_cuts");
-    let guard_rpc = common::reserve_port();
-    let guard_g = common::reserve_port();
-    let rpc = format!("127.0.0.1:{}", guard_rpc.port());
-    let gossip = format!("127.0.0.1:{}", guard_g.port());
 
     let flood_lines: Vec<Vec<u8>> = (0..20)
         .map(|i| l(&format!("{{\"vrb\":{{\"phase\":\"spin\",\"i\":{i}}}}}")))
         .collect();
-    let ep_flood = spawn_endpoint(common::reserve_port(), EpCfg {
+    let ep_flood = spawn_endpoint(EpCfg {
         lines: flood_lines,
         delay_ms: 150, // 20 x 150 ms = 3 s of liveness
         honest: None,
     });
     let honest_cell: AnswerCell = Arc::new(Mutex::new(None));
-    let ep_honest = spawn_endpoint(common::reserve_port(), EpCfg {
+    let ep_honest = spawn_endpoint(EpCfg {
         lines: Vec::new(),
         delay_ms: 0,
         honest: Some(honest_cell.clone()),
     });
 
-    // ReservedPort contract: drop before the node binds.
-    drop(guard_rpc);
-    drop(guard_g);
     let mut kid = Kid { node: None };
-    let stdout_log = {
-        let r = rpc.clone();
-        let g = gossip.clone();
+    // batch 34n 2b-ii: rpc rides `:0` — the learn IS the readiness gate;
+    // gossip has no consumer and rides `:0` inside the spawn.
+    let (stdout_log, stderr_log) = {
         let m = ep_honest.addr.clone(); // chain: flood (primary) -> honest
-        spawn_verify_node(&mut kid, &r, &g, &m, &[])
+        spawn_verify_node(&mut kid, &m, &[])
     };
-    wait_rpc_ready(&rpc);
+    let rpc = common::wait_listening_port(&stdout_log, "node rpc listening on ", &stderr_log);
 
     let (tip_height, tip_hash) = get_tip(&rpc);
     let (face, _hash, ld_hex, ps_hex, toks_v) =
@@ -670,46 +656,39 @@ fn c8_verify_heartbeat_flood_rearms_then_quiet_cuts() {
 #[test]
 fn c8_verify_all_hostile_chain_rejects_typed() {
     let _fleet = common::FleetLock::acquire("c8_verify_all_hostile_chain_rejects_typed");
-    let guard_rpc = common::reserve_port();
-    let guard_g = common::reserve_port();
-    let rpc = format!("127.0.0.1:{}", guard_rpc.port());
-    let gossip = format!("127.0.0.1:{}", guard_g.port());
 
     // invalid UTF-8: read_line errors immediately (fast transport error)
-    let ep_utf8 = spawn_endpoint(common::reserve_port(), EpCfg {
+    let ep_utf8 = spawn_endpoint(EpCfg {
         lines: vec![vec![0xff, 0xfe, b'x', b'y', 0x00]],
         delay_ms: 20,
         honest: None,
     });
-    let ep_junk = spawn_endpoint(common::reserve_port(), EpCfg {
+    let ep_junk = spawn_endpoint(EpCfg {
         lines: vec![l("garbage"), l("{\"vr\":{\"ok\":tr")],
         delay_ms: 40,
         honest: None,
     });
-    let ep_silent = spawn_endpoint(common::reserve_port(), EpCfg {
+    let ep_silent = spawn_endpoint(EpCfg {
         lines: Vec::new(),
         delay_ms: 0,
         honest: None,
     });
-    let ep_giant = spawn_endpoint(common::reserve_port(), EpCfg {
+    let ep_giant = spawn_endpoint(EpCfg {
         lines: vec![giant_json_line(1)],
         delay_ms: 50,
         honest: None,
     });
 
     let pool = format!("{},{}", ep_silent.addr, ep_giant.addr);
-    // ReservedPort contract: drop before the node binds.
-    drop(guard_rpc);
-    drop(guard_g);
     let mut kid = Kid { node: None };
-    let stdout_log = {
-        let r = rpc.clone();
-        let g = gossip.clone();
+    // batch 34n 2b-ii: rpc rides `:0` — the learn IS the readiness gate;
+    // gossip has no consumer and rides `:0` inside the spawn.
+    let (stdout_log, stderr_log) = {
         let m = ep_junk.addr.clone(); // chain: utf8 -> junk -> silent -> giant
         let p = pool.clone();
-        spawn_verify_node(&mut kid, &r, &g, &m, &["--verify-pool".to_string(), p])
+        spawn_verify_node(&mut kid, &m, &["--verify-pool".to_string(), p])
     };
-    wait_rpc_ready(&rpc);
+    let rpc = common::wait_listening_port(&stdout_log, "node rpc listening on ", &stderr_log);
 
     let (tip_height, tip_hash) = get_tip(&rpc);
     let (face, _hash, _ld, _ps, _toks) =
@@ -755,13 +734,9 @@ fn c8_verify_all_hostile_chain_rejects_typed() {
 #[test]
 fn c8_verify_garbage_lines_then_honest_answer_accepted() {
     let _fleet = common::FleetLock::acquire("c8_verify_garbage_lines_then_honest_answer_accepted");
-    let guard_rpc = common::reserve_port();
-    let guard_g = common::reserve_port();
-    let rpc = format!("127.0.0.1:{}", guard_rpc.port());
-    let gossip = format!("127.0.0.1:{}", guard_g.port());
 
     let honest_cell: AnswerCell = Arc::new(Mutex::new(None));
-    let ep_mixed = spawn_endpoint(common::reserve_port(), EpCfg {
+    let ep_mixed = spawn_endpoint(EpCfg {
         lines: vec![
             l("totally not json"),
             l("{\"nope\":1}"),
@@ -773,17 +748,14 @@ fn c8_verify_garbage_lines_then_honest_answer_accepted() {
         honest: Some(honest_cell.clone()),
     });
 
-    // ReservedPort contract: drop before the node binds.
-    drop(guard_rpc);
-    drop(guard_g);
     let mut kid = Kid { node: None };
-    let stdout_log = {
-        let r = rpc.clone();
-        let g = gossip.clone();
+    // batch 34n 2b-ii: rpc rides `:0` — the learn IS the readiness gate;
+    // gossip has no consumer and rides `:0` inside the spawn.
+    let (stdout_log, stderr_log) = {
         let d = dead_port(); // the fallback must NEVER be contacted
-        spawn_verify_node(&mut kid, &r, &g, &d, &[])
+        spawn_verify_node(&mut kid, &d, &[])
     };
-    wait_rpc_ready(&rpc);
+    let rpc = common::wait_listening_port(&stdout_log, "node rpc listening on ", &stderr_log);
 
     let (tip_height, tip_hash) = get_tip(&rpc);
     let (face, hash, ld_hex, ps_hex, toks_v) =
@@ -862,14 +834,6 @@ fn assemble_from_template(tpl: &Value, ts: u64) -> String {
 #[test]
 fn c8_snapshot_and_cone_verb_corpus() {
     let _fleet = common::FleetLock::acquire("c8_snapshot_and_cone_verb_corpus");
-    let guard_a = common::reserve_port();
-    let guard_ag = common::reserve_port();
-    let guard_b = common::reserve_port();
-    let guard_bg = common::reserve_port();
-    let addr_a = format!("127.0.0.1:{}", guard_a.port());
-    let gossip_a = format!("127.0.0.1:{}", guard_ag.port());
-    let addr_b = format!("127.0.0.1:{}", guard_b.port());
-    let gossip_b = format!("127.0.0.1:{}", guard_bg.port());
 
     let mut miner = [0u8; 33];
     miner[0] = 0x01;
@@ -877,21 +841,24 @@ fn c8_snapshot_and_cone_verb_corpus() {
     let miner_hex = to_hex(&miner);
 
     // ---- node A: mine to the h=50 checkpoint -----------------------------
+    // batch 34n 2b-ii: rpc rides `:0` — the learn IS the readiness gate;
+    // gossip rides `:0` (no consumer); --miner-rpc is the deliberately-dead
+    // address (dead_port's whole point).
     let dir_a = fresh_dir("c8a");
     let mut a = Kid { node: None };
-    drop(guard_a);
-    drop(guard_ag);
-    a.spawn(
-        "ordering",
-        &dir_a,
-        &addr_a,
-        Some(&gossip_a),
-        Some(&dead_port()),
-        &[],
-        false, // TN_TEST_SKIP_GPU=1: CPU-only chain build
-        &[],
+    let (stdout_a, stderr_a) = (
+        a.spawn(
+            "ordering",
+            &dir_a,
+            None,
+            Some(&dead_port()),
+            &[],
+            false, // TN_TEST_SKIP_GPU=1: CPU-only chain build
+            &[],
+        ),
+        dir_a.join("node.err.log"),
     );
-    wait_rpc_ready(&addr_a);
+    let addr_a = common::wait_listening_port(&stdout_a, "node rpc listening on ", &stderr_a);
     let mut prev_ts = 0u64;
     for h in 1..=50u64 {
         let tpl = template_call(&addr_a, &miner_hex);
@@ -1152,22 +1119,23 @@ fn c8_snapshot_and_cone_verb_corpus() {
     assert_alive(&mut a, &addr_a, "after the snapshot/cone corpus");
 
     // ---- node B: fresh replica; apply corpus BEFORE any legal install ------
+    // batch 34n 2b-ii: same `:0` + learn as node A.
     let dir_b = fresh_dir("c8b");
     let marker = dir_b.join("snapshot_state.json");
     let mut b = Kid { node: None };
-    drop(guard_b);
-    drop(guard_bg);
-    b.spawn(
-        "ordering",
-        &dir_b,
-        &addr_b,
-        Some(&gossip_b),
-        Some(&dead_port()),
-        &[],
-        false,
-        &[],
+    let (stdout_b, stderr_b) = (
+        b.spawn(
+            "ordering",
+            &dir_b,
+            None,
+            Some(&dead_port()),
+            &[],
+            false,
+            &[],
+        ),
+        dir_b.join("node.err.log"),
     );
-    wait_rpc_ready(&addr_b);
+    let addr_b = common::wait_listening_port(&stdout_b, "node rpc listening on ", &stderr_b);
 
     // state-free control on the EMPTY node: verify needs no state
     let far = rpc_call(&addr_b, &verify_req(&root, &proofs), Duration::from_secs(30));
@@ -1359,31 +1327,23 @@ fn c8_nominee_allowlist_gate_hostile_corpus_never_kills_the_hit() {
     let _fleet = common::FleetLock::acquire(
         "c8_nominee_allowlist_gate_hostile_corpus_never_kills_the_hit",
     );
-    let guard_rpc = common::reserve_port();
-    let guard_g = common::reserve_port();
-    let rpc = format!("127.0.0.1:{}", guard_rpc.port());
-    let gossip = format!("127.0.0.1:{}", guard_g.port());
 
     // the honest configured fallback: adjudicates every corpus hit
     let honest_cell: AnswerCell = Arc::new(Mutex::new(None));
-    let ep_honest = spawn_endpoint(common::reserve_port(), EpCfg {
+    let ep_honest = spawn_endpoint(EpCfg {
         lines: Vec::new(),
         delay_ms: 0,
         honest: Some(honest_cell.clone()),
     });
 
-    drop(guard_rpc);
-    drop(guard_g);
     let mut kid = Kid { node: None };
-    let stdout_log = {
-        let r = rpc.clone();
-        let g = gossip.clone();
+    // batch 34n 2b-ii: rpc rides `:0` — the learn IS the readiness gate;
+    // gossip has no consumer and rides `:0` inside the spawn.
+    let (stdout_log, stderr_log) = {
         let m = ep_honest.addr.clone(); // allow set = {127.0.0.1}
-        spawn_verify_node(&mut kid, &r, &g, &m, &[])
+        spawn_verify_node(&mut kid, &m, &[])
     };
-    let data_dir = stdout_log.parent().expect("stdout log has a parent").to_path_buf();
-    let stderr_log = data_dir.join("node.err.log");
-    wait_rpc_ready(&rpc);
+    let rpc = common::wait_listening_port(&stdout_log, "node rpc listening on ", &stderr_log);
 
     // fresh node: both counters start at zero (segment always present)
     let st = rpc_call(&rpc, r#"{"status":null}"#, Duration::from_secs(30));
