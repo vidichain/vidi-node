@@ -72,7 +72,13 @@ struct Kid {
 }
 
 impl Kid {
-    fn spawn(&mut self, mode: &str, data_dir: &Path, rpc: &str, gossip: Option<&str>, peer: Option<&str>) {
+    fn spawn(
+        &mut self,
+        mode: &str,
+        data_dir: &Path,
+        gossip: Option<&str>,
+        peer: Option<&str>,
+    ) -> PathBuf {
         let stdout_path = data_dir.join("node.out.log");
         let stderr_path = data_dir.join("node.err.log");
         let out_file = std::fs::File::create(&stdout_path)
@@ -83,11 +89,20 @@ impl Kid {
         cmd.arg("--mode").arg(mode).arg("--data").arg(data_dir);
         if let Some(g) = gossip {
             cmd.arg("--gossip").arg(g);
+        } else {
+            // batch 15 M2 follow-up: a node without --gossip would bind the
+            // hardcoded 127.0.0.1:9212 default, and two coexisting nodes race
+            // it (the loser now exits 2, fail-fast listeners).
+            // batch 34n 2b-i: the no-consumer case rides `:0` directly.
+            cmd.arg("--gossip").arg("127.0.0.1:0");
         }
         if let Some(p) = peer {
             cmd.arg("--peer").arg(p);
         }
-        cmd.arg("--rpc").arg(rpc);
+        // batch 34n 2b-i: the rpc side always rides `:0` — the caller learns
+        // the real address off the node's own listening line (bind precedes
+        // the print; the reserve->drop->spawn window is gone by construction)
+        cmd.arg("--rpc").arg("127.0.0.1:0");
         cmd.env("TN_TEST_SKIP_GPU", "1");
         cmd.stdout(Stdio::from(out_file));
         cmd.stderr(Stdio::from(err_file));
@@ -95,6 +110,7 @@ impl Kid {
             .spawn()
             .unwrap_or_else(|e| panic!("spawn vidid-genesis ({mode}): {e}"));
         self.node = Some(NodeProc { child });
+        stdout_path
     }
 
     fn kill(&mut self) {
@@ -151,19 +167,6 @@ fn rpc_raw(addr: &str, request: &str) -> Value {
     }
     serde_json::from_str(line)
         .unwrap_or_else(|e| panic!("bad rpc json for {request}: {e} ({line})"))
-}
-
-fn wait_rpc_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("rpc {addr} not ready within 30s");
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
 }
 
 // ---------------- small utilities ----------------
@@ -453,18 +456,22 @@ fn status_metrics(addr: &str) -> Value {
 fn pipelined_handshake_hello_and_get_both_get_served() {
     let _lock = common::FleetLock::acquire("pipelined_handshake_hello_and_get_both_get_served");
     let dir = unique_temp_dir("pipeline");
-    let rpc_l = common::reserve_port();
-    let gos_l = common::reserve_port();
-    let rpc = format!("127.0.0.1:{}", rpc_l.port());
-    let gossip = format!("127.0.0.1:{}", gos_l.port());
     let mut kid = Kid { node: None };
-    // ReservedPort contract: the guard's last act is dropping, at the
-    // statement immediately before spawn — holding it here would keep the
-    // port bound and the node would die on AddrInUse.
-    drop(rpc_l);
-    drop(gos_l);
-    kid.spawn("ordering", &dir, &rpc, Some(&gossip), None);
-    wait_rpc_ready(&rpc);
+    // batch 34n 2b-i: both ports ride `:0`; BOTH addresses are learned off
+    // the node's own listening lines (bind precedes the print — the learn IS
+    // the readiness). the gossip address has a real consumer below (the raw
+    // pipelined dial), so it must be learned, not guessed.
+    let stdout = kid.spawn("ordering", &dir, Some("127.0.0.1:0"), None);
+    let rpc = common::wait_listening_port(
+        &stdout,
+        "node rpc listening on ",
+        &dir.join("node.err.log"),
+    );
+    let gossip = common::wait_listening_port(
+        &stdout,
+        "gossip listening on ",
+        &dir.join("node.err.log"),
+    );
 
     // a real block so the pipelined GET has something true to answer with
     let anchor = genesis_anchor();
@@ -510,15 +517,20 @@ fn pipelined_handshake_hello_and_get_both_get_served() {
 fn four_bad_hits_ban_the_peer_at_the_gossip_door() {
     let _lock = common::FleetLock::acquire("four_bad_hits_ban_the_peer_at_the_gossip_door");
     let dir = unique_temp_dir("ban");
-    let rpc_l = common::reserve_port();
-    let gos_l = common::reserve_port();
-    let rpc = format!("127.0.0.1:{}", rpc_l.port());
-    let gossip = format!("127.0.0.1:{}", gos_l.port());
     let mut kid = Kid { node: None };
-    drop(rpc_l);
-    drop(gos_l);
-    kid.spawn("ordering", &dir, &rpc, Some(&gossip), None);
-    wait_rpc_ready(&rpc);
+    // batch 34n 2b-i: both ports ride `:0`; both addresses are learned off
+    // the node's own listening lines (the gossip address is dialed below)
+    let stdout = kid.spawn("ordering", &dir, Some("127.0.0.1:0"), None);
+    let rpc = common::wait_listening_port(
+        &stdout,
+        "node rpc listening on ",
+        &dir.join("node.err.log"),
+    );
+    let gossip = common::wait_listening_port(
+        &stdout,
+        "gossip listening on ",
+        &dir.join("node.err.log"),
+    );
 
     // pre-ban: the gossip door answers a fresh peer with a real handshake
     let mut sock = dial_ordering(&gossip);
@@ -568,15 +580,20 @@ fn throttled_peer_keeps_pull_but_loses_push_and_status_shows_metrics() {
     let _lock =
         common::FleetLock::acquire("throttled_peer_keeps_pull_but_loses_push_and_status_shows_metrics");
     let dir = unique_temp_dir("throttle");
-    let rpc_l = common::reserve_port();
-    let gos_l = common::reserve_port();
-    let rpc = format!("127.0.0.1:{}", rpc_l.port());
-    let gossip = format!("127.0.0.1:{}", gos_l.port());
     let mut kid = Kid { node: None };
-    drop(rpc_l);
-    drop(gos_l);
-    kid.spawn("ordering", &dir, &rpc, Some(&gossip), None);
-    wait_rpc_ready(&rpc);
+    // batch 34n 2b-i: both ports ride `:0`; both addresses are learned off
+    // the node's own listening lines (the gossip address is dialed below)
+    let stdout = kid.spawn("ordering", &dir, Some("127.0.0.1:0"), None);
+    let rpc = common::wait_listening_port(
+        &stdout,
+        "node rpc listening on ",
+        &dir.join("node.err.log"),
+    );
+    let gossip = common::wait_listening_port(
+        &stdout,
+        "gossip listening on ",
+        &dir.join("node.err.log"),
+    );
 
     let mut sock = dial_ordering(&gossip);
 
@@ -647,16 +664,27 @@ fn banned_uplink_is_not_reconnected_follower_side() {
     let _lock = common::FleetLock::acquire("banned_uplink_is_not_reconnected_follower_side");
     let dir = unique_temp_dir("uplinkban");
 
-    // the fake ordering the follower will dial
+    // the fake ordering the follower will dial. batch 34n 2b-i: this
+    // TcpListener stays AS IS — the listener is held (never dropped before
+    // the address is consumed), so there is no reserve->drop->spawn window;
+    // the fake-endpoint `:0`-direct-bind cleanup is 2b-ii, not this cut.
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake ordering");
     let peer_addr = listener.local_addr().expect("fake ordering addr").to_string();
 
-    let rpc_l = common::reserve_port();
-    let rpc = format!("127.0.0.1:{}", rpc_l.port());
     let mut kid = Kid { node: None };
-    drop(rpc_l);
-    kid.spawn("follower", &dir, &rpc, None, Some(&peer_addr));
-    wait_rpc_ready(&rpc);
+    // batch 34n 2b-i: the follower's rpc rides `:0` and the address is
+    // learned off its own listening line; its own gossip listener has no
+    // consumer, so it rides `:0` via the None branch; the learned
+    // peer_addr above is the real dial target.
+    let stdout = kid.spawn("follower", &dir, None, Some(&peer_addr));
+    // the learn IS the readiness gate; the follower's rpc address has no
+    // consumer (the drill drives it through the fake ordering socket), so
+    // it is intentionally discarded
+    let _rpc = common::wait_listening_port(
+        &stdout,
+        "node rpc listening on ",
+        &dir.join("node.err.log"),
+    );
 
     let anchor = genesis_anchor();
 
@@ -772,15 +800,22 @@ fn banned_uplink_is_not_reconnected_follower_side() {
 fn gossip_listener_caps_concurrent_connections_per_address() {
     let _lock = common::FleetLock::acquire("gossip_listener_caps_concurrent_connections_per_address");
     let dir = unique_temp_dir("peraddr");
-    let rpc_l = common::reserve_port();
-    let gos_l = common::reserve_port();
-    let rpc = format!("127.0.0.1:{}", rpc_l.port());
-    let gossip = format!("127.0.0.1:{}", gos_l.port());
     let mut kid = Kid { node: None };
-    drop(rpc_l);
-    drop(gos_l);
-    kid.spawn("ordering", &dir, &rpc, Some(&gossip), None);
-    wait_rpc_ready(&rpc);
+    // batch 34n 2b-i: both ports ride `:0`; both addresses are learned off
+    // the node's own listening lines (the gossip address is dialed below)
+    let stdout = kid.spawn("ordering", &dir, Some("127.0.0.1:0"), None);
+    // the learn IS the readiness gate; this drill exercises only the gossip
+    // face, so the rpc address is intentionally discarded
+    let _rpc = common::wait_listening_port(
+        &stdout,
+        "node rpc listening on ",
+        &dir.join("node.err.log"),
+    );
+    let gossip = common::wait_listening_port(
+        &stdout,
+        "gossip listening on ",
+        &dir.join("node.err.log"),
+    );
 
     // four concurrent loopback sessions: complete handshakes, all served
     let mut socks = Vec::new();
