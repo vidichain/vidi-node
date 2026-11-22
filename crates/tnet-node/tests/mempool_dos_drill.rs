@@ -63,7 +63,7 @@ use tnet_core::wire_bin::{
 use tnet_core::v03::CHAIN_ID_TESTNET;
 use tnet_core::wire_bin::{PROTOCOL_VERSION, ROLE_FOLLOWER};
 
-// shared fleet-drill helpers (reserve_port / FleetLock): tests/common/mod.rs
+// shared fleet-drill helpers (FleetLock / wait_listening_port): tests/common/mod.rs
 mod common;
 
 /// Determinism: every junk byte in this drill derives from this LCG seed.
@@ -125,7 +125,7 @@ impl Kids {
     fn new() -> Kids {
         Kids { nodes: Vec::new() }
     }
-    fn spawn(&mut self, data_dir: &Path, rpc_addr: &str, gossip_addr_opt: Option<&str>) -> usize {
+    fn spawn(&mut self, data_dir: &Path, gossip_addr_opt: Option<&str>) -> usize {
         let stdout_path = data_dir.join(format!("node_{}.out.log", self.nodes.len()));
         let stderr_path = data_dir.join(format!("node_{}.err.log", self.nodes.len()));
         let out_file = std::fs::File::create(&stdout_path)
@@ -133,23 +133,23 @@ impl Kids {
         let err_file = std::fs::File::create(&stderr_path)
             .unwrap_or_else(|e| panic!("create stderr log {:?}: {}", stderr_path, e));
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_vidid-genesis"));
+        // batch 34n 2b-i: the rpc side always rides `:0` — the caller learns
+        // the real address off the node's own listening line (bind precedes
+        // the print; the reserve->drop->spawn window is gone by construction)
         cmd.arg("--mode")
             .arg("ordering")
             .arg("--data")
             .arg(data_dir)
             .arg("--rpc")
-            .arg(rpc_addr);
+            .arg("127.0.0.1:0");
         if let Some(gossip) = gossip_addr_opt {
             cmd.arg("--gossip").arg(gossip);
         } else {
             // batch 15 M2 follow-up: an ordering node without --gossip would
             // bind the hardcoded 127.0.0.1:9212 default, and two coexisting
             // nodes race it — the loser now exits 2 (fail-fast listeners).
-            // Reserve an ephemeral port per spawn.
-            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve gossip port");
-            let g = format!("127.0.0.1:{}", l.local_addr().expect("gossip addr").port());
-            drop(l);
-            cmd.arg("--gossip").arg(g);
+            // batch 34n 2b-i: the no-consumer case rides `:0` directly.
+            cmd.arg("--gossip").arg("127.0.0.1:0");
         }
         cmd.env("TN_TEST_SKIP_GPU", "1");
         cmd.stdout(Stdio::from(out_file));
@@ -163,6 +163,12 @@ impl Kids {
             stderr_path,
         });
         self.nodes.len() - 1
+    }
+    fn stdout_path_of(&self, i: usize) -> &PathBuf {
+        &self.nodes[i].stdout_path
+    }
+    fn stderr_path_of(&self, i: usize) -> &PathBuf {
+        &self.nodes[i].stderr_path
     }
     fn stdout_of(&self, i: usize) -> String {
         std::fs::read_to_string(&self.nodes[i].stdout_path)
@@ -198,23 +204,6 @@ fn unique_dir(label: &str) -> PathBuf {
     ));
     std::fs::create_dir_all(&dir).expect("create temp data dir");
     dir
-}
-
-fn addr_of(port: u16) -> String {
-    format!("127.0.0.1:{}", port)
-}
-
-fn wait_rpc_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("rpc {} not ready within 30s", addr);
-        }
-        thread::sleep(Duration::from_millis(200));
-    }
 }
 
 /// One JSON-line rpc call; returns the parsed response. The read side has no
@@ -456,11 +445,14 @@ fn mempool_template_dos_drill() {
 
     // ================ phase 0: honest baseline ================
     let dir_honest = unique_dir("honest");
-    let rpc_h_r = common::reserve_port();
-    let rpc_h = addr_of(rpc_h_r.port());
-    drop(rpc_h_r);
-    let ih = kids.spawn(&dir_honest, &rpc_h, None);
-    wait_rpc_ready(&rpc_h);
+    let ih = kids.spawn(&dir_honest, None);
+    // batch 34n 2b-i: `:0` + learn the real address off the node's own
+    // listening line (bind precedes the print — the learn IS the readiness)
+    let rpc_h = common::wait_listening_port(
+        kids.stdout_path_of(ih),
+        "node rpc listening on ",
+        kids.stderr_path_of(ih),
+    );
     let mut honest_ms = Vec::new();
     for _ in 0..5 {
         let (_, ms) = template_call(&rpc_h);
@@ -480,11 +472,12 @@ fn mempool_template_dos_drill() {
     // ================ phase 1: poison the pool to cap ================
     let dir_poison = unique_dir("poison");
     let faces = seed_poison_wal(&dir_poison, POISON_TXS);
-    let rpc_p_r = common::reserve_port();
-    let rpc_p = addr_of(rpc_p_r.port());
-    drop(rpc_p_r);
-    let ip = kids.spawn(&dir_poison, &rpc_p, None);
-    wait_rpc_ready(&rpc_p);
+    let ip = kids.spawn(&dir_poison, None);
+    let rpc_p = common::wait_listening_port(
+        kids.stdout_path_of(ip),
+        "node rpc listening on ",
+        kids.stderr_path_of(ip),
+    );
     let boot = Instant::now();
     wait_pool_len(&rpc_p, POISON_TXS);
     println!(
@@ -635,14 +628,19 @@ fn mempool_template_dos_drill() {
 
     // ================ phase 4: gossip MSG_TXS flood ================
     let dir_flood = unique_dir("flood");
-    let rpc_f_r = common::reserve_port();
-    let gossip_f_r = common::reserve_port();
-    let rpc_f = addr_of(rpc_f_r.port());
-    let gossip_f = addr_of(gossip_f_r.port());
-    drop(rpc_f_r);
-    drop(gossip_f_r);
-    let ifl = kids.spawn(&dir_flood, &rpc_f, Some(&gossip_f));
-    wait_rpc_ready(&rpc_f);
+    let ifl = kids.spawn(&dir_flood, Some("127.0.0.1:0"));
+    let rpc_f = common::wait_listening_port(
+        kids.stdout_path_of(ifl),
+        "node rpc listening on ",
+        kids.stderr_path_of(ifl),
+    );
+    // the flood node's gossip address HAS a consumer (the raw-wire
+    // GossipClient below) — learn it off the same listening lines
+    let gossip_f = common::wait_listening_port(
+        kids.stdout_path_of(ifl),
+        "gossip listening on ",
+        kids.stderr_path_of(ifl),
+    );
     wait_pool_len(&rpc_f, 0);
     let mut rng2 = Lcg(LCG_SEED ^ 0xF100);
     let mut flood_faces = Vec::with_capacity(FLOOD_FRAMES);
