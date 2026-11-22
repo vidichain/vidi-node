@@ -23,9 +23,9 @@ mod common;
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn rpc_cap() -> usize {
     // the node's named limit, mirrored here for the boundary probes
@@ -41,32 +41,35 @@ struct Kid {
 }
 
 impl Kid {
-    fn spawn(dir: &Path, rpc: &str) -> Kid {
-        let out = std::fs::File::create(dir.join("ord.out.log")).expect("log");
+    /// Spawn the ordering with rpc AND gossip on `:0`; returns the kid and
+    /// its stdout log path (the caller learns the real rpc address off the
+    /// listening line — bind precedes the print, the learn IS the readiness).
+    fn spawn(dir: &Path) -> (Kid, PathBuf) {
+        let stdout_path = dir.join("ord.out.log");
+        let out = std::fs::File::create(&stdout_path).expect("log");
         let err = std::fs::File::create(dir.join("ord.err.log")).expect("log");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_vidid-genesis"));
         cmd.arg("--mode")
             .arg("ordering")
             .arg("--data")
             .arg(dir)
+            // batch 34n 2b-ii: rpc and gossip both ride `:0` — the old
+            // reserve->drop->spawn handoff windows are gone by construction
+            // (this spawn was the batch-16 census's last no-explicit-gossip
+            // ordering; the hardcoded-default race is closed here too).
             .arg("--rpc")
-            .arg(rpc);
-        // batch 16 M3: the last ordering spawn in the tree without an explicit
-        // --gossip — reserve an ephemeral port (the dispatcher's census: this
-        // was the single remaining no-gossip spawn; production never relies
-        // on the 9212 default).
-        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve gossip port");
-        let gossip = format!("127.0.0.1:{}", l.local_addr().expect("gossip addr").port());
-        drop(l);
-        cmd.arg("--gossip").arg(gossip);
+            .arg("127.0.0.1:0")
+            .arg("--gossip")
+            .arg("127.0.0.1:0");
         cmd.env("TN_TEST_SKIP_GPU", "1");
         cmd.stdout(Stdio::from(out));
         cmd.stderr(Stdio::from(err));
-        Kid {
+        let kid = Kid {
             node: Some(NodeProc {
                 child: cmd.spawn().expect("spawn node"),
             }),
-        }
+        };
+        (kid, stdout_path)
     }
 }
 
@@ -76,26 +79,6 @@ impl Drop for Kid {
             let _ = n.child.kill();
             let _ = n.child.wait();
         }
-    }
-}
-
-fn reserve_port() -> String {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind :0");
-    let port = l.local_addr().expect("addr").port();
-    drop(l);
-    format!("127.0.0.1:{port}")
-}
-
-fn wait_rpc_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("rpc {addr} not ready");
-        }
-        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -145,11 +128,14 @@ fn rpc_line_cap_bounds_the_read_and_keeps_the_boundary() {
     let dir = std::env::temp_dir().join(format!("rpccap_{}_{}", std::process::id(), uniq));
     std::fs::create_dir_all(&dir).expect("tmp dir");
 
-    let guard = common::reserve_port();
-    let rpc = format!("127.0.0.1:{}", guard.port());
-    let mut kid = Kid::spawn(&dir, &rpc);
-    drop(guard);
-    wait_rpc_ready(&rpc);
+    // batch 34n 2b-ii: `:0` + learn the real address off the node's own
+    // listening line (the reserve->drop->spawn window is gone)
+    let (kid, stdout) = Kid::spawn(&dir);
+    let rpc = common::wait_listening_port(
+        &stdout,
+        "node rpc listening on ",
+        &dir.join("ord.err.log"),
+    );
 
     // ---- probe 1: a line of EXACTLY the cap (with newline) still answers ----
     // payload `{"status":null,"pad":"<a's>"}` with enough a's that payload +
@@ -238,5 +224,4 @@ fn rpc_line_cap_bounds_the_read_and_keeps_the_boundary() {
     }
     println!("rpccap: probe 4 ok — 16 sequential healthy calls answered");
     drop(kid);
-    drop(Path::new(&dir));
 }
