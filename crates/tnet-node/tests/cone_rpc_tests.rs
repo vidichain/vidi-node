@@ -16,9 +16,9 @@ mod common;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tnet_core::tx;
 use tnet_core::v03::{
@@ -34,21 +34,21 @@ struct Kid {
 }
 
 impl Kid {
-    fn spawn(&mut self, data_dir: &Path, rpc: &str) {
+    fn spawn(&mut self, data_dir: &Path) -> PathBuf {
         let out_file = std::fs::File::create(data_dir.join("node.out.log"))
             .expect("create stdout log");
         let err_file = std::fs::File::create(data_dir.join("node.err.log"))
             .expect("create stderr log");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_vidid-genesis"));
         cmd.arg("--mode").arg("ordering").arg("--data").arg(data_dir);
-        cmd.arg("--rpc").arg(rpc);
         // batch 15 M2 follow-up: every ordering node binds a gossip socket;
         // without an explicit --gossip two coexisting nodes race the hardcoded
         // 127.0.0.1:9212 default and the loser now exits 2 (fail-fast).
-        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve gossip port");
-        let gossip = format!("127.0.0.1:{}", l.local_addr().expect("gossip addr").port());
-        drop(l);
-        cmd.arg("--gossip").arg(gossip);
+        // batch 34n 2b-i: rpc and gossip both ride `:0` — the old
+        // reserve->drop->spawn handoff windows are gone by construction (the
+        // verify node is state-free and never peers, so no address consumer).
+        cmd.arg("--rpc").arg("127.0.0.1:0");
+        cmd.arg("--gossip").arg("127.0.0.1:0");
         cmd.env("TN_TEST_SKIP_GPU", "1");
         cmd.stdout(Stdio::from(out_file));
         cmd.stderr(Stdio::from(err_file));
@@ -56,6 +56,7 @@ impl Kid {
             .spawn()
             .unwrap_or_else(|e| panic!("spawn vidid-genesis: {e}"));
         self.node = Some(NodeProc { child });
+        data_dir.join("node.out.log")
     }
 
     fn kill(&mut self) {
@@ -109,19 +110,6 @@ fn rpc_raw(addr: &str, request: &str) -> Value {
     }
     serde_json::from_str(line)
         .unwrap_or_else(|e| panic!("bad rpc json for {request}: {e} ({line})"))
-}
-
-fn wait_rpc_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("rpc {addr} not ready within 30s");
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
 }
 
 fn to_hex(bytes: &[u8]) -> String {
@@ -191,20 +179,21 @@ fn cone_prove_then_statefree_verify_drill() {
     std::fs::create_dir_all(&dir_a).expect("source data dir");
     std::fs::create_dir_all(&dir_v).expect("verifier data dir");
 
-    let guard_a = common::reserve_port();
-    let guard_v = common::reserve_port();
-    let addr_a = format!("127.0.0.1:{}", guard_a.port());
-    let addr_v = format!("127.0.0.1:{}", guard_v.port());
-
     let mut miner = [0u8; 33];
     miner[0] = 0x01;
     miner[1] = 0x5a;
     let miner_hex = to_hex(&miner);
 
     let mut src = Kid { node: None };
-    drop(guard_a);
-    src.spawn(&dir_a, &addr_a);
-    wait_rpc_ready(&addr_a);
+    // batch 34n 2b-i: `:0` + learn the real address off the node's own
+    // listening line (bind precedes the print — the learn IS the readiness;
+    // the reserve->drop->spawn window is gone by construction)
+    let stdout_a = src.spawn(&dir_a);
+    let addr_a = common::wait_listening_port(
+        &stdout_a,
+        "node rpc listening on ",
+        &dir_a.join("node.err.log"),
+    );
 
     // mine to the h=50 checkpoint (the miner accumulates escrow entries)
     let mut prev_ts = 0u64;
@@ -291,9 +280,12 @@ fn cone_prove_then_statefree_verify_drill() {
     // verify on a node that holds NOTHING (fresh data dir, never saw the
     // chain): the verify side is state-free
     let mut ver = Kid { node: None };
-    drop(guard_v);
-    ver.spawn(&dir_v, &addr_v);
-    wait_rpc_ready(&addr_v);
+    let stdout_v = ver.spawn(&dir_v);
+    let addr_v = common::wait_listening_port(
+        &stdout_v,
+        "node rpc listening on ",
+        &dir_v.join("node.err.log"),
+    );
     let far = rpc_raw(&addr_v, &vreq(&root, &c["proofs"]));
     assert_eq!(
         far.pointer("/cone/verified").and_then(Value::as_bool),
