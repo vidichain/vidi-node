@@ -23,7 +23,9 @@
 //!    keeps BOTH entries — the keys differ, nothing is silently dropped;
 //!    double-sign adjudication is C1 territory, not the buffer's.
 
-use tnet_core::v03::{check_vouch_one, VouchV03, VOUCH_WINDOW};
+use tnet_core::v03::{
+    check_vouch_one, VouchV03, MAX_VOUCHES, VOUCH_BUDGET_BYTES, VOUCH_WINDOW, VOUCH_WIRE_BYTES,
+};
 
 /// Buffer capacity (dispatch suggestion): far above the block could ever
 /// carry (MAX_VOUCHES × (VOUCH_WINDOW+1)) — the bound exists to cap spam,
@@ -79,6 +81,44 @@ impl VouchBuffer {
     pub fn prune(&mut self, tip: u64) {
         self.entries
             .retain(|k, _| tip <= k.0.saturating_add(self.ttl_blocks));
+    }
+
+    /// The template's carrying set for block h (34u-2b-ii): buffered
+    /// entries whose target height is h-1 or h-2, ONE per signer (a signer
+    /// endorsing BOTH ancestors keeps the h-1 endorsement — carrying both
+    /// would trip acceptance's duplicate-signer refusal against the node's
+    /// OWN block), sorted by signer 33B byte order (the order assemble
+    /// sorts vouches by, and the order vouches_root hashes), capped at
+    /// [`MAX_VOUCHES`] and the vouch byte budget. The CALLER gates on the
+    /// activation height — selection itself is height-arithmetic only.
+    pub fn select_for_carrying(&self, h: u64) -> Vec<VouchV03> {
+        let mut picks: Vec<(u64, &VouchV03)> = self
+            .entries
+            .iter()
+            .filter(|(k, _)| k.0 + 1 == h || k.0 + 2 == h)
+            .map(|(k, v)| (k.0, v))
+            .collect();
+        // signer byte order first (the output contract), target height
+        // DESCENDING second (the h-1 endorsement outranks h-2 in the dedupe)
+        picks.sort_by(|a, b| a.1.signer.cmp(&b.1.signer).then(b.0.cmp(&a.0)));
+        let mut out: Vec<VouchV03> = Vec::new();
+        let mut bytes = 0usize;
+        let mut seen_signers: std::collections::HashSet<[u8; 33]> =
+            std::collections::HashSet::new();
+        for (_, v) in picks {
+            if !seen_signers.insert(v.signer) {
+                continue; // one endorsement per signer: h-1 already won
+            }
+            if out.len() >= MAX_VOUCHES {
+                break;
+            }
+            if bytes + VOUCH_WIRE_BYTES > VOUCH_BUDGET_BYTES {
+                break;
+            }
+            bytes += VOUCH_WIRE_BYTES;
+            out.push(v.clone());
+        }
+        out
     }
 
     /// Verify-then-store one vouch. `tip` is the chain tip the vouch
@@ -326,5 +366,87 @@ mod tests {
         let b = mk_vouch(&sk1, &pk1, fork_hash);
         buf.insert(10, 10, &b, &pk_of, hash_at).expect("insert B");
         assert_eq!(buf.len(), 2, "equivocal signatures: both entries stay");
+    }
+
+    /// 34u-2b-ii: the template selection contract — window membership,
+    /// signer byte order, one endorsement per signer (h-1 wins), the
+    /// MAX_VOUCHES cap and the byte budget.
+    #[test]
+    fn vouch_select_for_carrying_rules() {
+        let chain = FakeChain::new();
+        let (pk_of, (sk1, pk1, _), (sk2, pk2, _)) = registry();
+        let hash_at = |h: u64| chain.hash_at(h);
+        // per-signer registry: verify needs the signer's real key, and the
+        // selection arithmetic only needs DISTINCT registered signers
+        fn pk_of_one(pk: &[u8]) -> impl Fn(&[u8; 33]) -> Option<Vec<u8>> {
+            let pk = pk.to_vec();
+            move |a: &[u8; 33]| -> Option<Vec<u8>> {
+                if a == &addr_bytes_of_pk(&pk) {
+                    Some(pk.clone())
+                } else {
+                    None
+                }
+            }
+        }
+        let mut buf = VouchBuffer::default();
+        // carry target h=10 from three signers + target h=9 from signer 4
+        let v1 = mk_vouch(&sk2, &pk2, [10; 32]); // inserted FIRST on purpose:
+        buf.insert(10, 10, &v1, &pk_of, hash_at).expect("v1"); // byte order must outrank insertion order
+        let v2 = mk_vouch(&sk1, &pk1, [10; 32]);
+        buf.insert(10, 10, &v2, &pk_of, hash_at).expect("v2");
+        let (sk3, pk3) = keys::keypair_from_seed(&[0xC3u8; 32]);
+        let v3 = mk_vouch(&sk3, &pk3, [9; 32]); // h-2 target at carrying 11
+        buf.insert(10, 9, &v3, &pk_of_one(&pk3), hash_at).expect("v3");
+        let (sk4, pk4) = keys::keypair_from_seed(&[0xC4u8; 32]);
+        let v4 = mk_vouch(&sk4, &pk4, [7; 32]); // outside the window for h=11
+        buf.insert(8, 7, &v4, &pk_of_one(&pk4), hash_at).expect("v4"); // carriable only at carrying 9
+
+        let sel = buf.select_for_carrying(11);
+        assert_eq!(sel.len(), 3, "h-1 and h-2 targets carry; h-3 does not");
+        // signer BYTE order (sk1's address < sk2's < sk3's — fixed seeds in
+        // registry()/here make the order deterministic; assert sortedness
+        // rather than re-deriving addresses)
+        let mut sorted = true;
+        for w in sel.windows(2) {
+            if w[0].signer >= w[1].signer {
+                sorted = false;
+            }
+        }
+        assert!(sorted, "selection must be signer-byte-order sorted");
+        // the h-2 endorsement (v3, signer3) is IN, the h-3 one (v4) is OUT
+        assert!(sel.iter().any(|v| v.block_hash == [9; 32]), "h-2 target carries");
+        assert!(!sel.iter().any(|v| v.block_hash == [7; 32]), "h-3 target stays out");
+
+        // one endorsement per signer: signer1 endorsing BOTH h-10 and h-9
+        // keeps only the h-1 (h=10) one
+        let v5 = mk_vouch(&sk1, &pk1, [9; 32]);
+        buf.insert(10, 9, &v5, &pk_of, hash_at).expect("v5");
+        let sel = buf.select_for_carrying(11);
+        let s1_picks: Vec<&VouchV03> =
+            sel.iter().filter(|v| v.signer == v2.signer).collect();
+        assert_eq!(s1_picks.len(), 1, "one endorsement per signer");
+        assert_eq!(s1_picks[0].block_hash, [10; 32], "the h-1 endorsement wins");
+
+        // the cap: MAX_VOUCHES + 2 distinct signers cannot all carry. Each
+        // insert carries its own one-signer registry (verify needs the real
+        // key); the arithmetic only needs DISTINCT signers.
+        let mut buf2 = VouchBuffer::default();
+        for i in 0..(MAX_VOUCHES + 2) {
+            let seed = [(i as u8).wrapping_mul(17).wrapping_add(1); 32];
+            let (sk, pk) = keys::keypair_from_seed(&seed);
+            let v = mk_vouch(&sk, &pk, [10; 32]);
+            let pk_this = pk.clone();
+            let pk_of_this = move |a: &[u8; 33]| -> Option<Vec<u8>> {
+                if a == &addr_bytes_of_pk(&pk_this) {
+                    Some(pk_this.clone())
+                } else {
+                    None
+                }
+            };
+            buf2.insert(10, 10, &v, pk_of_this, hash_at).expect("seeded");
+        }
+        let sel = buf2.select_for_carrying(11);
+        assert_eq!(sel.len(), MAX_VOUCHES, "the count cap is the bound");
+        assert!(sel.len() * VOUCH_WIRE_BYTES <= VOUCH_BUDGET_BYTES);
     }
 }

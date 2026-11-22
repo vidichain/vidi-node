@@ -199,7 +199,7 @@ use tnet_core::v03::{
     vouch_id_v03, decode_vouch_v03, expected_base_fee, AssembleParams, BlockV03,
     BodyV03, SealCtx, SealRelease,
     SealV03, SealVerdict, SealedRange, TxV03, CHAIN_ID_TESTNET, FEES_ACTIVE, MAX_SEALS, MAX_TXS,
-    STATE_ROOT_EVERY, check_vouch_set, vouches_active_at, VouchV03,
+    STATE_ROOT_EVERY, check_vouch_set, vouches_active_at, encode_vouch_v03, VouchV03,
 };
 use tnet_core::wire_bin::{
     frame, hello_decode, hello_encode, unframe, MAX_FRAME, MSG_BLKS, MSG_BLOCK, MSG_GET, MSG_HELLO,
@@ -2680,6 +2680,7 @@ fn template_transition(
     miner: [u8; 33],
     txs: &[TxV03],
     seals: &[SealV03],
+    vouches: &[VouchV03],
 ) -> Result<(StateV03, u64, u64), String> {
     // batch 34i M2b: the draft header's base_fee is the SCHEDULE's demand for
     // this height (FEES_ACTIVE-gated; 0 while fees are off), and fee_burned
@@ -2718,9 +2719,18 @@ fn template_transition(
         &BodyV03 {
             txs: txs.to_vec(),
             seals: seals.to_vec(),
-            vouches: vec![],
+            vouches: vouches.to_vec(),
         },
     )?;
+    // 34u-2b-ii byte truth: the body must actually ENCODE under
+    // MAX_BLOCK_BYTES (encode_body enforces the cap; assemble alone does
+    // not). Seals and vouches are pinned, txs yield — the existing prefix
+    // binary search stays exactly as it is, this just feeds the byte truth
+    // into it, so an oversized draft shrinks its tx prefix instead of
+    // handing the miner a face that cannot encode. Template policy (what
+    // the miner is offered), never a consensus rule: acceptance keeps
+    // verifying whatever a miner assembles.
+    encode_block_v03(&draft)?;
     let (releases, offenders) = validate_body_seals(&draft, view)?;
     // batch 34i M2a: the template preview validates the SAME schedule face —
     // a template the node cannot accept is never served
@@ -2747,7 +2757,9 @@ fn template_seal_check(
     seals: &[SealV03],
 ) -> Result<(), String> {
     let probe =
-        |txs: &[TxV03]| template_transition(c, view, h, prev, bits, miner, txs, seals).map(|_| ());
+        |txs: &[TxV03]| {
+            template_transition(c, view, h, prev, bits, miner, txs, seals, &[]).map(|_| ())
+        };
     if probe(&[]).is_ok() {
         return Ok(());
     }
@@ -2757,7 +2769,9 @@ fn template_seal_check(
     for (i, sl) in seals.iter().enumerate() {
         let mut single = Vec::with_capacity(1);
         single.push(sl.clone());
-        if let Err(e) = template_transition(c, view, h, prev, bits, miner, &[], &single) {
+        if let Err(e) =
+            template_transition(c, view, h, prev, bits, miner, &[], &single, &[])
+        {
             let id = seal_id_v03(sl)
                 .map(|v| hexs(&v))
                 .unwrap_or_else(|_| "unidable".into());
@@ -2766,7 +2780,7 @@ fn template_seal_check(
     }
     // combined failure with every seal passing individually: report verbatim
     Err(
-        template_transition(c, view, h, prev, bits, miner, &[], seals)
+        template_transition(c, view, h, prev, bits, miner, &[], seals, &[])
             .expect_err("seal check failed above"),
     )
 }
@@ -2812,6 +2826,17 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
         println!("template: seal rejected at h={h}: {e}");
         return serde_json::json!({ "err": e });
     }
+    // 34u-2b-ii: the carrying vouch set — buffered entries whose target is
+    // h-1 or h-2, signer-deduped (the h-1 endorsement wins), signer-sorted,
+    // capped at MAX_VOUCHES and the vouch byte budget. EMPTY while the
+    // height is not activated: the assemble gate would refuse any vouch
+    // face anyway, and the echo must stay byte-compatible with pre-vouch
+    // miners (missing field == empty field on the miner side).
+    let vouches = if vouches_active_at(h) {
+        c.vouch_buffer.select_for_carrying(h)
+    } else {
+        Vec::new()
+    };
     // deterministic pinned prefix: mempool head, <= MAX_TXS, truncated at
     // the FIRST tx the acceptance transition rejects. Failure is monotone in
     // prefix length (signatures are checked list-wide, apply aborts in
@@ -2835,7 +2860,8 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
     // so no consensus surface moves.
     let mut prefix: Vec<TxV03> = c.mempool.iter().take(MAX_TXS).cloned().collect();
     let (pinned_len, pinned_proj, evicted, draft_face) =
-        match template_transition(&c, &view, h, prev, bits as u8, miner, &prefix, &seals) {
+        match template_transition(&c, &view, h, prev, bits as u8, miner, &prefix, &seals, &vouches)
+        {
             Ok((proj, bf, fb)) => (
                 prefix.len(),
                 Some(proj),
@@ -2850,7 +2876,7 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
                 while hi - lo > 1 {
                     let mid = lo + (hi - lo) / 2;
                     if template_transition(
-                        &c, &view, h, prev, bits as u8, miner, &prefix[..mid], &seals,
+                        &c, &view, h, prev, bits as u8, miner, &prefix[..mid], &seals, &vouches,
                     )
                     .is_ok()
                     {
@@ -2868,16 +2894,18 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
                 // root (never null) even when every pooled tx is doomed.
                 let mut keep: Vec<TxV03> = prefix[..lo].to_vec();
                 let (mut proj, mut face): (Option<StateV03>, Option<(u64, u64)>) =
-                    match template_transition(&c, &view, h, prev, bits as u8, miner, &keep, &seals)
-                    {
+                    match template_transition(
+                        &c, &view, h, prev, bits as u8, miner, &keep, &seals, &vouches,
+                    ) {
                         Ok((p, bf, fb)) => (Some(p), Some((bf, fb))),
                         Err(_) => (None, None),
                     };
                 let mut doomed: Vec<[u8; 32]> = Vec::new();
                 for j in lo..prefix.len() {
                     keep.push(prefix[j].clone());
-                    match template_transition(&c, &view, h, prev, bits as u8, miner, &keep, &seals)
-                    {
+                    match template_transition(
+                        &c, &view, h, prev, bits as u8, miner, &keep, &seals, &vouches,
+                    ) {
                         Ok((p, bf, fb)) => {
                             proj = Some(p);
                             face = Some((bf, fb));
@@ -2951,6 +2979,16 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
             Err(_) => String::new(),
         })
         .collect();
+    // real echo: byte-exact wire faces of the vouches riding this draft —
+    // the same contract as seals_echo (miner asserts face-for-face); empty
+    // until vouches activate (the field stays PRESENT, always an array)
+    let vouches_echo: Vec<String> = vouches
+        .iter()
+        .map(|v| match encode_vouch_v03(v) {
+            Ok(f) => hexs(&f),
+            Err(_) => String::new(),
+        })
+        .collect();
     serde_json::json!({"template": {
         "height": h,
         "prev": hexs(&prev),
@@ -2966,6 +3004,10 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
         // seals that actually participated in the state root — empty when the
         // request carries none (byte-exact encode_seal_v03 faces)
         "seals_echo": seals_echo,
+        // 34u-2b-ii: the verified vouches riding this draft (byte-exact
+        // encode_vouch_v03 faces; the miner carries them into its body
+        // face-for-face). Always an array; empty until vouches activate.
+        "vouches_echo": vouches_echo,
         // the identity the checkpoint root was computed for (echo for the
         // miner-side assertion block.header.miner == template.miner)
         "miner": hexs(&miner),

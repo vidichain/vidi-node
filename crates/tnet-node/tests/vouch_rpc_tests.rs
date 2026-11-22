@@ -296,3 +296,40 @@ fn vouch_gossip_frame_is_silently_dropped_while_inactive() {
     );
     println!("vouchgossip: node alive after the drop; RPC untouched");
 }
+
+/// 34u-2b-ii: the template face carries the NEW `vouches_echo` field as a
+/// PRESENT, EMPTY array while vouches are inactive — additive and
+/// byte-compatible for pre-vouch miners (a missing field and an empty field
+/// mean the same thing on the miner side, but the field is always served).
+#[test]
+fn template_carries_empty_vouches_echo_while_inactive() {
+    let _fleet = common::FleetLock::acquire("vouch_rpc_tests");
+    let mut kids = Kids::new();
+    let dir = unique_dir("ordering-tpl");
+    let io = kids.spawn(&dir, "127.0.0.1:0", "ord-1");
+    let rpc = common::wait_listening_port(
+        &kids.nodes[io].stdout_path,
+        "node rpc listening on ",
+        &kids.nodes[io].stderr_path,
+    );
+    let tpl = rpc_call(&rpc, r#"{"template":{}}"#);
+    let echo = tpl
+        .pointer("/template/vouches_echo")
+        .expect("template must carry vouches_echo");
+    assert!(
+        echo.is_array(),
+        "vouches_echo must be an array: {tpl}"
+    );
+    assert!(
+        echo.as_array().expect("array").is_empty(),
+        "vouches_echo must be empty while inactive: {tpl}"
+    );
+    // the seals echo contract is untouched
+    assert!(
+        tpl.pointer("/template/seals_echo")
+            .expect("seals_echo still served")
+            .is_array(),
+        "seals_echo unchanged: {tpl}"
+    );
+    println!("vouchtpl: template serves vouches_echo as a present, empty array");
+}
