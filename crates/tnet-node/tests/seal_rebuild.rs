@@ -22,7 +22,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tnet_core::tx::hex_to_bytes;
 use tnet_core::v03::{
     assemble_block, block_hash_v03, decode_block_v03, encode_block_v03, pow_seed_v03,
@@ -92,19 +92,6 @@ impl Drop for ChildGuard {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-    }
-}
-
-fn wait_rpc_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("sreb: rpc {addr} not ready within 30s");
-        }
-        std::thread::sleep(Duration::from_millis(200));
     }
 }
 
@@ -207,23 +194,27 @@ fn sreb_mine_and_block_verbs_roundtrip() {
     let exe = env!("CARGO_BIN_EXE_vidid-genesis");
 
     let dir = unique_temp_dir("ordering");
-    let rpc_r = common::reserve_port();
-    let gossip_r = common::reserve_port();
-    let rpc = format!("127.0.0.1:{}", rpc_r.port());
     let args = vec![
         "--mode".into(),
         "ordering".into(),
         "--data".into(),
         dir.to_string_lossy().into_owned(),
+        // batch 34n 2b-i: rpc and gossip both ride `:0` — the old
+        // reserve->drop->spawn handoff windows are gone by construction, and
+        // this drill never needs the gossip address (no peer, no consumer).
         "--rpc".into(),
-        rpc.clone(),
+        "127.0.0.1:0".into(),
         "--gossip".into(),
-        format!("127.0.0.1:{}", gossip_r.port()),
+        "127.0.0.1:0".into(),
     ];
-    drop(rpc_r);
-    drop(gossip_r);
-    let (mut node, _log) = spawn_node(exe, &args, &dir, "ordering");
-    wait_rpc_ready(&rpc);
+    let (mut node, log) = spawn_node(exe, &args, &dir, "ordering");
+    // `:0` + learn the real address off the node's own listening line (bind
+    // precedes the print — the learn IS the readiness gate)
+    let rpc = common::wait_listening_port(
+        &log,
+        "node rpc listening on ",
+        &dir.join("ordering-stderr.log"),
+    );
 
     // six blocks, alternating miners: A=even heights, B=odd heights
     let a = miner_addr(0xA1);
