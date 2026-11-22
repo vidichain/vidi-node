@@ -40,7 +40,7 @@ use tnet_core::tx;
 use tnet_core::v03::{genesis_anchor, AssembleParams, BodyV03};
 use tnet_core::START_BITS;
 
-// shared fleet-drill helpers (reserve_port / FleetLock): tests/common/mod.rs
+// shared fleet-drill helpers (FleetLock / wait_listening_port): tests/common/mod.rs
 mod common;
 
 const DEGRADED_HEIGHT: u64 = 25; // must exceed MAX_REORG_DEPTH (= 20) and stay <= 30
@@ -93,7 +93,10 @@ impl Drop for NodeProc {
     }
 }
 
-fn spawn_node(mode: &str, data_dir: &Path, rpc_addr: &str, peer: Option<&str>) -> NodeProc {
+/// batch 34n 2b-ii: the rpc side always rides `:0` — the caller learns the
+/// real address off the node's own listening line (bind precedes the print;
+/// the reserve->drop->spawn window is gone by construction).
+fn spawn_node(mode: &str, data_dir: &Path, peer: Option<&str>) -> NodeProc {
     let stdout_path = data_dir.join(format!("{mode}.out.log"));
     let stderr_path = data_dir.join(format!("{mode}.err.log"));
     let out_file = std::fs::File::create(&stdout_path)
@@ -106,7 +109,7 @@ fn spawn_node(mode: &str, data_dir: &Path, rpc_addr: &str, peer: Option<&str>) -
         .arg("--data")
         .arg(data_dir)
         .arg("--rpc")
-        .arg(rpc_addr);
+        .arg("127.0.0.1:0");
     if let Some(p) = peer {
         cmd.arg("--peer").arg(p);
     }
@@ -198,19 +201,6 @@ fn tip_of(addr: &str) -> (u64, String) {
         .unwrap_or_else(|| panic!("rpc {} tip has no hash: {}", addr, resp))
         .to_string();
     (height, hash)
-}
-
-fn wait_rpc_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("rpc {} not ready within 30s", addr);
-        }
-        thread::sleep(Duration::from_millis(200));
-    }
 }
 
 // ---------------- block construction (fc8 pattern) ----------------
@@ -315,25 +305,32 @@ fn fc4_depth_refusal_keeps_the_local_chain() {
     let _fleet = common::FleetLock::acquire("fc4_depth_refusal");
 
     // ---- phase 0: ports + dirs; follower FIRST (peer not yet listening) ----
-    let rpc_f_r = common::reserve_port();
-    let rpc_o_r = common::reserve_port();
+    // batch 34n 2b-ii PRE-KNOWN PEER ADDRESS exemption: gossip_o keeps its
+    // reserve. the follower spawns FIRST with --peer already pointing at
+    // this address while nobody listens on it — that IS the drill's premise
+    // — and the held reservation guards the address against external theft
+    // across the multi-minute degraded mining phase. `:0`+learn cannot
+    // express this; the reservation is dropped only right before the
+    // ordering spawns on it.
     let gossip_o_r = common::reserve_port();
-    let rpc_f = format!("127.0.0.1:{}", rpc_f_r.port());
-    let rpc_o = format!("127.0.0.1:{}", rpc_o_r.port());
     let gossip_o = format!("127.0.0.1:{}", gossip_o_r.port());
 
     let dir_f = unique_dir("follower");
     let dir_o = unique_dir("ordering");
-    println!("fc4depth: follower rpc {rpc_f}, ordering rpc {rpc_o} gossip {gossip_o}");
 
     let follower_args_peer = gossip_o.clone();
-    drop(rpc_f_r);
-    let mut follower = spawn_node("follower", &dir_f, &rpc_f, Some(&follower_args_peer));
+    let mut follower = spawn_node("follower", &dir_f, Some(&follower_args_peer));
     // From here on the follower is guarded (Drop kills it on panic).
-    wait_rpc_ready(&rpc_f);
+    // batch 34n 2b-ii: rpc rides `:0`; learning the listening line IS the
+    // readiness gate.
+    let rpc_f = common::wait_listening_port(
+        &follower.stdout_path,
+        "node rpc listening on ",
+        &follower.stderr_path,
+    );
     wait_file_contains(&follower.stderr_path, "TEST MODE", 10);
     wait_file_contains(&follower.stderr_path, "NEVER deploy", 10);
-    println!("fc4depth: follower up in degraded-ready state (peer {gossip_o} not listening)");
+    println!("fc4depth: follower up in degraded-ready state (peer {gossip_o} not listening, rpc on :0)");
 
     // ---- phase 1: degraded-mine h1..h25 on the follower ----
     let anchor = genesis_anchor().expect("genesis anchor");
@@ -356,10 +353,13 @@ fn fc4_depth_refusal_keeps_the_local_chain() {
     println!("fc4depth: degraded chain h{f_h} mined (tip {})", &f_hash[..16.min(f_hash.len())]);
 
     // ---- phase 2: ordering comes up and builds a one-block branch ----
-    drop(rpc_o_r);
     drop(gossip_o_r);
-    let mut ordering = spawn_ordering_with_gossip(&dir_o, &rpc_o, &gossip_o);
-    wait_rpc_ready(&rpc_o);
+    let mut ordering = spawn_ordering_with_gossip(&dir_o, &gossip_o);
+    let rpc_o = common::wait_listening_port(
+        &ordering.stdout_path,
+        "node rpc listening on ",
+        &ordering.stderr_path,
+    );
     wait_file_contains(&ordering.stderr_path, "TEST MODE", 10);
     ts += 2;
     let o1 = build_empty_face(1, anchor, ts, miner_with_body(0xE2));
@@ -400,7 +400,11 @@ fn fc4_depth_refusal_keeps_the_local_chain() {
 
 /// Ordering spawn with its gossip address (separate helper so the follower
 /// spawn above can pass None cleanly).
-fn spawn_ordering_with_gossip(data_dir: &Path, rpc_addr: &str, gossip: &str) -> NodeProc {
+/// batch 34n 2b-ii: the rpc side rides `:0` (the caller learns the real
+/// address off the listening line); the GOSSIP address stays an explicit
+/// parameter — the PRE-KNOWN PEER ADDRESS exemption (see the reserve site
+/// in the drills).
+fn spawn_ordering_with_gossip(data_dir: &Path, gossip: &str) -> NodeProc {
     let stdout_path = data_dir.join("ordering.out.log");
     let stderr_path = data_dir.join("ordering.err.log");
     let out_file = std::fs::File::create(&stdout_path)
@@ -413,7 +417,7 @@ fn spawn_ordering_with_gossip(data_dir: &Path, rpc_addr: &str, gossip: &str) -> 
         .arg("--data")
         .arg(data_dir)
         .arg("--rpc")
-        .arg(rpc_addr)
+        .arg("127.0.0.1:0")
         .arg("--gossip")
         .arg(gossip);
     cmd.env("TN_TEST_SKIP_GPU", "1");
@@ -440,20 +444,22 @@ fn fc4_depth20_boundary_reorg_applies_with_wall_clock() {
     let _fleet = common::FleetLock::acquire("fc4_depth20_apply");
     const DEGRADED: u64 = 20; // == MAX_REORG_DEPTH: allowed, applied
 
-    let rpc_f_r = common::reserve_port();
-    let rpc_o_r = common::reserve_port();
+    // batch 34n 2b-ii PRE-KNOWN PEER ADDRESS exemption: gossip_o keeps its
+    // reserve (follower first with --peer, held across the degraded phase).
     let gossip_o_r = common::reserve_port();
-    let rpc_f = format!("127.0.0.1:{}", rpc_f_r.port());
-    let rpc_o = format!("127.0.0.1:{}", rpc_o_r.port());
     let gossip_o = format!("127.0.0.1:{}", gossip_o_r.port());
 
     let dir_f = unique_dir("d20-follower");
     let dir_o = unique_dir("d20-ordering");
 
     let follower_args_peer = gossip_o.clone();
-    drop(rpc_f_r);
-    let mut follower = spawn_node("follower", &dir_f, &rpc_f, Some(&follower_args_peer));
-    wait_rpc_ready(&rpc_f);
+    let mut follower = spawn_node("follower", &dir_f, Some(&follower_args_peer));
+    // batch 34n 2b-ii: rpc rides `:0`; the learn IS the readiness gate.
+    let rpc_f = common::wait_listening_port(
+        &follower.stdout_path,
+        "node rpc listening on ",
+        &follower.stderr_path,
+    );
 
     // degraded-mine h1..h20 on the follower (offline, peer not listening yet)
     let anchor = genesis_anchor().expect("genesis anchor");
@@ -473,10 +479,13 @@ fn fc4_depth20_boundary_reorg_applies_with_wall_clock() {
     assert_eq!(f_h, DEGRADED);
 
     // ordering: one honest block on the same anchor
-    drop(rpc_o_r);
     drop(gossip_o_r);
-    let mut ordering = spawn_ordering_with_gossip(&dir_o, &rpc_o, &gossip_o);
-    wait_rpc_ready(&rpc_o);
+    let mut ordering = spawn_ordering_with_gossip(&dir_o, &gossip_o);
+    let rpc_o = common::wait_listening_port(
+        &ordering.stdout_path,
+        "node rpc listening on ",
+        &ordering.stderr_path,
+    );
     ts += 2;
     let o1 = build_empty_face(1, anchor, ts, miner_with_body(0xD2));
     submit_hit_ok(&rpc_o, &o1, "o1");
