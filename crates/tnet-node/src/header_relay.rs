@@ -72,7 +72,7 @@ use tnet_core::v03::{
     validate_ts_v03, BodyV03, HeaderV03, BlockV03, FEE_BASE_CAP, FEE_BASE_INITIAL, MAX_SEALS,
     MAX_TXS,
     MAX_VOUCHES,
-    TS_FUTURE_SKEW_S, VOUCHES_ACTIVE,
+    TS_FUTURE_SKEW_S, vouches_active_at,
 };
 use tnet_core::validate::check_target_v2;
 use tnet_core::{BITS_MAX, EPOCH2_BLOCKS, EPOCH2_IDEAL_S};
@@ -573,7 +573,7 @@ pub fn validate_window(
                 reason: "fee surfaces are fail-closed to zero on a pre-activation window (h=1 declared the legacy ruleset)".into(),
             });
         }
-        if !VOUCHES_ACTIVE && h.vouches_count != 0 {
+        if !vouches_active_at(h.height) && h.vouches_count != 0 {
             return reject(RelayError::Malformed {
                 at_height: at,
                 reason: "vouches are fail-closed to zero until vouches activate".into(),

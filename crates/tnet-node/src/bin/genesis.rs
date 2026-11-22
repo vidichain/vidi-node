@@ -170,7 +170,7 @@ use tnet_core::v03::{
     tx_root_of_body, tx_weight, validate_seal, validate_state_root_rule, validate_ts_v03,
     vouch_id_v03, expected_base_fee, AssembleParams, BlockV03, BodyV03, SealCtx, SealRelease,
     SealV03, SealVerdict, SealedRange, TxV03, CHAIN_ID_TESTNET, FEES_ACTIVE, MAX_SEALS, MAX_TXS,
-    STATE_ROOT_EVERY, VOUCHES_ACTIVE,
+    STATE_ROOT_EVERY, check_vouch_set, vouches_active_at,
 };
 use tnet_core::wire_bin::{
     frame, hello_decode, hello_encode, unframe, MAX_FRAME, MSG_BLKS, MSG_BLOCK, MSG_GET, MSG_HELLO,
@@ -1580,8 +1580,37 @@ fn accept_phase1(
     {
         return Err("fee surfaces are fail-closed to zero until fees activate".into());
     }
-    if !VOUCHES_ACTIVE && !b.body.vouches.is_empty() {
+    if !vouches_active_at(b.header.height) && !b.body.vouches.is_empty() {
         return Err("vouches are fail-closed to zero until vouches activate".into());
+    }
+    // Production verify path (batch 34u-1; runs only AT/AFTER the activation
+    // height — dead code until `VOUCH_ACTIVATION_HEIGHT` is set). pk_of is
+    // the state registry; hash_at is a two-step prev-walk — exactly
+    // VOUCH_WINDOW deep, NOT heights into `c.hashes` (tail-relative on a
+    // fast-sync replica): d=1 is the block's own parent hash; d=2 is the
+    // parent's prev, taken from the tip row only when that row IS the parent
+    // (else unresolvable -> fail-closed). If VOUCH_WINDOW ever widens, this
+    // walk must widen with it.
+    if vouches_active_at(b.header.height) && !b.body.vouches.is_empty() {
+        let grandparent_prev = c
+            .rows
+            .last()
+            .filter(|r| r.block.header.height + 1 == b.header.height)
+            .map(|r| r.block.header.prev);
+        check_vouch_set(
+            b.header.height,
+            &b.body.vouches,
+            |a| c.state.pubkeys.get(a).cloned(),
+            |h| {
+                if h + 1 == b.header.height {
+                    Some(b.header.prev)
+                } else if h + 2 == b.header.height {
+                    grandparent_prev
+                } else {
+                    None
+                }
+            },
+        )?;
     }
     // duplicate tx_id rejection (defense in depth; nonce sequencing would also
     // reject, but the block-level rule is explicit in assemble_block)

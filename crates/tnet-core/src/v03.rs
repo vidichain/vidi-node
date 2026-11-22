@@ -67,9 +67,9 @@ pub const VOUCH_WIRE_BYTES: usize = 33 + 32 + keys::SIG_LEN;
 pub const VOUCH_BUDGET_BYTES: usize = MAX_BLOCK_BYTES / 4;
 /// Per-block vouch count cap — DERIVED from the byte budget, not hand-picked.
 /// The u8 field's 255 is only the encoding ceiling; the real constraint is
-/// body bytes. 64→17 is a PRE-ACTIVATION change (`VOUCHES_ACTIVE=false`: every
-/// on-chain block so far carries zero vouches, so replay is unaffected); once
-/// vouches activate this constant is frozen.
+/// body bytes. 64→17 is a PRE-ACTIVATION change (`VOUCH_ACTIVATION_HEIGHT=None`:
+/// every on-chain block so far carries zero vouches, so replay is unaffected);
+/// once vouches activate this constant is frozen.
 pub const MAX_VOUCHES: usize = {
     let n = VOUCH_BUDGET_BYTES / VOUCH_WIRE_BYTES;
     if n > 255 {
@@ -169,7 +169,35 @@ pub const CHAIN_ID_TESTNET: u64 = keys::CHAIN_ID;
 /// walks with block weight. FEES_ACTIVE=false before this commit kept every
 /// fee surface at 0.
 pub const FEES_ACTIVE: bool = true;
-pub const VOUCHES_ACTIVE: bool = false;
+/// Vouch activation height (spec §6.4; batch 34u-1 — the boolean
+/// `VOUCHES_ACTIVE` became a height gate so activation is a PLANNED EVENT:
+/// setting a genesis parameter, not flipping code). `None` = never active
+/// (the default; every vouch surface stays fail-closed to zero at every
+/// height); `Some(a)` = blocks at height >= a may carry vouches, and the
+/// node acceptance layer verifies them through [`check_vouch_set`].
+/// Pre-launch this is a genesis parameter; after launch, changing it is a
+/// hard fork.
+pub const VOUCH_ACTIVATION_HEIGHT: Option<u64> = None;
+/// Height-gated vouch activation: `false` at every height while
+/// [`VOUCH_ACTIVATION_HEIGHT`] is `None`; from `Some(a)` on, `height >= a`.
+pub fn vouches_active_at(height: u64) -> bool {
+    vouches_active_from(VOUCH_ACTIVATION_HEIGHT, height)
+}
+/// The two-branch core of [`vouches_active_at`], separately addressable so
+/// the `Some(a)` semantics are unit-testable without touching the shipped
+/// (None) constant.
+pub fn vouches_active_from(activation: Option<u64>, height: u64) -> bool {
+    match activation {
+        Some(a) => height >= a,
+        None => false,
+    }
+}
+/// How many blocks back a carried vouch may target (spec §6.4, batch 34u-1):
+/// a vouch inside block h signs the header hash of block h-d for some
+/// d in 1..=VOUCH_WINDOW — a block's proof set has landed by h+2
+/// (无信任验证设计-模式A §3: "块 h 的证明集在 h+2 前到齐"). Pre-activation
+/// parameter; frozen once vouches activate.
+pub const VOUCH_WINDOW: u64 = 2;
 
 /// Standalone tx wire cap (RPC submit / gossip MSG_TXS transport boundary) —
 /// computed from the worst-case canonical encoding, not guessed. Worst tx is a
@@ -918,6 +946,66 @@ pub fn verify_vouch(v: &VouchV03, pk: &[u8]) -> Result<bool, String> {
     Ok(keys::verify(pk, &vouch_msg_bytes(v)?, &v.sig))
 }
 
+/// Production vouch verification (batch 34u-1): the fail-closed checks the
+/// node acceptance layer runs on a NON-EMPTY vouch face at an ACTIVATED
+/// height. Pure function — no node types — so it unit-tests without a
+/// chain. `pk_of` resolves a signer address to its registered public key
+/// (the node passes the state registry); `hash_at` resolves a height to
+/// that height's header hash on THIS chain (the node passes a two-step
+/// prev-walk; `None` = not resolvable here). Rules, each fail-closed:
+/// 1. at most [`MAX_VOUCHES`] vouches;
+/// 2. every signer is a registered address (`unregistered vouch signer`);
+/// 3. every signature verifies against the registered key
+///    (`vouch signature invalid`);
+/// 4. every target hash equals the chain's hash at carrying_height - d for
+///    some d in 1..=[`VOUCH_WINDOW`] (`vouch target not within the window`);
+/// 5. no signer vouches twice (`duplicate vouch signer`).
+/// [`assemble_block`] does NOT run this — it has no registry and no chain;
+/// it only gates on the activation height.
+pub fn check_vouch_set(
+    carrying_height: u64,
+    vouches: &[VouchV03],
+    pk_of: impl Fn(&[u8; 33]) -> Option<Vec<u8>>,
+    hash_at: impl Fn(u64) -> Option<[u8; 32]>,
+) -> Result<(), String> {
+    if vouches.len() > MAX_VOUCHES {
+        return Err(format!(
+            "vouches {} exceed MAX_VOUCHES={}",
+            vouches.len(),
+            MAX_VOUCHES
+        ));
+    }
+    let mut seen: std::collections::HashSet<[u8; 33]> = std::collections::HashSet::new();
+    for v in vouches {
+        if !seen.insert(v.signer) {
+            return Err("duplicate vouch signer".into());
+        }
+        let pk = match pk_of(&v.signer) {
+            Some(pk) => pk,
+            None => return Err("unregistered vouch signer".into()),
+        };
+        match verify_vouch(v, &pk) {
+            Ok(true) => {}
+            Ok(false) => return Err("vouch signature invalid".into()),
+            Err(e) => return Err(format!("vouch signature invalid: {e}")),
+        }
+        let mut in_window = false;
+        for d in 1..=VOUCH_WINDOW {
+            if carrying_height < d {
+                break; // height - d underflows: that ancestor does not exist
+            }
+            if hash_at(carrying_height - d) == Some(v.block_hash) {
+                in_window = true;
+                break;
+            }
+        }
+        if !in_window {
+            return Err("vouch target not within the window".into());
+        }
+    }
+    Ok(())
+}
+
 // ---------------- codec: header / body / block ----------------
 
 fn encode_header(h: &HeaderV03) -> Result<Vec<u8>, String> {
@@ -1329,7 +1417,7 @@ pub fn assemble_block(p: &AssembleParams, body: &BodyV03) -> Result<BlockV03, St
             "fee surfaces are fail-closed to zero until the Forks table activates fees".into(),
         );
     }
-    if !VOUCHES_ACTIVE && !body.vouches.is_empty() {
+    if !vouches_active_at(p.height) && !body.vouches.is_empty() {
         return Err("vouches are fail-closed to zero until the Forks table activates them".into());
     }
     let tx_ids: Vec<[u8; 32]> = body
@@ -3407,8 +3495,10 @@ mod tests {
 
     /// Genesis fail-closed surfaces + ts rule KAT. Batch 34i M2b: FEES_ACTIVE
     /// is now true — the assemble fee gate is OPEN (nonzero fees assemble;
-    /// the schedule check and apply_tx charge do the gating), and the
-    /// vouches surface stays fail-closed until the Forks table.
+    /// the schedule check and apply_tx charge do the gating). Batch 34u-1:
+    /// the vouches surface is HEIGHT-gated — `VOUCH_ACTIVATION_HEIGHT=None`
+    /// keeps every height shut, so a vouch face is refused at an UNACTIVATED
+    /// height (the assemble gate takes params.height).
     #[test]
     fn genesis_fail_closed_and_ts_rule() {
         let mut body = sample_body();
@@ -3461,7 +3551,7 @@ mod tests {
                 &body2
             )
             .is_err(),
-            "vouches rejected while inactive"
+            "vouches rejected at an unactivated height"
         );
 
         let mut h = sample_block().header;
@@ -3776,6 +3866,118 @@ mod tests {
             err.contains(&format!("exceed MAX_VOUCHES={MAX_VOUCHES}")),
             "assemble cap refusal: {err}"
         );
+    }
+
+    /// Batch 34u-1: activation is a HEIGHT GATE, not a boolean. The shipped
+    /// constant is None, so every height is shut; `Some(a)` opens exactly at
+    /// a and everything after — verified through the pure two-branch helper
+    /// the shipped gate delegates to (the constant itself is not mutable, so
+    /// no test ever flips the global switch).
+    #[test]
+    fn vouch_activation_is_height_gated() {
+        assert_eq!(VOUCH_ACTIVATION_HEIGHT, None);
+        assert!(!vouches_active_at(0));
+        assert!(!vouches_active_at(1));
+        assert!(!vouches_active_at(u64::MAX));
+        assert!(!vouches_active_from(None, 0));
+        assert!(!vouches_active_from(None, u64::MAX));
+        assert!(!vouches_active_from(Some(100), 99));
+        assert!(vouches_active_from(Some(100), 100));
+        assert!(vouches_active_from(Some(100), 101));
+        assert!(vouches_active_from(Some(100), u64::MAX));
+    }
+
+    /// Batch 34u-1: the production verify path, rule by rule, each refusal
+    /// text asserted exactly. Real ML-DSA-87 keypairs sign real vouch faces;
+    /// the "chain" is three fake ancestor hashes behind the same closure
+    /// shapes the node wires (registry lookup + prev-walk).
+    #[test]
+    fn check_vouch_set_accepts_and_rejects() {
+        let (sk1, pk1) = keys::keypair_from_seed(&[0xA1u8; 32]);
+        let (sk2, pk2) = keys::keypair_from_seed(&[0xA2u8; 32]);
+        let (sk3, pk3) = keys::keypair_from_seed(&[0xA3u8; 32]); // never registered
+        let (a1, a2) = (addr_bytes_of_pk(&pk1), addr_bytes_of_pk(&pk2));
+        // registry: a1 -> pk1, a2 -> pk2; the third keypair is absent
+        // (the closure holds its own clones; the originals keep signing)
+        let pk_of = {
+            let (pk1r, pk2r) = (pk1.clone(), pk2.clone());
+            move |a: &[u8; 33]| -> Option<Vec<u8>> {
+                match a {
+                    x if x == &a1 => Some(pk1r.clone()),
+                    x if x == &a2 => Some(pk2r.clone()),
+                    _ => None,
+                }
+            }
+        };
+        // chain: hashes[i] is height i's header hash; the block under check
+        // carries at height 3, so d=1 sees [3;32] and d=2 sees [2;32]
+        let hashes: [[u8; 32]; 3] = [[1; 32], [2; 32], [3; 32]];
+        let hash_at = move |h: u64| -> Option<[u8; 32]> {
+            if h < 3 {
+                Some(hashes[h as usize])
+            } else {
+                None
+            }
+        };
+        let mk_vouch = |sk: &[u8], pk: &[u8], target: [u8; 32]| -> VouchV03 {
+            let mut v = VouchV03 {
+                signer: addr_bytes_of_pk(pk),
+                block_hash: target,
+                sig: vec![],
+            };
+            sign_vouch(sk, pk, &mut v).expect("vouch sign");
+            v
+        };
+
+        // accept: d=1 and d=2 targets, both registered, both verifying
+        let ok1 = mk_vouch(&sk1, &pk1, [3; 32]);
+        let ok2 = mk_vouch(&sk2, &pk2, [2; 32]);
+        assert_eq!(
+            check_vouch_set(3, &[ok1.clone(), ok2.clone()], &pk_of, &hash_at),
+            Ok(())
+        );
+
+        // rule 3: tampered signature
+        let mut bad_sig = mk_vouch(&sk1, &pk1, [3; 32]);
+        bad_sig.sig[0] ^= 0x01;
+        assert_eq!(
+            check_vouch_set(3, &[bad_sig], &pk_of, &hash_at).unwrap_err(),
+            "vouch signature invalid"
+        );
+
+        // rule 2: unregistered signer
+        let stranger = mk_vouch(&sk3, &pk3, [3; 32]);
+        assert_eq!(
+            check_vouch_set(3, &[stranger], &pk_of, &hash_at).unwrap_err(),
+            "unregistered vouch signer"
+        );
+
+        // rule 5: the same signer twice
+        assert_eq!(
+            check_vouch_set(3, &[ok1.clone(), ok1.clone()], &pk_of, &hash_at)
+                .unwrap_err(),
+            "duplicate vouch signer"
+        );
+
+        // rule 4: target outside the window (neither h-1 nor h-2)
+        let stray = mk_vouch(&sk1, &pk1, [9; 32]);
+        assert_eq!(
+            check_vouch_set(3, &[stray], &pk_of, &hash_at).unwrap_err(),
+            "vouch target not within the window"
+        );
+
+        // rule 1: over cap (fires before any per-vouch work)
+        let flooded = vec![ok1.clone(); MAX_VOUCHES + 1];
+        let err = check_vouch_set(3, &flooded, &pk_of, &hash_at).unwrap_err();
+        assert!(
+            err.contains(&format!("exceed MAX_VOUCHES={MAX_VOUCHES}")),
+            "cap refusal: {err}"
+        );
+
+        // genesis-adjacent: carrying 1 has exactly ONE ancestor — a d=1
+        // target (the genesis hash) still verifies; no underflow slips by
+        let gen_target = mk_vouch(&sk1, &pk1, [1; 32]);
+        assert_eq!(check_vouch_set(1, &[gen_target], &pk_of, &hash_at), Ok(()));
     }
 
     /// Batch 34t: MAX_TXS=44 is the first-spend byte-fill number (34r
