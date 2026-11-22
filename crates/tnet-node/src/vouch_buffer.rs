@@ -99,8 +99,18 @@ impl VouchBuffer {
             .map(|(k, v)| (k.0, v))
             .collect();
         // signer byte order first (the output contract), target height
-        // DESCENDING second (the h-1 endorsement outranks h-2 in the dedupe)
-        picks.sort_by(|a, b| a.1.signer.cmp(&b.1.signer).then(b.0.cmp(&a.0)));
+        // DESCENDING second (the h-1 endorsement outranks h-2 in the dedupe),
+        // block_hash ASC last: an equivocating signer (same height, two
+        // hashes) has two entries with equal (signer, height) keys — without
+        // this tiebreaker the HashMap iteration order would pick the winner,
+        // and the template must be REPRODUCIBLE. Not a consensus question
+        // (acceptance only sees no-duplicate-signers); a determinism rule.
+        picks.sort_by(|a, b| {
+            a.1.signer
+                .cmp(&b.1.signer)
+                .then(b.0.cmp(&a.0))
+                .then(a.1.block_hash.cmp(&b.1.block_hash))
+        });
         let mut out: Vec<VouchV03> = Vec::new();
         let mut bytes = 0usize;
         let mut seen_signers: std::collections::HashSet<[u8; 33]> =
@@ -448,5 +458,37 @@ mod tests {
         let sel = buf2.select_for_carrying(11);
         assert_eq!(sel.len(), MAX_VOUCHES, "the count cap is the bound");
         assert!(sel.len() * VOUCH_WIRE_BYTES <= VOUCH_BUDGET_BYTES);
+    }
+
+    /// 34u-2c: selection is REPRODUCIBLE — an equivocating signer (same
+    /// height, two hashes) has two entries whose (signer, height) sort keys
+    /// are equal; the block_hash tiebreaker must make repeated calls pick
+    /// the same face (HashMap iteration order must not decide).
+    #[test]
+    fn vouch_select_is_deterministic_under_equivocation() {
+        let chain = FakeChain::new();
+        let (pk_of, (sk1, pk1, _), _) = registry();
+        let hash_at = |h: u64| chain.hash_at(h);
+        let mut buf = VouchBuffer::default();
+        // both entries valid against the chain view: A signs the real h=10
+        // block, B signs it AFTER the reorg-shaped view change (the
+        // equivocation test's shape)
+        let a = mk_vouch(&sk1, &pk1, [10; 32]);
+        buf.insert(10, 10, &a, &pk_of, hash_at).expect("insert A");
+        let fork_hash = [0x00; 32]; // lexicographically SMALLER than [10;32]
+        *chain.height10.borrow_mut() = fork_hash;
+        let b = mk_vouch(&sk1, &pk1, fork_hash);
+        buf.insert(10, 10, &b, &pk_of, hash_at).expect("insert B");
+        assert_eq!(buf.len(), 2, "equivocal pair stays (34u-2a)");
+
+        // repeated selections: one face per signer, and the SAME face every
+        // time — the tiebreaker (hash asc) picks the fork hash here
+        let first = buf.select_for_carrying(11);
+        assert_eq!(first.len(), 1, "one endorsement per signer");
+        assert_eq!(first[0].block_hash, fork_hash, "hash-asc tiebreaker wins");
+        for _ in 0..8 {
+            let again = buf.select_for_carrying(11);
+            assert_eq!(again, first, "selection must be reproducible");
+        }
     }
 }
