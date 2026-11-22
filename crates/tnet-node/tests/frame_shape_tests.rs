@@ -87,7 +87,13 @@ struct Kid {
 }
 
 impl Kid {
-    fn spawn(&mut self, mode: &str, data_dir: &Path, rpc: &str, gossip: Option<&str>, peer: Option<&str>) {
+    fn spawn(
+        &mut self,
+        mode: &str,
+        data_dir: &Path,
+        gossip: Option<&str>,
+        peer: Option<&str>,
+    ) -> PathBuf {
         let stdout_path = data_dir.join("node.out.log");
         let stderr_path = data_dir.join("node.err.log");
         let out_file = std::fs::File::create(&stdout_path)
@@ -98,11 +104,18 @@ impl Kid {
         cmd.arg("--mode").arg(mode).arg("--data").arg(data_dir);
         if let Some(g) = gossip {
             cmd.arg("--gossip").arg(g);
+        } else {
+            // batch 34n 2b-i: the no-consumer gossip case rides `:0` directly
+            // (an explicit address is only passed when the drill dials it)
+            cmd.arg("--gossip").arg("127.0.0.1:0");
         }
         if let Some(p) = peer {
             cmd.arg("--peer").arg(p);
         }
-        cmd.arg("--rpc").arg(rpc);
+        // batch 34n 2b-i: the rpc side always rides `:0` — the caller learns
+        // the real address off the node's own listening line (bind precedes
+        // the print; the reserve->drop->spawn window is gone by construction)
+        cmd.arg("--rpc").arg("127.0.0.1:0");
         cmd.env("TN_TEST_SKIP_GPU", "1");
         cmd.stdout(Stdio::from(out_file));
         cmd.stderr(Stdio::from(err_file));
@@ -110,6 +123,7 @@ impl Kid {
             .spawn()
             .unwrap_or_else(|e| panic!("spawn vidid-genesis ({mode}): {e}"));
         self.node = Some(NodeProc { child });
+        stdout_path
     }
 
     fn kill(&mut self) {
@@ -168,18 +182,7 @@ fn rpc_raw(addr: &str, request: &str) -> Value {
         .unwrap_or_else(|e| panic!("bad rpc json for {request}: {e} ({line})"))
 }
 
-fn wait_rpc_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("rpc {addr} not ready within 30s");
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
+// ---------------- small utilities ----------------
 
 /// The node's tip as (height, hash hex) via the {"tip"} verb (answered at
 /// every height including the genesis height 0).
@@ -601,28 +604,25 @@ fn expect_blks_one(mtype: u8, payload: &[u8], want_hash: [u8; 32], what: &str) -
 fn frame_shape_ordering_get_and_session_corpus() {
     let _lock = common::FleetLock::acquire("frame_shape_ordering_get_and_session_corpus");
     let dir = unique_temp_dir("ordering");
-    let rpc_r = common::reserve_port();
-    let gossip_r = common::reserve_port();
-    let rpc = format!("127.0.0.1:{}", rpc_r.port());
-    let gossip = format!("127.0.0.1:{}", gossip_r.port());
     let (anchor, anchor_hex) = genesis_anchor();
-    drop(rpc_r);
-    drop(gossip_r);
 
     let mut node = Kid { node: None };
-    node.spawn("ordering", &dir, &rpc, Some(&gossip), None);
-    // the gossip port only comes up after rpc readiness in practice; poll it
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        match TcpStream::connect(&gossip) {
-            Ok(_) => break,
-            Err(_) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(200))
-            }
-            Err(e) => panic!("gossip {gossip} not ready within 30s: {e}"),
-        }
-    }
-    wait_rpc_ready(&rpc);
+    // batch 34n 2b-i: both ports ride `:0`, and BOTH addresses are learned
+    // off the node's own listening lines (bind precedes the print — the
+    // learn IS the readiness; the old rpc + gossip connect-probe polls are
+    // gone). the gossip address is dialed all over this corpus, so it must
+    // be learned, not guessed.
+    let stdout = node.spawn("ordering", &dir, Some("127.0.0.1:0"), None);
+    let rpc = common::wait_listening_port(
+        &stdout,
+        "node rpc listening on ",
+        &dir.join("node.err.log"),
+    );
+    let gossip = common::wait_listening_port(
+        &stdout,
+        "gossip listening on ",
+        &dir.join("node.err.log"),
+    );
     assert_tip(&rpc, 0, &anchor_hex, "fresh ordering");
 
     // ---------- GET height corpus on a FRESH node (tip 0): every entry NAKs ----------
@@ -780,14 +780,23 @@ fn frame_shape_ordering_get_and_session_corpus() {
 fn frame_shape_follower_blks_corpus() {
     let _lock = common::FleetLock::acquire("frame_shape_follower_blks_corpus");
     let dir = unique_temp_dir("follower_blks");
+    // batch 34n 2b-i: bind_fake_ordering HOLDS its listener (never dropped
+    // before the address is consumed), so there is no window — the
+    // fake-endpoint direct-bind cleanup is 2b-ii, not this cut.
     let fake = bind_fake_ordering();
-    let rpc_r = common::reserve_port();
-    let rpc = format!("127.0.0.1:{}", rpc_r.port());
     let (anchor, anchor_hex) = genesis_anchor();
-    drop(rpc_r);
 
     let mut fol = Kid { node: None };
-    fol.spawn("follower", &dir, &rpc, None, Some(&fake.addr));
+    // batch 34n 2b-i: the follower's rpc rides `:0` and is learned off its
+    // own listening line (the learn IS the readiness); its own gossip
+    // listener has no consumer, so it rides `:0` via the None branch; the
+    // held fake-ordering address is the real `--peer` target.
+    let stdout = fol.spawn("follower", &dir, None, Some(&fake.addr));
+    let rpc = common::wait_listening_port(
+        &stdout,
+        "node rpc listening on ",
+        &dir.join("node.err.log"),
+    );
     let mut sess = accept_follower_session(&fake.listener, anchor);
     assert_tip(&rpc, 0, &anchor_hex, "fresh follower");
 
@@ -997,14 +1006,23 @@ fn frame_shape_follower_blks_corpus() {
 fn frame_shape_follower_tip_corpus() {
     let _lock = common::FleetLock::acquire("frame_shape_follower_tip_corpus");
     let dir = unique_temp_dir("follower_tip");
+    // batch 34n 2b-i: bind_fake_ordering HOLDS its listener (never dropped
+    // before the address is consumed), so there is no window — the
+    // fake-endpoint direct-bind cleanup is 2b-ii, not this cut.
     let fake = bind_fake_ordering();
-    let rpc_r = common::reserve_port();
-    let rpc = format!("127.0.0.1:{}", rpc_r.port());
     let (anchor, anchor_hex) = genesis_anchor();
-    drop(rpc_r);
 
     let mut fol = Kid { node: None };
-    fol.spawn("follower", &dir, &rpc, None, Some(&fake.addr));
+    // batch 34n 2b-i: the follower's rpc rides `:0` and is learned off its
+    // own listening line (the learn IS the readiness); its own gossip
+    // listener has no consumer, so it rides `:0` via the None branch; the
+    // held fake-ordering address is the real `--peer` target.
+    let stdout = fol.spawn("follower", &dir, None, Some(&fake.addr));
+    let rpc = common::wait_listening_port(
+        &stdout,
+        "node rpc listening on ",
+        &dir.join("node.err.log"),
+    );
     let mut sess = accept_follower_session(&fake.listener, anchor);
     assert_tip(&rpc, 0, &anchor_hex, "fresh follower");
 
