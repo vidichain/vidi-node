@@ -108,6 +108,11 @@ impl Kid {
     /// Spawn one vidid-genesis process with redirected logs `<tag>-stdout.log`
     /// / `<tag>-stderr.log` inside the data dir (distinct tags per spawn keep
     /// same-dir restarts' logs apart). Returns the stdout log path.
+    /// batch 34n 2b-i: the rpc address STAYS a parameter because drill 2's
+    /// fol-restart is a SAME-PORT restart (fc8 class) — the later tip and
+    /// parity assertions keep using the learned rpc; restarts pass the
+    /// learned address explicitly, ordinary spawns pass "127.0.0.1:0" and
+    /// learn the real one off the listening line.
     fn spawn(
         &mut self,
         mode: &str,
@@ -127,6 +132,12 @@ impl Kid {
         cmd.arg("--mode").arg(mode).arg("--data").arg(data_dir);
         if let Some(g) = gossip {
             cmd.arg("--gossip").arg(g);
+        } else {
+            // batch 15 M2 follow-up: a node without --gossip would bind the
+            // hardcoded 127.0.0.1:9212 default, and two coexisting nodes race
+            // it (the loser now exits 2, fail-fast listeners).
+            // batch 34n 2b-i: the no-consumer case rides `:0` directly.
+            cmd.arg("--gossip").arg("127.0.0.1:0");
         }
         if let Some(p) = peer {
             cmd.arg("--peer").arg(p);
@@ -213,19 +224,6 @@ fn rpc_raw(addr: &str, request: &str) -> Value {
     }
     serde_json::from_str(line)
         .unwrap_or_else(|e| panic!("bad rpc json for {request}: {e} ({line})"))
-}
-
-fn wait_rpc_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("rpc {addr} not ready within 30s");
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
 }
 
 /// Block until the address stops accepting connections (fc6 same-port
@@ -807,18 +805,18 @@ fn chaos_slow_peer_proxy_never_drags_the_ordering() {
     let miner_hex = drill_miner_hex();
     let dir = fresh_dir("proxy");
 
-    let guard_rpc = common::reserve_port();
-    let guard_gos = common::reserve_port();
+    // batch 34n 2b-i: the ordering rides `:0` on both ports and BOTH
+    // addresses are learned off its own listening lines — the proxy dials
+    // the learned gossip, the test drives the learned rpc. the PROXY's own
+    // reserve->drop->bind is an in-process fake endpoint (no spawn window)
+    // and stays as is — its direct-bind cleanup is 2b-ii, per dispatch.
     let guard_proxy = common::reserve_port();
-    let rpc = format!("127.0.0.1:{}", guard_rpc.port());
-    let gossip = format!("127.0.0.1:{}", guard_gos.port());
 
     // ordering up first: the proxy dials its gossip port when the peer dials
     let mut kid = Kid::new();
-    drop(guard_rpc);
-    drop(guard_gos);
-    kid.spawn("ordering", &dir, &rpc, Some(&gossip), None, "ord");
-    wait_rpc_ready(&rpc);
+    let stdout1 = kid.spawn("ordering", &dir, "127.0.0.1:0", Some("127.0.0.1:0"), None, "ord");
+    let rpc = common::wait_listening_port(&stdout1, "node rpc listening on ", &dir.join("ord-stderr.log"));
+    let gossip = common::wait_listening_port(&stdout1, "gossip listening on ", &dir.join("ord-stderr.log"));
     let anchor = genesis_anchor().expect("genesis anchor");
     assert_eq!(
         tip_of(&rpc),
@@ -1018,25 +1016,25 @@ fn chaos_follower_hard_kill_restart_replays_and_catches_up() {
     let dir_ord = fresh_dir("ord");
     let dir_fol = fresh_dir("fol");
 
-    let guard_rpc_a = common::reserve_port();
-    let guard_gos_a = common::reserve_port();
-    let guard_rpc_f = common::reserve_port();
-    let rpc_a = format!("127.0.0.1:{}", guard_rpc_a.port());
-    let gossip_a = format!("127.0.0.1:{}", guard_gos_a.port());
-    let rpc_f = format!("127.0.0.1:{}", guard_rpc_f.port());
-
+    // batch 34n 2b-i: the ordering rides `:0` on both ports and BOTH
+    // addresses are learned off its own listening lines — the follower's
+    // --peer points at the learned gossip_a.
     let mut ord = Kid::new();
-    drop(guard_rpc_a);
-    drop(guard_gos_a);
-    ord.spawn("ordering", &dir_ord, &rpc_a, Some(&gossip_a), None, "ord");
-    wait_rpc_ready(&rpc_a);
+    let stdout_a =
+        ord.spawn("ordering", &dir_ord, "127.0.0.1:0", Some("127.0.0.1:0"), None, "ord");
+    let rpc_a =
+        common::wait_listening_port(&stdout_a, "node rpc listening on ", &dir_ord.join("ord-stderr.log"));
+    let gossip_a =
+        common::wait_listening_port(&stdout_a, "gossip listening on ", &dir_ord.join("ord-stderr.log"));
 
     // the follower joins via --peer BEFORE any block exists, so the very
-    // first block already exercises the gossip push path
+    // first block already exercises the gossip push path.
+    // batch 34n 2b-i: the follower's rpc rides `:0` and is learned.
     let mut fol = Kid::new();
-    drop(guard_rpc_f);
-    fol.spawn("follower", &dir_fol, &rpc_f, None, Some(&gossip_a), "fol-1");
-    wait_rpc_ready(&rpc_f);
+    let stdout_f =
+        fol.spawn("follower", &dir_fol, "127.0.0.1:0", None, Some(&gossip_a), "fol-1");
+    let rpc_f =
+        common::wait_listening_port(&stdout_f, "node rpc listening on ", &dir_fol.join("fol-1-stderr.log"));
 
     let anchor = genesis_anchor().expect("genesis anchor");
     let mut prev = anchor;
@@ -1067,8 +1065,18 @@ fn chaos_follower_hard_kill_restart_replays_and_catches_up() {
     assert_eq!(tip_of(&rpc_a).0, 12);
 
     // ---- respawn on the SAME data dir + SAME rpc address ----
+    // batch 34n 2b-i: SAME-PORT restart (34n design §7, the fc8 class) — the
+    // later tip/parity assertions keep using rpc_f, so the respawn rebinds
+    // the LEARNED address explicitly (--peer stays the ordering's learned
+    // gossip); the listening-line learn doubles as the readiness gate and is
+    // pinned to equal it.
     let fol_out2 = fol.spawn("follower", &dir_fol, &rpc_f, None, Some(&gossip_a), "fol-restart");
-    wait_rpc_ready(&rpc_f);
+    let rpc_f2 =
+        common::wait_listening_port(&fol_out2, "node rpc listening on ", &dir_fol.join("fol-restart-stderr.log"));
+    assert_eq!(
+        rpc_f2, rpc_f,
+        "the same-port restart must rebind the learned rpc address"
+    );
     // the ledger replay pin: exactly the committed prefix (8 blocks, tip 8)
     // — nothing applied twice, nothing lost, no tail quarantine (the kill
     // landed at rest, between commits)
@@ -1233,15 +1241,12 @@ fn chaos_block_ts_boundaries_fail_closed() {
     let miner_hex = drill_miner_hex();
     let dir = fresh_dir("clock");
 
-    let guard_rpc = common::reserve_port();
-    let guard_gos = common::reserve_port();
-    let rpc = format!("127.0.0.1:{}", guard_rpc.port());
-    let gossip = format!("127.0.0.1:{}", guard_gos.port());
+    // batch 34n 2b-i: this drill exercises only the rpc face — rpc rides
+    // `:0` and the address is learned; gossip has no consumer and rides
+    // `:0` via None.
     let mut kid = Kid::new();
-    drop(guard_rpc);
-    drop(guard_gos);
-    kid.spawn("ordering", &dir, &rpc, Some(&gossip), None, "ord");
-    wait_rpc_ready(&rpc);
+    let stdout3 = kid.spawn("ordering", &dir, "127.0.0.1:0", None, None, "ord");
+    let rpc = common::wait_listening_port(&stdout3, "node rpc listening on ", &dir.join("ord-stderr.log"));
 
     let anchor = genesis_anchor().expect("genesis anchor");
     let mut prev = anchor;
@@ -1319,15 +1324,13 @@ fn chaos_bad_frame_session_recovery_on_one_socket() {
     let miner_hex = drill_miner_hex();
     let dir = fresh_dir("badframe");
 
-    let guard_rpc = common::reserve_port();
-    let guard_gos = common::reserve_port();
-    let rpc = format!("127.0.0.1:{}", guard_rpc.port());
-    let gossip = format!("127.0.0.1:{}", guard_gos.port());
+    // batch 34n 2b-i: both ports ride `:0` and BOTH addresses are learned
+    // off the node's own listening lines — dial_ordering punches raw frames
+    // at the learned gossip below.
     let mut kid = Kid::new();
-    drop(guard_rpc);
-    drop(guard_gos);
-    kid.spawn("ordering", &dir, &rpc, Some(&gossip), None, "ord");
-    wait_rpc_ready(&rpc);
+    let stdout4 = kid.spawn("ordering", &dir, "127.0.0.1:0", Some("127.0.0.1:0"), None, "ord");
+    let rpc = common::wait_listening_port(&stdout4, "node rpc listening on ", &dir.join("ord-stderr.log"));
+    let gossip = common::wait_listening_port(&stdout4, "gossip listening on ", &dir.join("ord-stderr.log"));
 
     let anchor = genesis_anchor().expect("genesis anchor");
     let mut prev = anchor;
