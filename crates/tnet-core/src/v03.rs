@@ -46,7 +46,17 @@ use sha2::{Digest, Sha256};
 // ---------------- constants (spec §7.1; testnet values) ----------------
 
 pub const BLOCK_VERSION_V03: u8 = 3;
-pub const MAX_TXS: usize = 32;
+/// Per-block transaction count cap — 44 is the byte-fill number of the
+/// first-spend send class (measured wire 7,295 B, batch 34r drill):
+/// 44 × 7,295 = 320,980 ≤ [`MAX_BLOCK_BYTES`] while 45 × 7,295 = 328,275
+/// overflows it, so a first-spend-heavy block can actually fill a body.
+/// The count cap never fights the byte cap in practice: the template
+/// builder truncates its pinned prefix BY BYTES (acceptance-transition
+/// binary search) and seals take priority — a block that cannot carry
+/// another tx simply carries fewer. Batch 34t (user ruling 2026-11-22;
+/// PRE-launch: the chain is stopped, no historical block exists under the
+/// old cap; frozen at launch).
+pub const MAX_TXS: usize = 44;
 pub const MAX_BATCH_OPS: usize = 256;
 pub const MAX_SEALS: usize = 4;
 /// Per-vouch body bytes: signer 33 + block_hash 32 + ML-DSA-87 signature 4627.
@@ -3535,8 +3545,9 @@ mod tests {
         assert_eq!(FEE_TARGET_WEIGHT, MAX_BLOCK_BYTES as u64 / 2);
     }
 
-    /// Batch 32b: binding hierarchy — a full batch of max-wire txs
-    /// (32 × 32 KiB = 1 MiB) exceeds the body cap (320 KiB), so
+    /// Batch 32b, re-checked by 34t (MAX_TXS 32→44): binding hierarchy — a
+    /// full batch of max-wire txs (44 × 32 KiB = 1,375 KiB ≈ 1.4 MiB)
+    /// exceeds the body cap (320 KiB), so
     /// MAX_BLOCK_BYTES, not the count cap times the tx cap, is the operative
     /// byte bound on a block body. If either cap moves, this forces a fresh
     /// look at which bound actually bites.
@@ -3767,20 +3778,48 @@ mod tests {
         );
     }
 
-    /// Batch 34q: even a full vouch face (17 × 4,692 = 79,764 B, the whole
-    /// 1/4 budget) still leaves room for all 32 txs at the first-spend
-    /// typical size (~7.3 KB: 33B addr + 2,592B pk + 4,627B sig + fields) —
-    /// the budget split cannot starve the block's primary payload.
+    /// Batch 34t: MAX_TXS=44 is the first-spend byte-fill number (34r
+    /// measured the class at 7,295 B wire). 44 fill a body, 45 overflow it —
+    /// the count cap sits exactly where the byte cap binds, so the count
+    /// never promises a block the bytes cannot carry.
     #[test]
-    fn full_vouch_block_still_fits_first_spend_txs() {
+    fn max_txs_is_first_spend_fill() {
+        assert_eq!(MAX_TXS, 44);
+        assert!(
+            MAX_TXS * 7_295 <= MAX_BLOCK_BYTES,
+            "44 × 7,295 = 320,980 ≤ 327,680"
+        );
+        assert!(
+            (MAX_TXS + 1) * 7_295 > MAX_BLOCK_BYTES,
+            "45 × 7,295 = 328,275 > 327,680: the byte cap binds one tx earlier"
+        );
+    }
+
+    /// Batch 34q, byte truth re-pinned by 34t (MAX_TXS 32→44): the full
+    /// vouch face (17 × 4,692 = 79,764 B, the whole 1/4 budget) leaves room
+    /// for 33 first-spend txs at the typical size (~7.3 KB: 33B addr +
+    /// 2,592B pk + 4,627B sig + fields); the 34th overflows the body. With
+    /// MAX_TXS=44 a full vouch face therefore CANNOT coexist with a full tx
+    /// block: the byte cap is the hard constraint (the template builder
+    /// shrinks the tx prefix to whatever fits beside the seals and the
+    /// vouch face), while MAX_VOUCHES stays a loading cap and the vouch
+    /// threshold k a soft, client-side setting — never two hard caps
+    /// fighting over the same bytes.
+    #[test]
+    fn full_vouch_face_bounds_first_spend_txs_to_33() {
         // first-spend send tx wire, typical (34r measures the real face; this
         // test only needs the arithmetic to hold at the typical size)
         const FIRST_SPEND_TX_BYTES: usize = 7_300;
         assert_eq!(MAX_VOUCHES * VOUCH_WIRE_BYTES, 79_764);
         assert!(
-            MAX_VOUCHES * VOUCH_WIRE_BYTES + MAX_TXS * FIRST_SPEND_TX_BYTES
+            MAX_VOUCHES * VOUCH_WIRE_BYTES + 33 * FIRST_SPEND_TX_BYTES
                 <= MAX_BLOCK_BYTES,
-            "79,764 + 32×7,300 = 313,364 ≤ 327,680: a full vouch face still fits 32 first-spend txs"
+            "79,764 + 33×7,300 = 320,664 ≤ 327,680: a full vouch face still fits 33 first-spend txs"
+        );
+        assert!(
+            MAX_VOUCHES * VOUCH_WIRE_BYTES + 34 * FIRST_SPEND_TX_BYTES
+                > MAX_BLOCK_BYTES,
+            "79,764 + 34×7,300 = 327,964 > 327,680: the 34th first-spend tx overflows the body"
         );
     }
 }

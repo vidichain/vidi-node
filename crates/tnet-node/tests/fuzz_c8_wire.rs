@@ -33,7 +33,7 @@ use header_relay::{
     AnchorV03, Checks, RelayError, RelayVerdict, WindowPolicy, DEFAULT_MAX_TIP_GAP,
 };
 use peer_score::{BadBlockReason, PeerId, PeerScore, Policy, ScoreEvent, Verdict};
-use tnet_core::v03::{bits_for_height_v03, pow_seed_v03, HeaderV03, UnitV03};
+use tnet_core::v03::{bits_for_height_v03, pow_seed_v03, HeaderV03, UnitV03, MAX_TXS};
 use tnet_core::{BITS_MAX, START_BITS};
 
 // ---------------- deterministic LCG (fixed seed, written) ----------------
@@ -414,7 +414,7 @@ fn c8_relay_error_families_exact() {
 
     // -- well-formedness (step 1) ------------------------------------------
     let table: [(&str, fn(&mut HeaderV03)); 6] = [
-        ("tx_count over", |h: &mut HeaderV03| h.tx_count = 33),
+        ("tx_count over", |h: &mut HeaderV03| h.tx_count = MAX_TXS as u32 + 1), // cap+1: 33 is legal since 34t (MAX_TXS=44)
         ("seals_count over", |h: &mut HeaderV03| h.seals_count = 5),
         ("vouches_count over", |h: &mut HeaderV03| h.vouches_count = 65),
         ("toks short", |h: &mut HeaderV03| h.unit.toks = vec![0, 0, 0]),
@@ -686,7 +686,7 @@ fn apply_family(fam: Fam, headers: &mut [HeaderV03], idx: usize, prev_ts: u64, n
         Fam::TsFuture => h.ts = now_s + 601,
         Fam::ToksShort => h.unit.toks = vec![7, 7, 7],
         Fam::ToksLong => h.unit.toks = vec![7; 5],
-        Fam::TxCountOver => h.tx_count = 33,
+        Fam::TxCountOver => h.tx_count = MAX_TXS as u32 + 1, // cap+1: 33 is legal since 34t (MAX_TXS=44)
         Fam::SeedXor => h.unit.seed[0] ^= 0x01,
         Fam::PowZero => h.unit.pow_digest = [0; 32],
         Fam::PowFF => h.unit.pow_digest = [0xff; 32],
@@ -864,7 +864,14 @@ fn c8_relay_garbage_fields_lcg() {
                     1 => pick(
                         &mut h.tx_count,
                         &mut rng,
-                        &[33u32, 34, u32::MAX, 1 << 20],
+                        // hostile-only since 34t: the cap is MAX_TXS=44, so
+                        // 33/34 are legal counts now — over-cap means cap+n.
+                        &[
+                            MAX_TXS as u32 + 1,
+                            MAX_TXS as u32 + 2,
+                            u32::MAX,
+                            1 << 20,
+                        ],
                     ),
                     _ => h.state_root = Some(lcg_bytes(&mut rng)), // h=1 must not carry
                 },

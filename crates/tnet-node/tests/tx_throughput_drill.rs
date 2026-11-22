@@ -3,9 +3,10 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! Batch 34r tx-throughput drill (numbers only — NO consensus constant is
-//! touched; MAX_TXS / MAX_BLOCK_BYTES / MAX_VOUCHES / every schedule constant
-//! stay exactly as committed). Two independent `#[ignore]`d tests, each run
+//! Batch 34r tx-throughput drill (the drill changes no constant; it reads
+//! MAX_TXS / MAX_BLOCK_BYTES / MAX_VOUCHES / the schedule constants exactly
+//! as committed — MAX_TXS moved 32→44 in batch 34t on this drill's numbers).
+//! Two independent `#[ignore]`d tests, each run
 //! EXPLICITLY, in RELEASE, on a quiet machine, ONE AT A TIME (FleetLock is
 //! re-entrant inside one process, so `--exact` serialization is part of the
 //! run recipe):
@@ -15,10 +16,13 @@
 //! cargo test --release -p tnet-node --test tx_throughput_drill cost_only_counts -- --ignored --exact --nocapture
 //! ```
 //!
-//! The question this drill feeds: is `MAX_TXS=32` the right cap when a body
+//! The question this drill fed: is `MAX_TXS=32` the right cap when a body
 //! is 320 KiB? Per the dispatch calipers a first-spend send is ~7.3 KB (so
 //! ~43 fill a body) and a follow-up send is ~4.7 KB (so ~69 fill one). The
-//! drill measures, it does not decide — changing MAX_TXS is a user ruling.
+//! drill measured, it did not decide — the ruling came in batch 34t:
+//! MAX_TXS 32→44 (the first-spend byte-fill number; a 45th first-spend
+//! send overflows a body). The count checks below read the constant, so
+//! N=43 faces now assemble as within-cap rows and only N=64 is refused.
 //!
 //! 1. `n32_end_to_end` — REAL node, honest miner flow: 12 blocks each
 //!    carrying exactly 32 FIRST-SPEND sends (inline 2592 B pk), then 12
@@ -34,12 +38,14 @@
 //!    blocks push the base back up only a few steps of `max(1, base>>3)`).
 //!
 //! 2. `cost_only_counts` — IN-PROCESS, no node: for N in {32, 43, 64} x
-//!    {first-spend, follow-up} faces, the verification/apply cost of a body
-//!    the count cap WOULD REFUSE is measured by calling the real functions
-//!    directly, bypassing the encode/assemble/decode count checks. Every
+//!    {first-spend, follow-up} faces, the verification/apply cost is
+//!    measured by calling the real functions directly. With MAX_TXS=44
+//!    (batch 34t) the N=43 faces assemble as within-cap rows; the N=64
+//!    faces exceed the cap and go through the raw codec bypass. Every
 //!    number from this test is labeled cost-only, not consensus acceptance:
-//!    the drill prints each above-cap face's own `MAX_TXS=32` refusal
-//!    verbatim as part of the evidence. Faces measured (the node's real
+//!    the drill prints each above-cap face's own refusal
+//!    (`tx_count 64 exceeds MAX_TXS=44`) verbatim as part of the evidence.
+//!    Faces measured (the node's real
 //!    accept decomposition minus gossip/target/seed):
 //!    - per-tx signature verify, sequential (tx_sign_msg + keys::verify);
 //!    - whole-face signature verify on the node's REAL P-4 path
@@ -89,7 +95,9 @@ use first_spend::verify_block_tx_signatures;
 const FEE_STAMP_BASE: u64 = 64;
 /// Measured blocks per phase (p50/p95/max sample count).
 const MEASURED_BLOCKS: u64 = 12;
-/// Txs per measured block = exactly the current cap (the question on trial).
+/// Txs per measured block = the cap on trial when this drill was written
+/// (32; the cap is 44 since batch 34t). Kept at 32 — a legal subset under
+/// the new cap — so the measured faces stay comparable across the ruling.
 const TXS_PER_BLOCK: usize = 32;
 /// Fee-margin floor added to every funded balance.
 const FUND_MARGIN: u64 = 1_000;
@@ -759,7 +767,7 @@ fn cost_only_counts() {
 
     println!("\n==== TX THROUGHPUT: cost_only_counts (release, in-process) ====");
     println!(
-        "COST-ONLY, NOT CONSENSUS ACCEPTANCE: MAX_TXS={MAX_TXS} stays; every N>32 face below is REFUSED by the count checks (verbatim per face) and only its verification/apply cost is measured. threads(par)=min(available_parallelism,8)."
+        "COST-ONLY, NOT CONSENSUS ACCEPTANCE: MAX_TXS={MAX_TXS}; every N>{MAX_TXS} face below is REFUSED by the count checks (verbatim per face) and only its verification/apply cost is measured; within-cap faces assemble as reference rows. threads(par)=min(available_parallelism,8)."
     );
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())

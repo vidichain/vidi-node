@@ -8,7 +8,8 @@
 //!
 //! Choreography: an ordering node mines the SEAL_RUN_MAX=32 run and releases
 //! it at h=33 (the soak drill's funding pattern — escrow reaches a balance
-//! only through a seal release) -> 32 signed sends are pooled (MAX_TXS=32)
+//! only through a seal release) -> 32 signed sends are pooled (a subset of
+//! MAX_TXS=44 since batch 34t; 32 stays the drill's own group size)
 //! -> one block consumes all 32 -> the node's WAL tail must be ONE
 //! contiguous group of 32 del lines (one buffered write, one fsync — the
 //! unit tests pin the fsync count; this drill pins the on-disk shape) ->
@@ -436,7 +437,7 @@ fn tombstone_group_commit_drill() {
         "the seal release must fund M exactly (sum of miner coinbase shares)"
     );
 
-    // ---- phase 2: pool 32 sends (MAX_TXS), mine them in one block ----
+    // ---- phase 2: pool 32 sends (a MAX_TXS subset; cap is 44 since 34t) and mine them in one block ----
     let mut faces: Vec<String> = Vec::new();
     let mut ids: Vec<String> = Vec::new();
     for n in 0..32u64 {

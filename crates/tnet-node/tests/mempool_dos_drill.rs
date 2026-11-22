@@ -56,7 +56,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tnet_core::keys;
-use tnet_core::v03::{encode_tx_v03, TxV03, TX_KIND_SEND};
+use tnet_core::v03::{encode_tx_v03, TxV03, TX_KIND_SEND, MAX_TXS};
 use tnet_core::wire_bin::{
     frame, hello_encode, unframe, MSG_HELLO, MSG_NAK, MSG_TXS,
 };
@@ -81,9 +81,11 @@ const POISON_TXS: usize = 4096;
 /// magnitude. A constant, not LCG bytes: the seed's determinism contract
 /// stays byte-for-byte intact.
 const JUNK_FEE: u64 = 1_000_000_000_000;
-/// The template prefix cap (tnet-core MAX_TXS) — one hardened template call
-/// batch-evicts exactly this many doomed txs off a fully-poisoned head.
-const PREFIX_CAP: usize = 32;
+/// The template prefix cap = tnet-core MAX_TXS (44 since batch 34t) — one
+/// hardened template call batch-evicts exactly this many doomed txs off a
+/// fully-poisoned head. Derived, not hand-pinned: if the cap moves again,
+/// this drill follows it.
+const PREFIX_CAP: usize = MAX_TXS;
 /// Gossip MSG_TXS window cap wired by the hardening (rpc-submit magnitude:
 /// 120 events / 60 s per peer ip) — the flood sends past it.
 const GOSSIP_TXS_WINDOW_CAP: usize = 120;
