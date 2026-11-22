@@ -1496,11 +1496,29 @@ fn validate_body_seals(
 
 /// Acceptance phase 1 (cheap layer, pure with respect to the chain): continuity,
 /// ts, bits, state-root flag rule, ALL THREE body roots recomputed against the
-/// header, caps, target check, seal verdicts. Contract §6 order.
+/// header, caps, target check, seal verdicts. Contract §6 order. The vouch gate
+/// reads the shipped activation height; production callers keep this entry.
 fn accept_phase1(
     c: &Chain,
     b: &BlockV03,
     target_check: bool,
+) -> Result<(Vec<SealRelease>, Vec<[u8; 33]>), String> {
+    accept_phase1_with(c, b, target_check, vouches_active_at(b.header.height))
+}
+
+/// TEST SEAM (batch 34v): accept_phase1 with the vouch activation verdict
+/// INJECTED instead of read from `VOUCH_ACTIVATION_HEIGHT`. The shipped
+/// constant is None, so the positive path — acceptance of a block that
+/// really carries vouches — has never executed; launch day must not be its
+/// first run. With the constant None the two entries are
+/// judgment-for-judgment identical, and the production call sites (the RPC
+/// accept path and the fleet replay path) are untouched. Not a relaxation:
+/// verdict=false refuses with the exact production text.
+fn accept_phase1_with(
+    c: &Chain,
+    b: &BlockV03,
+    target_check: bool,
+    vouch_active: bool,
 ) -> Result<(Vec<SealRelease>, Vec<[u8; 33]>), String> {
     // D1: a snapshot fast-sync node holds no blocks at all (its state is the
     // checkpoint state). It can serve state proofs, but it cannot validate a
@@ -1618,7 +1636,7 @@ fn accept_phase1(
     {
         return Err("fee surfaces are fail-closed to zero until fees activate".into());
     }
-    if !vouches_active_at(b.header.height) && !b.body.vouches.is_empty() {
+    if !vouch_active && !b.body.vouches.is_empty() {
         return Err("vouches are fail-closed to zero until vouches activate".into());
     }
     // Production verify path (batch 34u-1; runs only AT/AFTER the activation
@@ -1629,7 +1647,7 @@ fn accept_phase1(
     // parent's prev, taken from the tip row only when that row IS the parent
     // (else unresolvable -> fail-closed). If VOUCH_WINDOW ever widens, this
     // walk must widen with it.
-    if vouches_active_at(b.header.height) && !b.body.vouches.is_empty() {
+    if vouch_active && !b.body.vouches.is_empty() {
         let grandparent_prev = c
             .rows
             .last()
@@ -10012,5 +10030,259 @@ mod vouch_gossip_tests {
                 "timeout, not {e}"
             ),
         }
+    }
+}
+
+/// Batch 34v — the vouch positive path's FIRST execution: blocks that really
+/// carry vouches, assembled and accepted through the two verdict-injected
+/// seams while the shipped `VOUCH_ACTIVATION_HEIGHT` stays None. The chains
+/// here are built by the boot replay path (replay_row), so fees, seeds and
+/// rows are the real ones; only the vouch verdict is injected.
+#[cfg(test)]
+mod vouch_acceptance_tests {
+    use super::*;
+    // test-seam only: the production build must not carry this import
+    use tnet_core::v03::assemble_block_with_vouch_verdict;
+    use tnet_core::{keys, START_BITS};
+
+    fn chain_empty() -> Chain {
+        Chain {
+            rows: vec![],
+            hashes: vec![],
+            state: StateV03::default(),
+            mempool: vec![],
+            mempool_ids: HashSet::new(),
+            snapshot_at: None,
+            snapshot_anchor: None,
+            vouch_buffer: Default::default(),
+            fee_prev_base: 0,
+            fee_prev_weight: 0,
+            hash_to_height: HashMap::new(),
+        }
+    }
+
+    fn signed_vouch(sk: &[u8], pk: &[u8], target: [u8; 32]) -> VouchV03 {
+        let mut v = VouchV03 {
+            signer: tnet_core::v03::addr_bytes_of_pk(pk),
+            block_hash: target,
+            sig: vec![],
+        };
+        tnet_core::v03::sign_vouch(sk, pk, &mut v).expect("vouch sign");
+        v
+    }
+
+    /// An empty-body chain of `n` replayed rows (the boot path), returning
+    /// every hash INCLUDING the genesis anchor at index 0: hashes[h] is
+    /// height h's header hash. Fees follow the real schedule; unit seeds are
+    /// self-consistent (the envelope binding runs in accept_phase1 even with
+    /// target_check off).
+    fn chain_with_blocks(n: u64) -> (Chain, Vec<[u8; 32]>) {
+        let anchor = genesis_anchor().expect("anchor");
+        let mut c = chain_empty();
+        let mut hashes = vec![anchor];
+        let mut prev_base = 0u64;
+        for h in 1..=n {
+            let base = expected_base_fee(h, prev_base, 0);
+            let params = AssembleParams {
+                height: h,
+                prev: hashes[h as usize - 1],
+                ts: 1_700_000_000 + h,
+                bits: START_BITS as u8,
+                miner: [h as u8; 33],
+                state_root: None,
+                base_fee: base,
+                fee_burned: 0,
+            };
+            let mut blk = assemble_block(
+                &params,
+                &BodyV03 {
+                    txs: vec![],
+                    seals: vec![],
+                    vouches: vec![],
+                },
+            )
+            .expect("assemble replay block");
+            blk.header.unit.seed =
+                pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
+            let hash = block_hash_v03(&blk).expect("hash");
+            replay_row(&mut c, blk, hash, false).expect("replay");
+            prev_base = base;
+            hashes.push(hash);
+        }
+        (c, hashes)
+    }
+
+    /// Schedule-correct params for the chain's next height (empty bodies
+    /// behind it; the weight term rides body_weight like the live path).
+    fn params_for_carrying(c: &Chain) -> AssembleParams {
+        let h = c.tip_height() + 1;
+        let (prev_base, prev_weight) = match c.rows.last() {
+            Some(r) => (
+                r.block.header.base_fee,
+                body_weight(&r.block.body.txs).unwrap_or(0),
+            ),
+            None => (0u64, 0u64),
+        };
+        AssembleParams {
+            height: h,
+            prev: c.tip_hash(),
+            ts: 1_700_000_000 + h,
+            bits: START_BITS as u8,
+            miner: [h as u8; 33],
+            state_root: None,
+            base_fee: expected_base_fee(h, prev_base, prev_weight),
+            fee_burned: 0,
+        }
+    }
+
+    /// The vouch-carrying block for the chain's next height, self-consistent
+    /// seed included (the envelope binding precedes the vouch gate in
+    /// accept_phase1, so the block must be well-formed to REACH the gate).
+    fn assemble_carrying(c: &Chain, vouches: Vec<VouchV03>, vouch_active: bool) -> BlockV03 {
+        let body = BodyV03 {
+            txs: vec![],
+            seals: vec![],
+            vouches,
+        };
+        let mut blk = assemble_block_with_vouch_verdict(
+            &params_for_carrying(c),
+            &body,
+            vouch_active,
+        )
+        .expect("assemble carrying block");
+        blk.header.unit.seed = pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
+        blk
+    }
+
+    /// d=1: a registered signer's vouch on the PARENT hash rides an
+    /// otherwise-empty h=2 block through seam assembly AND seam acceptance.
+    #[test]
+    fn vouch_carrying_block_is_accepted_at_d1() {
+        let (mut c, hashes) = chain_with_blocks(1);
+        let (sk, pk) = keys::keypair_from_seed(&[0xC1u8; 32]);
+        let v = signed_vouch(&sk, &pk, hashes[1]);
+        c.state.pubkeys.insert(v.signer, pk);
+        let blk = assemble_carrying(&c, vec![v], true);
+        assert_eq!(blk.header.vouches_count, 1);
+        accept_phase1_with(&c, &blk, false, true).expect("d=1 vouch-carrying block accepted");
+    }
+
+    /// d=2: the target is the GENESIS anchor (h=0); carrying=2 resolves it
+    /// through the tip row's prev (grandparent_prev) — the deepest ancestor
+    /// the window admits.
+    #[test]
+    fn vouch_carrying_block_is_accepted_at_d2_via_grandparent_prev() {
+        let (mut c, hashes) = chain_with_blocks(1);
+        let (sk, pk) = keys::keypair_from_seed(&[0xC2u8; 32]);
+        let v = signed_vouch(&sk, &pk, hashes[0]);
+        c.state.pubkeys.insert(v.signer, pk);
+        let blk = assemble_carrying(&c, vec![v], true);
+        assert_eq!(c.tip_height(), 1, "carrying h=2, target h=0");
+        accept_phase1_with(&c, &blk, false, true)
+            .expect("d=2 target resolved through grandparent_prev");
+    }
+
+    /// Negative matrix, every refusal through seam acceptance with the
+    /// node's VERBATIM fail-closed texts: tampered signature / unregistered
+    /// signer / out-of-window (the h−3 ancestor on a two-row chain) /
+    /// duplicate signer / a would-be d=2 target with no parent row.
+    #[test]
+    fn vouch_carrying_block_negative_matrix_verbatim() {
+        // (a) tampered signature — carrying h=2, target = parent (h1)
+        let (mut c, hashes) = chain_with_blocks(1);
+        let (sk, pk) = keys::keypair_from_seed(&[0xC3u8; 32]);
+        let mut v = signed_vouch(&sk, &pk, hashes[1]);
+        v.sig[0] ^= 0x01;
+        c.state.pubkeys.insert(v.signer, pk);
+        let blk = assemble_carrying(&c, vec![v], true);
+        assert_eq!(
+            accept_phase1_with(&c, &blk, false, true).unwrap_err(),
+            "vouch signature invalid"
+        );
+
+        // (b) unregistered signer — the key never enters the registry
+        let (c, hashes) = chain_with_blocks(1);
+        let (sk2, pk2) = keys::keypair_from_seed(&[0xC4u8; 32]);
+        let v2 = signed_vouch(&sk2, &pk2, hashes[1]);
+        let blk2 = assemble_carrying(&c, vec![v2], true);
+        assert_eq!(
+            accept_phase1_with(&c, &blk2, false, true).unwrap_err(),
+            "unregistered vouch signer"
+        );
+
+        // (c) out of window — carrying h=3, target = the genesis anchor:
+        // d=1 sees h2, d=2 sees h1, the h−3 ancestor is beyond the window
+        let (mut c3, hashes3) = chain_with_blocks(2);
+        let (sk3, pk3) = keys::keypair_from_seed(&[0xC5u8; 32]);
+        let v3 = signed_vouch(&sk3, &pk3, hashes3[0]);
+        c3.state.pubkeys.insert(v3.signer, pk3);
+        let blk3 = assemble_carrying(&c3, vec![v3], true);
+        assert_eq!(c3.tip_height(), 2);
+        assert_eq!(
+            accept_phase1_with(&c3, &blk3, false, true).unwrap_err(),
+            "vouch target not within the window"
+        );
+
+        // (d) duplicate signer — both faces individually valid (targets h2
+        // and h1); the set-level rule refuses the repeated author
+        let (mut c4, hashes4) = chain_with_blocks(2);
+        let (sk4, pk4) = keys::keypair_from_seed(&[0xC6u8; 32]);
+        let v_a = signed_vouch(&sk4, &pk4, hashes4[2]);
+        let v_b = signed_vouch(&sk4, &pk4, hashes4[1]);
+        c4.state.pubkeys.insert(v_a.signer, pk4);
+        let blk4 = assemble_carrying(&c4, vec![v_a, v_b], true);
+        assert_eq!(
+            accept_phase1_with(&c4, &blk4, false, true).unwrap_err(),
+            "duplicate vouch signer"
+        );
+
+        // (e) no parent row — carrying h=1 on an EMPTY chain: the d=2 slot
+        // hits the underflow break and resolves nothing, so anything but
+        // the d=1 anchor is out of window
+        let (mut c5, hashes5) = chain_with_blocks(0);
+        let (sk5, pk5) = keys::keypair_from_seed(&[0xC7u8; 32]);
+        let v5 = signed_vouch(&sk5, &pk5, [0x77u8; 32]);
+        c5.state.pubkeys.insert(v5.signer, pk5.clone());
+        let blk5 = assemble_carrying(&c5, vec![v5], true);
+        assert_eq!(c5.tip_height(), 0);
+        assert_eq!(
+            accept_phase1_with(&c5, &blk5, false, true).unwrap_err(),
+            "vouch target not within the window"
+        );
+        // positive control on the same shape: the anchor itself (d=1) is
+        // the ONE resolvable target at carrying h=1
+        let v5b = signed_vouch(&sk5, &pk5, hashes5[0]);
+        let blk5b = assemble_carrying(&c5, vec![v5b], true);
+        accept_phase1_with(&c5, &blk5b, false, true).expect("d=1 anchor accepted at carrying 1");
+    }
+
+    /// The gate is STILL CLOSED on both production faces: the same
+    /// vouch-carrying construction the seam accepts is refused by
+    /// production `assemble_block` (tnet-core face) and by production
+    /// `accept_phase1` (node face), each with its exact shipped text. No
+    /// constant moved — the positive path exists only through the seams.
+    #[test]
+    fn vouch_gate_is_still_closed_on_the_production_faces() {
+        let (mut c, hashes) = chain_with_blocks(1);
+        let (sk, pk) = keys::keypair_from_seed(&[0xC8u8; 32]);
+        let v = signed_vouch(&sk, &pk, hashes[1]);
+        c.state.pubkeys.insert(v.signer, pk);
+        // production assemble: tnet-core's gate text
+        let body = BodyV03 {
+            txs: vec![],
+            seals: vec![],
+            vouches: vec![v.clone()],
+        };
+        assert_eq!(
+            assemble_block(&params_for_carrying(&c), &body).unwrap_err(),
+            "vouches are fail-closed to zero until the Forks table activates them"
+        );
+        // production accept: the node's gate text (the seam-built block is
+        // well-formed, so it REACHES the gate past every earlier phase)
+        let blk = assemble_carrying(&c, vec![v], true);
+        assert_eq!(
+            accept_phase1(&c, &blk, false).unwrap_err(),
+            "vouches are fail-closed to zero until vouches activate"
+        );
     }
 }

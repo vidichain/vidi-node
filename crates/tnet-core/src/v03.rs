@@ -1438,8 +1438,27 @@ pub struct AssembleParams {
 /// from the body (txs in block order; seals sorted by (miner bytes, first_height);
 /// vouches sorted by signer bytes), enforces the caps, duplicate-tx-id rejection and
 /// the genesis fail-closed rules (fee/vouch zero until activated). The unit stays
-/// zeroed — the miner fills it from pow_seed_v03 on hit.
+/// zeroed — the miner fills it from pow_seed_v03 on hit. The vouch gate reads the
+/// shipped activation height; see [`assemble_block_with_vouch_verdict`] for the
+/// verdict-injected seam (batch 34v).
 pub fn assemble_block(p: &AssembleParams, body: &BodyV03) -> Result<BlockV03, String> {
+    assemble_block_with_vouch_verdict(p, body, vouches_active_at(p.height))
+}
+
+/// TEST SEAM (batch 34v): the same assembly with the vouch fail-closed gate
+/// taking an INJECTED verdict instead of reading `VOUCH_ACTIVATION_HEIGHT`.
+/// The shipped constant is None, so the positive path — a block that really
+/// carries vouches and is accepted — has never executed; launch day must not
+/// be its first run. [`assemble_block`] delegates here with
+/// `vouches_active_at(p.height)`, so while the constant is None the two
+/// entries are judgment-for-judgment identical and `encode_block_v03`'s
+/// byte output is unchanged. Not a relaxation: verdict=false refuses with
+/// the exact production text.
+pub fn assemble_block_with_vouch_verdict(
+    p: &AssembleParams,
+    body: &BodyV03,
+    vouch_active: bool,
+) -> Result<BlockV03, String> {
     if body.txs.len() > MAX_TXS {
         return Err(format!(
             "tx_count {} exceeds MAX_TXS={}",
@@ -1475,7 +1494,7 @@ pub fn assemble_block(p: &AssembleParams, body: &BodyV03) -> Result<BlockV03, St
             "fee surfaces are fail-closed to zero until the Forks table activates fees".into(),
         );
     }
-    if !vouches_active_at(p.height) && !body.vouches.is_empty() {
+    if !vouch_active && !body.vouches.is_empty() {
         return Err("vouches are fail-closed to zero until the Forks table activates them".into());
     }
     let tx_ids: Vec<[u8; 32]> = body
@@ -4134,6 +4153,77 @@ mod tests {
             MAX_VOUCHES * VOUCH_WIRE_BYTES + 34 * FIRST_SPEND_TX_BYTES
                 > MAX_BLOCK_BYTES,
             "79,764 + 34×7,300 = 327,964 > 327,680: the 34th first-spend tx overflows the body"
+        );
+    }
+
+    /// Batch 34v: the verdict-injected assembly seam is behavior-neutral
+    /// while the shipped activation height is None — an empty-body block is
+    /// BYTE-identical through both entries, a vouch-carrying body is refused
+    /// by production and by seam(false) with the SAME text, and seam(true)
+    /// assembles what production refuses (the positive path's first
+    /// execution; no constant flipped anywhere).
+    #[test]
+    fn vouch_verdict_seam_is_behavior_neutral_while_inactive() {
+        let params = AssembleParams {
+            height: 2,
+            prev: [0x55u8; 32],
+            ts: 1_700_000_002,
+            bits: crate::START_BITS as u8,
+            miner: [1u8; 33],
+            state_root: None,
+            base_fee: 0,
+            fee_burned: 0,
+        };
+        let empty = BodyV03 {
+            txs: vec![],
+            seals: vec![],
+            vouches: vec![],
+        };
+        let prod = assemble_block(&params, &empty).expect("prod assemble");
+        let seam_off = assemble_block_with_vouch_verdict(&params, &empty, false)
+            .expect("seam, verdict off");
+        let seam_on = assemble_block_with_vouch_verdict(&params, &empty, true)
+            .expect("seam, verdict on");
+        let bytes = encode_block_v03(&prod).expect("prod bytes");
+        assert_eq!(bytes, encode_block_v03(&seam_off).expect("seam-off bytes"));
+        assert_eq!(
+            bytes,
+            encode_block_v03(&seam_on).expect("seam-on bytes"),
+            "an empty vouch face encodes identically under every verdict"
+        );
+        // a vouch-carrying body (the root computation hashes the face, so
+        // the sig must be a WELL-FORMED length — signed for realism):
+        // production == seam(false) text
+        let (sk, pk) = keys::keypair_from_seed(&[0xF1u8; 32]);
+        let mut vv = VouchV03 {
+            signer: addr_bytes_of_pk(&pk),
+            block_hash: [2u8; 32],
+            sig: vec![],
+        };
+        sign_vouch(&sk, &pk, &mut vv).expect("vouch sign");
+        let carrying = BodyV03 {
+            txs: vec![],
+            seals: vec![],
+            vouches: vec![vv],
+        };
+        let prod_err = assemble_block(&params, &carrying).unwrap_err();
+        assert_eq!(
+            prod_err,
+            "vouches are fail-closed to zero until the Forks table activates them"
+        );
+        assert_eq!(
+            assemble_block_with_vouch_verdict(&params, &carrying, false).unwrap_err(),
+            prod_err,
+            "verdict=false is the production judgment, verbatim"
+        );
+        // seam(true): the same face assembles — vouches counted and rooted
+        let opened = assemble_block_with_vouch_verdict(&params, &carrying, true)
+            .expect("verdict=true carries the vouch face");
+        assert_eq!(opened.header.vouches_count, 1);
+        assert_ne!(
+            opened.header.vouches_root,
+            [0u8; 32],
+            "the vouch face is rooted, not silently dropped"
         );
     }
 }
