@@ -75,6 +75,13 @@ struct Kid {
 }
 
 impl Kid {
+    /// batch 34n 2b-ii: the rpc address STAYS a parameter — the phase-2
+    /// ord-2 restart is a SAME-PORT restart (fc8 class): the follower is
+    /// still alive dialing the ordering's held gossip address, and every
+    /// later phase keeps using rpc_o, so the respawn rebinds the LEARNED
+    /// pair explicitly. Ordinary spawns pass "127.0.0.1:0" and learn the
+    /// real address off the returned stdout path. gossip None rides `:0`
+    /// directly (the follower spawns previously passed no --gossip at all).
     fn spawn(&mut self, mode: &str, dir: &Path, rpc: &str, gossip: Option<&str>, peer: Option<&str>, tag: &str) -> (PathBuf, PathBuf) {
         let stdout_path = dir.join(format!("{tag}-out.log"));
         let stderr_path = dir.join(format!("{tag}-err.log"));
@@ -82,7 +89,15 @@ impl Kid {
         let err = std::fs::File::create(&stderr_path).expect("stderr log");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_vidid-genesis"));
         cmd.arg("--mode").arg(mode).arg("--data").arg(dir).arg("--rpc").arg(rpc);
-        if let Some(g) = gossip { cmd.arg("--gossip").arg(g); }
+        if let Some(g) = gossip {
+            cmd.arg("--gossip").arg(g);
+        } else {
+            // batch 15 M2 follow-up: a node without --gossip would bind the
+            // hardcoded 127.0.0.1:9212 default, and two coexisting nodes race
+            // it (the loser now exits 2, fail-fast listeners).
+            // batch 34n 2b-ii: the no-consumer case rides `:0` directly.
+            cmd.arg("--gossip").arg("127.0.0.1:0");
+        }
         if let Some(p) = peer { cmd.arg("--peer").arg(p); }
         cmd.env("TN_TEST_SKIP_GPU", "1");
         cmd.stdout(Stdio::from(out));
@@ -413,23 +428,27 @@ fn soak(role_rotation: u32) {
         std::fs::create_dir_all(d).expect("node dir");
     }
 
-    let guard_rpc_o = common::reserve_port();
+    // batch 34n 2b-ii PRE-KNOWN PEER ADDRESS exemption: gossip_o keeps its
+    // HELD reservation — the FOLLOWER spawns FIRST (phase 0) with --peer
+    // already pointing at this address while the ordering does not exist yet
+    // (that IS the degraded-mode setup), and the held reservation guards the
+    // address across the whole degraded-mining phase and both runs.
+    // `:0`+learn cannot express this. The ord-2 restart rebinds this same
+    // address explicitly (same-port restart; the live follower dials it).
+    // All RPC ports ride `:0` and are learned off each node's stdout.
     let guard_gos_o = common::reserve_port();
-    let guard_rpc_f = common::reserve_port();
-    let guard_rpc_r = common::reserve_port();
-    let guard_gos_r = common::reserve_port();
-    let rpc_o = format!("127.0.0.1:{}", guard_rpc_o.port());
     let gossip_o = format!("127.0.0.1:{}", guard_gos_o.port());
-    let rpc_f = format!("127.0.0.1:{}", guard_rpc_f.port());
-    let rpc_r = format!("127.0.0.1:{}", guard_rpc_r.port());
-    let gossip_r = format!("127.0.0.1:{}", guard_gos_r.port());
-    let mut guard_rpc_r_opt = Some(guard_rpc_r);
-    let mut guard_gos_r_opt = Some(guard_gos_r);
 
     // ---- phase 0: follower first (degraded 20), ordering overrides ----
     let mut fol = Kid::default();
-    drop(guard_rpc_f);
-    fol.spawn("follower", &dir_fol, &rpc_f, None, Some(&gossip_o), "fol-1");
+    let (fol_out1, fol_err1) =
+        fol.spawn("follower", &dir_fol, "127.0.0.1:0", None, Some(&gossip_o), "fol-1");
+    let rpc_f = common::wait_listening_port_within(
+        &fol_out1,
+        "node rpc listening on ",
+        &fol_err1,
+        300,
+    );
     let anchor = genesis_anchor().expect("anchor");
     let mut prev = anchor;
     let mut ts = now_unix();
@@ -475,10 +494,16 @@ fn soak(role_rotation: u32) {
         prev.copy_from_slice(&hex32(&thash));
     }
     let mut ord = Kid::default();
-    drop(guard_rpc_o);
-    drop(guard_gos_o);
-    ord.spawn("ordering", &dir_ord, &rpc_o, Some(&gossip_o), None, "ord-1");
-    assert!(wait_rpc_ready(&rpc_o), "ordering rpc not ready");
+    // batch 34n 2b-ii: the ordering's rpc rides `:0` and the address is
+    // learned; its gossip is the PRE-KNOWN peer address (exemption above).
+    let (ord_out1, ord_err1) =
+        ord.spawn("ordering", &dir_ord, "127.0.0.1:0", Some(&gossip_o), None, "ord-1");
+    let rpc_o = common::wait_listening_port_within(
+        &ord_out1,
+        "node rpc listening on ",
+        &ord_err1,
+        300,
+    );
     ts += 2;
     let params = AssembleParams {
         height: 1,
@@ -528,6 +553,10 @@ fn soak(role_rotation: u32) {
     let mut nonce_m: u64 = 0;
     let mut seals_done: u64 = 0;
     let mut replica_joined = false;
+    // batch 34n 2b-ii: the replica's rpc address is learned fresh at every
+    // replica spawn (install + follower re-role — each is a fresh `:0`);
+    // hoisted here because the post-join phases all dial it.
+    let mut rpc_r = String::new();
     let mut rep = Kid::default();
     let mining_started = Instant::now();
     let mut h: u64 = 1;
@@ -611,25 +640,24 @@ fn soak(role_rotation: u32) {
             let envelope = snap.pointer("/snapshot/envelope").and_then(Value::as_str).expect("env").to_string();
             let root = snap.pointer("/snapshot/state_root").and_then(Value::as_str).expect("root").to_string();
             let anchor50 = snap.pointer("/snapshot/anchor").cloned().expect("anchor");
-            drop(guard_rpc_r_opt.take().expect("rpc_r guard"));
-            drop(guard_gos_r_opt.take().expect("gossip_r guard"));
             // ordering mode BINDS a gossip socket (binds_gossip: only Solo and
             // Follower skip it); without an explicit --gossip it grabs the
             // hardcoded 127.0.0.1:9212 default and loses the race to any other
             // ordering-mode process on the machine (v5 evidence: the twin
             // run's rep-install held 9212, this one died WSAEADDRINUSE 10048
             // inside rep-install-err.log — caught by the log-hygiene scan).
-            rep.spawn("ordering", &dir_rep, &rpc_r, Some(&gossip_r), None, "rep-install");
-            let deadline = Instant::now() + Duration::from_secs(60);
-            loop {
-                if TcpStream::connect(&rpc_r).is_ok() {
-                    break;
-                }
-                if Instant::now() >= deadline {
-                    panic!("replica rpc not ready");
-                }
-                std::thread::sleep(Duration::from_millis(200));
-            }
+            // batch 34n 2b-ii: the replica install phase is rpc-only and its
+            // gossip has NO external consumer (checked per dispatch) — the
+            // PLAIN class: fresh `:0` on both ports, rpc learned below; the
+            // follower re-role and later re-roles likewise relearn fresh.
+            let (rep_out1, rep_err1) =
+                rep.spawn("ordering", &dir_rep, "127.0.0.1:0", None, None, "rep-install");
+            rpc_r = common::wait_listening_port_within(
+                &rep_out1,
+                "node rpc listening on ",
+                &rep_err1,
+                300,
+            );
             let applied = rpc_raw(
                 &rpc_r,
                 &format!(
@@ -642,7 +670,17 @@ fn soak(role_rotation: u32) {
                 "replica install: {applied}"
             );
             rep.kill();
-            rep.spawn("follower", &dir_rep, &rpc_r, None, Some(&gossip_o), "rep-follow");
+            // batch 34n 2b-ii: the follower re-role is the PLAIN class —
+            // fresh `:0` rpc, relearned (no external peer points at the
+            // replica's rpc); --peer is the ordering's pre-known gossip.
+            let (rep_out2, rep_err2) =
+                rep.spawn("follower", &dir_rep, "127.0.0.1:0", None, Some(&gossip_o), "rep-follow");
+            rpc_r = common::wait_listening_port_within(
+                &rep_out2,
+                "node rpc listening on ",
+                &rep_err2,
+                300,
+            );
             replica_joined = true;
             println!("soak{}: replica installed at h=100 and catching up", role_rotation);
         }
@@ -714,11 +752,18 @@ fn soak(role_rotation: u32) {
     let mine_wall = mining_started.elapsed();
 
     // ---- phase 2: mid-run restarts ----
-    // follower hard-kill + respawn (catches up over gossip)
+    // follower hard-kill + respawn (catches up over gossip).
+    // batch 34n 2b-ii: the follower restart is the PLAIN class — no external
+    // peer points at the follower's rpc, so it takes a fresh `:0` and
+    // relearns (shadow, no pin); --peer stays the pre-known gossip address.
     fol.kill();
-    wait_port_closed(&rpc_f);
-    fol.spawn("follower", &dir_fol, &rpc_f, None, Some(&gossip_o), "fol-2");
-    let _ = wait_rpc_ready(&rpc_f);
+    fol.spawn("follower", &dir_fol, "127.0.0.1:0", None, Some(&gossip_o), "fol-2");
+    let rpc_f = common::wait_listening_port_within(
+        &dir_fol.join("fol-2-out.log"),
+        "node rpc listening on ",
+        &dir_fol.join("fol-2-err.log"),
+        300,
+    );
     let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         match tip_opt(&rpc_f) {
@@ -732,11 +777,26 @@ fn soak(role_rotation: u32) {
     }
     println!("soak{}: follower restarted and caught up to h={mined_blocks}", role_rotation);
 
-    // ordering graceful-kill + respawn on the same data dir (ledger replay + WAL)
+    // ordering graceful-kill + respawn on the same data dir (ledger replay + WAL).
+    // batch 34n 2b-ii: SAME-PORT restart (fc8 class) — the follower is still
+    // alive dialing gossip_o, and every later phase keeps using rpc_o, so
+    // the respawn rebinds the LEARNED rpc + the pre-known gossip explicitly
+    // (wait_port_closed above pins the old port's release first). The
+    // listening-line learn doubles as the readiness gate and is pinned to
+    // equal the pair.
     ord.kill();
     wait_port_closed(&rpc_o);
     ord.spawn("ordering", &dir_ord, &rpc_o, Some(&gossip_o), None, "ord-2");
-    let _ = wait_rpc_ready(&rpc_o);
+    let rpc_o2 = common::wait_listening_port_within(
+        &dir_ord.join("ord-2-out.log"),
+        "node rpc listening on ",
+        &dir_ord.join("ord-2-err.log"),
+        300,
+    );
+    assert_eq!(
+        rpc_o2, rpc_o,
+        "the same-port restart must rebind the learned rpc address"
+    );
     let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         match tip_opt(&rpc_o) {
@@ -878,19 +938,6 @@ fn soak(role_rotation: u32) {
 
 fn u64f(v: &Value, k: &str) -> u64 {
     v.get(k).and_then(Value::as_u64).unwrap_or_else(|| panic!("{k} missing: {v}"))
-}
-
-fn wait_rpc_ready(addr: &str) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(150));
-    }
 }
 
 /// Batch 15 sub-A: real workingset sampling on Windows — `tasklist` CSV rows
