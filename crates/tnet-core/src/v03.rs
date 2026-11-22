@@ -49,7 +49,27 @@ pub const BLOCK_VERSION_V03: u8 = 3;
 pub const MAX_TXS: usize = 32;
 pub const MAX_BATCH_OPS: usize = 256;
 pub const MAX_SEALS: usize = 4;
-pub const MAX_VOUCHES: usize = 64;
+/// Per-vouch body bytes: signer 33 + block_hash 32 + ML-DSA-87 signature 4627.
+pub const VOUCH_WIRE_BYTES: usize = 33 + 32 + keys::SIG_LEN;
+/// The vouch face's byte budget inside a block body: 1/4 of [`MAX_BLOCK_BYTES`]
+/// (80 KiB). The remaining 3/4 stays with txs and seals — vouches may not eat
+/// the car (batch 34q; frozen once vouches activate).
+pub const VOUCH_BUDGET_BYTES: usize = MAX_BLOCK_BYTES / 4;
+/// Per-block vouch count cap — DERIVED from the byte budget, not hand-picked.
+/// The u8 field's 255 is only the encoding ceiling; the real constraint is
+/// body bytes. 64→17 is a PRE-ACTIVATION change (`VOUCHES_ACTIVE=false`: every
+/// on-chain block so far carries zero vouches, so replay is unaffected); once
+/// vouches activate this constant is frozen.
+pub const MAX_VOUCHES: usize = {
+    let n = VOUCH_BUDGET_BYTES / VOUCH_WIRE_BYTES;
+    if n > 255 {
+        255
+    } else {
+        n
+    }
+};
+const _: () = assert!(MAX_VOUCHES * VOUCH_WIRE_BYTES <= VOUCH_BUDGET_BYTES);
+const _: () = assert!(VOUCH_BUDGET_BYTES <= MAX_BLOCK_BYTES / 2);
 /// B: per-seal covered-block cap, testnet (mainnet value lives in the params file).
 pub const SEAL_RUN_MAX: u64 = 32;
 /// W = 2B: escrow burn window in blocks.
@@ -3648,6 +3668,120 @@ mod tests {
         let mut bad = v.clone();
         bad.block_hash = fake_hash(2);
         assert!(!verify_vouch(&bad, &pk).unwrap());
+    }
+
+    /// Batch 34q: the vouch cap is derived from the in-block byte budget,
+    /// not hand-picked — pinned here so a budget change cannot silently
+    /// walk the cap.
+    #[test]
+    fn max_vouches_is_budget_derived() {
+        assert_eq!(
+            VOUCH_WIRE_BYTES, 4_692,
+            "signer 33 + block_hash 32 + ML-DSA-87 sig 4627"
+        );
+        assert_eq!(VOUCH_BUDGET_BYTES, 81_920, "1/4 of the 320 KiB body");
+        assert_eq!(
+            MAX_VOUCHES, 17,
+            "81,920 / 4,692 = 17; 18 vouches would burst the budget"
+        );
+        assert!(
+            MAX_VOUCHES * VOUCH_WIRE_BYTES <= VOUCH_BUDGET_BYTES,
+            "a full vouch face fits the budget (compile-time asserted too)"
+        );
+        assert!(
+            (MAX_VOUCHES + 1) * VOUCH_WIRE_BYTES > VOUCH_BUDGET_BYTES,
+            "one more vouch would burst the budget: the cap is tight"
+        );
+        assert!(MAX_VOUCHES <= 255, "the u8 count field is the encoding ceiling");
+    }
+
+    /// Batch 34q: one vouch over the derived cap is refused on every path —
+    /// header encode, header decode (patched wire), body encode, assemble —
+    /// each error naming the cap.
+    #[test]
+    fn vouch_count_cap_rejects_one_over() {
+        let one_over = MAX_VOUCHES + 1;
+        // header encode path
+        let mut h = sample_block().header;
+        h.vouches_count = one_over as u32;
+        let err = encode_header(&h).unwrap_err();
+        assert!(
+            err.contains(&format!("exceeds MAX_VOUCHES={MAX_VOUCHES}")),
+            "encode_header cap refusal: {err}"
+        );
+        // header decode path: the vouches_count byte is the only byte that
+        // differs between otherwise-identical headers with count 0 and 1 —
+        // patch it to one-over and the decoder must refuse
+        let mut h1 = sample_block().header;
+        h1.vouches_count = 1;
+        let b0 = encode_header(&sample_block().header).unwrap();
+        let b1 = encode_header(&h1).unwrap();
+        assert_eq!(b0.len(), b1.len());
+        let diffs: Vec<usize> = b0
+            .iter()
+            .zip(b1.iter())
+            .enumerate()
+            .filter_map(|(i, (a, b))| (a != b).then_some(i))
+            .collect();
+        assert_eq!(diffs.len(), 1, "exactly the vouches_count byte differs");
+        let mut patched = b0.clone();
+        patched[diffs[0]] = one_over as u8;
+        let err = decode_header(&mut Reader::new(&patched)).unwrap_err();
+        assert!(
+            err.contains(&format!("exceeds MAX_VOUCHES={MAX_VOUCHES}")),
+            "decode_header cap refusal: {err}"
+        );
+        // body encode path
+        let mut body = sample_body();
+        for i in 0..one_over {
+            body.vouches.push(VouchV03 {
+                signer: fixed_addr(0x33),
+                block_hash: fake_hash(i as u64),
+                sig: vec![7u8; keys::SIG_LEN],
+            });
+        }
+        let err = encode_body(&mut Writer::new(), &body).unwrap_err();
+        assert!(
+            err.contains(&format!("MAX_VOUCHES={MAX_VOUCHES}")),
+            "encode_body cap refusal: {err}"
+        );
+        // assemble path (checked before the inactive gate, so the error is
+        // the cap, not the fail-closed one)
+        let err = assemble_block(
+            &AssembleParams {
+                height: 77,
+                prev: fake_hash(76),
+                ts: 1_794_000_000,
+                bits: 6,
+                miner: fixed_addr(0x10),
+                state_root: None,
+                base_fee: 0,
+                fee_burned: 0,
+            },
+            &body,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains(&format!("exceed MAX_VOUCHES={MAX_VOUCHES}")),
+            "assemble cap refusal: {err}"
+        );
+    }
+
+    /// Batch 34q: even a full vouch face (17 × 4,692 = 79,764 B, the whole
+    /// 1/4 budget) still leaves room for all 32 txs at the first-spend
+    /// typical size (~7.3 KB: 33B addr + 2,592B pk + 4,627B sig + fields) —
+    /// the budget split cannot starve the block's primary payload.
+    #[test]
+    fn full_vouch_block_still_fits_first_spend_txs() {
+        // first-spend send tx wire, typical (34r measures the real face; this
+        // test only needs the arithmetic to hold at the typical size)
+        const FIRST_SPEND_TX_BYTES: usize = 7_300;
+        assert_eq!(MAX_VOUCHES * VOUCH_WIRE_BYTES, 79_764);
+        assert!(
+            MAX_VOUCHES * VOUCH_WIRE_BYTES + MAX_TXS * FIRST_SPEND_TX_BYTES
+                <= MAX_BLOCK_BYTES,
+            "79,764 + 32×7,300 = 313,364 ≤ 327,680: a full vouch face still fits 32 first-spend txs"
+        );
     }
 }
 
