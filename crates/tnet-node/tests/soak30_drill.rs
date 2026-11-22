@@ -6,10 +6,13 @@
 //! Batch 14 M3: the 30-minute hermetic soak (three nodes, one machine).
 //!
 //! ```text
-//! cargo test --release -p tnet-node --test soak30_drill -- --ignored --nocapture
+//! cargo test --release -p tnet-node --test soak30_drill soak30_run_a -- --ignored --exact --nocapture
+//! cargo test --release -p tnet-node --test soak30_drill soak30_run_b -- --ignored --exact --nocapture
 //! ```
 //!
-//! Two independent runs (each its own #[test], FleetLock-serialized):
+//! Two independent runs (each its own #[test]), serialized by running one
+//! --exact at a time (FleetLock is process-re-entrant — it does NOT
+//! serialize two runs inside one process):
 //! `soak30_run_a` (node1=ordering, node2=follower, node3=replica) and
 //! `soak30_run_b` (roles rotated: node2=ordering, node3=follower,
 //! node1=replica). Each run:
@@ -432,8 +435,11 @@ fn soak(role_rotation: u32) {
     // HELD reservation — the FOLLOWER spawns FIRST (phase 0) with --peer
     // already pointing at this address while the ordering does not exist yet
     // (that IS the degraded-mode setup), and the held reservation guards the
-    // address across the whole degraded-mining phase and both runs.
-    // `:0`+learn cannot express this. The ord-2 restart rebinds this same
+    // address across the degraded-mining phase. `:0`+learn cannot express
+    // this. 34p: the guard is released right before the ordering spawns —
+    // holding it through the spawn makes the ordering's own bind of gossip_o
+    // collide with the test's hold (10048, deterministic; first soak run
+    // after the migration caught it). The ord-2 restart rebinds this same
     // address explicitly (same-port restart; the live follower dials it).
     // All RPC ports ride `:0` and are learned off each node's stdout.
     let guard_gos_o = common::reserve_port();
@@ -496,6 +502,10 @@ fn soak(role_rotation: u32) {
     let mut ord = Kid::default();
     // batch 34n 2b-ii: the ordering's rpc rides `:0` and the address is
     // learned; its gossip is the PRE-KNOWN peer address (exemption above).
+    // 34p: release the held reservation HERE, immediately before the spawn —
+    // the drop→bind window is the exemption's known residual race, so it is
+    // kept minimal.
+    drop(guard_gos_o);
     let (ord_out1, ord_err1) =
         ord.spawn("ordering", &dir_ord, "127.0.0.1:0", Some(&gossip_o), None, "ord-1");
     let rpc_o = common::wait_listening_port_within(
