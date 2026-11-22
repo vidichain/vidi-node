@@ -103,19 +103,6 @@ fn kill_and_reap(guard: &mut ChildGuard, tag: &str) {
         .unwrap_or_else(|e| panic!("e1: reap {tag}: {e}"));
 }
 
-fn wait_rpc_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("e1: rpc {addr} not ready within 30s");
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
 fn wait_file_contains(path: &Path, needle: &str, cap_secs: u64) -> String {
     let deadline = Instant::now() + Duration::from_secs(cap_secs);
     loop {
@@ -218,25 +205,28 @@ fn e1_ledger_torn_tail_and_index_self_heal() {
     let exe = env!("CARGO_BIN_EXE_vidid-genesis");
 
     let dir = unique_temp_dir("ordering");
-    let rpc_r = common::reserve_port();
-    let gossip_r = common::reserve_port();
-    let rpc = format!("127.0.0.1:{}", rpc_r.port());
+    // batch 34n 2b-ii: rpc and gossip both ride `:0` — the old
+    // reserve->drop->spawn handoff windows are gone by construction; this
+    // drill has no gossip-address consumer, and the phase-3 restart has no
+    // same-port consumer either (fresh `:0`, relearned, no pin needed)
     let args = vec![
         "--mode".into(),
         "ordering".into(),
         "--data".into(),
         dir.to_string_lossy().into_owned(),
         "--rpc".into(),
-        rpc.clone(),
+        "127.0.0.1:0".into(),
         "--gossip".into(),
-        format!("127.0.0.1:{}", gossip_r.port()),
+        "127.0.0.1:0".into(),
     ];
-    drop(rpc_r);
-    drop(gossip_r);
 
     // ---- phase 1: three accepted blocks ----
-    let (mut node, _log) = spawn_node(exe, &args, &dir, "ordering");
-    wait_rpc_ready(&rpc);
+    let (mut node, log) = spawn_node(exe, &args, &dir, "ordering");
+    let rpc = common::wait_listening_port(
+        &log,
+        "node rpc listening on ",
+        &dir.join("ordering-stderr.log"),
+    );
     let mut hashes: Vec<String> = Vec::new();
     for h in 1..=3u64 {
         let resp = rpc_call(&rpc, "{\"tip\":null}");
@@ -274,8 +264,14 @@ fn e1_ledger_torn_tail_and_index_self_heal() {
     fs::write(idx_of(&dir), &idx_before[..8]).unwrap();
 
     // ---- phase 3: restart -> quarantine + clean replay + index rebuilt ----
+    // batch 34n 2b-ii: the restart rebinds a fresh `:0` port — learning the
+    // listening line IS the readiness gate (no same-port consumer here)
     let (mut node2, log2) = spawn_node(exe, &args, &dir, "restart");
-    wait_rpc_ready(&rpc);
+    let rpc = common::wait_listening_port(
+        &log2,
+        "node rpc listening on ",
+        &dir.join("restart-stderr.log"),
+    );
     let replay_log = wait_file_contains(&log2, "genesis ledger replay:", 15);
     assert!(
         replay_log.contains("3 blocks ok (tip=3)"),
