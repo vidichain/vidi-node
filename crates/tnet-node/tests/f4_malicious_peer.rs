@@ -79,10 +79,6 @@ fn unique_temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn addr_of(port: u16) -> String {
-    format!("127.0.0.1:{port}")
-}
-
 // ---------------- node process handling ----------------
 
 fn spawn_node(args: &[String], data: &Path, tag: &str) -> ChildGuard {
@@ -123,19 +119,6 @@ impl Drop for ChildGuard {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-    }
-}
-
-fn wait_rpc_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("f4mp: rpc {addr} not ready within 30s");
-        }
-        std::thread::sleep(Duration::from_millis(200));
     }
 }
 
@@ -295,25 +278,34 @@ fn build_block(height: u64, tip_hash: &str) -> (String, String) {
 fn f4_malicious_peers_cannot_disrupt_a_live_node() {
     let _fleet = common::FleetLock::acquire("f4_malicious_peer");
     let dir = unique_temp_dir("ordering");
-    let rpc_r = common::reserve_port();
-    let gossip_r = common::reserve_port();
-    let rpc = addr_of(rpc_r.port());
-    let gossip = addr_of(gossip_r.port());
-    let gossip_port = gossip_r.port();
     let args = vec![
         "--mode".into(),
         "ordering".into(),
         "--data".into(),
         dir.to_string_lossy().into_owned(),
+        // batch 34n 2b-i: rpc and gossip both ride `:0` — the old
+        // reserve->drop->spawn handoff windows are gone by construction
         "--rpc".into(),
-        rpc.clone(),
+        "127.0.0.1:0".into(),
         "--gossip".into(),
-        gossip.clone(),
+        "127.0.0.1:0".into(),
     ];
-    drop(rpc_r);
-    drop(gossip_r);
+    let stdout_log = dir.join("ordering-stdout.log");
     let mut node = spawn_node(&args, &dir, "ordering");
-    wait_rpc_ready(&rpc);
+    // `:0` + learn BOTH real addresses off the node's own listening lines
+    // (bind precedes the print — the learn IS the readiness gate). the
+    // gossip address has a real consumer below: faces 5-8 punch raw frames
+    // at the gossip port, so it must be learned, not guessed.
+    let rpc = common::wait_listening_port(
+        &stdout_log,
+        "node rpc listening on ",
+        &dir.join("ordering-stderr.log"),
+    );
+    let gossip = common::wait_listening_port(
+        &stdout_log,
+        "gossip listening on ",
+        &dir.join("ordering-stderr.log"),
+    );
 
     // ================= rpc-port hostility =================
 
@@ -475,7 +467,7 @@ fn f4_malicious_peers_cannot_disrupt_a_live_node() {
     // -- face 5: raw zero-length frame as the FIRST frame (handshake poison).
     //    frame length 0 is out of range -> the node drops the connection.
     {
-        let mut s = TcpStream::connect(addr_of(gossip_port)).expect("f4mp: gossip connect");
+        let mut s = TcpStream::connect(&gossip).expect("f4mp: gossip connect");
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         s.write_all(&[0u8, 0, 0, 0, 0xde, 0xad])
             .expect("f4mp: send zero-len frame");
@@ -487,7 +479,7 @@ fn f4_malicious_peers_cannot_disrupt_a_live_node() {
     // -- face 6: Hello with a WRONG chain_id. Handshake fails closed and the
     //    connection is dropped (never a silent downgrade, never a crash).
     {
-        let mut s = TcpStream::connect(addr_of(gossip_port)).expect("f4mp: gossip connect");
+        let mut s = TcpStream::connect(&gossip).expect("f4mp: gossip connect");
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         // the node speaks first: its Hello must arrive as a well-formed frame
         let (mtype, payload) = read_frame(&mut s).expect("f4mp: read node hello");
@@ -507,7 +499,7 @@ fn f4_malicious_peers_cannot_disrupt_a_live_node() {
     //    a GET whose varint is garbage (must answer NAK, keep the session)
     //    and a frame length far out of range (must drop that connection).
     {
-        let mut s = TcpStream::connect(addr_of(gossip_port)).expect("f4mp: gossip connect");
+        let mut s = TcpStream::connect(&gossip).expect("f4mp: gossip connect");
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let _node_hello = read_frame(&mut s).expect("f4mp: read node hello");
         s.write_all(&frame(MSG_HELLO, &hello_encode(CHAIN_ID_TESTNET, PROTOCOL_VERSION, ROLE_FOLLOWER)))
@@ -539,7 +531,7 @@ fn f4_malicious_peers_cannot_disrupt_a_live_node() {
 
     // -- honest gossip probe: full handshake + TIP round-trip on a fresh socket
     {
-        let mut s = TcpStream::connect(addr_of(gossip_port)).expect("f4mp: gossip connect");
+        let mut s = TcpStream::connect(&gossip).expect("f4mp: gossip connect");
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let _node_hello = read_frame(&mut s).expect("f4mp: read node hello");
         s.write_all(&frame(MSG_HELLO, &hello_encode(CHAIN_ID_TESTNET, PROTOCOL_VERSION, ROLE_FOLLOWER)))
