@@ -55,8 +55,13 @@ struct Kid {
 }
 
 impl Kid {
-    fn spawn(dir: &Path, rpc: &str, gossip: Option<&str>, peer: Option<&str>, tag: &str) -> Kid {
-        let out = std::fs::File::create(dir.join(format!("{tag}-stdout.log"))).expect("log");
+    /// batch 34n 2b-ii: rpc always rides `:0` and the caller learns the real
+    /// address off the returned stdout path (bind precedes the print — the
+    /// learn IS the readiness); gossip None rides `:0` directly, Some passes
+    /// the LEARNED ordering gossip through (it is rep-follow's peer target).
+    fn spawn(dir: &Path, gossip: Option<&str>, peer: Option<&str>, tag: &str) -> (Kid, PathBuf) {
+        let stdout_path = dir.join(format!("{tag}-stdout.log"));
+        let out = std::fs::File::create(&stdout_path).expect("log");
         let err = std::fs::File::create(dir.join(format!("{tag}-stderr.log"))).expect("log");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_vidid-genesis"));
         cmd.arg("--mode")
@@ -64,18 +69,15 @@ impl Kid {
             .arg("--data")
             .arg(dir)
             .arg("--rpc")
-            .arg(rpc);
+            .arg("127.0.0.1:0");
         if let Some(g) = gossip {
             cmd.arg("--gossip").arg(g);
         } else {
-            // batch 15 M2 follow-up: an ordering node without --gossip would
-            // bind the hardcoded 127.0.0.1:9212 default, and two coexisting
-            // nodes race it — the loser now exits 2 (fail-fast listeners).
-            // Reserve an ephemeral port per spawn; followers ignore the flag.
-            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve gossip port");
-            let g = format!("127.0.0.1:{}", l.local_addr().expect("gossip addr").port());
-            drop(l);
-            cmd.arg("--gossip").arg(g);
+            // batch 15 M2 follow-up: a node without --gossip would bind the
+            // hardcoded 127.0.0.1:9212 default, and two coexisting nodes race
+            // it (the loser now exits 2, fail-fast listeners).
+            // batch 34n 2b-ii: the no-consumer case rides `:0` directly.
+            cmd.arg("--gossip").arg("127.0.0.1:0");
         }
         if let Some(p) = peer {
             cmd.arg("--peer").arg(p);
@@ -83,11 +85,12 @@ impl Kid {
         cmd.env("TN_TEST_SKIP_GPU", "1");
         cmd.stdout(Stdio::from(out));
         cmd.stderr(Stdio::from(err));
-        Kid {
+        let kid = Kid {
             node: Some(NodeProc {
                 child: cmd.spawn().expect("spawn node"),
             }),
-        }
+        };
+        (kid, stdout_path)
     }
 
     fn kill(&mut self) {
@@ -159,26 +162,6 @@ fn tip_height_opt(addr: &str) -> Option<u64> {
     }
     let v: Value = serde_json::from_str(line.trim()).ok()?;
     v.pointer("/tip/height")?.as_u64()
-}
-
-fn wait_rpc_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("rpc {addr} not ready");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-fn reserve_port() -> String {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind :0");
-    let port = l.local_addr().expect("addr").port();
-    drop(l);
-    format!("127.0.0.1:{port}")
 }
 
 fn to_hex(b: &[u8]) -> String {
@@ -284,22 +267,26 @@ fn perf_profile_fleet_lifecycle() {
         std::fs::create_dir_all(&dir_ord).expect("dir");
         std::fs::create_dir_all(&dir_rep).expect("dir");
 
-        let guard_rpc = common::reserve_port();
-        let guard_gos = common::reserve_port();
-        let guard_rpc_r = common::reserve_port();
-        let rpc = format!("127.0.0.1:{}", guard_rpc.port());
-        let gossip = format!("127.0.0.1:{}", guard_gos.port());
-        let rpc_r = format!("127.0.0.1:{}", guard_rpc_r.port());
-
+        // batch 34n 2b-ii: the ordering rides `:0` on both ports and BOTH
+        // addresses are learned off its own listening lines (bind precedes
+        // the print — the learn IS the readiness); rep-follow's --peer
+        // points at the learned gossip below.
         let anchor = tnet_core::v03::genesis_anchor().expect("anchor");
         let mut prev: [u8; 32] = anchor;
         let mut prev_ts: u64 = 0;
         let mut hashes: BTreeMap<u64, [u8; 32]> = BTreeMap::new();
 
-        let mut ord = Kid::spawn(&dir_ord, &rpc, Some(&gossip), None, "ord");
-        drop(guard_rpc);
-        drop(guard_gos);
-        wait_rpc_ready(&rpc);
+        let (mut ord, stdout_ord) = Kid::spawn(&dir_ord, Some("127.0.0.1:0"), None, "ord");
+        let rpc = common::wait_listening_port(
+            &stdout_ord,
+            "node rpc listening on ",
+            &dir_ord.join("ord-stderr.log"),
+        );
+        let gossip = common::wait_listening_port(
+            &stdout_ord,
+            "gossip listening on ",
+            &dir_ord.join("ord-stderr.log"),
+        );
 
         // mine h=1..=60, per-block timing
         for h in 1..=60u64 {
@@ -327,9 +314,14 @@ fn perf_profile_fleet_lifecycle() {
         snap_all.push(t0.elapsed());
 
         // replica apply
-        let mut rep = Kid::spawn(&dir_rep, &rpc_r, None, None, "rep-install");
-        drop(guard_rpc_r);
-        wait_rpc_ready(&rpc_r);
+        // batch 34n 2b-ii: the replica's rpc rides `:0` and is learned; its
+        // gossip has no consumer and rides `:0` via None
+        let (mut rep, stdout_ri) = Kid::spawn(&dir_rep, None, None, "rep-install");
+        let rpc_r = common::wait_listening_port(
+            &stdout_ri,
+            "node rpc listening on ",
+            &dir_rep.join("rep-install-stderr.log"),
+        );
         let t0 = Instant::now();
         let applied = rpc_raw(
             &rpc_r,
@@ -347,8 +339,14 @@ fn perf_profile_fleet_lifecycle() {
         // catch-up: follower respawn, wall from spawn to tip 60
         rep.kill();
         let t0 = Instant::now();
-        let mut rep = Kid::spawn(&dir_rep, &rpc_r, None, Some(&gossip), "rep-follow");
-        wait_rpc_ready(&rpc_r);
+        // batch 34n 2b-ii: second spawn on the same data dir — a fresh `:0`
+        // rpc, learned anew; --peer is the ordering's LEARNED gossip
+        let (mut rep, stdout_rf) = Kid::spawn(&dir_rep, None, Some(&gossip), "rep-follow");
+        let rpc_r = common::wait_listening_port(
+            &stdout_rf,
+            "node rpc listening on ",
+            &dir_rep.join("rep-follow-stderr.log"),
+        );
         let deadline = t0 + Duration::from_secs(60);
         loop {
             if tip_height_opt(&rpc_r).is_some_and(|h| h >= 60) {
@@ -372,8 +370,16 @@ fn perf_profile_fleet_lifecycle() {
         };
         ord.kill();
         let t0 = Instant::now();
-        let mut ord = Kid::spawn(&dir_ord, &rpc, Some(&gossip), None, "ord-restart");
-        wait_rpc_ready(&rpc);
+        // batch 34n 2b-ii: the boot-replay restart is the PLAIN class — rep
+        // is ALREADY DEAD here (killed after catch-up), so no gossip consumer
+        // remains: fresh `:0` on both ports, rpc relearned (learning =
+        // readiness), no same-port pin needed
+        let (mut ord, stdout_or) = Kid::spawn(&dir_ord, Some("127.0.0.1:0"), None, "ord-restart");
+        let rpc = common::wait_listening_port(
+            &stdout_or,
+            "node rpc listening on ",
+            &dir_ord.join("ord-restart-stderr.log"),
+        );
         loop {
             if tip_height_opt(&rpc).is_some_and(|h| h >= pre_h) {
                 break;
