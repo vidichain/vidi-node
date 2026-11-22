@@ -46,7 +46,7 @@ use tnet_core::v03::{
     BodyV03, SealV03, TxV03, TX_KIND_SEND,
 };
 
-// shared fleet-drill helpers (reserve_port / FleetLock): tests/common/mod.rs
+// shared fleet-drill helpers (FleetLock / wait_listening_port): tests/common/mod.rs
 mod common;
 
 // ---------------- small helpers ----------------
@@ -126,23 +126,6 @@ fn rpc_call(addr: &str, req: &serde_json::Value) -> serde_json::Value {
     }
     serde_json::from_str(line.trim())
         .unwrap_or_else(|e| panic!("rpc decode from {addr} failed: {e}; raw line: {line:?}"))
-}
-
-/// Poll TCP connectability of the node RPC (ready = the listener accepts).
-fn wait_rpc_ready(addr: &str, err_path: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            let text = std::fs::read_to_string(err_path).unwrap_or_default();
-            let start = text.len().saturating_sub(1500);
-            let tail = text.get(start..).unwrap_or(text.as_str());
-            panic!("node rpc never came up at {addr} within 30s; stderr tail: {tail}");
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
 }
 
 /// Poll a log file until it contains `needle`; returns the full text.
@@ -331,19 +314,15 @@ fn fc7_reorg_semantics() {
     let (m2_sk, m2_pk) = keys::keypair_from_seed(&[3u8; 32]);
     let m2 = addr_bytes_of_pk(&m2_pk);
 
-    // Ports are HELD reservations (common::reserve_port): the ordering ports
-    // in particular must survive the whole degraded-mode sequence below
-    // (minutes) without an outside process claiming them. Each guard drops at
-    // the statement immediately before its node's spawn.
-    let follower_rpc_r = common::reserve_port();
-    let ordering_rpc_r = common::reserve_port();
+    // batch 34n 2b-ii PRE-KNOWN PEER ADDRESS exemption: ordering_gossip keeps
+    // its HELD reservation — the follower spawns FIRST with --peer already
+    // pointing at this address while nobody listens on it (that IS the
+    // degraded-mode setup), and the held reservation must survive the whole
+    // multi-minute degraded sequence below without an outside process
+    // claiming it. `:0`+learn cannot express this. Both RPC ports ride `:0`
+    // and are learned off each node's own listening line.
     let ordering_gossip_r = common::reserve_port();
-    let follower_rpc_port = follower_rpc_r.port();
-    let ordering_rpc_port = ordering_rpc_r.port();
-    let ordering_gossip_port = ordering_gossip_r.port();
-    let follower_rpc = format!("127.0.0.1:{follower_rpc_port}");
-    let ordering_rpc = format!("127.0.0.1:{ordering_rpc_port}");
-    let ordering_gossip = format!("127.0.0.1:{ordering_gossip_port}");
+    let ordering_gossip = format!("127.0.0.1:{}", ordering_gossip_r.port());
 
     let uniq = format!(
         "fc7_{}_{}",
@@ -382,13 +361,13 @@ fn fc7_reorg_semantics() {
         "--data".to_string(),
         follower_data.display().to_string(),
         "--rpc".to_string(),
-        follower_rpc.clone(),
+        "127.0.0.1:0".to_string(),
         "--peer".to_string(),
         ordering_gossip.clone(),
     ];
-    drop(follower_rpc_r);
     let follower = spawn_node(&follower_args, &follower_out, &follower_err);
-    wait_rpc_ready(&follower_rpc, &follower_err);
+    // batch 34n 2b-ii: the learn IS the readiness gate (bind precedes print)
+    let follower_rpc = common::wait_listening_port(&follower_out, "node rpc listening on ", &follower_err);
     wait_file_contains(&follower_err, "TEST MODE", 10);
     wait_file_contains(&follower_err, "NEVER deploy", 10);
 
@@ -489,21 +468,21 @@ fn fc7_reorg_semantics() {
     }
 
     // ---- phase 3: spawn the ordering node; build the competing branch ----
-    println!("phase 3: spawn ordering node (rpc {ordering_rpc}, gossip {ordering_gossip})");
+    println!("phase 3: spawn ordering node (rpc on :0, gossip {ordering_gossip})");
     let ordering_args = vec![
         "--mode".to_string(),
         "ordering".to_string(),
         "--data".to_string(),
         ordering_data.display().to_string(),
         "--rpc".to_string(),
-        ordering_rpc.clone(),
+        "127.0.0.1:0".to_string(),
         "--gossip".to_string(),
         ordering_gossip.clone(),
     ];
-    drop(ordering_rpc_r);
     drop(ordering_gossip_r);
     let ordering = spawn_node(&ordering_args, &ordering_out, &ordering_err);
-    wait_rpc_ready(&ordering_rpc, &ordering_err);
+    let ordering_rpc =
+        common::wait_listening_port(&ordering_out, "node rpc listening on ", &ordering_err);
     wait_file_contains(&ordering_err, "TEST MODE", 10);
 
     println!("phase 4: ordering branch o1..o5 (miner = M2; equal sum-of-work)");
