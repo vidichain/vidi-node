@@ -54,10 +54,9 @@ impl Kid {
         &mut self,
         mode: &str,
         data_dir: &std::path::Path,
-        rpc: &str,
         gossip: Option<&str>,
         peer: Option<&str>,
-    ) {
+    ) -> std::path::PathBuf {
         let stdout_path = data_dir.join("node.out.log");
         let stderr_path = data_dir.join("node.err.log");
         let out_file = std::fs::File::create(&stdout_path)
@@ -68,18 +67,20 @@ impl Kid {
         cmd.arg("--mode").arg(mode).arg("--data").arg(data_dir);
         if let Some(g) = gossip {
             cmd.arg("--gossip").arg(g);
-        } else if mode == "ordering" {
-            // an ordering node without --gossip would bind the hardcoded
-            // default and race coexisting nodes — reserve an ephemeral port
-            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve gossip port");
-            let g = format!("127.0.0.1:{}", l.local_addr().expect("gossip addr").port());
-            drop(l);
-            cmd.arg("--gossip").arg(g);
+        } else {
+            // batch 15 M2 follow-up: a node without --gossip would bind the
+            // hardcoded default and two coexisting nodes race it.
+            // batch 34n 2b-i: the no-consumer case rides `:0` directly, for
+            // both ordering and follower spawns.
+            cmd.arg("--gossip").arg("127.0.0.1:0");
         }
         if let Some(p) = peer {
             cmd.arg("--peer").arg(p);
         }
-        cmd.arg("--rpc").arg(rpc);
+        // batch 34n 2b-i: the rpc side always rides `:0` — the caller learns
+        // the real address off the node's own listening line (bind precedes
+        // the print; the reserve->drop->spawn window is gone by construction)
+        cmd.arg("--rpc").arg("127.0.0.1:0");
         cmd.env("TN_TEST_SKIP_GPU", "1");
         cmd.stdout(Stdio::from(out_file));
         cmd.stderr(Stdio::from(err_file));
@@ -87,6 +88,7 @@ impl Kid {
             .spawn()
             .unwrap_or_else(|e| panic!("spawn vidid-genesis: {e}"));
         self.node = Some(NodeProc { child });
+        stdout_path
     }
 
     fn kill(&mut self) {
@@ -143,19 +145,6 @@ fn rpc_raw(addr: &str, request: &str) -> Value {
     }
     serde_json::from_str(line)
         .unwrap_or_else(|e| panic!("bad rpc json for {request}: {e} ({line})"))
-}
-
-fn wait_rpc_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("rpc {addr} not ready within 30s");
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
 }
 
 fn tip_of(addr: &str) -> (u64, String) {
@@ -319,20 +308,22 @@ fn chunked_snapshot_e2e_drill() {
     let dir_b = fresh_dir("e2echunk", uniq);
     let dir_c = fresh_dir("e2eresume", uniq);
 
-    let guard_a = common::reserve_port();
-    let guard_g = common::reserve_port();
-    let guard_b = common::reserve_port();
-    let guard_c = common::reserve_port();
-    let addr_a = format!("127.0.0.1:{}", guard_a.port());
-    let gossip_a = format!("127.0.0.1:{}", guard_g.port());
-    let addr_b = format!("127.0.0.1:{}", guard_b.port());
-    let addr_c = format!("127.0.0.1:{}", guard_c.port());
-
+    // batch 34n 2b-i: the source rides `:0` on both ports and BOTH addresses
+    // are learned off its own listening lines (bind precedes the print — the
+    // learn IS the readiness). the gossip address has a real consumer below
+    // (the rep_c follower's `--peer`), so it must be learned, not guessed.
     let mut src = Kid { node: None };
-    drop(guard_a);
-    drop(guard_g);
-    src.spawn("ordering", &dir_a, &addr_a, Some(&gossip_a), None);
-    wait_rpc_ready(&addr_a);
+    let stdout_a = src.spawn("ordering", &dir_a, Some("127.0.0.1:0"), None);
+    let addr_a = common::wait_listening_port(
+        &stdout_a,
+        "node rpc listening on ",
+        &dir_a.join("node.err.log"),
+    );
+    let gossip_a = common::wait_listening_port(
+        &stdout_a,
+        "gossip listening on ",
+        &dir_a.join("node.err.log"),
+    );
 
     let mut miner = [0u8; 33];
     miner[0] = 0x01;
@@ -378,10 +369,16 @@ fn chunked_snapshot_e2e_drill() {
     let chunk0_hex = chunk0["snapshot_chunk"]["chunk"].as_str().expect("chunk").to_string();
 
     // ---- replica B: E2 probe, then the honest chunked install ----
+    // batch 34n 2b-i: the replica's rpc rides `:0` and is learned off its
+    // own listening line; its gossip listener has no consumer (None rides
+    // `:0`)
     let mut rep_b = Kid { node: None };
-    drop(guard_b);
-    rep_b.spawn("ordering", &dir_b, &addr_b, None, None);
-    wait_rpc_ready(&addr_b);
+    let stdout_b = rep_b.spawn("ordering", &dir_b, None, None);
+    let addr_b = common::wait_listening_port(
+        &stdout_b,
+        "node rpc listening on ",
+        &dir_b.join("node.err.log"),
+    );
     // E2: a manifest bound to the WRONG height is refused on the first put,
     // before anything lands on disk
     let croot_wrong = {
@@ -450,10 +447,14 @@ fn chunked_snapshot_e2e_drill() {
     let _ = std::fs::remove_dir_all(&dir_b);
 
     // ---- replica C: crash between staging and commit, resume, install ----
+    // batch 34n 2b-i: each spawn rides `:0` and learns its fresh port anew
     let mut rep_c = Kid { node: None };
-    drop(guard_c);
-    rep_c.spawn("ordering", &dir_c, &addr_c, None, None);
-    wait_rpc_ready(&addr_c);
+    let stdout_c = rep_c.spawn("ordering", &dir_c, None, None);
+    let addr_c = common::wait_listening_port(
+        &stdout_c,
+        "node rpc listening on ",
+        &dir_c.join("node.err.log"),
+    );
     let r = rpc_raw(
         &addr_c,
         &format!(
@@ -463,9 +464,14 @@ fn chunked_snapshot_e2e_drill() {
     assert_eq!(r["snapshot_chunk_put"]["ok"].as_bool(), Some(true), "stage before crash: {r}");
     // CRASH: kill mid-transfer (staged, not committed)
     rep_c.kill();
-    // restart: boots as a fresh replica (marker absent), staging intact
-    rep_c.spawn("ordering", &dir_c, &addr_c, None, None);
-    wait_rpc_ready(&addr_c);
+    // restart: boots as a fresh replica (marker absent), staging intact —
+    // a fresh `:0` port, learned anew
+    let stdout_c2 = rep_c.spawn("ordering", &dir_c, None, None);
+    let addr_c = common::wait_listening_port(
+        &stdout_c2,
+        "node rpc listening on ",
+        &dir_c.join("node.err.log"),
+    );
     let r = rpc_raw(
         &addr_c,
         &format!(
@@ -509,8 +515,14 @@ fn chunked_snapshot_e2e_drill() {
     assert_eq!(a_tip, 60, "source tip");
     let t2 = Instant::now();
     rep_c.kill();
-    rep_c.spawn("follower", &dir_c, &addr_c, None, Some(&gossip_a));
-    wait_rpc_ready(&addr_c);
+    // batch 34n 2b-i: the follower rides `:0` on rpc (learned anew) and its
+    // `--peer` is the source's LEARNED gossip address
+    let stdout_c3 = rep_c.spawn("follower", &dir_c, None, Some(&gossip_a));
+    let addr_c = common::wait_listening_port(
+        &stdout_c3,
+        "node rpc listening on ",
+        &dir_c.join("node.err.log"),
+    );
     let c_hash = wait_tip(&addr_c, 60, "fast-synced replica tail catch-up");
     let catchup_ms = t2.elapsed().as_millis();
     assert_eq!(
