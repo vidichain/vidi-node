@@ -30,7 +30,7 @@ mod limits;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -55,7 +55,7 @@ struct Kid {
 }
 
 impl Kid {
-    fn spawn(&mut self, data_dir: &Path, rpc: &str, gossip: Option<&str>) {
+    fn spawn(&mut self, data_dir: &Path, gossip: Option<&str>) -> PathBuf {
         let stdout_path = data_dir.join("node.out.log");
         let stderr_path = data_dir.join("node.err.log");
         let out_file = std::fs::File::create(&stdout_path)
@@ -70,13 +70,13 @@ impl Kid {
             // batch 15 M2 follow-up: an ordering node without --gossip would
             // bind the hardcoded 127.0.0.1:9212 default, and two coexisting
             // nodes race it — the loser now exits 2 (fail-fast listeners).
-            // Reserve an ephemeral port per spawn; followers ignore the flag.
-            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve gossip port");
-            let g = format!("127.0.0.1:{}", l.local_addr().expect("gossip addr").port());
-            drop(l);
-            cmd.arg("--gossip").arg(g);
+            // batch 34n 2b-i: the no-consumer case rides `:0` directly.
+            cmd.arg("--gossip").arg("127.0.0.1:0");
         }
-        cmd.arg("--rpc").arg(rpc);
+        // batch 34n 2b-i: the rpc side always rides `:0` — the caller learns
+        // the real address off the node's own listening line (bind precedes
+        // the print; the reserve->drop->spawn window is gone by construction)
+        cmd.arg("--rpc").arg("127.0.0.1:0");
         cmd.env("TN_TEST_SKIP_GPU", "1");
         cmd.stdout(Stdio::from(out_file));
         cmd.stderr(Stdio::from(err_file));
@@ -84,6 +84,7 @@ impl Kid {
             .spawn()
             .unwrap_or_else(|e| panic!("spawn vidid-genesis: {e}"));
         self.node = Some(NodeProc { child });
+        stdout_path
     }
 
     fn kill(&mut self) {
@@ -140,19 +141,6 @@ fn rpc_raw(addr: &str, request: &str) -> Value {
     }
     serde_json::from_str(line)
         .unwrap_or_else(|e| panic!("bad rpc json for {request}: {e} ({line})"))
-}
-
-fn wait_rpc_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("rpc {addr} not ready within 30s");
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
 }
 
 // ---------------- hex / template helpers ----------------
@@ -266,18 +254,16 @@ fn snapshot_sync_replica_drill() {
     std::fs::create_dir_all(&dir_a).expect("source data dir");
     std::fs::create_dir_all(&dir_b).expect("replica data dir");
 
-    let guard_a = common::reserve_port();
-    let guard_g = common::reserve_port();
-    let guard_b = common::reserve_port();
-    let addr_a = format!("127.0.0.1:{}", guard_a.port());
-    let gossip_a = format!("127.0.0.1:{}", guard_g.port());
-    let addr_b = format!("127.0.0.1:{}", guard_b.port());
-
+    // batch 34n 2b-i: rpc rides `:0` and the address is learned off the
+    // node's own listening line (the learn IS the readiness); this fleet
+    // has no gossip-address consumer, so gossip rides `:0` via None
     let mut src = Kid { node: None };
-    drop(guard_a);
-    drop(guard_g);
-    src.spawn(&dir_a, &addr_a, Some(&gossip_a));
-    wait_rpc_ready(&addr_a);
+    let stdout_a = src.spawn(&dir_a, None);
+    let addr_a = common::wait_listening_port(
+        &stdout_a,
+        "node rpc listening on ",
+        &dir_a.join("node.err.log"),
+    );
 
     // fixed miner identity: version byte + filler, 33B
     let mut miner = [0u8; 33];
@@ -413,9 +399,12 @@ fn snapshot_sync_replica_drill() {
 
     // ---- phase 4: replica install + verification matrix ----
     let mut rep = Kid { node: None };
-    drop(guard_b);
-    rep.spawn(&dir_b, &addr_b, None);
-    wait_rpc_ready(&addr_b);
+    let stdout_b = rep.spawn(&dir_b, None);
+    let addr_b = common::wait_listening_port(
+        &stdout_b,
+        "node rpc listening on ",
+        &dir_b.join("node.err.log"),
+    );
 
     // a fresh replica serves nothing at h=50 (nothing installed yet)
     let r = rpc_raw(&addr_b, r#"{"snapshot":{"height":50}}"#);
@@ -616,10 +605,15 @@ fn snapshot_sync_replica_drill() {
         "escrow outstanding must be positive: {acct_rep}"
     );
 
-    // restart: the durable marker re-verifies and restores the state
+    // restart: the durable marker re-verifies and restores the state —
+    // a fresh `:0` port, learned anew
     rep.kill();
-    rep.spawn(&dir_b, &addr_b, None);
-    wait_rpc_ready(&addr_b);
+    let stdout_b2 = rep.spawn(&dir_b, None);
+    let addr_b = common::wait_listening_port(
+        &stdout_b2,
+        "node rpc listening on ",
+        &dir_b.join("node.err.log"),
+    );
     let acct_rep2 = rpc_raw(&addr_b, &format!(r#"{{"acct":{{"a":"{miner_hex}"}}}}"#));
     assert_eq!(
         acct_rep2["acct"], acct_rep["acct"],
@@ -700,18 +694,15 @@ fn chunked_transfer_audit_regressions() {
     std::fs::create_dir_all(&dir_a).expect("source data dir");
     std::fs::create_dir_all(&dir_b).expect("replica data dir");
 
-    let guard_a = common::reserve_port();
-    let guard_g = common::reserve_port();
-    let guard_b = common::reserve_port();
-    let addr_a = format!("127.0.0.1:{}", guard_a.port());
-    let gossip_a = format!("127.0.0.1:{}", guard_g.port());
-    let addr_b = format!("127.0.0.1:{}", guard_b.port());
-
+    // batch 34n 2b-i: rpc rides `:0` and the address is learned off the
+    // node's own listening line; no gossip-address consumer, gossip None
     let mut src = Kid { node: None };
-    drop(guard_a);
-    drop(guard_g);
-    src.spawn(&dir_a, &addr_a, Some(&gossip_a));
-    wait_rpc_ready(&addr_a);
+    let stdout_a = src.spawn(&dir_a, None);
+    let addr_a = common::wait_listening_port(
+        &stdout_a,
+        "node rpc listening on ",
+        &dir_a.join("node.err.log"),
+    );
 
     let mut miner = [0u8; 33];
     miner[0] = 0x01;
@@ -762,9 +753,12 @@ fn chunked_transfer_audit_regressions() {
     let chunk_hex = c0["snapshot_chunk"]["chunk"].as_str().expect("chunk").to_string();
 
     let mut rep = Kid { node: None };
-    drop(guard_b);
-    rep.spawn(&dir_b, &addr_b, None);
-    wait_rpc_ready(&addr_b);
+    let stdout_b = rep.spawn(&dir_b, None);
+    let addr_b = common::wait_listening_port(
+        &stdout_b,
+        "node rpc listening on ",
+        &dir_b.join("node.err.log"),
+    );
 
     // ---- P0 probe: total=0 is a typed refusal, not a panic ----
     let r = rpc_raw(
@@ -1052,14 +1046,16 @@ fn chunked_install_marker_bytes_equal_single_shot() {
     let total = chunks.len() as u64;
 
     // replica A: the chunked path — every chunk staged, then commit
+    // batch 34n 2b-i: rpc rides `:0`, address learned off the listening line
     let dir_a = std::env::temp_dir().join(format!("chunki1_{uniq}"));
     std::fs::create_dir_all(&dir_a).expect("chunked replica dir");
-    let guard_a = common::reserve_port();
-    let addr_a = format!("127.0.0.1:{}", guard_a.port());
     let mut a = Kid { node: None };
-    drop(guard_a);
-    a.spawn(&dir_a, &addr_a, None);
-    wait_rpc_ready(&addr_a);
+    let stdout_a = a.spawn(&dir_a, None);
+    let addr_a = common::wait_listening_port(
+        &stdout_a,
+        "node rpc listening on ",
+        &dir_a.join("node.err.log"),
+    );
     let mf = manifest_json(&manifest);
     for (i, c) in chunks.iter().enumerate() {
         let r = rpc_raw(&addr_a, &put_request(50, &root_hex, &croot_hex, i as u64, total, &to_hex(c), if i == 0 { Some(&mf) } else { None }));
@@ -1080,12 +1076,13 @@ fn chunked_install_marker_bytes_equal_single_shot() {
     // replica B: the single-shot path — same envelope, same anchor, one apply
     let dir_b = std::env::temp_dir().join(format!("chunki1ss_{uniq}"));
     std::fs::create_dir_all(&dir_b).expect("single-shot replica dir");
-    let guard_b = common::reserve_port();
-    let addr_b = format!("127.0.0.1:{}", guard_b.port());
     let mut b = Kid { node: None };
-    drop(guard_b);
-    b.spawn(&dir_b, &addr_b, None);
-    wait_rpc_ready(&addr_b);
+    let stdout_b = b.spawn(&dir_b, None);
+    let addr_b = common::wait_listening_port(
+        &stdout_b,
+        "node rpc listening on ",
+        &dir_b.join("node.err.log"),
+    );
     let r = rpc_raw(
         &addr_b,
         &format!(
@@ -1136,8 +1133,6 @@ fn chunked_resume_crash_tamper_and_gates() {
         .as_nanos();
     let dir = std::env::temp_dir().join(format!("chunkres_{uniq}"));
     std::fs::create_dir_all(&dir).expect("replica dir");
-    let guard = common::reserve_port();
-    let addr = format!("127.0.0.1:{}", guard.port());
     let (_, root, chunks, manifest, croot, anchor) = chunk_material(50, 4_000);
     assert!(
         chunks.len() >= 3,
@@ -1149,10 +1144,14 @@ fn chunked_resume_crash_tamper_and_gates() {
     let total = chunks.len() as u64;
     let mf = manifest_json(&manifest);
 
+    // batch 34n 2b-i: rpc rides `:0`, address learned off the listening line
     let mut rep = Kid { node: None };
-    drop(guard);
-    rep.spawn(&dir, &addr, None);
-    wait_rpc_ready(&addr);
+    let stdout_r = rep.spawn(&dir, None);
+    let addr = common::wait_listening_port(
+        &stdout_r,
+        "node rpc listening on ",
+        &dir.join("node.err.log"),
+    );
 
     // ---- I3: commit with the MIDDLE chunks missing -> typed refusal ----
     // chunk 0 must come first (it stages the manifest — an index>0 put
@@ -1241,10 +1240,15 @@ fn chunked_resume_crash_tamper_and_gates() {
     let middle: Vec<u64> = (1..last).collect();
     assert_eq!(missing, middle, "missing must be the exact complement");
 
-    // ---- I4: kill mid-transfer, restart, resume to success ----
+    // ---- I4: kill mid-transfer, restart, resume to success —
+    // a fresh `:0` port, learned anew
     rep.kill();
-    rep.spawn(&dir, &addr, None);
-    wait_rpc_ready(&addr);
+    let stdout_r2 = rep.spawn(&dir, None);
+    let addr = common::wait_listening_port(
+        &stdout_r2,
+        "node rpc listening on ",
+        &dir.join("node.err.log"),
+    );
     let r = rpc_raw(
         &addr,
         &format!(
@@ -1386,12 +1390,14 @@ fn chunked_quota_and_ttl_hygiene() {
         .as_nanos();
     let dir = std::env::temp_dir().join(format!("chunkq_{uniq}"));
     std::fs::create_dir_all(&dir).expect("replica dir");
-    let guard = common::reserve_port();
-    let addr = format!("127.0.0.1:{}", guard.port());
+    // batch 34n 2b-i: rpc rides `:0`, address learned off the listening line
     let mut rep = Kid { node: None };
-    drop(guard);
-    rep.spawn(&dir, &addr, None);
-    wait_rpc_ready(&addr);
+    let stdout_q = rep.spawn(&dir, None);
+    let addr = common::wait_listening_port(
+        &stdout_q,
+        "node rpc listening on ",
+        &dir.join("node.err.log"),
+    );
 
     let root_hex = "ab".repeat(32);
     let croot_hex = "cd".repeat(32);
@@ -1515,9 +1521,9 @@ fn marker_atomicity_drill() {
     let dir_a = std::env::temp_dir().join(format!("markerzero_{uniq}"));
     std::fs::create_dir_all(&dir_a).expect("data dir");
     std::fs::write(dir_a.join("snapshot_state.json"), b"").expect("zero-byte marker");
-    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve gossip");
-    let gossip = format!("127.0.0.1:{}", l.local_addr().unwrap().port());
-    drop(l);
+    // batch 34n 2b-i: this probe ASSERTS a startup failure, so it needs no
+    // learned address at all — the reserve section is gone and `--gossip`
+    // rides the `:0` literal
     let stderr_path = dir_a.join("probe-stderr.log");
     let stdout_path = dir_a.join("probe-stdout.log");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_vidid-genesis"));
@@ -1526,7 +1532,7 @@ fn marker_atomicity_drill() {
         .arg("--data")
         .arg(&dir_a)
         .arg("--gossip")
-        .arg(&gossip)
+        .arg("127.0.0.1:0")
         .env("TN_TEST_SKIP_GPU", "1")
         .stdout(Stdio::from(std::fs::File::create(&stdout_path).expect("stdout log")))
         .stderr(Stdio::from(std::fs::File::create(&stderr_path).expect("stderr log")));
@@ -1559,12 +1565,14 @@ fn marker_atomicity_drill() {
     std::fs::write(dir_b.join("snapshot_state.tmp"), b"torn bytes from a dead process")
         .expect("crash residue");
 
-    let guard = common::reserve_port();
-    let addr = format!("127.0.0.1:{}", guard.port());
+    // batch 34n 2b-i: rpc rides `:0`, address learned off the listening line
     let mut rep = Kid { node: None };
-    drop(guard);
-    rep.spawn(&dir_b, &addr, None);
-    wait_rpc_ready(&addr);
+    let stdout_m = rep.spawn(&dir_b, None);
+    let addr = common::wait_listening_port(
+        &stdout_m,
+        "node rpc listening on ",
+        &dir_b.join("node.err.log"),
+    );
     assert!(
         !dir_b.join("snapshot_state.tmp").exists(),
         "boot must sweep the crash residue"
@@ -1600,10 +1608,15 @@ fn marker_atomicity_drill() {
     let marker_bytes = std::fs::read(dir_b.join("snapshot_state.json")).expect("marker");
     serde_json::from_slice::<Value>(&marker_bytes).expect("the installed marker parses");
 
-    // restart: the marker parses at boot (the atomic write is boot-clean)
+    // restart: the marker parses at boot (the atomic write is boot-clean) —
+    // a fresh `:0` port, learned anew
     rep.kill();
-    rep.spawn(&dir_b, &addr, None);
-    wait_rpc_ready(&addr);
+    let stdout_m2 = rep.spawn(&dir_b, None);
+    let addr = common::wait_listening_port(
+        &stdout_m2,
+        "node rpc listening on ",
+        &dir_b.join("node.err.log"),
+    );
     let acct = rpc_raw(&addr, r#"{"status":null}"#);
     assert!(acct.get("status").is_some(), "boot after the atomic write: {acct}");
 
