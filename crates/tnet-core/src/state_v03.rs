@@ -33,8 +33,8 @@ use crate::gov::{
 use crate::stake::MATURITY;
 use crate::v03::{
     coinbase_for, merkle_root, tx_id_v03, tx_weight, BatchOp, GovOp, SealRelease, SealedRange,
-    DOMAIN_STATE_LEAF, ESCROW_WINDOW, TX_KIND_BATCH, TX_KIND_GOV_PROPOSE, TX_KIND_GOV_VOTE,
-    TX_KIND_LOCK, TX_KIND_SEND, TX_KIND_UNLOCK,
+    DOMAIN_STATE_LEAF, ESCROW_WINDOW, TX_KIND_BATCH, TX_KIND_GOV_CHALLENGE,
+    TX_KIND_GOV_PROPOSE, TX_KIND_GOV_VOTE, TX_KIND_LOCK, TX_KIND_SEND, TX_KIND_UNLOCK,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -651,7 +651,11 @@ impl StateV03 {
         // governance is inactive, so the refusal text is deterministic no
         // matter what else the tx carries (GOV_ACTIVATION_HEIGHT=None keeps
         // every height inactive until the Forks table sets it).
-        if matches!(t.kind, TX_KIND_GOV_PROPOSE | TX_KIND_GOV_VOTE) && !gov_active {
+        if matches!(
+            t.kind,
+            TX_KIND_GOV_PROPOSE | TX_KIND_GOV_VOTE | TX_KIND_GOV_CHALLENGE
+        ) && !gov_active
+        {
             return Err("gov txs are fail-closed to zero until governance activates".into());
         }
         // pure pre-checks (read-only): fee, nonce, registry eligibility
@@ -772,6 +776,14 @@ impl StateV03 {
                     voters: std::collections::BTreeMap::new(),
                 },
             );
+        }
+        TX_KIND_GOV_CHALLENGE => {
+            // 34j-C1a ships the WIRE face and the pure evidence check
+            // (gov::check_vouch_equivocation); the slash/reward application
+            // lands with 34j-C1b. Unreachable while GOV_ACTIVATION_HEIGHT
+            // is None — the gate above refuses first — and still
+            // fail-closed if a future height ever reaches here early.
+            return Err("gov challenge application lands in 34j-C1b".into());
         }
         TX_KIND_GOV_VOTE => {
             // 34j-B3: weights are NOT recorded here — the finalize tick

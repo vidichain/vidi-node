@@ -200,7 +200,8 @@ use tnet_core::v03::{
     vouch_id_v03, decode_vouch_v03, expected_base_fee, AssembleParams, BlockV03,
     BodyV03, SealCtx, SealRelease,
     SealV03, SealVerdict, SealedRange, TxV03, CHAIN_ID_TESTNET, FEES_ACTIVE, MAX_SEALS, MAX_TXS,
-    STATE_ROOT_EVERY, TX_KIND_GOV_PROPOSE, TX_KIND_GOV_VOTE, check_vouch_set, vouches_active_at,
+    STATE_ROOT_EVERY, TX_KIND_GOV_CHALLENGE, TX_KIND_GOV_PROPOSE, TX_KIND_GOV_VOTE,
+    check_vouch_set, vouches_active_at,
     encode_vouch_v03, VouchV03,
 };
 use tnet_core::wire_bin::{
@@ -2603,8 +2604,10 @@ fn admit_tx_locked(c: &mut Chain, wal: &MempoolWal, face: &[u8]) -> Result<Optio
     // doomed weight (the 34k M1 junk-in-pool argument). The height face is
     // the one this tx would first be mined at (same face the fee floor
     // reads). GOV_ACTIVATION_HEIGHT=None keeps every height inactive.
-    if matches!(t.kind, TX_KIND_GOV_PROPOSE | TX_KIND_GOV_VOTE)
-        && !gov_active_at(fee_next_height(c))
+    if matches!(
+        t.kind,
+        TX_KIND_GOV_PROPOSE | TX_KIND_GOV_VOTE | TX_KIND_GOV_CHALLENGE
+    ) && !gov_active_at(fee_next_height(c))
     {
         return Err("gov txs are fail-closed to zero until governance activates".into());
     }
@@ -10414,10 +10417,10 @@ mod gov_tx_tests {
     fn signed_gov_tx(seed_byte: u8, gov: tnet_core::v03::GovOp) -> TxV03 {
         let (sk, pk) = keys::keypair_from_seed(&[seed_byte; 32]);
         let mut t = TxV03 {
-            kind: if matches!(gov, tnet_core::v03::GovOp::Propose { .. }) {
-                TX_KIND_GOV_PROPOSE
-            } else {
-                TX_KIND_GOV_VOTE
+            kind: match &gov {
+                tnet_core::v03::GovOp::Propose { .. } => TX_KIND_GOV_PROPOSE,
+                tnet_core::v03::GovOp::Vote { .. } => TX_KIND_GOV_VOTE,
+                tnet_core::v03::GovOp::Challenge { .. } => TX_KIND_GOV_CHALLENGE,
             },
             from: tnet_core::v03::addr_bytes_of_pk(&pk),
             nonce: 0,
@@ -10498,6 +10501,121 @@ mod gov_tx_tests {
             "gov txs are fail-closed to zero until governance activates"
         );
         assert!(c.mempool.is_empty(), "the refused gov tx must not pool");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The CHALLENGE kind rides the same fail-closed door while governance
+    /// is inactive: phase 1 accepts the well-formed block, the state gate
+    /// refuses with the 34j-B1 text (34j-C1a ships the wire face and the
+    /// pure evidence check; the application is 34j-C1b).
+    #[test]
+    fn gov_challenge_rejected_while_inactive() {
+        // build genuine equivocation evidence: one signer, two same-height
+        // headers with different prevs, one honest vouch over each
+        let mk_header = |prev_byte: u8| tnet_core::v03::HeaderV03 {
+            height: 300,
+            prev: {
+                use sha2::{Digest, Sha256};
+                Sha256::digest([prev_byte]).into()
+            },
+            ts: 1_700_000_000 + 300,
+            bits: 4,
+            unit: tnet_core::v03::UnitV03 {
+                seed: [prev_byte; 32],
+                nonce: 0,
+                prompt_sha: [0u8; 32],
+                toks: vec![0, 0, 0, 0],
+                logits_digest: [0u8; 32],
+                pow_digest: [0u8; 32],
+            },
+            miner: {
+                let mut m = [0u8; 33];
+                m[0] = 0x01;
+                m
+            },
+            tx_count: 0,
+            tx_root: [0u8; 32],
+            state_root: None,
+            seals_count: 0,
+            seals_root: [0u8; 32],
+            vouches_count: 0,
+            vouches_root: [0u8; 32],
+            base_fee: 0,
+            fee_burned: 0,
+        };
+        let (sk, pk) = keys::keypair_from_seed(&[0xE9u8; 32]);
+        let signer = tnet_core::v03::addr_bytes_of_pk(&pk);
+        let ha = mk_header(1);
+        let hb = mk_header(2);
+        let mut va = VouchV03 {
+            signer,
+            block_hash: tnet_core::v03::header_hash_v03(&ha).expect("hash a"),
+            sig: Vec::new(),
+        };
+        tnet_core::v03::sign_vouch(&sk, &pk, &mut va).expect("sign a");
+        let mut vb = VouchV03 {
+            signer,
+            block_hash: tnet_core::v03::header_hash_v03(&hb).expect("hash b"),
+            sig: Vec::new(),
+        };
+        tnet_core::v03::sign_vouch(&sk, &pk, &mut vb).expect("sign b");
+        let challenge = signed_gov_tx(
+            0xE9,
+            tnet_core::v03::GovOp::Challenge {
+                header_a: ha,
+                vouch_a: va,
+                header_b: hb,
+                vouch_b: vb,
+            },
+        );
+        let (c, _hashes) = chain_with_blocks(1);
+        let blk = assemble_with_txs(&c, vec![challenge]);
+        accept_phase1(&c, &blk, false)
+            .expect("phase 1 itself is clean: the tx dies at the state gate");
+        let mut proj = c.state.clone();
+        assert_eq!(
+            state_transition(&mut proj, &blk, &[], &[]).unwrap_err(),
+            "gov txs are fail-closed to zero until governance activates"
+        );
+        // and at the admission door, same text
+        let mut c2 = chain_empty();
+        let dir = std::env::temp_dir().join(format!("vidi_gov_chal_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let face = encode_tx_v03(&signed_gov_tx(
+            0xE9,
+            tnet_core::v03::GovOp::Challenge {
+                header_a: mk_header(1),
+                vouch_a: {
+                    let mut v = VouchV03 {
+                        signer,
+                        block_hash: tnet_core::v03::header_hash_v03(&mk_header(1))
+                            .expect("hash"),
+                        sig: Vec::new(),
+                    };
+                    tnet_core::v03::sign_vouch(&sk, &pk, &mut v).expect("sign");
+                    v
+                },
+                header_b: mk_header(2),
+                vouch_b: {
+                    let mut v = VouchV03 {
+                        signer,
+                        block_hash: tnet_core::v03::header_hash_v03(&mk_header(2))
+                            .expect("hash"),
+                        sig: Vec::new(),
+                    };
+                    tnet_core::v03::sign_vouch(&sk, &pk, &mut v).expect("sign");
+                    v
+                },
+            }),
+        )
+        .expect("encode challenge tx");
+        let wal = MempoolWal::new(dir.join("mempool.wal"));
+        let err = admit_tx_locked(&mut c2, &wal, &face).unwrap_err();
+        assert_eq!(
+            err,
+            "gov txs are fail-closed to zero until governance activates"
+        );
+        assert!(c2.mempool.is_empty(), "the refused challenge must not pool");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -245,6 +245,12 @@ pub const TX_KIND_BATCH: u8 = 3;
 /// common fields only when the kind names it.
 pub const TX_KIND_GOV_PROPOSE: u8 = 4;
 pub const TX_KIND_GOV_VOTE: u8 = 5;
+/// Vouch-equivocation challenge (34j-C1a): the payload is TWO
+/// (header, vouch) pairs proving one signer vouched for two different
+/// blocks at the same target height. Evidence is SELF-CONTAINED (the
+/// headers bind the heights and recompute both block hashes), so the
+/// challenge carries no expiry.
+pub const TX_KIND_GOV_CHALLENGE: u8 = 6;
 
 pub const ADDR_LEN: usize = 33;
 
@@ -306,6 +312,15 @@ pub enum BatchOp {
 pub enum GovOp {
     Propose { param_id: u8, new_value: u16 },
     Vote { proposal_id: [u8; 32], yes: bool },
+    /// Equivocation evidence (34j-C1a): two (header, vouch) pairs, same
+    /// signer, same target height, different block hashes. Pure evidence —
+    /// the slash/reward application is 34j-C1b.
+    Challenge {
+        header_a: HeaderV03,
+        vouch_a: VouchV03,
+        header_b: HeaderV03,
+        vouch_b: VouchV03,
+    },
 }
 
 /// v0.3 transaction. `first_pk`/`sig` are WITNESS fields: tx_id = sha256(body) and
@@ -516,11 +531,17 @@ pub fn tx_body_bytes(t: &TxV03) -> Result<Vec<u8>, String> {
     w.bytes(&t.from);
     w.varint(t.nonce);
     w.varint(t.fee);
-    // 34j-B1 kind/payload coherence, fail-closed BOTH directions: only the
-    // two GOV kinds may carry a gov payload at all. (The GOV arms below
-    // check the matching VARIANT; this guard refuses a payload on every
-    // other kind, so pre-34j-B1 faces stay byte-identical for gov: None.)
-    if t.gov.is_some() && !matches!(t.kind, TX_KIND_GOV_PROPOSE | TX_KIND_GOV_VOTE) {
+    // 34j-B1/34j-C1a kind/payload coherence, fail-closed BOTH directions:
+    // only the three GOV kinds may carry a gov payload at all. (The GOV arms
+    // below check the matching VARIANT; this guard refuses a payload on
+    // every other kind, so pre-34j-B1 faces stay byte-identical for
+    // gov: None.)
+    if t.gov.is_some()
+        && !matches!(
+            t.kind,
+            TX_KIND_GOV_PROPOSE | TX_KIND_GOV_VOTE | TX_KIND_GOV_CHALLENGE
+        )
+    {
         return Err("gov payload mismatch".into());
     }
     match t.kind {
@@ -602,6 +623,36 @@ pub fn tx_body_bytes(t: &TxV03) -> Result<Vec<u8>, String> {
                 _ => return Err("gov payload mismatch".into()),
             }
         }
+        TX_KIND_GOV_CHALLENGE => {
+            if t.to != [0u8; 33] || !t.ops.is_empty() || t.amount != 0 {
+                return Err(format!(
+                    "tx kind {} must not carry recipient/ops/amount",
+                    t.kind
+                ));
+            }
+            match &t.gov {
+                Some(GovOp::Challenge {
+                    header_a,
+                    vouch_a,
+                    header_b,
+                    vouch_b,
+                }) => {
+                    // payload = four length-prefixed segments, in order:
+                    // header_a, vouch_a, header_b, vouch_b — reusing the
+                    // standalone faces verbatim (34j-C1a)
+                    for seg in [
+                        encode_header_v03(header_a)?,
+                        encode_vouch_v03(vouch_a)?,
+                        encode_header_v03(header_b)?,
+                        encode_vouch_v03(vouch_b)?,
+                    ] {
+                        w.varint(seg.len() as u64);
+                        w.bytes(&seg);
+                    }
+                }
+                _ => return Err("gov payload mismatch".into()),
+            }
+        }
         k => {
             return Err(format!(
                 "tx kind {k} is not defined on the v0.3 face (fail-closed)"
@@ -625,15 +676,16 @@ pub fn tx_id_v03(t: &TxV03) -> Result<[u8; 32], String> {
 }
 
 /// fee weight (§6.2): body_len + 64 * op_count; op_count: send=1, lock/unlock=1,
-/// gov propose/vote=1, batch = ops count. The gov payload bytes sit inside
-/// tx_body_bytes, so the weight already prices them — no second formula.
+/// gov propose/vote/challenge=1, batch = ops count. The gov payload bytes sit
+/// inside tx_body_bytes, so the weight already prices them — no second formula.
 pub fn tx_weight(t: &TxV03) -> Result<u64, String> {
     let op_count = match t.kind {
         TX_KIND_LOCK
         | TX_KIND_UNLOCK
         | TX_KIND_SEND
         | TX_KIND_GOV_PROPOSE
-        | TX_KIND_GOV_VOTE => 1,
+        | TX_KIND_GOV_VOTE
+        | TX_KIND_GOV_CHALLENGE => 1,
         TX_KIND_BATCH => t.ops.len() as u64,
         k => return Err(format!("tx kind {k} undefined")),
     };
@@ -818,6 +870,30 @@ fn decode_tx(r: &mut Reader) -> Result<TxV03, String> {
             t.gov = Some(GovOp::Vote {
                 proposal_id,
                 yes: yes == 1,
+            });
+        }
+        TX_KIND_GOV_CHALLENGE => {
+            // payload = four length-prefixed standalone faces, in order:
+            // header_a, vouch_a, header_b, vouch_b (34j-C1a). Every short
+            // read and trailing byte fails closed in the Reader below.
+            let read_pair = |br: &mut Reader,
+                                 what: &'static str|
+             -> Result<(HeaderV03, VouchV03), String> {
+                let hlen = br.varint(what).map_err(b2s)? as usize;
+                let hraw = br.take(hlen, what).map_err(b2s)?;
+                let header = decode_header_v03(hraw)?;
+                let vlen = br.varint(what).map_err(b2s)? as usize;
+                let vraw = br.take(vlen, what).map_err(b2s)?;
+                let vouch = decode_vouch_v03(vraw)?;
+                Ok((header, vouch))
+            };
+            let (header_a, vouch_a) = read_pair(&mut br, "gov challenge A")?;
+            let (header_b, vouch_b) = read_pair(&mut br, "gov challenge B")?;
+            t.gov = Some(GovOp::Challenge {
+                header_a,
+                vouch_a,
+                header_b,
+                vouch_b,
             });
         }
         k => {
@@ -1469,6 +1545,37 @@ pub fn decode_block_v03(buf: &[u8]) -> Result<BlockV03, String> {
 /// tie-break, seal leaves, watchdog, fork evidence all use this).
 pub fn block_hash_v03(b: &BlockV03) -> Result<[u8; 32], String> {
     Ok(sha(&encode_header(&b.header)?))
+}
+
+/// The standalone header face (34j-C1a): byte-for-byte the in-block header
+/// encoding, re-exposed without the block wrapper so a challenge tx can
+/// carry raw headers and everyone recomputes the same bytes.
+pub fn encode_header_v03(h: &HeaderV03) -> Result<Vec<u8>, String> {
+    encode_header(h)
+}
+
+/// Standalone header decode (34j-C1a). Over-`HEADER_MAX_BYTES` buffers are
+/// refused before any parsing (mirror of [`decode_vouch_v03`]); truncation
+/// and trailing bytes fail closed inside the Reader.
+pub fn decode_header_v03(buf: &[u8]) -> Result<HeaderV03, String> {
+    if buf.len() > HEADER_MAX_BYTES {
+        return Err(format!(
+            "header face {} bytes exceeds HEADER_MAX_BYTES={HEADER_MAX_BYTES}",
+            buf.len()
+        ));
+    }
+    let mut r = Reader::new(buf);
+    let header = decode_header(&mut r)?;
+    r.done().map_err(b2s)?;
+    Ok(header)
+}
+
+/// §2.0 for a bare header (34j-C1a): the hash a vouch commits to, computed
+/// from the header alone — exactly [`block_hash_v03`] restricted to the
+/// header, which is why a challenge's (header, vouch) pairs are
+/// self-contained evidence.
+pub fn header_hash_v03(h: &HeaderV03) -> Result<[u8; 32], String> {
+    Ok(sha(&encode_header_v03(h)?))
 }
 
 pub fn body_id_v03(b: &BlockV03) -> Result<[u8; 32], String> {
@@ -4779,6 +4886,181 @@ mod gov_tx_codec_tests {
             tx_id_v03(&t).expect("id"),
             tx_id_v03(&t2).expect("id 2"),
             "tx_id covers the gov payload"
+        );
+    }
+
+    /// 34j-C1a fixture: two same-height headers with different prevs (so
+    /// their §2.0 hashes differ) and one signer's vouches over each.
+    fn challenge_header(height: u64, prev_byte: u8) -> HeaderV03 {
+        HeaderV03 {
+            height,
+            prev: sha(&prev_byte.to_le_bytes()),
+            ts: 1_700_000_000 + height,
+            bits: 4,
+            unit: UnitV03 {
+                seed: [prev_byte; 32],
+                nonce: 0,
+                prompt_sha: [0u8; 32],
+                toks: vec![0, 0, 0, 0],
+                logits_digest: [0u8; 32],
+                pow_digest: [0u8; 32],
+            },
+            miner: fixed_addr(0x71),
+            tx_count: 0,
+            tx_root: [0u8; 32],
+            state_root: None,
+            seals_count: 0,
+            seals_root: [0u8; 32],
+            vouches_count: 0,
+            vouches_root: [0u8; 32],
+            base_fee: 0,
+            fee_burned: 0,
+        }
+    }
+
+    fn signed_challenge_pair() -> (HeaderV03, VouchV03, HeaderV03, VouchV03) {
+        let (sk, pk) = keys::keypair_from_seed(&[0xC1u8; 32]);
+        let signer = addr_bytes_of_pk(&pk);
+        let ha = challenge_header(77, 1);
+        let hb = challenge_header(77, 2);
+        let mut va = VouchV03 {
+            signer,
+            block_hash: header_hash_v03(&ha).expect("hash a"),
+            sig: Vec::new(),
+        };
+        sign_vouch(&sk, &pk, &mut va).expect("sign a");
+        let mut vb = VouchV03 {
+            signer,
+            block_hash: header_hash_v03(&hb).expect("hash b"),
+            sig: Vec::new(),
+        };
+        sign_vouch(&sk, &pk, &mut vb).expect("sign b");
+        (ha, va, hb, vb)
+    }
+
+    fn gov_challenge_tx() -> TxV03 {
+        let (ha, va, hb, vb) = signed_challenge_pair();
+        TxV03 {
+            kind: TX_KIND_GOV_CHALLENGE,
+            from: fixed_addr(0x60),
+            nonce: 7,
+            fee: 1234,
+            to: [0u8; 33],
+            amount: 0,
+            ops: vec![],
+            gov: Some(GovOp::Challenge {
+                header_a: ha,
+                vouch_a: va,
+                header_b: hb,
+                vouch_b: vb,
+            }),
+            first_pk: None,
+            sig: vec![0x5Cu8; keys::SIG_LEN],
+        }
+    }
+
+    /// The challenge payload survives the wire exactly: four length-
+    /// prefixed standalone faces (header_a, vouch_a, header_b, vouch_b),
+    /// decoded back into an equal struct. Payload structure is pinned:
+    /// base(37) + per segment (face + its length varint), vouch faces at
+    /// the full VOUCH_MAX_BYTES.
+    #[test]
+    fn gov_challenge_codec_roundtrip() {
+        let tx = gov_challenge_tx();
+        let face = encode_tx_v03(&tx).expect("encode challenge");
+        let dec = decode_tx_v03(&face).expect("decode challenge");
+        assert_eq!(dec, tx, "challenge roundtrip must be exact");
+        let (ha, va, hb, vb) = signed_challenge_pair();
+        let hface_a = encode_header_v03(&ha).expect("header face a");
+        let hface_b = encode_header_v03(&hb).expect("header face b");
+        let vface_a = encode_vouch_v03(&va).expect("vouch face a");
+        let vface_b = encode_vouch_v03(&vb).expect("vouch face b");
+        assert_eq!(hface_a.len(), hface_b.len(), "same-shape headers");
+        assert_eq!(vface_a.len(), 4692, "vouch faces at VOUCH_MAX_BYTES");
+        let varint = |n: usize| -> usize {
+            let mut n = n;
+            let mut k = 1;
+            while n >= 0x80 {
+                n >>= 7;
+                k += 1;
+            }
+            k
+        };
+        let expect = 37
+            + (hface_a.len() + varint(hface_a.len()))
+            + (vface_a.len() + varint(vface_a.len()))
+            + (hface_b.len() + varint(hface_b.len()))
+            + (vface_b.len() + varint(vface_b.len()));
+        assert_eq!(
+            tx_body_bytes(&tx).expect("body").len(),
+            expect,
+            "challenge payload structure pinned"
+        );
+    }
+
+    /// Challenge-side coherence and truncation faces, all verbatim: missing
+    /// / mismatched variant, payload on a non-GOV kind, stray recipient /
+    /// ops / amount, a truncated last segment, and trailing body bytes.
+    #[test]
+    fn challenge_payload_fail_closed() {
+        // (a) CHALLENGE kind, payload missing
+        let mut t = gov_challenge_tx();
+        t.gov = None;
+        assert_eq!(tx_body_bytes(&t).unwrap_err(), "gov payload mismatch");
+        // (b) CHALLENGE kind carrying the WRONG variant
+        let mut t = gov_challenge_tx();
+        t.gov = Some(GovOp::Propose {
+            param_id: 0,
+            new_value: 1,
+        });
+        assert_eq!(tx_body_bytes(&t).unwrap_err(), "gov payload mismatch");
+        // (c) a Challenge payload on a non-GOV kind
+        let mut t = golden_sample(TX_KIND_SEND);
+        let (ha, va, hb, vb) = signed_challenge_pair();
+        t.gov = Some(GovOp::Challenge {
+            header_a: ha,
+            vouch_a: va,
+            header_b: hb,
+            vouch_b: vb,
+        });
+        assert_eq!(tx_body_bytes(&t).unwrap_err(), "gov payload mismatch");
+        // (d) CHALLENGE kind with a stray amount
+        let mut t = gov_challenge_tx();
+        t.amount = 1;
+        assert_eq!(
+            tx_body_bytes(&t).unwrap_err(),
+            "tx kind 6 must not carry recipient/ops/amount"
+        );
+        // (e) truncated final segment: drop the last byte of vouch_b's face
+        let (ha, va, hb, vb) = signed_challenge_pair();
+        let mut body = Vec::new();
+        body.push(TX_KIND_GOV_CHALLENGE);
+        body.extend_from_slice(&fixed_addr(0x60));
+        body.push(7); // nonce
+        body.extend_from_slice(&[0xD2, 0x09]); // fee 1234
+        for seg in [
+            encode_header_v03(&ha).expect("h a"),
+            encode_vouch_v03(&va).expect("v a"),
+            encode_header_v03(&hb).expect("h b"),
+        ] {
+            body.extend_from_slice(&varint_bytes(seg.len() as u64));
+            body.extend_from_slice(&seg);
+        }
+        let vface = encode_vouch_v03(&vb).expect("v b");
+        body.extend_from_slice(&varint_bytes(vface.len() as u64));
+        body.extend_from_slice(&vface[..vface.len() - 1]);
+        let err = decode_tx_v03(&wire_face(&body)).unwrap_err();
+        assert!(
+            err.contains("gov challenge B"),
+            "typed truncation refusal: {err}"
+        );
+        // (f) trailing bytes after the complete payload
+        let mut body = tx_body_bytes(&gov_challenge_tx()).expect("body");
+        body.push(0x00);
+        let err = decode_tx_v03(&wire_face(&body)).unwrap_err();
+        assert!(
+            err.contains("trailing bytes"),
+            "typed trailing refusal: {err}"
         );
     }
 }

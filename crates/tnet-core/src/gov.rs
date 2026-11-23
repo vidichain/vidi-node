@@ -228,6 +228,62 @@ pub struct GovProposal {
 /// other wire face so a format change is a new domain, never a silent one.
 pub const GOV_PROPOSAL_COMMITMENT_DOMAIN: &str = "vidi/test/v0.3/gov/proposal/v1";
 
+use crate::v03::{header_hash_v03, verify_vouch, HeaderV03, VouchV03};
+
+/// Vouch-equivocation evidence check (34j-C1a) — PURE, no chain state.
+///
+/// The v1 consensus crime: one signer vouching for two DIFFERENT blocks at
+/// the SAME target height. The evidence is two (header, vouch) pairs and is
+/// SELF-CONTAINED: the header binds the target height (and recomputes the
+/// block hash via §2.0 = sha256(header)), so the verdict does not depend on
+/// the canonical chain still holding those blocks — no expiry.
+///
+/// Rules, each fail-closed with a verbatim text, in order:
+/// 1. both vouches carry the same signer ("vouch equivocation: signers differ");
+/// 2. header A's §2.0 hash equals vouch A's block_hash ("vouch equivocation:
+///    header A does not match the vouch");
+/// 3. same for B ("...header B does not match the vouch");
+/// 4. same target height ("vouch equivocation: heights differ");
+/// 5. genuinely different blocks ("vouch equivocation: identical block hash");
+/// 6. the signer is registered ("unregistered vouch signer");
+/// 7. both signatures verify against the registered key ("vouch signature invalid").
+///
+/// Returns `(signer, target_height)` for the 34j-C1b slash application.
+pub fn check_vouch_equivocation(
+    header_a: &HeaderV03,
+    vouch_a: &VouchV03,
+    header_b: &HeaderV03,
+    vouch_b: &VouchV03,
+    pk_of: impl Fn(&[u8; 33]) -> Option<Vec<u8>>,
+) -> Result<([u8; 33], u64), String> {
+    if vouch_a.signer != vouch_b.signer {
+        return Err("vouch equivocation: signers differ".into());
+    }
+    let signer = vouch_a.signer;
+    if header_hash_v03(header_a)? != vouch_a.block_hash {
+        return Err("vouch equivocation: header A does not match the vouch".into());
+    }
+    if header_hash_v03(header_b)? != vouch_b.block_hash {
+        return Err("vouch equivocation: header B does not match the vouch".into());
+    }
+    if header_a.height != header_b.height {
+        return Err("vouch equivocation: heights differ".into());
+    }
+    let height = header_a.height;
+    if vouch_a.block_hash == vouch_b.block_hash {
+        return Err("vouch equivocation: identical block hash".into());
+    }
+    let pk = pk_of(&signer).ok_or_else(|| "unregistered vouch signer".to_string())?;
+    for v in [vouch_a, vouch_b] {
+        match verify_vouch(v, &pk) {
+            Ok(true) => {}
+            Ok(false) => return Err("vouch signature invalid".into()),
+            Err(e) => return Err(format!("vouch signature invalid: {e}")),
+        }
+    }
+    Ok((signer, height))
+}
+
 /// Deterministic 32B commitment over the WHOLE proposal — the exact bytes
 /// the consensus state tree witnesses under the `GovProposals` component.
 ///
@@ -266,6 +322,17 @@ pub fn gov_proposal_commitment(p: &GovProposal) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys;
+
+    /// local copy of the sibling modules' helper (module-private there)
+    fn fixed_addr(tag: u8) -> [u8; 33] {
+        let mut a = [0u8; 33];
+        a[0] = 0x01;
+        for b in a.iter_mut().skip(1) {
+            *b = tag;
+        }
+        a
+    }
 
     /// The shipped constant is None (dead code at every height), and the
     /// two-branch core has the same inclusive-boundary semantics as the
@@ -526,4 +593,165 @@ mod tests {
     fn gov_vote_window_is_pinned() {
         assert_eq!(GOV_VOTE_WINDOW_BLOCKS, 1440);
     }
+
+    /// 34j-C1a fixture: two same-height headers (different prevs -> different
+    /// §2.0 hashes) and one signer's vouches over each.
+    fn equivocation_headers() -> (HeaderV03, HeaderV03) {
+        let mk = |prev_byte: u8| crate::v03::HeaderV03 {
+            height: 300,
+            prev: {
+                use sha2::{Digest, Sha256};
+                Sha256::digest(prev_byte.to_le_bytes()).into()
+            },
+            ts: 1_700_000_000 + 300,
+            bits: 4,
+            unit: crate::v03::UnitV03 {
+                seed: [prev_byte; 32],
+                nonce: 0,
+                prompt_sha: [0u8; 32],
+                toks: vec![0, 0, 0, 0],
+                logits_digest: [0u8; 32],
+                pow_digest: [0u8; 32],
+            },
+            miner: {
+                let mut m = [0u8; 33];
+                m[0] = 0x01;
+                m
+            },
+            tx_count: 0,
+            tx_root: [0u8; 32],
+            state_root: None,
+            seals_count: 0,
+            seals_root: [0u8; 32],
+            vouches_count: 0,
+            vouches_root: [0u8; 32],
+            base_fee: 0,
+            fee_burned: 0,
+        };
+        (mk(1), mk(2))
+    }
+
+    fn reg_pk<'a>(pk: &'a [u8], signer: &'a [u8; 33]) -> impl Fn(&[u8; 33]) -> Option<Vec<u8>> + 'a {
+        move |a: &[u8; 33]| if *a == *signer { Some(pk.to_vec()) } else { None }
+    }
+
+    fn equivocation_evidence() -> (HeaderV03, VouchV03, HeaderV03, VouchV03, Vec<u8>, [u8; 33]) {
+        let (sk, pk) = keys::keypair_from_seed(&[0xE1u8; 32]);
+        let signer = crate::v03::addr_bytes_of_pk(&pk);
+        let (ha, hb) = equivocation_headers();
+        let mut va = VouchV03 {
+            signer,
+            block_hash: header_hash_v03(&ha).expect("hash a"),
+            sig: Vec::new(),
+        };
+        crate::v03::sign_vouch(&sk, &pk, &mut va).expect("sign a");
+        let mut vb = VouchV03 {
+            signer,
+            block_hash: header_hash_v03(&hb).expect("hash hash b"),
+            sig: Vec::new(),
+        };
+        crate::v03::sign_vouch(&sk, &pk, &mut vb).expect("sign b");
+        (ha, va, hb, vb, pk.clone(), signer)
+    }
+
+    /// The pure evidence check: a genuine equivocation passes and returns
+    /// (signer, target height); each of the seven rules rejects verbatim
+    /// when its condition is flipped.
+    #[test]
+    fn check_vouch_equivocation_accepts_and_rejects() {
+        let (ha, va, hb, vb, pk, signer) = equivocation_evidence();
+    
+        // happy: Ok((signer, height))
+        assert_eq!(
+            check_vouch_equivocation(&ha, &va, &hb, &vb, reg_pk(&pk, &signer)),
+            Ok((signer, 300))
+        );
+
+        // rule 1: different signers
+        let (ha2, mut va2, hb2, mut vb2, pk2, signer2) = equivocation_evidence();
+        let (_sk_b, pk_b) = keys::keypair_from_seed(&[0xE2u8; 32]);
+        vb2 = VouchV03 {
+            signer: crate::v03::addr_bytes_of_pk(&pk_b),
+            block_hash: vb2.block_hash,
+            sig: vb2.sig,
+        };
+        let _ = (ha2, hb2, pk2, signer2);
+        assert_eq!(
+            check_vouch_equivocation(&ha, &va, &hb, &vb2, reg_pk(&pk, &signer)).unwrap_err(),
+            "vouch equivocation: signers differ"
+        );
+
+        // rule 2: header A mutated (hash no longer matches vouch A)
+        let mut bad_a = ha.clone();
+        bad_a.ts += 1;
+        assert_eq!(
+            check_vouch_equivocation(&bad_a, &va, &hb, &vb, reg_pk(&pk, &signer)).unwrap_err(),
+            "vouch equivocation: header A does not match the vouch"
+        );
+
+        // rule 3: header B mutated
+        let mut bad_b = hb.clone();
+        bad_b.bits += 1;
+        assert_eq!(
+            check_vouch_equivocation(&ha, &va, &bad_b, &vb, reg_pk(&pk, &signer)).unwrap_err(),
+            "vouch equivocation: header B does not match the vouch"
+        );
+
+        // rule 4: heights differ — header B binds its OWN hash at a
+        // DIFFERENT height with an honest vouch over it (rules 2/3 pass,
+        // the height judgment fires). The signer's key is deterministic,
+        // so re-deriving it re-signs correctly.
+        let mut hb_h = hb.clone();
+        hb_h.height = 200;
+        let (sk_again, _) = keys::keypair_from_seed(&[0xE1u8; 32]);
+        let mut vb_h = VouchV03 {
+            signer: vb.signer,
+            block_hash: header_hash_v03(&hb_h).expect("hash at height 200"),
+            sig: Vec::new(),
+        };
+        crate::v03::sign_vouch(&sk_again, &pk, &mut vb_h).expect("sign at height 200");
+        assert_eq!(
+            check_vouch_equivocation(&ha, &va, &hb_h, &vb_h, reg_pk(&pk, &signer)).unwrap_err(),
+            "vouch equivocation: heights differ"
+        );
+
+        // rule 5: identical block hash (header B replaced by a copy of A)
+        let vb_same = VouchV03 {
+            signer: vb.signer,
+            block_hash: va.block_hash,
+            sig: vb.sig.clone(),
+        };
+        assert_eq!(
+            check_vouch_equivocation(&ha, &va, &ha, &vb_same, reg_pk(&pk, &signer)).unwrap_err(),
+            "vouch equivocation: identical block hash"
+        );
+
+        // rule 6: unregistered signer
+        let unknown = fixed_addr(0x99);
+        let unknown_signer = unknown;
+        assert_eq!(
+            check_vouch_equivocation(&ha, &va, &hb, &vb, |a: &[u8; 33]| if *a == unknown_signer {
+                Some(pk.clone())
+            } else {
+                None
+            })
+            .unwrap_err(),
+            "unregistered vouch signer"
+        );
+
+        // rule 7: tampered signature on either side
+        let mut va_t = va.clone();
+        va_t.sig[0] ^= 0x01;
+        assert_eq!(
+            check_vouch_equivocation(&ha, &va_t, &hb, &vb, reg_pk(&pk, &signer)).unwrap_err(),
+            "vouch signature invalid"
+        );
+        let mut vb_t = vb.clone();
+        vb_t.sig[0] ^= 0x01;
+        assert_eq!(
+            check_vouch_equivocation(&ha, &va, &hb, &vb_t, reg_pk(&pk, &signer)).unwrap_err(),
+            "vouch signature invalid"
+        );
+    }
+
 }
