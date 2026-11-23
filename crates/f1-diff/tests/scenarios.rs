@@ -94,6 +94,7 @@ fn send_tx_fee(
         to,
         amount,
         ops: vec![],
+        gov: None,
         first_pk,
         sig: vec![0u8; keys::SIG_LEN],
     }
@@ -108,6 +109,7 @@ fn lock_tx(from: [u8; 33], nonce: u64, amount: u64, first_pk: Option<Vec<u8>>) -
         to: zero_addr(),
         amount,
         ops: vec![],
+        gov: None,
         first_pk,
         sig: vec![0u8; keys::SIG_LEN],
     }
@@ -122,6 +124,7 @@ fn unlock_tx(from: [u8; 33], nonce: u64, amount: u64, first_pk: Option<Vec<u8>>)
         to: zero_addr(),
         amount,
         ops: vec![],
+        gov: None,
         first_pk,
         sig: vec![0u8; keys::SIG_LEN],
     }
@@ -136,6 +139,7 @@ fn batch_tx(from: [u8; 33], nonce: u64, first_pk: Option<Vec<u8>>, ops: Vec<Batc
         to: zero_addr(),
         amount: 0,
         ops,
+        gov: None,
         first_pk,
         sig: vec![0u8; keys::SIG_LEN],
     }

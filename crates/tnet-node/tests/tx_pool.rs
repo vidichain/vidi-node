@@ -307,6 +307,7 @@ fn tx_pool_rpc_submit_gossip_relay_and_dedupe() {
         to: fixed_addr(0xA1),
         amount: 1_000,
         ops: vec![],
+        gov: None,
         first_pk: Some(pk.clone()),
         sig: Vec::new(),
     };
@@ -320,6 +321,7 @@ fn tx_pool_rpc_submit_gossip_relay_and_dedupe() {
         to: [0u8; 33],
         amount: 500,
         ops: vec![],
+        gov: None,
         first_pk: None,
         sig: Vec::new(),
     };
@@ -523,6 +525,7 @@ fn duplicate_submit_sequence_never_mutates_the_pool() {
             to: fixed_addr(tag),
             amount,
             ops: vec![],
+            gov: None,
             first_pk: Some(pk.clone()),
             sig: Vec::new(),
         };

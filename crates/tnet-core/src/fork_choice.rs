@@ -407,6 +407,7 @@ mod tests {
             to: fixed_addr(0xC0),
             amount: 1,
             ops: vec![],
+            gov: None,
             first_pk: None,
             sig: Vec::new(),
         };

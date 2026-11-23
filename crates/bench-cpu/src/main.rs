@@ -286,6 +286,7 @@ fn build_bv_fixture() -> BvFixture {
                 to: addr_from_counter(0x700 + j),
                 amount: 1000,
                 ops: vec![],
+                gov: None,
                 first_pk: None,
                 sig: Vec::new(),
             };
@@ -533,6 +534,7 @@ fn build_sync_fixture(n: u64) -> SyncFixture {
                 to: addr_from_counter(((h - 1) * 4 + j) % 64),
                 amount: 1000,
                 ops: vec![],
+                gov: None,
                 first_pk: None,
                 // replay scope is advance_block_v03 only (signatures are the
                 // block-verify scenario's job); zero-filled witness bytes
@@ -766,6 +768,7 @@ fn sc_sig_verify_32() -> Stats {
             to,
             amount: 1,
             ops: Vec::new(),
+            gov: None,
             first_pk: Some(pk.clone()),
             sig: Vec::new(),
         };

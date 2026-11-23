@@ -347,6 +347,7 @@ fn signed_send(seed_byte: u8, nonce: u64) -> (TxV03, String, String) {
         to: miner_addr(0xB7),
         amount: 1_000,
         ops: vec![],
+        gov: None,
         first_pk: Some(pk.clone()),
         sig: Vec::new(),
     };

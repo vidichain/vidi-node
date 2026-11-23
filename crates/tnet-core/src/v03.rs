@@ -240,6 +240,11 @@ pub const TX_KIND_LOCK: u8 = 0;
 pub const TX_KIND_UNLOCK: u8 = 1;
 pub const TX_KIND_SEND: u8 = 2;
 pub const TX_KIND_BATCH: u8 = 3;
+/// Governance tx kinds (34j-B1). Kind-selective payloads with no presence
+/// byte — the same wire precedent as BATCH's ops: the payload follows the
+/// common fields only when the kind names it.
+pub const TX_KIND_GOV_PROPOSE: u8 = 4;
+pub const TX_KIND_GOV_VOTE: u8 = 5;
 
 pub const ADDR_LEN: usize = 33;
 
@@ -293,6 +298,16 @@ pub enum BatchOp {
     Unlock { amount: u64 },
 }
 
+/// The governance payload carried by the GOV tx kinds (34j-B1, WIRE FACE
+/// only — the state fields and the proposal/vote lifecycle are 34j-B2/B3).
+/// PROPOSE names the target parameter (a [`crate::gov`] id) and its new
+/// value; VOTE names the proposal (= the PROPOSE tx_id) and the direction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GovOp {
+    Propose { param_id: u8, new_value: u16 },
+    Vote { proposal_id: [u8; 32], yes: bool },
+}
+
 /// v0.3 transaction. `first_pk`/`sig` are WITNESS fields: tx_id = sha256(body) and
 /// the signature covers chain_id||DOMAIN_TX||body only. `fee` is fail-closed to 0
 /// until the Forks table activates fees.
@@ -305,6 +320,7 @@ pub struct TxV03 {
     pub to: [u8; 33],              // send only; zeroed otherwise
     pub amount: u64,               // lock/unlock/send
     pub ops: Vec<BatchOp>,         // batch only (1..=256)
+    pub gov: Option<GovOp>,        // gov kinds only (34j-B1); None elsewhere
     pub first_pk: Option<Vec<u8>>, // witness: first-spend pk for the Step 2 registry
     pub sig: Vec<u8>,              // witness: ML-DSA-87 over chain_id||DOMAIN_TX||body
 }
@@ -500,6 +516,13 @@ pub fn tx_body_bytes(t: &TxV03) -> Result<Vec<u8>, String> {
     w.bytes(&t.from);
     w.varint(t.nonce);
     w.varint(t.fee);
+    // 34j-B1 kind/payload coherence, fail-closed BOTH directions: only the
+    // two GOV kinds may carry a gov payload at all. (The GOV arms below
+    // check the matching VARIANT; this guard refuses a payload on every
+    // other kind, so pre-34j-B1 faces stay byte-identical for gov: None.)
+    if t.gov.is_some() && !matches!(t.kind, TX_KIND_GOV_PROPOSE | TX_KIND_GOV_VOTE) {
+        return Err("gov payload mismatch".into());
+    }
     match t.kind {
         TX_KIND_LOCK | TX_KIND_UNLOCK => {
             if t.to != [0u8; 33] || !t.ops.is_empty() {
@@ -547,6 +570,38 @@ pub fn tx_body_bytes(t: &TxV03) -> Result<Vec<u8>, String> {
                 }
             }
         }
+        TX_KIND_GOV_PROPOSE => {
+            if t.to != [0u8; 33] || !t.ops.is_empty() || t.amount != 0 {
+                return Err(format!(
+                    "tx kind {} must not carry recipient/ops/amount",
+                    t.kind
+                ));
+            }
+            match &t.gov {
+                Some(GovOp::Propose { param_id, new_value }) => {
+                    // payload = param_id(1) + new_value LE(2) = 3B exactly
+                    w.bytes(&[*param_id]);
+                    w.bytes(&new_value.to_le_bytes());
+                }
+                _ => return Err("gov payload mismatch".into()),
+            }
+        }
+        TX_KIND_GOV_VOTE => {
+            if t.to != [0u8; 33] || !t.ops.is_empty() || t.amount != 0 {
+                return Err(format!(
+                    "tx kind {} must not carry recipient/ops/amount",
+                    t.kind
+                ));
+            }
+            match &t.gov {
+                Some(GovOp::Vote { proposal_id, yes }) => {
+                    // payload = proposal_id(32) + yes(1) = 33B exactly
+                    w.bytes(proposal_id);
+                    w.bytes(&[u8::from(*yes)]);
+                }
+                _ => return Err("gov payload mismatch".into()),
+            }
+        }
         k => {
             return Err(format!(
                 "tx kind {k} is not defined on the v0.3 face (fail-closed)"
@@ -570,10 +625,15 @@ pub fn tx_id_v03(t: &TxV03) -> Result<[u8; 32], String> {
 }
 
 /// fee weight (§6.2): body_len + 64 * op_count; op_count: send=1, lock/unlock=1,
-/// batch = ops count.
+/// gov propose/vote=1, batch = ops count. The gov payload bytes sit inside
+/// tx_body_bytes, so the weight already prices them — no second formula.
 pub fn tx_weight(t: &TxV03) -> Result<u64, String> {
     let op_count = match t.kind {
-        TX_KIND_LOCK | TX_KIND_UNLOCK | TX_KIND_SEND => 1,
+        TX_KIND_LOCK
+        | TX_KIND_UNLOCK
+        | TX_KIND_SEND
+        | TX_KIND_GOV_PROPOSE
+        | TX_KIND_GOV_VOTE => 1,
         TX_KIND_BATCH => t.ops.len() as u64,
         k => return Err(format!("tx kind {k} undefined")),
     };
@@ -669,6 +729,7 @@ fn decode_tx(r: &mut Reader) -> Result<TxV03, String> {
         to: [0u8; 33],
         amount: 0,
         ops: vec![],
+        gov: None,
         first_pk: None,
         sig: Vec::new(),
     };
@@ -726,6 +787,38 @@ fn decode_tx(r: &mut Reader) -> Result<TxV03, String> {
                     k => return Err(format!("batch op kind {k} undefined (fail-closed)")),
                 }
             }
+        }
+        TX_KIND_GOV_PROPOSE => {
+            // payload = param_id(1) + new_value LE(2); short read and
+            // trailing bytes fail closed in the Reader below.
+            let param_id = br.u8("gov param_id").map_err(b2s)?;
+            let new_value = u16::from_le_bytes(
+                br.take(2, "gov new_value")
+                    .map_err(b2s)?
+                    .try_into()
+                    .map_err(|_| "gov new_value not 2B".to_string())?,
+            );
+            t.gov = Some(GovOp::Propose { param_id, new_value });
+        }
+        TX_KIND_GOV_VOTE => {
+            // payload = proposal_id(32) + yes(1); the yes byte is 0x00/0x01
+            // only — every other value is a face that was never written by
+            // the encoder, so it is refused, not coerced to a bool.
+            let proposal_id: [u8; 32] = br
+                .take(32, "gov proposal_id")
+                .map_err(b2s)?
+                .try_into()
+                .map_err(|_| "gov proposal_id not 32B".to_string())?;
+            let yes = br.u8("gov yes").map_err(b2s)?;
+            if yes > 1 {
+                return Err(format!(
+                    "gov vote yes byte must be 0x00 or 0x01, got {yes:#x}"
+                ));
+            }
+            t.gov = Some(GovOp::Vote {
+                proposal_id,
+                yes: yes == 1,
+            });
         }
         k => {
             return Err(format!(
@@ -2070,6 +2163,7 @@ mod tests {
                 to: fixed_addr(0x20 + i as u8),
                 amount: 1_000 + i,
                 ops: vec![],
+                gov: None,
                 first_pk: if i == 0 {
                     Some(vec![7u8; keys::PK_LEN])
                 } else {
@@ -2092,6 +2186,7 @@ mod tests {
                         amount: 5 + j as u64,
                     })
                     .collect(),
+                gov: None,
                 first_pk: None,
                 sig: vec![0xacu8; keys::SIG_LEN],
             });
@@ -2194,6 +2289,7 @@ mod tests {
             to: [0u8; 33],
             amount: 1,
             ops: vec![],
+            gov: None,
             first_pk: None,
             sig: vec![1u8; keys::SIG_LEN],
         };
@@ -2463,6 +2559,7 @@ mod tests {
                 BatchOp::Lock { amount: 1_000 },
                 BatchOp::Unlock { amount: 250 },
             ],
+            gov: None,
             first_pk: None,
             sig: Vec::new(),
         };
@@ -2485,6 +2582,7 @@ mod tests {
             to: fixed_addr(0x22),
             amount: 500,
             ops: vec![],
+            gov: None,
             first_pk: None,
             sig: Vec::new(),
         };
@@ -2508,6 +2606,7 @@ mod tests {
                     amount: j as u64,
                 })
                 .collect(),
+            gov: None,
             first_pk: Some(vec![7u8; keys::PK_LEN]),
             sig: vec![0xaau8; keys::SIG_LEN],
         };
@@ -2519,6 +2618,7 @@ mod tests {
             to: [0u8; 33],
             amount: u64::MAX,
             ops: vec![],
+            gov: None,
             first_pk: None,
             sig: vec![0xbbu8; keys::SIG_LEN],
         };
@@ -2530,6 +2630,7 @@ mod tests {
             to: fixed_addr(0x22),
             amount: 500,
             ops: vec![],
+            gov: None,
             first_pk: None,
             sig: vec![0xccu8; keys::SIG_LEN],
         };
@@ -2565,6 +2666,7 @@ mod tests {
             to: [0u8; 33],
             amount: 9,
             ops: vec![],
+            gov: None,
             first_pk: None,
             sig: vec![1u8; keys::SIG_LEN],
         };
@@ -2599,6 +2701,7 @@ mod tests {
                 },
                 BatchOp::Lock { amount: 2 },
             ],
+            gov: None,
             first_pk: Some(vec![9u8; keys::PK_LEN]),
             sig: vec![2u8; keys::SIG_LEN],
         };
@@ -3587,6 +3690,7 @@ mod tests {
             to: fixed_addr(0x22),
             amount: 5,
             ops: vec![],
+            gov: None,
             first_pk: None,
             sig: vec![2u8; keys::SIG_LEN],
         });
@@ -3753,6 +3857,7 @@ mod tests {
                     amount: u64::MAX,
                 })
                 .collect(),
+            gov: None,
             first_pk: Some(vec![0x44u8; keys::PK_LEN]),
             sig: vec![0x55u8; keys::SIG_LEN],
         };
@@ -4306,6 +4411,7 @@ mod fee_adjustment_tests {
             to: [7u8; 33],
             amount: 1_000,
             ops: vec![],
+            gov: None,
             first_pk: Some(pk.clone()),
             sig: Vec::new(),
         };
@@ -4345,6 +4451,7 @@ mod fee_adjustment_tests {
             to: [7u8; 33],
             amount: 1_000,
             ops: vec![],
+            gov: None,
             first_pk: Some(pk.clone()),
             sig: Vec::new(),
         };
@@ -4397,6 +4504,281 @@ mod fee_adjustment_tests {
         assert!(
             err.contains("min fee overflow"),
             "typed overflow refusal: {err}"
+        );
+    }
+}
+
+/// 34j-B1: the two governance tx kinds — codec face, golden-byte pin for the
+/// pre-existing kinds, fail-closed coherence, and proof the gov payload is
+/// inside the signed preimage.
+#[cfg(test)]
+mod gov_tx_codec_tests {
+    use super::*;
+
+    /// valid address v2 bytes (ver 0x01 + 32 identity bytes) — local copy of
+    /// the shared tests-module helper (module-private there).
+    fn fixed_addr(tag: u8) -> [u8; 33] {
+        let mut a = [0u8; 33];
+        a[0] = 0x01;
+        for b in a.iter_mut().skip(1) {
+            *b = tag;
+        }
+        a
+    }
+
+    /// The EXACT sample shape the golden bytes were captured with on the
+    /// pre-change tree (commit 6169a0f): any deviation here would pin
+    /// different bytes and defeat the comparison.
+    fn golden_sample(kind: u8) -> TxV03 {
+        let mut from = [0xAAu8; 33];
+        from[0] = 0x01;
+        let mut to = [0xBBu8; 33];
+        to[0] = 0x01;
+        let mut t = TxV03 {
+            kind,
+            from,
+            nonce: 7,
+            fee: 1234,
+            to: [0u8; 33],
+            amount: 555,
+            ops: vec![],
+            gov: None,
+            first_pk: None,
+            sig: vec![0x5Au8; keys::SIG_LEN],
+        };
+        if kind == TX_KIND_SEND {
+            t.to = to;
+        }
+        if kind == TX_KIND_BATCH {
+            t.amount = 0;
+            t.ops = vec![
+                BatchOp::Send { to, amount: 11 },
+                BatchOp::Lock { amount: 22 },
+                BatchOp::Unlock { amount: 33 },
+            ];
+        }
+        t
+    }
+
+    fn gov_propose_tx(param_id: u8, new_value: u16) -> TxV03 {
+        TxV03 {
+            kind: TX_KIND_GOV_PROPOSE,
+            from: fixed_addr(0x60),
+            nonce: 7,
+            fee: 1234,
+            to: [0u8; 33],
+            amount: 0,
+            ops: vec![],
+            gov: Some(GovOp::Propose { param_id, new_value }),
+            first_pk: None,
+            sig: vec![0x5Au8; keys::SIG_LEN],
+        }
+    }
+
+    fn gov_vote_tx(proposal_id: [u8; 32], yes: bool) -> TxV03 {
+        TxV03 {
+            kind: TX_KIND_GOV_VOTE,
+            from: fixed_addr(0x61),
+            nonce: 7,
+            fee: 1234,
+            to: [0u8; 33],
+            amount: 0,
+            ops: vec![],
+            gov: Some(GovOp::Vote { proposal_id, yes }),
+            first_pk: None,
+            sig: vec![0x5Bu8; keys::SIG_LEN],
+        }
+    }
+
+    /// Both GOV kinds: encode -> decode -> struct equality, exact payload
+    /// sizes (PROPOSE appends 3B, VOTE appends 33B to the common fields:
+    /// kind(1) + from(33) + nonce(1) + fee(2) = 37B base), and both vote
+    /// directions survive the roundtrip.
+    #[test]
+    fn gov_op_codec_roundtrip() {
+        for (tx, body_len) in [
+            (gov_propose_tx(0, 1500), 40usize),
+            (gov_propose_tx(2, 5000), 40usize),
+            (gov_vote_tx([0xABu8; 32], true), 70usize),
+            (gov_vote_tx([0xCDu8; 32], false), 70usize),
+        ] {
+            let face = encode_tx_v03(&tx).expect("encode gov tx");
+            let dec = decode_tx_v03(&face).expect("decode gov tx");
+            assert_eq!(dec, tx, "roundtrip must be exact for kind {}", tx.kind);
+            assert_eq!(
+                tx_body_bytes(&tx).expect("body").len(),
+                body_len,
+                "kind {} body length",
+                tx.kind
+            );
+        }
+    }
+
+    /// GOLDEN BYTES: the four pre-existing kinds' tx_body_bytes captured on
+    /// the PRE-CHANGE tree (commit 6169a0f). Adding the gov kinds and the
+    /// `gov` field must not move a single existing byte — body hex and the
+    /// full standalone wire face length are pinned verbatim.
+    #[test]
+    fn existing_tx_kinds_are_byte_identical() {
+        let cases: [(&str, u8, &str, usize); 4] = [
+            (
+                "LOCK",
+                TX_KIND_LOCK,
+                "0001aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa07d209ab04",
+                4670,
+            ),
+            (
+                "UNLOCK",
+                TX_KIND_UNLOCK,
+                "0101aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa07d209ab04",
+                4670,
+            ),
+            (
+                "SEND",
+                TX_KIND_SEND,
+                "0201aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa07d2090101bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbab04",
+                4704,
+            ),
+            (
+                "BATCH",
+                TX_KIND_BATCH,
+                "0301aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa07d209030201bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb0b00160121",
+                4708,
+            ),
+        ];
+        for (name, kind, want_hex, want_face_len) in cases {
+            let t = golden_sample(kind);
+            let body = tx_body_bytes(&t).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let hex = hexs(&body);
+            assert_eq!(hex, want_hex, "{name} body bytes moved");
+            let face = encode_tx_v03(&t).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(
+                face.len(),
+                want_face_len,
+                "{name} full wire face length moved"
+            );
+        }
+    }
+
+    /// Raw wire wrapper for decode-side fail-closed cases: body_len varint +
+    /// body + witness_len varint + witness(pk_flag 0x00 + sig).
+    fn wire_face(body: &[u8]) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.varint(body.len() as u64);
+        w.bytes(body);
+        w.varint((1 + keys::SIG_LEN) as u64);
+        w.bytes(&[0x00]);
+        w.bytes(&vec![0x11u8; keys::SIG_LEN]);
+        w.out
+    }
+
+    /// A raw gov body: kind + from + nonce(7) + fee(1234) + payload.
+    fn raw_gov_body(kind: u8, from_tag: u8, payload: &[u8]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.push(kind);
+        b.extend_from_slice(&fixed_addr(from_tag));
+        b.push(7);
+        b.extend_from_slice(&[0xD2, 0x09]);
+        b.extend_from_slice(payload);
+        b
+    }
+
+    /// Coherence, both directions, every refusal verbatim: missing variant /
+    /// mismatched variant / payload on a non-GOV kind / stray recipient,
+    /// ops, or amount on a GOV kind / truncated gov payload / trailing body
+    /// bytes / a yes byte that was never written by the encoder.
+    #[test]
+    fn gov_payload_fail_closed() {
+        // (a) PROPOSE kind, payload missing
+        let mut t = gov_propose_tx(0, 1500);
+        t.gov = None;
+        assert_eq!(tx_body_bytes(&t).unwrap_err(), "gov payload mismatch");
+        // (b) PROPOSE kind carrying the WRONG variant
+        let mut t = gov_propose_tx(0, 1500);
+        t.gov = Some(GovOp::Vote {
+            proposal_id: [7u8; 32],
+            yes: true,
+        });
+        assert_eq!(tx_body_bytes(&t).unwrap_err(), "gov payload mismatch");
+        // (c) VOTE kind, payload missing
+        let mut t = gov_vote_tx([7u8; 32], true);
+        t.gov = None;
+        assert_eq!(tx_body_bytes(&t).unwrap_err(), "gov payload mismatch");
+        // (d) a payload on a non-GOV kind
+        let mut t = golden_sample(TX_KIND_SEND);
+        t.gov = Some(GovOp::Propose { param_id: 0, new_value: 1 });
+        assert_eq!(tx_body_bytes(&t).unwrap_err(), "gov payload mismatch");
+        // (e) GOV kind with stray recipient / ops / amount
+        let mut t = gov_propose_tx(0, 1500);
+        t.amount = 1;
+        assert_eq!(
+            tx_body_bytes(&t).unwrap_err(),
+            "tx kind 4 must not carry recipient/ops/amount"
+        );
+        let mut t = gov_vote_tx([7u8; 32], true);
+        t.to = fixed_addr(0x62);
+        assert_eq!(
+            tx_body_bytes(&t).unwrap_err(),
+            "tx kind 5 must not carry recipient/ops/amount"
+        );
+        // (f) truncated gov payload: param_id present, new_value cut off
+        let body = raw_gov_body(TX_KIND_GOV_PROPOSE, 0x60, &[0x00]);
+        let err = decode_tx_v03(&wire_face(&body)).unwrap_err();
+        assert!(
+            err.contains("truncated gov new_value"),
+            "typed truncation refusal: {err}"
+        );
+        // (g) trailing bytes inside the body after the gov payload
+        let mut body = raw_gov_body(
+            TX_KIND_GOV_PROPOSE,
+            0x60,
+            &[0x00, 0xDC, 0x05], // param_id 0, new_value 1500 LE
+        );
+        body.push(0x00);
+        let err = decode_tx_v03(&wire_face(&body)).unwrap_err();
+        assert!(
+            err.contains("trailing bytes"),
+            "typed trailing refusal: {err}"
+        );
+        // (h) yes byte 0x02 — never written by the encoder, refused not coerced
+        let mut payload = vec![0xABu8; 32];
+        payload.push(0x02);
+        let body = raw_gov_body(TX_KIND_GOV_VOTE, 0x61, &payload);
+        let err = decode_tx_v03(&wire_face(&body)).unwrap_err();
+        assert_eq!(
+            err,
+            "gov vote yes byte must be 0x00 or 0x01, got 0x2"
+        );
+    }
+
+    /// The gov payload sits INSIDE the signed preimage (tx_sign_msg covers
+    /// tx_body_bytes), so flipping one payload bit breaks the signature —
+    /// proven with real ML-DSA-87 sign/verify, plus tx_id movement.
+    #[test]
+    fn gov_payload_is_signed() {
+        let (sk, pk) = keys::keypair_from_seed(&[0x71u8; 32]);
+        let mut t = gov_propose_tx(0, 2500);
+        t.from = addr_bytes_of_pk(&pk);
+        t.sig = Vec::new();
+        let msg = tx_sign_msg(&t).expect("sign msg");
+        t.sig = keys::sign(&sk, &msg).expect("sign");
+        assert!(keys::verify(&pk, &msg, &t.sig), "payload signs and verifies");
+        // one unit of payload difference => different preimage, dead signature
+        let mut t2 = t.clone();
+        if let Some(GovOp::Propose { new_value, .. }) = &mut t2.gov {
+            *new_value += 1;
+        }
+        let msg2 = tx_sign_msg(&t2).expect("sign msg 2");
+        assert_ne!(msg, msg2, "payload bytes are inside the preimage");
+        assert!(
+            !keys::verify(&pk, &msg2, &t.sig),
+            "the original signature must NOT verify over the mutated payload"
+        );
+        // tx_id is the body hash, so the id moves with the payload too
+        assert_ne!(
+            tx_id_v03(&t).expect("id"),
+            tx_id_v03(&t2).expect("id 2"),
+            "tx_id covers the gov payload"
         );
     }
 }

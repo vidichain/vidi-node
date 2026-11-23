@@ -87,6 +87,7 @@ fn zero_send(from: [u8; 33], nonce: u64, to: [u8; 33], first_pk: Option<Vec<u8>>
         to,
         amount: 0,
         ops: vec![],
+        gov: None,
         first_pk,
         sig: vec![0u8; keys::SIG_LEN],
     }
@@ -247,6 +248,7 @@ fn policy_p1_reject_zero_amount_sends() {
             BatchOp::Send { to: rcpt, amount: 10 },
             BatchOp::Send { to: dry, amount: 0 },
         ],
+        gov: None,
         first_pk: Some(pk_p.clone()),
         sig: vec![0u8; keys::SIG_LEN],
     };

@@ -299,6 +299,7 @@ fn make_send(tag: u8, idx: u64, nonce: u64, first: bool, to: [u8; 33]) -> (TxV03
         to,
         amount: 1,
         ops: Vec::new(),
+        gov: None,
         first_pk: first.then(|| pk.clone()),
         sig: Vec::new(),
     };
@@ -586,6 +587,7 @@ fn n32_end_to_end() {
                 to: addr_bytes_of_pk(&pk),
                 amount: fund_i,
                 ops: Vec::new(),
+                gov: None,
                 first_pk: (m_nonce == 0).then(|| m_pk.clone()),
                 sig: Vec::new(),
             };

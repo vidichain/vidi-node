@@ -424,6 +424,7 @@ fn lock_tx(with_pk: bool) -> v03::TxV03 {
         to: [0u8; 33],
         amount: 9,
         ops: vec![],
+        gov: None,
         first_pk: if with_pk {
             Some(vec![7u8; keys::PK_LEN])
         } else {
@@ -442,6 +443,7 @@ fn send_tx() -> v03::TxV03 {
         to: addr(0x22),
         amount: 500,
         ops: vec![],
+        gov: None,
         first_pk: None,
         sig: vec![0xbbu8; keys::SIG_LEN],
     }
@@ -461,6 +463,7 @@ fn batch_tx() -> v03::TxV03 {
                 amount: j as u64,
             })
             .collect(),
+        gov: None,
         first_pk: Some(vec![9u8; keys::PK_LEN]),
         sig: vec![0xccu8; keys::SIG_LEN],
     }

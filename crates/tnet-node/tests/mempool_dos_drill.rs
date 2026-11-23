@@ -324,6 +324,7 @@ fn junk_tx(rng: &mut Lcg, i: usize) -> TxV03 {
         to,
         amount: rng.next() % 1_000_000,
         ops: vec![],
+        gov: None,
         first_pk: if class == 3 {
             None
         } else {

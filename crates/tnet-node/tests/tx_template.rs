@@ -235,6 +235,7 @@ fn signed_send(sk: &[u8], pk: &[u8]) -> TxV03 {
         },
         amount: 1,
         ops: vec![],
+        gov: None,
         first_pk: Some(pk.to_vec()),
         sig: Vec::new(),
     };

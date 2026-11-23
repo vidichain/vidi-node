@@ -334,6 +334,7 @@ fn signed_send(
         to,
         amount,
         ops: vec![],
+        gov: None,
         first_pk: if first { Some(pk.to_vec()) } else { None },
         sig: Vec::new(),
     };

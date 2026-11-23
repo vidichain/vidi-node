@@ -474,6 +474,7 @@ mod tests {
             to: ZERO_ADDR,
             amount: 400,
             ops: vec![],
+            gov: None,
             first_pk: Some(pk),
             sig: vec![1u8; keys::SIG_LEN],
         };
@@ -487,6 +488,7 @@ mod tests {
             to: ZERO_ADDR,
             amount: 150,
             ops: vec![],
+            gov: None,
             first_pk: None,
             sig: vec![1u8; keys::SIG_LEN],
         };
@@ -526,6 +528,7 @@ mod tests {
             to: miner,
             amount: 0,
             ops: vec![],
+            gov: None,
             first_pk: Some(pk.clone()),
             sig: vec![1u8; keys::SIG_LEN],
         };
@@ -544,6 +547,7 @@ mod tests {
             to: miner,
             amount: 1,
             ops: vec![],
+            gov: None,
             first_pk: Some(pk2),
             sig: vec![1u8; keys::SIG_LEN],
         };
@@ -575,6 +579,7 @@ mod tests {
             to: ZERO_ADDR,
             amount,
             ops: vec![],
+            gov: None,
             first_pk: {
                 let (_, pk, _) = kp(tag);
                 Some(pk)
@@ -643,6 +648,7 @@ mod tests {
             to: miner,
             amount: 1,
             ops: vec![],
+            gov: None,
             first_pk: Some(pk.clone()),
             sig: vec![1u8; keys::SIG_LEN],
         };

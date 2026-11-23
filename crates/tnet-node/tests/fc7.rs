@@ -241,6 +241,7 @@ fn make_send(
         to,
         amount,
         ops: Vec::new(),
+        gov: None,
         first_pk: if first { Some(pk.to_vec()) } else { None },
         sig: Vec::new(),
     };

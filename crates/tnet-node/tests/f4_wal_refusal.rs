@@ -257,6 +257,7 @@ fn signed_lock0(seed_byte: u8) -> (String, String) {
         to: [0u8; 33],
         amount: 0,
         ops: vec![],
+        gov: None,
         first_pk: Some(pk.clone()),
         sig: Vec::new(),
     };

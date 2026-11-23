@@ -26,10 +26,12 @@
 //! Conservation (SPEC-2, full identity incl. outstanding):
 //! `escrow_claimed + escrow_outstanding + escrow_burned == coinbase_miner_total`.
 
+use crate::gov::gov_active_at;
 use crate::stake::MATURITY;
 use crate::v03::{
     coinbase_for, merkle_root, tx_weight, BatchOp, SealRelease, SealedRange, DOMAIN_STATE_LEAF,
-    ESCROW_WINDOW, TX_KIND_BATCH, TX_KIND_LOCK, TX_KIND_SEND, TX_KIND_UNLOCK,
+    ESCROW_WINDOW, TX_KIND_BATCH, TX_KIND_GOV_PROPOSE, TX_KIND_GOV_VOTE, TX_KIND_LOCK,
+    TX_KIND_SEND, TX_KIND_UNLOCK,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -439,6 +441,13 @@ impl StateV03 {
         base_fee: u64,
         miner: &[u8; 33],
     ) -> Result<(), String> {
+        // 34j-B1: governance txs are refused BEFORE any other judgment while
+        // governance is inactive, so the refusal text is deterministic no
+        // matter what else the tx carries (GOV_ACTIVATION_HEIGHT=None keeps
+        // every height inactive until the Forks table sets it).
+        if matches!(t.kind, TX_KIND_GOV_PROPOSE | TX_KIND_GOV_VOTE) && !gov_active_at(h) {
+            return Err("gov txs are fail-closed to zero until governance activates".into());
+        }
         // pure pre-checks (read-only): fee, nonce, registry eligibility
         let weight = tx_weight(t)?;
         let base_charge = base_fee.saturating_mul(weight);
@@ -522,6 +531,17 @@ impl StateV03 {
                         }
                     }
                 }
+            }
+            TX_KIND_GOV_PROPOSE | TX_KIND_GOV_VOTE => {
+                // 34j-B1 defines the WIRE face only; the state application
+                // (proposal/vote lifecycle) lands with 34j-B3. Unreachable
+                // while GOV_ACTIVATION_HEIGHT is None — the gate above
+                // refuses first — and still fail-closed if a future height
+                // ever reaches here before the lifecycle exists.
+                return Err(
+                    "gov tx state application is not defined until the governance lifecycle lands (fail-closed)"
+                        .into(),
+                )
             }
             k => return Err(format!("tx kind {k} undefined (fail-closed)")),
         }
@@ -658,6 +678,7 @@ mod tests {
             to: [0u8; 33],
             amount,
             ops: vec![],
+            gov: None,
             first_pk: Some(pk.clone()),
             sig: Vec::new(),
         };
@@ -679,6 +700,7 @@ mod tests {
             to: [0u8; 33],
             amount: 300,
             ops: vec![],
+            gov: None,
             first_pk: Some(pk.clone()),
             sig: Vec::new(),
         };
@@ -714,6 +736,7 @@ mod tests {
             to: recipient,
             amount: 100_000,
             ops: vec![],
+            gov: None,
             first_pk: Some(pk.clone()),
             sig: Vec::new(),
         };
@@ -745,6 +768,7 @@ mod tests {
             to: recipient,
             amount: 100_000_000,
             ops: vec![],
+            gov: None,
             first_pk: Some(pk.clone()),
             sig: Vec::new(),
         };
@@ -784,6 +808,7 @@ mod tests {
             to: fixed_addr(0x98),
             amount: 1_000,
             ops: vec![],
+            gov: None,
             first_pk: Some(pk.clone()),
             sig: Vec::new(),
         };
@@ -827,6 +852,7 @@ mod tests {
             to: fixed_addr(0x77),
             amount: 0,
             ops: vec![],
+            gov: None,
             first_pk: Some(pk.clone()),
             sig: Vec::new(),
         };
@@ -846,6 +872,7 @@ mod tests {
             to: [0u8; 33],
             amount: 0,
             ops: vec![],
+            gov: None,
             first_pk: Some(pk2.clone()),
             sig: Vec::new(),
         };
@@ -861,6 +888,7 @@ mod tests {
             to: fixed_addr(0x78),
             amount: 1,
             ops: vec![],
+            gov: None,
             first_pk: None,
             sig: Vec::new(),
         };
@@ -1015,6 +1043,7 @@ mod tests {
             to: bob,
             amount,
             ops: vec![],
+            gov: None,
             first_pk: pk_field,
             sig: vec![1u8; keys::SIG_LEN],
         };
@@ -1083,6 +1112,7 @@ mod tests {
             to: [0u8; 33],
             amount: 0,
             ops,
+            gov: None,
             first_pk: None,
             sig: vec![2u8; keys::SIG_LEN],
         };
@@ -1286,6 +1316,7 @@ mod tests {
             to,
             amount,
             ops,
+            gov: None,
             first_pk: first_pk,
             sig: vec![1u8; keys::SIG_LEN],
         };
@@ -1789,6 +1820,7 @@ mod tests {
             to: recipient,
             amount: 5_000,
             ops: vec![],
+            gov: None,
             first_pk: Some(pk.clone()),
             sig: Vec::new(),
         };
@@ -1802,6 +1834,7 @@ mod tests {
             to: recipient,
             amount: 9_500_000,
             ops: vec![],
+            gov: None,
             first_pk: Some(pk.clone()),
             sig: Vec::new(),
         };
@@ -1842,6 +1875,7 @@ mod tests {
                 to: fixed_addr(0x40 + n as u8),
                 amount: 250_000,
                 ops: vec![],
+                gov: None,
                 first_pk: Some(pk.clone()),
                 sig: Vec::new(),
             };

@@ -71,6 +71,7 @@ fn signed_send(k: &TestKey, nonce: u64, to: [u8; 33], amount: u64, first_pk: Opt
         to,
         amount,
         ops: Vec::new(),
+        gov: None,
         first_pk,
         sig: Vec::new(),
     };
@@ -197,6 +198,7 @@ fn mismatched_first_pk_registers_nothing() {
         to: plain_addr(0xC1),
         amount: 1,
         ops: Vec::new(),
+        gov: None,
         first_pk: Some(owner.pk.clone()),
         sig: Vec::new(),
     };

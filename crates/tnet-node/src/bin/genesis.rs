@@ -190,6 +190,7 @@ fn cone_queries_cache_key(queries: &[cone::ConeQuery]) -> Vec<u8> {
 use tnet_core::fork_choice::{
     chain_work, plan_reorg, plan_rollback, requeue_txs, PlanError, MAX_REORG_DEPTH,
 };
+use tnet_core::gov::gov_active_at;
 use tnet_core::state_v03::{state_root_v03, StateV03};
 use tnet_core::v03::{
     assemble_block, bits_for_height_v03, block_hash_v03, check_header_fee_burned,
@@ -199,7 +200,8 @@ use tnet_core::v03::{
     vouch_id_v03, decode_vouch_v03, expected_base_fee, AssembleParams, BlockV03,
     BodyV03, SealCtx, SealRelease,
     SealV03, SealVerdict, SealedRange, TxV03, CHAIN_ID_TESTNET, FEES_ACTIVE, MAX_SEALS, MAX_TXS,
-    STATE_ROOT_EVERY, check_vouch_set, vouches_active_at, encode_vouch_v03, VouchV03,
+    STATE_ROOT_EVERY, TX_KIND_GOV_PROPOSE, TX_KIND_GOV_VOTE, check_vouch_set, vouches_active_at,
+    encode_vouch_v03, VouchV03,
 };
 use tnet_core::wire_bin::{
     frame, hello_decode, hello_encode, unframe, MAX_FRAME, MSG_BLKS, MSG_BLOCK, MSG_GET, MSG_HELLO,
@@ -2596,6 +2598,16 @@ fn vouch_rx_core(c: &mut Chain, active: bool, payload: &[u8]) -> VouchRxOutcome 
 /// cap rejects never touch the WAL).
 fn admit_tx_locked(c: &mut Chain, wal: &MempoolWal, face: &[u8]) -> Result<Option<String>, String> {
     let t = decode_tx_v03(face)?;
+    // 34j-B1: gov txs are refused at the DOOR while governance is inactive —
+    // ahead of the fee gate and the pool, so a GOV face can never pool as
+    // doomed weight (the 34k M1 junk-in-pool argument). The height face is
+    // the one this tx would first be mined at (same face the fee floor
+    // reads). GOV_ACTIVATION_HEIGHT=None keeps every height inactive.
+    if matches!(t.kind, TX_KIND_GOV_PROPOSE | TX_KIND_GOV_VOTE)
+        && !gov_active_at(fee_next_height(c))
+    {
+        return Err("gov txs are fail-closed to zero until governance activates".into());
+    }
     // genesis fail-closed: fees are inactive (FEES_ACTIVE=false); the Forks
     // table relaxes this gate when they activate — mirror assemble_block and
     // accept_phase1, which would reject such a tx at mining time anyway.
@@ -7101,6 +7113,7 @@ mod s2_wal_tests {
             to: zero_addr(),
             amount: 0,
             ops: vec![],
+            gov: None,
             first_pk: Some(pk.clone()),
             sig: vec![],
         };
@@ -7428,6 +7441,7 @@ mod s2_wal_tests {
                 to: zero_addr(),
                 amount: 0,
                 ops: vec![],
+                gov: None,
                 first_pk: Some(s_pk.clone()),
                 sig: vec![],
             };
@@ -8904,6 +8918,7 @@ mod mempool_wal_idempotency_tests {
             to,
             amount,
             ops: vec![],
+            gov: None,
             first_pk: Some(pk.clone()),
             sig: Vec::new(),
         };
@@ -9125,6 +9140,7 @@ mod mempool_wal_group_tests {
             to,
             amount,
             ops: vec![],
+            gov: None,
             first_pk: Some(pk.clone()),
             sig: Vec::new(),
         };
@@ -9517,6 +9533,7 @@ mod mempool_fee_floor_tests {
             to,
             amount,
             ops: vec![],
+            gov: None,
             first_pk: Some(pk.clone()),
             sig: Vec::new(),
         };
@@ -10284,5 +10301,200 @@ mod vouch_acceptance_tests {
             accept_phase1(&c, &blk, false).unwrap_err(),
             "vouches are fail-closed to zero until vouches activate"
         );
+    }
+}
+
+/// 34j-B1: governance tx kinds are refused EVERYWHERE while governance is
+/// inactive — the state-machine apply gate (production `state_transition`,
+/// the same function the live acceptance path runs) and the mempool
+/// admission door — each with the same verbatim text.
+/// GOV_ACTIVATION_HEIGHT is None, so today every GOV face dies here.
+#[cfg(test)]
+mod gov_tx_tests {
+    use super::*;
+    use tnet_core::{keys, START_BITS};
+
+    fn chain_empty() -> Chain {
+        Chain {
+            rows: vec![],
+            hashes: vec![],
+            state: StateV03::default(),
+            mempool: vec![],
+            mempool_ids: HashSet::new(),
+            snapshot_at: None,
+            snapshot_anchor: None,
+            vouch_buffer: Default::default(),
+            fee_prev_base: 0,
+            fee_prev_weight: 0,
+            hash_to_height: HashMap::new(),
+        }
+    }
+
+    /// An empty-body chain of `n` replayed rows (same boot-path construction
+    /// as vouch_acceptance_tests: real fee schedule, self-consistent seeds).
+    fn chain_with_blocks(n: u64) -> (Chain, Vec<[u8; 32]>) {
+        let anchor = genesis_anchor().expect("anchor");
+        let mut c = chain_empty();
+        let mut hashes = vec![anchor];
+        let mut prev_base = 0u64;
+        for h in 1..=n {
+            let base = expected_base_fee(h, prev_base, 0);
+            let params = AssembleParams {
+                height: h,
+                prev: hashes[h as usize - 1],
+                ts: 1_700_000_000 + h,
+                bits: START_BITS as u8,
+                miner: [h as u8; 33],
+                state_root: None,
+                base_fee: base,
+                fee_burned: 0,
+            };
+            let mut blk = assemble_block(
+                &params,
+                &BodyV03 {
+                    txs: vec![],
+                    seals: vec![],
+                    vouches: vec![],
+                },
+            )
+            .expect("assemble replay block");
+            blk.header.unit.seed =
+                pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
+            let hash = block_hash_v03(&blk).expect("hash");
+            replay_row(&mut c, blk, hash, false).expect("replay");
+            prev_base = base;
+            hashes.push(hash);
+        }
+        (c, hashes)
+    }
+
+    /// Schedule-correct params for the chain's next height.
+    fn params_for_carrying(c: &Chain) -> AssembleParams {
+        let h = c.tip_height() + 1;
+        let (prev_base, prev_weight) = match c.rows.last() {
+            Some(r) => (
+                r.block.header.base_fee,
+                body_weight(&r.block.body.txs).unwrap_or(0),
+            ),
+            None => (0u64, 0u64),
+        };
+        AssembleParams {
+            height: h,
+            prev: c.tip_hash(),
+            ts: 1_700_000_000 + h,
+            bits: START_BITS as u8,
+            miner: [h as u8; 33],
+            state_root: None,
+            base_fee: expected_base_fee(h, prev_base, prev_weight),
+            fee_burned: 0,
+        }
+    }
+
+    fn assemble_with_txs(c: &Chain, txs: Vec<TxV03>) -> BlockV03 {
+        let mut blk = assemble_block(
+            &params_for_carrying(c),
+            &BodyV03 {
+                txs,
+                seals: vec![],
+                vouches: vec![],
+            },
+        )
+        .expect("assemble tx-carrying block");
+        blk.header.unit.seed =
+            pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
+        blk
+    }
+
+    /// A properly SIGNED gov tx (fee 0, nonce 0, first-carrying pk): the
+    /// signature phase must PASS so the block reaches the apply gate — this
+    /// proves the gov gate fires BEFORE fee/nonce judgments, deterministically.
+    fn signed_gov_tx(seed_byte: u8, gov: tnet_core::v03::GovOp) -> TxV03 {
+        let (sk, pk) = keys::keypair_from_seed(&[seed_byte; 32]);
+        let mut t = TxV03 {
+            kind: if matches!(gov, tnet_core::v03::GovOp::Propose { .. }) {
+                TX_KIND_GOV_PROPOSE
+            } else {
+                TX_KIND_GOV_VOTE
+            },
+            from: tnet_core::v03::addr_bytes_of_pk(&pk),
+            nonce: 0,
+            fee: 0,
+            to: [0u8; 33],
+            amount: 0,
+            ops: vec![],
+            gov: Some(gov),
+            first_pk: Some(pk.clone()),
+            sig: Vec::new(),
+        };
+        let msg = tnet_core::v03::tx_sign_msg(&t).expect("gov tx sign msg");
+        t.sig = keys::sign_checked(&sk, &pk, &msg).expect("sign gov tx");
+        t
+    }
+
+    #[test]
+    fn gov_tx_rejected_while_inactive() {
+        // PROPOSE rides an otherwise-empty h=2 block. Phase 1 (cheap layers:
+        // roots, envelope, fee/vouch gates, signature resolution) ACCEPTS the
+        // well-formed block — the tx dies at the STATE machine, which is
+        // exactly where the 34j-B1 gate lives: state_transition ->
+        // advance_block_v03 -> apply_tx refuses before any fee/nonce
+        // judgment, with the node's verbatim text.
+        let (c, _hashes) = chain_with_blocks(1);
+        let propose = signed_gov_tx(
+            0xE1,
+            tnet_core::v03::GovOp::Propose {
+                param_id: 0,
+                new_value: 1500,
+            },
+        );
+        let blk = assemble_with_txs(&c, vec![propose]);
+        accept_phase1(&c, &blk, false)
+            .expect("phase 1 itself is clean: the tx dies at the state gate");
+        let mut proj = c.state.clone();
+        assert_eq!(
+            state_transition(&mut proj, &blk, &[], &[]).unwrap_err(),
+            "gov txs are fail-closed to zero until governance activates"
+        );
+        // VOTE: same refusal on the second kind
+        let (c2, _h2) = chain_with_blocks(1);
+        let vote = signed_gov_tx(
+            0xE2,
+            tnet_core::v03::GovOp::Vote {
+                proposal_id: [0x55u8; 32],
+                yes: true,
+            },
+        );
+        let blk2 = assemble_with_txs(&c2, vec![vote]);
+        let mut proj2 = c2.state.clone();
+        assert_eq!(
+            state_transition(&mut proj2, &blk2, &[], &[]).unwrap_err(),
+            "gov txs are fail-closed to zero until governance activates"
+        );
+    }
+
+    /// The admission door refuses the same faces BEFORE they can pool (the
+    /// 34k M1 junk-in-pool argument): decode succeeds, the gate fires ahead
+    /// of the fee gate, and the mempool stays empty.
+    #[test]
+    fn gov_tx_admission_refused_while_inactive() {
+        let mut c = chain_empty();
+        let dir = std::env::temp_dir().join(format!("vidi_gov_adm_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let propose = signed_gov_tx(
+            0xE3,
+            tnet_core::v03::GovOp::Propose {
+                param_id: 0,
+                new_value: 1500,
+            },
+        );
+        let face = encode_tx_v03(&propose).expect("encode gov tx");
+        let wal = MempoolWal::new(dir.join("mempool.wal"));
+        let err = admit_tx_locked(&mut c, &wal, &face).unwrap_err();
+        assert_eq!(
+            err,
+            "gov txs are fail-closed to zero until governance activates"
+        );
+        assert!(c.mempool.is_empty(), "the refused gov tx must not pool");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
