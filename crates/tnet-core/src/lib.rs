@@ -17,6 +17,10 @@ pub mod stake;
 /// Committee SELECTION for the vouch confidence policy (34u-3): a pure
 /// client/relay strategy — never a consensus rule; see the module docs.
 pub mod committee;
+/// On-chain governance of the C1 economic parameters (34j-A): pure functions,
+/// activation-gated dead code until a height is set; see the module docs for
+/// the red-line-1 governable-set statement.
+pub mod gov;
 /// v0.3 native consensus state (A2): bytes-native state machine + native state root.
 pub mod state_v03;
 pub mod tx;
