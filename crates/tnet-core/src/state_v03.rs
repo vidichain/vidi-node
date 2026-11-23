@@ -26,12 +26,15 @@
 //! Conservation (SPEC-2, full identity incl. outstanding):
 //! `escrow_claimed + escrow_outstanding + escrow_burned == coinbase_miner_total`.
 
-use crate::gov::{gov_active_at, gov_proposal_commitment, GovParams, GovProposal};
+use crate::gov::{
+    effective_height, gov_active_at, gov_param_set, gov_proposal_commitment, proposal_passes,
+    GovParams, GovProposal, GovTally, GOV_PROPOSAL_DEPOSIT, GOV_VOTE_WINDOW_BLOCKS,
+};
 use crate::stake::MATURITY;
 use crate::v03::{
-    coinbase_for, merkle_root, tx_weight, BatchOp, SealRelease, SealedRange, DOMAIN_STATE_LEAF,
-    ESCROW_WINDOW, TX_KIND_BATCH, TX_KIND_GOV_PROPOSE, TX_KIND_GOV_VOTE, TX_KIND_LOCK,
-    TX_KIND_SEND, TX_KIND_UNLOCK,
+    coinbase_for, merkle_root, tx_id_v03, tx_weight, BatchOp, GovOp, SealRelease, SealedRange,
+    DOMAIN_STATE_LEAF, ESCROW_WINDOW, TX_KIND_BATCH, TX_KIND_GOV_PROPOSE, TX_KIND_GOV_VOTE,
+    TX_KIND_LOCK, TX_KIND_SEND, TX_KIND_UNLOCK,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -79,6 +82,9 @@ pub enum StateLeafComp {
     /// reset on every locked increase, kept on partial decrease, removed
     /// when locked empties (see the StateV03.locked_since doc)
     LockedSince = 14,
+    /// (effective_height LE8 || param_id) -> new_value: passed proposals
+    /// awaiting their timelock (34j-B3). u64 leaf — the value is a u16.
+    GovScheduled = 15,
 }
 
 /// Full v0.3 consensus state.
@@ -129,6 +135,11 @@ pub struct StateV03 {
     /// Vote weight = the current locked amount; it counts only if this
     /// height predates the proposal.
     pub locked_since: BTreeMap<[u8; 33], u64>,
+    /// Passed proposals awaiting their timelock (34j-B3): keyed
+    /// `(effective_height, param_id)` -> the approved new value. Written by
+    /// the finalize tick, consumed (and emptied) by the effectuate tick at
+    /// exactly `effective_height`.
+    pub scheduled: BTreeMap<(u64, u8), u16>,
 }
 
 fn state_leaf(comp: StateLeafComp, key: &[u8], value: u64) -> [u8; 32] {
@@ -274,6 +285,11 @@ fn collect_state_leaves(st: &StateV03, legacy: bool) -> Vec<[u8; 32]> {
     for (addr, since) in &st.locked_since {
         leaves.push(state_leaf(StateLeafComp::LockedSince, addr, *since));
     }
+    for ((eff, param_id), v) in &st.scheduled {
+        let mut key = eff.to_le_bytes().to_vec();
+        key.push(*param_id);
+        leaves.push(state_leaf(StateLeafComp::GovScheduled, &key, *v as u64));
+    }
     leaves
 }
 
@@ -318,6 +334,95 @@ impl StateV03 {
         total
     }
 
+    /// Production governance tick (34j-B3): reads the shipped (None)
+    /// activation constant — same 34v seam discipline as `apply_tx`.
+    fn gov_lifecycle_tick(&mut self, h: u64) -> Result<(), String> {
+        self.gov_lifecycle_tick_with(h, gov_active_at(h))
+    }
+
+    /// The lifecycle with the activation verdict INJECTED (TEST SEAM). Order
+    /// per the 34j-B3 design: EFFECTUATE due scheduled entries first, then
+    /// FINALIZE due proposals — mutually independent (a finalize schedules
+    /// at h+GOV_TIMELOCK_BLOCKS, never at h). Called at the START of
+    /// [`Self::advance_block_v03`], before the block's txs.
+    fn gov_lifecycle_tick_with(&mut self, h: u64, gov_active: bool) -> Result<(), String> {
+        if !gov_active {
+            return Ok(());
+        }
+        // (a) effectuate: every scheduled entry whose effective_height == h
+        //     (BTreeMap range is already key-sorted -> deterministic order)
+        let due: Vec<(u64, u8)> = self
+            .scheduled
+            .range((h, u8::MIN)..=(h, u8::MAX))
+            .map(|(k, _)| *k)
+            .collect();
+        for key in due {
+            let value = self
+                .scheduled
+                .remove(&key)
+                .expect("range-returned key must exist");
+            self.gov_params = gov_param_set(&self.gov_params, key.1, value)?;
+        }
+        // (b) finalize: every open proposal whose window ended at h-1
+        let due_ids: Vec<[u8; 32]> = self
+            .proposals
+            .iter()
+            .filter(|(_, p)| p.proposed_at + GOV_VOTE_WINDOW_BLOCKS + 1 == h)
+            .map(|(k, _)| *k)
+            .collect();
+        for id in due_ids {
+            let p = self
+                .proposals
+                .remove(&id)
+                .expect("filtered key must exist");
+            // Weights are computed NOW from the CURRENT locked/locked_since
+            // (34j-B3 ruling): vote-then-unlock and vote-then-top-up both
+            // zero out — only stake locked continuously since before the
+            // proposal AND still locked at the tally counts.
+            let mut yes = 0u64;
+            let mut no = 0u64;
+            for (voter, dir) in &p.voters {
+                let established = self.locked_since.get(voter).copied();
+                if established.is_some_and(|s| s <= p.proposed_at) {
+                    let w = self.locked.get(voter).copied().unwrap_or(0);
+                    if *dir {
+                        yes = yes.checked_add(w).ok_or("gov tally overflow")?;
+                    } else {
+                        no = no.checked_add(w).ok_or("gov tally overflow")?;
+                    }
+                }
+            }
+            let total_locked = self
+                .locked
+                .values()
+                .try_fold(0u64, |acc, v| acc.checked_add(*v).ok_or("gov tally overflow"))?;
+            if proposal_passes(
+                GovTally {
+                    yes_stake: yes,
+                    no_stake: no,
+                },
+                total_locked,
+            ) {
+                // deposit returns to the proposer's BALANCE; the change
+                // schedules at finalize + timelock
+                let cur = self.balances.entry(p.deposit_from).or_insert(0);
+                *cur = cur
+                    .checked_add(GOV_PROPOSAL_DEPOSIT)
+                    .ok_or_else(|| "balance overflow (gov deposit refund)".to_string())?;
+                let eff = effective_height(h)
+                    .ok_or_else(|| "gov effective height overflow".to_string())?;
+                self.scheduled.insert((eff, p.param_id), p.new_value);
+            } else {
+                // forfeited deposit joins the burn pool
+                self.burned = self
+                    .burned
+                    .checked_add(GOV_PROPOSAL_DEPOSIT)
+                    .ok_or_else(|| "burned overflow (gov deposit forfeit)".to_string())?;
+            }
+        }
+        Ok(())
+    }
+
     /// Block advance (spec §4/§5/§6). `seal_releases` are pre-validated verdicts
     /// (v03::validate_seal); `base_fee` is the header's base_fee (genesis 0).
     ///
@@ -335,6 +440,13 @@ impl StateV03 {
         base_fee: u64,
         seal_releases: &[SealRelease],
     ) -> Result<(), String> {
+        // 34j-B3 governance lifecycle tick — effectuate-due scheduled
+        // entries, then finalize-due proposals — runs at the START of the
+        // shared per-block transition, BEFORE this block's txs, so replay,
+        // live acceptance and every consumer of advance_block_v03 see the
+        // same deterministic lifecycle (dispatch hard requirement 1).
+        // Dead code while GOV_ACTIVATION_HEIGHT is None.
+        self.gov_lifecycle_tick(h)?;
         // 0) in-block double-seal evidence (§4.3): a release overlapping an earlier
         //    release of the same miner with a DIFFERENT root confiscates and both
         //    entries are dropped from the release set (the caller's validate_seal
@@ -516,11 +628,30 @@ impl StateV03 {
         base_fee: u64,
         miner: &[u8; 33],
     ) -> Result<(), String> {
+        // 34j-B1 gate + 34j-B3 lifecycle, both reading the shipped (None)
+        // activation constant. The `_with` variant is the 34v-style TEST
+        // SEAM: judgment-for-judgment identical while the constant is None.
+        self.apply_tx_with_gov_verdict(h, t, base_fee, miner, gov_active_at(h))
+    }
+
+    /// [`Self::apply_tx`] with the governance-activation verdict INJECTED
+    /// (34v doctrine): the positive PROPOSE/VOTE path — a gov tx that is
+    /// really applied — has never executed against the shipped constant,
+    /// and launch day must not be its first run. Not a relaxation:
+    /// `gov_active = false` refuses with the exact production text.
+    fn apply_tx_with_gov_verdict(
+        &mut self,
+        h: u64,
+        t: &crate::v03::TxV03,
+        base_fee: u64,
+        miner: &[u8; 33],
+        gov_active: bool,
+    ) -> Result<(), String> {
         // 34j-B1: governance txs are refused BEFORE any other judgment while
         // governance is inactive, so the refusal text is deterministic no
         // matter what else the tx carries (GOV_ACTIVATION_HEIGHT=None keeps
         // every height inactive until the Forks table sets it).
-        if matches!(t.kind, TX_KIND_GOV_PROPOSE | TX_KIND_GOV_VOTE) && !gov_active_at(h) {
+        if matches!(t.kind, TX_KIND_GOV_PROPOSE | TX_KIND_GOV_VOTE) && !gov_active {
             return Err("gov txs are fail-closed to zero until governance activates".into());
         }
         // pure pre-checks (read-only): fee, nonce, registry eligibility
@@ -607,18 +738,69 @@ impl StateV03 {
                     }
                 }
             }
-            TX_KIND_GOV_PROPOSE | TX_KIND_GOV_VOTE => {
-                // 34j-B1 defines the WIRE face only; the state application
-                // (proposal/vote lifecycle) lands with 34j-B3. Unreachable
-                // while GOV_ACTIVATION_HEIGHT is None — the gate above
-                // refuses first — and still fail-closed if a future height
-                // ever reaches here before the lifecycle exists.
-                return Err(
-                    "gov tx state application is not defined until the governance lifecycle lands (fail-closed)"
-                        .into(),
-                )
+        TX_KIND_GOV_PROPOSE => {
+            // 34j-B3 lifecycle (the tx body already proved payload coherence
+            // in tx_body_bytes). EVERY branch below happens inside the
+            // projection — a failing branch leaves no deposit deduction, no
+            // proposal entry, no nonce.
+            let Some(GovOp::Propose { param_id, new_value }) = &t.gov else {
+                return Err("gov payload mismatch".into());
+            };
+            // 1) the requested change must be a real, in-range parameter flip
+            //    (fail-closed texts from gov_param_set)
+            gov_param_set(&proj.gov_params, *param_id, *new_value)?;
+            // 2) one open proposal per parameter (three parameters -> at
+            //    most three open proposals chain-wide)
+            if proj.proposals.values().any(|p| p.param_id == *param_id) {
+                return Err("duplicate open proposal for this parameter".into());
             }
-            k => return Err(format!("tx kind {k} undefined (fail-closed)")),
+            // 3) the deposit comes from BALANCES (never locked stake)
+            let bal = proj.balances.get(&t.from).copied().unwrap_or(0);
+            if bal < GOV_PROPOSAL_DEPOSIT {
+                return Err("insufficient balance for gov proposal deposit".into());
+            }
+            *proj.balances.entry(t.from).or_insert(0) -= GOV_PROPOSAL_DEPOSIT;
+            // 4) id = the tx's own hash; the proposal enters state atomically
+            let id = tx_id_v03(t)?;
+            proj.proposals.insert(
+                id,
+                GovProposal {
+                    param_id: *param_id,
+                    new_value: *new_value,
+                    proposed_at: h,
+                    deposit_from: t.from,
+                    voters: std::collections::BTreeMap::new(),
+                },
+            );
+        }
+        TX_KIND_GOV_VOTE => {
+            // 34j-B3: weights are NOT recorded here — the finalize tick
+            // computes them from the CURRENT locked/locked_since, so voting
+            // and then unlocking (or topping up) zeroes the weight.
+            let Some(GovOp::Vote { proposal_id, yes }) = &t.gov else {
+                return Err("gov payload mismatch".into());
+            };
+            let Some(p) = proj.proposals.get_mut(proposal_id) else {
+                return Err("unknown gov proposal".into());
+            };
+            if h > p.proposed_at + GOV_VOTE_WINDOW_BLOCKS {
+                return Err("gov voting window is closed".into());
+            }
+            let established = proj.locked_since.get(&t.from).copied();
+            if !established.is_some_and(|s| s <= p.proposed_at)
+                || proj.locked.get(&t.from).copied().unwrap_or(0) == 0
+            {
+                return Err(
+                    "gov voter is not eligible: locked stake must predate the proposal"
+                        .into(),
+                );
+            }
+            if p.voters.contains_key(&t.from) {
+                return Err("duplicate gov vote".into());
+            }
+            p.voters.insert(t.from, *yes);
+        }
+        k => return Err(format!("tx kind {k} undefined (fail-closed)")),
         }
         proj.nonces.insert(t.from, t.nonce + 1);
         *self = proj;
@@ -2176,8 +2358,6 @@ mod gov_state_tests {
             new_value: 1500,
             proposed_at: 100,
             deposit_from: fixed_addr(0x44),
-            yes_stake: 1,
-            no_stake: 0,
             voters: std::collections::BTreeMap::new(),
         };
         let id = [7u8; 32];
@@ -2192,6 +2372,10 @@ mod gov_state_tests {
             with_prop,
             "the proposal leaf carries the full commitment, not a truncation"
         );
+        // a scheduled entry moves the root too (34j-B3)
+        let mut s = StateV03::default();
+        s.scheduled.insert((500, 1), 2500);
+        assert_ne!(state_root_v03(&s), base, "a scheduled leaf moves the root");
 
         let mut r = StateV03::default();
         r.locked_since.insert(fixed_addr(0x46), 42);
@@ -2213,5 +2397,577 @@ mod gov_state_tests {
             hexs(&root),
             "6df1482250b5d0981a77b9e20870e032cdb28fd7f759af294d5cd0f652e0eb07"
         );
+    }
+}
+
+/// 34j-B3: the governance lifecycle — propose/vote/finalize/effectuate —
+/// exercised through the injected-activation seam (34v doctrine: the
+/// shipped constant is None, so the positive path must not wait for launch
+/// day for its first run; the production faces stay closed and pinned).
+#[cfg(test)]
+mod gov_lifecycle_tests {
+    use super::*;
+    use crate::gov::{
+        effective_height, gov_proposal_commitment, GovProposal, GOV_PROPOSAL_DEPOSIT,
+        GOV_VOTE_WINDOW_BLOCKS,
+    };
+    use crate::keys;
+    use crate::v03::{addr_bytes_of_pk, tx_id_v03, TX_KIND_GOV_PROPOSE, TX_KIND_GOV_VOTE};
+
+    /// local copy of the sibling tests-module helper (module-private there)
+    fn fixed_addr(tag: u8) -> [u8; 33] {
+        let mut a = [0u8; 33];
+        a[0] = 0x01;
+        for b in a.iter_mut().skip(1) {
+            *b = tag;
+        }
+        a
+    }
+
+    fn funded(seed: u8) -> ([u8; 33], StateV03) {
+        let (_sk, pk) = keys::keypair_from_seed(&[seed; 32]);
+        let addr = addr_bytes_of_pk(&pk);
+        let mut st = StateV03::default();
+        st.pubkeys.insert(addr, pk.clone());
+        st.balances.insert(addr, GOV_PROPOSAL_DEPOSIT * 10);
+        (addr, st)
+    }
+
+    fn gov_propose(from: [u8; 33], nonce: u64, param_id: u8, new_value: u16) -> crate::v03::TxV03 {
+        crate::v03::TxV03 {
+            kind: TX_KIND_GOV_PROPOSE,
+            from,
+            nonce,
+            fee: 0,
+            to: [0u8; 33],
+            amount: 0,
+            ops: vec![],
+            gov: Some(GovOp::Propose { param_id, new_value }),
+            first_pk: None,
+            sig: Vec::new(),
+        }
+    }
+
+    fn gov_vote(from: [u8; 33], nonce: u64, proposal_id: [u8; 32], yes: bool) -> crate::v03::TxV03 {
+        crate::v03::TxV03 {
+            kind: TX_KIND_GOV_VOTE,
+            from,
+            nonce,
+            fee: 0,
+            to: [0u8; 33],
+            amount: 0,
+            ops: vec![],
+            gov: Some(GovOp::Vote { proposal_id, yes }),
+            first_pk: None,
+            sig: Vec::new(),
+        }
+    }
+
+    fn lock_at(st: &mut StateV03, who: &[u8; 33], nonce: u64, amount: u64, h: u64) {
+        let t = crate::v03::TxV03 {
+            kind: TX_KIND_LOCK,
+            from: *who,
+            nonce,
+            fee: 0,
+            to: [0u8; 33],
+            amount,
+            ops: vec![],
+            gov: None,
+            first_pk: None,
+            sig: Vec::new(),
+        };
+        st.apply_tx_with_gov_verdict(h, &t, 0, &fixed_addr(0x10), true)
+            .expect("lock setup");
+    }
+
+    fn unlock_at(st: &mut StateV03, who: &[u8; 33], nonce: u64, amount: u64, h: u64) {
+        let t = crate::v03::TxV03 {
+            kind: TX_KIND_UNLOCK,
+            from: *who,
+            nonce,
+            fee: 0,
+            to: [0u8; 33],
+            amount,
+            ops: vec![],
+            gov: None,
+            first_pk: None,
+            sig: Vec::new(),
+        };
+        st.apply_tx_with_gov_verdict(h, &t, 0, &fixed_addr(0x10), true)
+            .expect("unlock setup");
+    }
+
+    /// Happy propose: the deposit leaves BALANCES (locked untouched), the
+    /// proposal enters state keyed by its own tx_id at proposed_at = h.
+    #[test]
+    fn propose_deducts_deposit_and_stores_by_tx_id() {
+        let (proposer, mut st) = funded(0xB1);
+        let t = gov_propose(proposer, 0, 0, 1500);
+        let id = tx_id_v03(&t).expect("id");
+        st.apply_tx_with_gov_verdict(100, &t, 0, &fixed_addr(0x10), true)
+            .expect("propose accepted");
+        let p = st.proposals.get(&id).expect("proposal stored under tx_id");
+        assert_eq!(p.param_id, 0);
+        assert_eq!(p.new_value, 1500);
+        assert_eq!(p.proposed_at, 100);
+        assert_eq!(p.deposit_from, proposer);
+        assert!(p.voters.is_empty());
+        assert_eq!(
+            st.balances.get(&proposer).copied(),
+            Some(GOV_PROPOSAL_DEPOSIT * 9),
+            "the deposit left the balance"
+        );
+        assert!(
+            st.locked.get(&proposer).is_none(),
+            "the deposit never touched locked"
+        );
+    }
+
+    /// Every PROPOSE refusal, verbatim: unknown id / out of range /
+    /// duplicate open proposal / insufficient deposit balance.
+    #[test]
+    fn propose_negatives_verbatim() {
+        let (proposer, mut st) = funded(0xB2);
+        assert_eq!(
+            st.apply_tx_with_gov_verdict(
+                100,
+                &gov_propose(proposer, 0, 0, 5001),
+                0,
+                &fixed_addr(0x10),
+                true,
+            )
+            .unwrap_err(),
+            "gov param value out of range"
+        );
+        assert_eq!(
+            st.apply_tx_with_gov_verdict(
+                100,
+                &gov_propose(proposer, 0, 9, 1500),
+                0,
+                &fixed_addr(0x10),
+                true,
+            )
+            .unwrap_err(),
+            "unknown gov param id"
+        );
+        // fund a proposer and open THE proposal
+        let (p2, mut st2) = funded(0xB3);
+        st2.apply_tx_with_gov_verdict(
+            100,
+            &gov_propose(p2, 0, 0, 1500),
+            0,
+            &fixed_addr(0x10),
+            true,
+        )
+        .expect("first proposal opens");
+        assert_eq!(
+            st2.apply_tx_with_gov_verdict(
+                101,
+                &gov_propose(p2, 1, 0, 2000),
+                0,
+                &fixed_addr(0x10),
+                true,
+            )
+            .unwrap_err(),
+            "duplicate open proposal for this parameter"
+        );
+        assert_eq!(st2.proposals.len(), 1, "the duplicate left no entry");
+        // a DIFFERENT parameter can still open (three params -> three slots)
+        st2.apply_tx_with_gov_verdict(
+            102,
+            &gov_propose(p2, 1, 1, 2000),
+            0,
+            &fixed_addr(0x10),
+            true,
+        )
+        .expect("second parameter's proposal opens");
+        // insufficient deposit balance
+        let (poor, mut st3) = funded(0xB4);
+        *st3.balances.get_mut(&poor).unwrap() = GOV_PROPOSAL_DEPOSIT - 1;
+        assert_eq!(
+            st3.apply_tx_with_gov_verdict(
+                100,
+                &gov_propose(poor, 0, 0, 1500),
+                0,
+                &fixed_addr(0x10),
+                true,
+            )
+            .unwrap_err(),
+            "insufficient balance for gov proposal deposit"
+        );
+        // silence the unused binding: proposer funded only for symmetry
+        let _ = proposer;
+    }
+
+    /// Vote eligibility matrix, every refusal verbatim.
+    #[test]
+    fn vote_negatives_verbatim() {
+        let (proposer, mut st) = funded(0xB5);
+        st.apply_tx_with_gov_verdict(
+            100,
+            &gov_propose(proposer, 0, 0, 1500),
+            0,
+            &fixed_addr(0x10),
+            true,
+        )
+        .expect("proposal opens");
+        let id = *st.proposals.keys().next().unwrap();
+
+        // unknown proposal id
+        assert_eq!(
+            st.apply_tx_with_gov_verdict(
+                101,
+                &gov_vote(proposer, 1, [0xAA; 32], true),
+                0,
+                &fixed_addr(0x10),
+                true,
+            )
+            .unwrap_err(),
+            "unknown gov proposal"
+        );
+        // ineligible: never locked (the unknown-proposal vote above
+        // failed and consumed no nonce, so the expected nonce is still 1)
+        assert_eq!(
+            st.apply_tx_with_gov_verdict(
+                101,
+                &gov_vote(proposer, 1, id, true),
+                0,
+                &fixed_addr(0x10),
+                true,
+            )
+            .unwrap_err(),
+            "gov voter is not eligible: locked stake must predate the proposal"
+        );
+        // ineligible: locked AFTER the proposal (flash stake); the
+        // proposal comes from the voter itself (registered in this state)
+        let (voter, mut st2) = funded(0xB6);
+        st2.apply_tx_with_gov_verdict(
+            100,
+            &gov_propose(voter, 0, 0, 1500),
+            0,
+            &fixed_addr(0x10),
+            true,
+        )
+        .expect("proposal opens");
+        let id2 = *st2.proposals.keys().next().unwrap();
+        lock_at(&mut st2, &voter, 1, 500, 150);
+        assert_eq!(
+            st2.apply_tx_with_gov_verdict(
+                200,
+                &gov_vote(voter, 2, id2, true),
+                0,
+                &fixed_addr(0x10),
+                true,
+            )
+            .unwrap_err(),
+            "gov voter is not eligible: locked stake must predate the proposal"
+        );
+        // window closed: vote at proposed_at + 1440 + 1
+        let (v3, mut st3) = funded(0xB7);
+        st3.apply_tx_with_gov_verdict(
+            100,
+            &gov_propose(v3, 0, 0, 1500),
+            0,
+            &fixed_addr(0x10),
+            true,
+        )
+        .expect("proposal opens");
+        let id3 = *st3.proposals.keys().next().unwrap();
+        lock_at(&mut st3, &v3, 1, 500, 90);
+        let late = 100 + GOV_VOTE_WINDOW_BLOCKS + 1;
+        assert_eq!(
+            st3.apply_tx_with_gov_verdict(
+                late,
+                &gov_vote(v3, 2, id3, true),
+                0,
+                &fixed_addr(0x10),
+                true,
+            )
+            .unwrap_err(),
+            "gov voting window is closed"
+        );
+        // happy vote, then duplicate -> verbatim (nonce 2: propose 0,
+        // lock 1)
+        st3.apply_tx_with_gov_verdict(
+            late - 1,
+            &gov_vote(v3, 2, id3, true),
+            0,
+            &fixed_addr(0x10),
+            true,
+        )
+        .expect("in-window vote accepted");
+        assert_eq!(
+            st3.apply_tx_with_gov_verdict(
+                late - 1,
+                &gov_vote(v3, 3, id3, false),
+                0,
+                &fixed_addr(0x10),
+                true,
+            )
+            .unwrap_err(),
+            "duplicate gov vote"
+        );
+        assert_eq!(st3.proposals[&id3].voters.get(&v3), Some(&true));
+    }
+
+    /// PASS: deposit refunds to the proposer's balance and the change
+    /// schedules at finalize + timelock; FAIL: deposit burns. Both remove
+    /// the proposal.
+    #[test]
+    fn finalize_pass_schedules_and_fail_burns() {
+        // PASS: yes 600 > no 500, participation = total (quorum met)
+        let (proposer, mut st) = funded(0xB8);
+        let (a, sa) = funded(0xB9);
+        let (b, sb) = funded(0xBA);
+        st.pubkeys.insert(a, sa.pubkeys[&a].clone());
+        st.pubkeys.insert(b, sb.pubkeys[&b].clone());
+        st.balances.insert(a, 10_000);
+        st.balances.insert(b, 10_000);
+        st.apply_tx_with_gov_verdict(
+            100,
+            &gov_propose(proposer, 0, 0, 1500),
+            0,
+            &fixed_addr(0x10),
+            true,
+        )
+        .expect("proposal opens");
+        let id = *st.proposals.keys().next().unwrap();
+        lock_at(&mut st, &a, 0, 600, 50);
+        lock_at(&mut st, &b, 0, 500, 50);
+        st.apply_tx_with_gov_verdict(120, &gov_vote(a, 1, id, true), 0, &fixed_addr(0x10), true)
+            .expect("a votes yes");
+        st.apply_tx_with_gov_verdict(121, &gov_vote(b, 1, id, false), 0, &fixed_addr(0x10), true)
+            .expect("b votes no");
+        let finalize_h = 100 + GOV_VOTE_WINDOW_BLOCKS + 1;
+        st.gov_lifecycle_tick_with(finalize_h, true).expect("tick");
+        assert!(st.proposals.is_empty(), "proposal removed");
+        let eff = effective_height(finalize_h).expect("no overflow");
+        assert_eq!(st.scheduled.get(&(eff, 0)), Some(&1500), "change scheduled");
+        assert_eq!(
+            st.balances.get(&proposer).copied(),
+            Some(GOV_PROPOSAL_DEPOSIT * 10),
+            "deposit refunded on pass"
+        );
+        assert_eq!(st.burned, 0, "nothing burned on pass");
+
+        // FAIL: yes 500 < no 600
+        let (proposer2, mut st2) = funded(0xBB);
+        let (a2, sa2) = funded(0xBC);
+        let (b2, sb2) = funded(0xBD);
+        st2.pubkeys.insert(a2, sa2.pubkeys[&a2].clone());
+        st2.pubkeys.insert(b2, sb2.pubkeys[&b2].clone());
+        st2.balances.insert(a2, 10_000);
+        st2.balances.insert(b2, 10_000);
+        st2.apply_tx_with_gov_verdict(
+            100,
+            &gov_propose(proposer2, 0, 1, 2000),
+            0,
+            &fixed_addr(0x10),
+            true,
+        )
+        .expect("proposal opens");
+        let id2 = *st2.proposals.keys().next().unwrap();
+        lock_at(&mut st2, &a2, 0, 500, 50);
+        lock_at(&mut st2, &b2, 0, 600, 50);
+        st2.apply_tx_with_gov_verdict(120, &gov_vote(a2, 1, id2, true), 0, &fixed_addr(0x10), true)
+            .expect("a votes yes");
+        st2.apply_tx_with_gov_verdict(121, &gov_vote(b2, 1, id2, false), 0, &fixed_addr(0x10), true)
+            .expect("b votes no");
+        st2.gov_lifecycle_tick_with(finalize_h, true).expect("tick");
+        assert!(st2.proposals.is_empty(), "proposal removed");
+        assert!(st2.scheduled.is_empty(), "a failed change schedules nothing");
+        assert_eq!(
+            st2.balances.get(&proposer2).copied(),
+            Some(GOV_PROPOSAL_DEPOSIT * 9),
+            "deposit NOT refunded on fail"
+        );
+        assert_eq!(st2.burned, GOV_PROPOSAL_DEPOSIT, "deposit burned on fail");
+    }
+
+    /// The 34j-B3 settlement ruling, end to end: a voter who UNLOCKS after
+    /// voting has a zero weight at the tally — the zeroed voter is the
+    /// majority decider, so the proposal that would pass on vote-time
+    /// weights FAILS on settle-time weights.
+    #[test]
+    fn vote_then_unlock_zeroes_the_weight() {
+        let (proposer, mut st) = funded(0xBE);
+        let (a, sa) = funded(0xBF); // no 500, eligible throughout
+        let (b, sb) = funded(0xC0); // yes 400, eligible throughout
+        let (c, sc) = funded(0xC1); // yes 500, unlocks before the tally
+        for (x, s) in [(&a, &sa), (&b, &sb), (&c, &sc)] {
+            st.pubkeys.insert(*x, s.pubkeys[x].clone());
+            st.balances.insert(*x, 10_000);
+        }
+        st.apply_tx_with_gov_verdict(
+            100,
+            &gov_propose(proposer, 0, 0, 1500),
+            0,
+            &fixed_addr(0x10),
+            true,
+        )
+        .expect("proposal opens");
+        let id = *st.proposals.keys().next().unwrap();
+        lock_at(&mut st, &a, 0, 500, 50);
+        lock_at(&mut st, &b, 0, 400, 50);
+        lock_at(&mut st, &c, 0, 500, 50);
+        st.apply_tx_with_gov_verdict(120, &gov_vote(c, 1, id, true), 0, &fixed_addr(0x10), true)
+            .expect("c votes yes");
+        st.apply_tx_with_gov_verdict(121, &gov_vote(a, 1, id, false), 0, &fixed_addr(0x10), true)
+            .expect("a votes no");
+        st.apply_tx_with_gov_verdict(122, &gov_vote(b, 1, id, true), 0, &fixed_addr(0x10), true)
+            .expect("b votes yes");
+        // c dumps the whole stake AFTER voting
+        unlock_at(&mut st, &c, 2, 500, 130);
+        let finalize_h = 100 + GOV_VOTE_WINDOW_BLOCKS + 1;
+        st.gov_lifecycle_tick_with(finalize_h, true).expect("tick");
+        assert!(
+            st.scheduled.is_empty(),
+            "vote-time weights would pass (900>500); settle-time weights fail (400<500)"
+        );
+        assert_eq!(st.burned, GOV_PROPOSAL_DEPOSIT);
+    }
+
+    /// The same ruling for TOP-UPS: locking more after the proposal resets
+    /// the establishment height, so the whole (grown) stake zeroes out.
+    #[test]
+    fn topup_after_proposal_zeroes_the_weight() {
+        let (proposer, mut st) = funded(0xC2);
+        let (a, sa) = funded(0xC3); // no 500, eligible throughout
+        let (b, sb) = funded(0xC4); // yes 600, tops up +1 after voting
+        for (x, s) in [(&a, &sa), (&b, &sb)] {
+            st.pubkeys.insert(*x, s.pubkeys[x].clone());
+            st.balances.insert(*x, 10_000);
+        }
+        st.apply_tx_with_gov_verdict(
+            100,
+            &gov_propose(proposer, 0, 0, 1500),
+            0,
+            &fixed_addr(0x10),
+            true,
+        )
+        .expect("proposal opens");
+        let id = *st.proposals.keys().next().unwrap();
+        lock_at(&mut st, &a, 0, 500, 50);
+        lock_at(&mut st, &b, 0, 600, 50);
+        st.apply_tx_with_gov_verdict(120, &gov_vote(b, 1, id, true), 0, &fixed_addr(0x10), true)
+            .expect("b votes yes");
+        st.apply_tx_with_gov_verdict(121, &gov_vote(a, 1, id, false), 0, &fixed_addr(0x10), true)
+            .expect("a votes no");
+        // b tops up by ONE atom: locked_since resets to 200 > proposed_at 100
+        lock_at(&mut st, &b, 2, 1, 200);
+        assert_eq!(st.locked_since.get(&b).copied(), Some(200));
+        let finalize_h = 100 + GOV_VOTE_WINDOW_BLOCKS + 1;
+        st.gov_lifecycle_tick_with(finalize_h, true).expect("tick");
+        assert!(
+            st.scheduled.is_empty(),
+            "the topped-up voter's seniority is forfeited: yes 0 vs no 500 -> fail"
+        );
+        assert_eq!(st.burned, GOV_PROPOSAL_DEPOSIT);
+    }
+
+    /// Effectuation applies the scheduled change at exactly the effective
+    /// height and removes the entry — not one block earlier. A hostile
+    /// scheduled entry cannot smuggle an out-of-range value past the tick.
+    #[test]
+    fn effectuate_applies_at_the_effective_height() {
+        let mut st = StateV03::default();
+        st.scheduled.insert((500, 1), 2500);
+        st.gov_lifecycle_tick_with(499, true).expect("tick 499");
+        assert_eq!(st.gov_params.challenger_share_bps, 1000, "not yet");
+        assert_eq!(st.scheduled.get(&(500, 1)), Some(&2500));
+        st.gov_lifecycle_tick_with(500, true).expect("tick 500");
+        assert_eq!(st.gov_params.challenger_share_bps, 2500, "the change is live");
+        assert!(st.scheduled.is_empty(), "the entry is consumed");
+        st.scheduled.insert((600, 0), 9999);
+        assert_eq!(
+            st.gov_lifecycle_tick_with(600, true).unwrap_err(),
+            "gov param value out of range"
+        );
+    }
+
+    /// The PRODUCTION faces stay closed while the constant is None (34v
+    /// doctrine): a state holding proposals and scheduled entries is NOT
+    /// ticked by the ungated tick, and a GOV tx through plain apply_tx
+    /// dies on the 34j-B1 text.
+    #[test]
+    fn production_gate_stays_closed() {
+        let mut st = StateV03::default();
+        st.scheduled.insert((500, 1), 2500);
+        let before = st.clone();
+        st.gov_lifecycle_tick(500).expect("the production tick no-ops");
+        assert_eq!(st, before, "ungated tick must not touch the state");
+        let (proposer, mut st2) = funded(0xC5);
+        let before2 = st2.clone();
+        let err = st2
+            .apply_tx(100, &gov_propose(proposer, 0, 0, 1500), 0, &fixed_addr(0x10))
+            .unwrap_err();
+        assert_eq!(
+            err,
+            "gov txs are fail-closed to zero until governance activates"
+        );
+        assert_eq!(st2, before2, "a refused tx changes nothing");
+    }
+
+    /// Determinism: the whole lifecycle (propose -> vote -> finalize ->
+    /// effectuate) replayed twice from scratch yields byte-identical
+    /// states — the reorg/boot replay rides the same code path.
+    #[test]
+    fn lifecycle_replay_is_identical() {
+        let build = || -> StateV03 {
+            let mut st = StateV03::default();
+            let (proposer, s0) = funded(0xC6);
+            let (a, sa) = funded(0xC7);
+            let (b, sb) = funded(0xC8);
+            st.pubkeys.insert(proposer, s0.pubkeys[&proposer].clone());
+            st.pubkeys.insert(a, sa.pubkeys[&a].clone());
+            st.pubkeys.insert(b, sb.pubkeys[&b].clone());
+            st.balances.insert(proposer, GOV_PROPOSAL_DEPOSIT * 10);
+            st.balances.insert(a, 10_000);
+            st.balances.insert(b, 10_000);
+            lock_at(&mut st, &a, 0, 600, 50);
+            lock_at(&mut st, &b, 0, 400, 50);
+            st.apply_tx_with_gov_verdict(
+                100,
+                &gov_propose(proposer, 0, 0, 1500),
+                0,
+                &fixed_addr(0x10),
+                true,
+            )
+            .expect("proposal opens");
+            let id = *st.proposals.keys().next().unwrap();
+            st.apply_tx_with_gov_verdict(120, &gov_vote(a, 1, id, true), 0, &fixed_addr(0x10), true)
+                .expect("a votes");
+            st.apply_tx_with_gov_verdict(121, &gov_vote(b, 1, id, false), 0, &fixed_addr(0x10), true)
+                .expect("b votes");
+            let finalize_h = 100 + GOV_VOTE_WINDOW_BLOCKS + 1;
+            st.gov_lifecycle_tick_with(finalize_h, true).expect("tick");
+            let eff = effective_height(finalize_h).expect("no overflow");
+            st.gov_lifecycle_tick_with(eff, true).expect("tick");
+            st
+        };
+        let x = build();
+        let y = build();
+        assert_eq!(x, y, "two independent lifecycle runs agree byte-for-byte");
+        assert_eq!(state_root_v03(&x), state_root_v03(&y));
+        // the end state carries the applied change and an empty proposal set
+        assert_eq!(x.gov_params.vouch_slash_bps, 1500);
+        assert!(x.proposals.is_empty() && x.scheduled.is_empty());
+    }
+
+    /// The commitment of a proposal binds the voter set (the finalize reads
+    /// weights from state, but the leaf still witnesses WHO voted and in
+    /// which direction).
+    #[test]
+    fn proposal_commitment_covers_the_voters() {
+        let mut p = GovProposal {
+            param_id: 0,
+            new_value: 1500,
+            proposed_at: 100,
+            deposit_from: fixed_addr(0x44),
+            voters: std::collections::BTreeMap::new(),
+        };
+        let base = gov_proposal_commitment(&p);
+        p.voters.insert(fixed_addr(0x45), true);
+        assert_ne!(gov_proposal_commitment(&p), base);
     }
 }

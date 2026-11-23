@@ -191,6 +191,16 @@ pub fn locked_since_leaf(addr: &[u8; 33], since: u64) -> [u8; 32] {
     account_leaf(StateLeafComp::LockedSince, addr, since)
 }
 
+/// Scheduled-change leaf (tag 15, 34j-B3): key = effective_height LE8 ||
+/// param_id, value = the approved new value (u16 as u64 LE). u64 leaf —
+/// the value is a small integer, no commitment needed.
+pub fn gov_scheduled_leaf(effective_height: u64, param_id: u8, new_value: u64) -> [u8; 32] {
+    let mut key = Vec::with_capacity(9);
+    key.extend_from_slice(&effective_height.to_le_bytes());
+    key.push(param_id);
+    account_leaf(StateLeafComp::GovScheduled, &key, new_value)
+}
+
 /// The three fixed GovParams keys in canonical leaf order.
 pub const GOV_PARAM_KEYS: [&[u8]; 3] = [
     b"vouch_slash_bps",
@@ -270,6 +280,10 @@ pub fn state_leaves(st: &StateV03) -> Vec<[u8; 32]> {
     for (addr, since) in &st.locked_since {
         leaves.push(locked_since_leaf(addr, *since));
     }
+    // tag 15 (34j-B3): passed proposals awaiting their timelock
+    for ((eff, param_id), v) in &st.scheduled {
+        leaves.push(gov_scheduled_leaf(*eff, *param_id, *v as u64));
+    }
     leaves
 }
 
@@ -329,6 +343,10 @@ pub fn state_leaves_legacy(st: &StateV03) -> Vec<[u8; 32]> {
     }
     for (addr, since) in &st.locked_since {
         leaves.push(locked_since_leaf(addr, *since));
+    }
+    // tag 15 (34j-B3): passed proposals awaiting their timelock
+    for ((eff, param_id), v) in &st.scheduled {
+        leaves.push(gov_scheduled_leaf(*eff, *param_id, *v as u64));
     }
     leaves
 }

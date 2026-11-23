@@ -116,6 +116,11 @@ struct StateWire {
     gov_params: [u64; 3],
     proposals: Vec<(String, ProposalWire)>,
     locked_since: Vec<(String, u64)>,
+    /// passed proposals awaiting timelock: (effective_height, param_id,
+    /// new_value) — 34j-B3. Appended after the B2 fields (format order is
+    /// declaration order); a B2 envelope fails at its now-unknown
+    /// `yes_stake`/`no_stake` proposal fields.
+    scheduled: Vec<(u64, u8, u16)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -125,8 +130,6 @@ struct ProposalWire {
     new_value: u16,
     proposed_at: u64,
     deposit_from: String,
-    yes_stake: u64,
-    no_stake: u64,
     voters: Vec<(String, bool)>,
 }
 
@@ -211,8 +214,6 @@ fn state_to_wire(st: &StateV03) -> StateWire {
                         new_value: p.new_value,
                         proposed_at: p.proposed_at,
                         deposit_from: hex_encode(&p.deposit_from),
-                        yes_stake: p.yes_stake,
-                        no_stake: p.no_stake,
                         voters: p
                             .voters
                             .iter()
@@ -226,6 +227,11 @@ fn state_to_wire(st: &StateV03) -> StateWire {
             .locked_since
             .iter()
             .map(|(a, s)| (hex_encode(a), *s))
+            .collect(),
+        scheduled: st
+            .scheduled
+            .iter()
+            .map(|((eff, pid), v)| (*eff, *pid, *v))
             .collect(),
     }
 }
@@ -315,14 +321,20 @@ fn wire_to_state(w: StateWire) -> Result<StateV03, String> {
             new_value: p.new_value,
             proposed_at: p.proposed_at,
             deposit_from: addr_of_hex(&p.deposit_from)?,
-            yes_stake: p.yes_stake,
-            no_stake: p.no_stake,
             voters,
         };
         st.proposals.insert(id, prop);
     }
     for (a, s) in w.locked_since {
         st.locked_since.insert(addr_of_hex(&a)?, s);
+    }
+    // 34j-B3: scheduled timelock entries — the param must be a REAL id
+    // (fail-closed), the value's range re-checks at effectuation anyway.
+    for (eff, pid, v) in w.scheduled {
+        if tnet_core::gov::gov_param_range(pid).is_none() {
+            return Err(format!("scheduled entry names unknown gov param id {pid}"));
+        }
+        st.scheduled.insert((eff, pid), v);
     }
     Ok(st)
 }
@@ -559,12 +571,12 @@ mod tests {
                 new_value: 5000,
                 proposed_at: 4_000,
                 deposit_from: addr(6),
-                yes_stake: 12_000,
-                no_stake: 3_400,
                 voters,
             },
         );
         st.locked_since.insert(addr(1), 3_950);
+        // 34j-B3: one scheduled timelock entry
+        st.scheduled.insert((4_030, 1), 5000);
         st
     }
 
@@ -575,7 +587,7 @@ mod tests {
         let dec = decode_snapshot(&enc, None).expect("decode");
         assert_eq!(dec.height, 50);
         assert_eq!(dec.state_root, state_root_v03(&st));
-        assert_eq!(dec.state, st, "all 20 fields must survive the roundtrip");
+        assert_eq!(dec.state, st, "all 21 fields must survive the roundtrip");
         // deterministic: a second encode is byte-identical
         assert_eq!(encode_snapshot(50, &st).expect("encode 2"), enc);
     }
@@ -595,6 +607,7 @@ mod tests {
         assert_eq!(prop.voters.get(&addr(4)), Some(&true));
         assert_eq!(dec.state.locked_since.get(&addr(1)), Some(&3_950));
         assert_eq!(dec.state.gov_params.vouch_slash_bps, 2500);
+        assert_eq!(dec.state.scheduled.get(&(4_030, 1)), Some(&5000));
         // and the commitment recomputed from the DECODED proposal equals the
         // one computed pre-encode (the wire preserves the commitment input)
         let orig = st.proposals.get(&[0xABu8; 32]).unwrap();
@@ -631,6 +644,31 @@ mod tests {
         assert!(
             err.contains("gov_params") || err.contains("payload parse"),
             "old payload refused at the wire: {err}"
+        );
+        // a B2-SHAPE payload (proposal carries yes_stake/no_stake) is ALSO
+        // refused: ProposalWire drops those fields in 34j-B3 and
+        // deny_unknown_fields makes any surplus fatal.
+        let b2_payload = format!(
+            r#"{{"balances":[],"locked":[],"unlocking":[],"pool":0,"burned":0,"nonces":[],"escrow":[],"escrow_claimed":0,"escrow_burned":0,"coinbase_miner_total":0,"coinbase_stake_total":0,"pubkeys":[],"sealed_ranges":[],"slashed":[],"slashed_double_seal":[],"fee_pool":0,"fee_burned_total":0,"gov_params":[1000,1000,0],"proposals":[["{}",{{"param_id":0,"new_value":1500,"proposed_at":10,"deposit_from":"{}","yes_stake":1,"no_stake":0,"voters":[]}}]],"locked_since":[],"root_unused":0}}"#,
+            "11".repeat(32),
+            hex_encode(&addr(2))
+        )
+        .replace(",\"root_unused\":0", "");
+        let mut b2root = [0u8; 32];
+        b2root[..8].copy_from_slice(&[1u8; 8]);
+        let mut env2 = Vec::new();
+        env2.extend_from_slice(&SNAPSHOT_MAGIC);
+        env2.extend_from_slice(&50u64.to_le_bytes());
+        env2.extend_from_slice(&b2root);
+        env2.extend_from_slice(&(b2_payload.len() as u64).to_le_bytes());
+        env2.extend_from_slice(b2_payload.as_bytes());
+        let mut h2 = Sha256::new();
+        h2.update(&env2);
+        env2.extend_from_slice(&h2.finalize());
+        let err2 = decode_snapshot(&env2, None).unwrap_err();
+        assert!(
+            err2.contains("yes_stake") || err2.contains("unknown field") || err2.contains("payload"),
+            "B2-shape payload refused at the wire: {err2}"
         );
     }
 

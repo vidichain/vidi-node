@@ -206,9 +206,12 @@ pub fn effective_height(passed_at: u64) -> Option<u64> {
     passed_at.checked_add(GOV_TIMELOCK_BLOCKS)
 }
 
-/// One on-chain governance proposal (34j-B2 state face; the lifecycle that
-/// creates and tallies these is 34j-B3). `proposal_id` = the PROPOSE tx_id —
-/// this struct is the VALUE stored under that id in `StateV03.proposals`.
+/// One on-chain governance proposal (34j-B3 lifecycle face). `proposal_id` =
+/// the PROPOSE tx_id — this struct is the VALUE stored under that id in
+/// `StateV03.proposals`. Vote weights are NOT stored: they are computed at
+/// finalization from the CURRENT `locked`/`locked_since` (34j-B3 ruling — a
+/// whale cannot vote and then unlock before the tally; see the commitment
+/// doc below and the state machine's finalize tick).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GovProposal {
     pub param_id: u8,
@@ -217,8 +220,6 @@ pub struct GovProposal {
     pub proposed_at: u64,
     /// deposit escrow owner (33B address); returned on pass, burned on fail
     pub deposit_from: [u8; 33],
-    pub yes_stake: u64,
-    pub no_stake: u64,
     /// voter address -> direction; each address counts once (dedupe by key)
     pub voters: std::collections::BTreeMap<[u8; 33], bool>,
 }
@@ -232,8 +233,8 @@ pub const GOV_PROPOSAL_COMMITMENT_DOMAIN: &str = "vidi/test/v0.3/gov/proposal/v1
 ///
 /// Encoding (fixed field order, fixed widths, no ambiguity):
 /// domain || param_id(1) || new_value le(2) || proposed_at le(8) ||
-/// deposit_from(33) || yes_stake le(8) || no_stake le(8) ||
-/// voters_count le(8) || each voter in BTreeMap byte order: addr(33) || dir(1).
+/// deposit_from(33) || voters_count le(8) || each voter in BTreeMap byte
+/// order: addr(33) || dir(1).
 ///
 /// Missed-field proof: this function is the ONLY encoder; the struct's
 /// fields are exhaustive, so a new field must pass through here (compile
@@ -244,6 +245,8 @@ pub const GOV_PROPOSAL_COMMITMENT_DOMAIN: &str = "vidi/test/v0.3/gov/proposal/v1
 /// the consensus object's whole witness, so truncating to 8B (the
 /// pubkeys/sealed precedent for per-ENTRY witnesses) would bind it to 64
 /// bits — birthday-collision territory a fast-sync replica must not accept.
+/// (34j-B3: yes/no stake tallies left the struct — weights are computed at
+/// finalization, so committing them would commit a number nobody needs.)
 pub fn gov_proposal_commitment(p: &GovProposal) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
@@ -252,8 +255,6 @@ pub fn gov_proposal_commitment(p: &GovProposal) -> [u8; 32] {
     h.update(&p.new_value.to_le_bytes());
     h.update(&p.proposed_at.to_le_bytes());
     h.update(&p.deposit_from);
-    h.update(&p.yes_stake.to_le_bytes());
-    h.update(&p.no_stake.to_le_bytes());
     h.update(&(p.voters.len() as u64).to_le_bytes());
     for (voter, dir) in &p.voters {
         h.update(voter);
@@ -432,8 +433,6 @@ mod tests {
             new_value: 1500,
             proposed_at: 1_000,
             deposit_from: d,
-            yes_stake: 700_000,
-            no_stake: 300_000,
             voters,
         }
     }
@@ -490,14 +489,6 @@ mod tests {
         assert_ne!(gov_proposal_commitment(&p), base, "deposit_from");
 
         p = sample_proposal();
-        p.yes_stake += 1;
-        assert_ne!(gov_proposal_commitment(&p), base, "yes_stake");
-
-        p = sample_proposal();
-        p.no_stake += 1;
-        assert_ne!(gov_proposal_commitment(&p), base, "no_stake");
-
-        p = sample_proposal();
         let k = *p.voters.keys().next().unwrap();
         p.voters.insert(k, !p.voters[&k]);
         assert_ne!(gov_proposal_commitment(&p), base, "a voter's direction");
@@ -507,6 +498,11 @@ mod tests {
         a3[0] = 0x01;
         p.voters.insert(a3, true);
         assert_ne!(gov_proposal_commitment(&p), base, "a new voter");
+
+        p = sample_proposal();
+        let k = *p.voters.keys().next().unwrap();
+        p.voters.remove(&k);
+        assert_ne!(gov_proposal_commitment(&p), base, "a removed voter");
     }
 
     /// KAT: the commitment of a fully fixed sample is a frozen constant.
@@ -519,7 +515,7 @@ mod tests {
         let hex = got.iter().map(|b| format!("{b:02x}")).collect::<String>();
         assert_eq!(
             hex,
-            "3b12b2ac6c256527f089a51a8a285926f6e89b7276c310179a6d82f2bf944467",
+            "fc6c97d850dd4c9d733f4437f6c87e2e892897ba722590b69ad450ea255d6b40",
             "gov proposal commitment KAT changed — new domain string required"
         );
     }
