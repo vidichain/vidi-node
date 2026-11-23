@@ -187,6 +187,7 @@ fn cone_queries_cache_key(queries: &[cone::ConeQuery]) -> Vec<u8> {
     out
 }
 
+use tnet_core::committee::{select_committee, VOUCH_K_TESTNET, VOUCH_MIN_STAKE_TESTNET};
 use tnet_core::fork_choice::{
     chain_work, plan_reorg, plan_rollback, requeue_txs, PlanError, MAX_REORG_DEPTH,
 };
@@ -202,7 +203,7 @@ use tnet_core::v03::{
     SealV03, SealVerdict, SealedRange, TxV03, CHAIN_ID_TESTNET, FEES_ACTIVE, MAX_SEALS, MAX_TXS,
     STATE_ROOT_EVERY, TX_KIND_GOV_CHALLENGE, TX_KIND_GOV_PROPOSE, TX_KIND_GOV_VOTE,
     check_vouch_set, vouches_active_at,
-    encode_vouch_v03, VouchV03,
+    encode_vouch_v03, VouchV03, VOUCH_WINDOW,
 };
 use tnet_core::wire_bin::{
     frame, hello_decode, hello_encode, unframe, MAX_FRAME, MSG_BLKS, MSG_BLOCK, MSG_GET, MSG_HELLO,
@@ -423,6 +424,23 @@ struct Chain {
     /// held row; below-horizon by-height queries already answer the typed
     /// miss, and the by-hash face stays consistent with that).
     hash_to_height: HashMap<[u8; 32], u64>,
+    /// 34j-C1c: node-local vouch participation observation — NOT consensus
+    /// state, never enters StateV03/state_root. Committee selection is
+    /// client/relay policy (committee.rs): the chain cannot judge "who owed a
+    /// vouch", so this is a LOCAL quality signal for ops only. At each live
+    /// block commit, `expected_committees[h]` records the `select_committee`
+    /// draw for height h taken off the PRE-block state/tip, and
+    /// `vouch_participation[a]` counts how often `a` was expected vs actually
+    /// seen carrying a vouch (targets resolve through `hash_to_height`;
+    /// `missed` derives at display, never stored). Both tables are pure
+    /// in-memory cache: fresh at every boot (the ledger replay does not
+    /// rebuild them — same philosophy as the vouch buffer) and reset by a
+    /// reorg rebuild. Bounded: the committee window prunes to the last
+    /// VOUCH_WINDOW+1 heights, the participation table evicts
+    /// least-recently-active past [`VOUCH_PARTICIPATION_CAP`]. Everything
+    /// here is dead while `vouches_active_at` is false (shipped height None).
+    expected_committees: BTreeMap<u64, Vec<[u8; 33]>>,
+    vouch_participation: BTreeMap<[u8; 33], Participation>,
 }
 
 /// See [`Chain::snapshot_anchor`].
@@ -433,6 +451,29 @@ struct SnapshotAnchor {
     ts: u64,
     bits: u8,
 }
+
+/// 34j-C1c: per-address observed vouch participation (see
+/// [`Chain::vouch_participation`]). `missed` = expected − vouched is derived
+/// at display and never stored.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Participation {
+    /// heights this address was drawn into a locally computed committee
+    expected: u64,
+    /// accepted blocks carried a validated vouch by this address whose
+    /// target height's local committee contained it
+    vouched: u64,
+    /// last height this row moved — the eviction key for the table cap
+    /// (least-recently-active first; BTreeMap address order breaks ties
+    /// deterministically)
+    last_height: u64,
+}
+
+/// 34j-C1c: the participation table's address cap — the bound that keeps the
+/// observation O(1) in memory even under pathological stake churn (entries
+/// are only ever created by committee draws, but churning stakers could
+/// otherwise grow the map without limit). At cap, the least-recently-active
+/// rows evict (see [`Participation::last_height`]).
+const VOUCH_PARTICIPATION_CAP: usize = 4096;
 
 impl Chain {
     /// Tip height read off the last held block's own header — NOT the row
@@ -795,6 +836,8 @@ fn load_chain(data: &Path) -> Chain {
         vouch_buffer: Default::default(),
         fee_prev_base: 0,
         fee_prev_weight: 0,
+        expected_committees: BTreeMap::new(),
+        vouch_participation: BTreeMap::new(),
         hash_to_height: HashMap::new(),
     };
     let path = ledger_path(data);
@@ -1063,6 +1106,8 @@ fn install_snapshot_marker(data: &Path) -> Chain {
             ts: anchor_ts,
             bits: anchor_bits,
         }),
+        expected_committees: BTreeMap::new(),
+        vouch_participation: BTreeMap::new(),
         hash_to_height: HashMap::new(),
     }
 }
@@ -1334,6 +1379,8 @@ fn replay_rows_upto(rows: &[Row], upto: u64) -> Result<StateV03, String> {
         vouch_buffer: Default::default(),
         fee_prev_base: 0,
         fee_prev_weight: 0,
+        expected_committees: BTreeMap::new(),
+        vouch_participation: BTreeMap::new(),
         hash_to_height: HashMap::new(),
     };
     for row in rows.iter().take(upto as usize) {
@@ -1867,6 +1914,92 @@ fn state_transition(
     Ok(())
 }
 
+/// 34j-C1c production entry: the activation verdict comes from the shipped
+/// gate (`vouches_active_at`); tests inject the verdict (34v seam doctrine).
+/// Called from [`commit_row`] ONLY — the single live commit choke point, so
+/// the rpc/gossip accept path and the reorg apply loop observe exactly once
+/// per committed block. The follower catch-up face commits through
+/// `replay_row` and does NOT observe (same live-commit-only philosophy as
+/// the vouch buffer: a caught-up follower's tables stay fresh-boot empty
+/// until its own accepts begin).
+fn observe_participation(c: &mut Chain, b: &BlockV03) {
+    observe_participation_with(c, b, vouches_active_at(b.header.height))
+}
+
+/// TEST SEAM (34j-C1c): the observation body with an injected activation
+/// verdict — production delegates with the shipped gate's verdict, tests
+/// inject `true` to first-run the positive path while
+/// `VOUCH_ACTIVATION_HEIGHT` stays None (same shape as the 34v seams).
+///
+/// Reads the PRE-block view: the caller invokes before `c.state` and
+/// `c.hashes` swap/push, so the draw uses the parent tip hash and the
+/// pre-block stake table — the same inputs a miner drawing the height-h
+/// committee would have used. Steps, in order:
+/// 1. draw `expected_committees[h]` = select_committee(pre-block locked,
+///    parent hash, h, VOUCH_K_TESTNET, VOUCH_MIN_STAKE_TESTNET); every
+///    member's `expected += 1`;
+/// 2. every vouch the accepted block carries resolves its target height
+///    through `hash_to_height` (acceptance already validated signature,
+///    registry and window — this face only counts); if the target's local
+///    committee contains the signer, `vouched += 1`;
+/// 3. prune the committee window to the last VOUCH_WINDOW+1 heights;
+/// 4. evict least-recently-active rows past [`VOUCH_PARTICIPATION_CAP`].
+///
+/// Purely advisory: nothing here gates a block, feeds consensus, or touches
+/// state_root; a reorg rebuild resets both tables (documented on the fields).
+fn observe_participation_with(c: &mut Chain, b: &BlockV03, vouch_active: bool) {
+    if !vouch_active {
+        return;
+    }
+    let h = b.header.height;
+    // (1) this height's expected committee, off the pre-block view
+    let committee = select_committee(
+        &c.state.locked,
+        &c.tip_hash(),
+        h,
+        VOUCH_K_TESTNET,
+        VOUCH_MIN_STAKE_TESTNET,
+    );
+    for a in &committee {
+        let p = c.vouch_participation.entry(*a).or_default();
+        p.expected = p.expected.saturating_add(1);
+        p.last_height = h;
+    }
+    c.expected_committees.insert(h, committee);
+    // (2) actuals: what the accepted block really carried (one row per
+    // vouch; acceptance's duplicate-signer rule means signers are unique)
+    for v in &b.body.vouches {
+        let in_expected = c
+            .height_of_hash(&v.block_hash)
+            .and_then(|t| c.expected_committees.get(&t))
+            .map_or(false, |m| m.contains(&v.signer));
+        if in_expected {
+            let p = c.vouch_participation.entry(v.signer).or_default();
+            p.vouched = p.vouched.saturating_add(1);
+            p.last_height = h;
+        }
+    }
+    // (3) the window stays VOUCH_WINDOW+1 heights deep (the deepest target
+    // a next block can carry, plus itself)
+    c.expected_committees
+        .retain(|hh, _| *hh >= h.saturating_sub(VOUCH_WINDOW));
+    // (4) the address cap: least-recently-active evicts; equal last_height
+    // falls to BTreeMap address order — deterministic either way
+    while c.vouch_participation.len() > VOUCH_PARTICIPATION_CAP {
+        let victim = c
+            .vouch_participation
+            .iter()
+            .min_by_key(|(_, p)| p.last_height)
+            .map(|(a, _)| *a);
+        match victim {
+            Some(a) => {
+                c.vouch_participation.remove(&a);
+            }
+            None => break,
+        }
+    }
+}
+
 /// Commit (caller holds the lock): re-check continuity, append the ledger
 /// BEFORE any memory mutation (a failed append must leave no ghost state),
 /// tombstone the consumed pool txs in the WAL (S2 convergence: mined-in txs
@@ -1925,6 +2058,12 @@ fn commit_row(
         // P1-3: mined-in txs leave the incremental tx_id index with the pool.
         c.mempool_ids.remove(id);
     }
+    // 34j-C1c: node-local vouch participation observation — reads the
+    // PRE-block view (state and tip hash both swap below), and only after
+    // the ledger append has succeeded, so a failed append leaves no ghost
+    // counts (the tables are advisory cache, but the house rule holds: a
+    // failed commit leaves nothing behind). Dead while vouches are inactive.
+    observe_participation(c, b);
     c.state = proj;
     c.mempool.retain(|m| {
         !b.body
@@ -4194,6 +4333,11 @@ fn execute_reorg(
         // batch 34k M2: the kept prefix's map from the rebuild — rolled-back
         // branch hashes drop out with their rows, the new branch re-enters
         // through commit_row below
+        // 34j-C1c: the observation tables reset with the rebuild — the
+        // rolled-back branch's draws drop out with it; the new branch
+        // re-accumulates from its own commits (advisory signal, not state)
+        expected_committees: BTreeMap::new(),
+        vouch_participation: BTreeMap::new(),
         hash_to_height: rebuilt.hash_to_height,
     };
     for b in &plan.apply {
@@ -4621,6 +4765,17 @@ fn cone_proof_from_json(v: &serde_json::Value) -> Result<cone::ConeProof, String
     })
 }
 
+/// 34j-C1c: one {"status"} row of the node-local vouch participation table
+/// (see [`Chain::vouch_participation`]). Gathered under the chain lock by
+/// the RPC shell in address-byte order; `missed` derives here at display —
+/// never stored anywhere.
+struct ParticipationStatusRow {
+    addr: String,
+    expected: u64,
+    vouched: u64,
+    missed: u64,
+}
+
 /// Everything the {"status"} snapshot needs, gathered by the thin RPC shell
 /// so the projection itself stays a pure function: unit-testable without
 /// sockets, locks, a live chain or a clock.
@@ -4653,6 +4808,9 @@ struct StatusInputs<'a> {
     /// weight). FEES_ACTIVE=false keeps both at 0 until M2b.
     base_fee: u64,
     base_fee_next: u64,
+    /// 34j-C1c: the node-local vouch participation rows, gathered under the
+    /// chain lock. Additive: empty until vouches activate.
+    vouch_participation: Vec<ParticipationStatusRow>,
 }
 
 /// N-1 (batch 11): slashing counters DERIVED from the state's reason maps —
@@ -4726,6 +4884,22 @@ fn status_snapshot(i: &StatusInputs<'_>) -> serde_json::Value {
                 "events": i.slashing_events,
                 "atoms_total": i.slashed_atoms_total,
             },
+            // 34j-C1c: node-local vouch participation — additive key, rows
+            // in address byte order, empty until vouches activate, missed
+            // derived at display. An observation face, never a consensus
+            // input.
+            "vouch_participation": i
+                .vouch_participation
+                .iter()
+                .map(|r| {
+                    serde_json::json!({
+                        "addr": r.addr,
+                        "expected": r.expected,
+                        "vouched": r.vouched,
+                        "missed": r.missed,
+                    })
+                })
+                .collect::<Vec<serde_json::Value>>(),
         }
     })
 }
@@ -5430,12 +5604,25 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                         // its fans stay empty). `uptime_secs`: process-
                         // local Instant taken once in main — no wall
                         // clock, no persisted state.
-                        let (tip_height, tip_hash, mempool_len, slashing, state_root, state_root_height, base_fee, base_fee_next) = {
+                        let (tip_height, tip_hash, mempool_len, slashing, state_root, state_root_height, base_fee, base_fee_next, vouch_participation) = {
                             let c = lock_ok(&ctx.chain);
                             // 31b-a: retained headers only — no recompute
                             let (state_root, state_root_height) =
                                 nearest_checkpoint_root(&c.rows);
                             let (base_fee, base_fee_next) = fee_intake_face(&c);
+                            // 34j-C1c: the participation rows gather under
+                            // this same lock, address byte order, missed
+                            // derived at display
+                            let vouch_participation: Vec<ParticipationStatusRow> = c
+                                .vouch_participation
+                                .iter()
+                                .map(|(a, p)| ParticipationStatusRow {
+                                    addr: hexs(a),
+                                    expected: p.expected,
+                                    vouched: p.vouched,
+                                    missed: p.expected.saturating_sub(p.vouched),
+                                })
+                                .collect();
                             (
                                 c.tip_height(),
                                 c.tip_hash(),
@@ -5445,6 +5632,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                                 state_root_height,
                                 base_fee,
                                 base_fee_next,
+                                vouch_participation,
                             )
                         };
                         let peers = if ctx.mode == Mode::Follower {
@@ -5474,6 +5662,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                             slashed_atoms_total: slashing.1,
                             base_fee,
                             base_fee_next,
+                            vouch_participation,
                         })
                     }
                     Some(k) if k == "stateproof" => {
@@ -7602,6 +7791,8 @@ mod e5_status_tests {
             // FEES_ACTIVE=false: the pre-activation intake face is all zeros
             base_fee: 0,
             base_fee_next: 0,
+            // 34j-C1c: the participation face is additive — empty by default
+            vouch_participation: vec![],
         }
     }
 
@@ -7650,6 +7841,8 @@ mod e5_status_tests {
             vouch_buffer: Default::default(),
             fee_prev_base: 0,
             fee_prev_weight: 0,
+            expected_committees: BTreeMap::new(),
+            vouch_participation: BTreeMap::new(),
             hash_to_height: HashMap::new(),
         };
         let (cur, next) = fee_intake_face(&empty);
@@ -7671,6 +7864,8 @@ mod e5_status_tests {
             vouch_buffer: Default::default(),
             fee_prev_base: 1000,
             fee_prev_weight: 0,
+            expected_committees: BTreeMap::new(),
+            vouch_participation: BTreeMap::new(),
             hash_to_height: HashMap::new(),
         };
         let (_cur, next2) = fee_intake_face(&snap);
@@ -7792,6 +7987,46 @@ mod e5_status_tests {
     }
 
     #[test]
+    fn status_carries_the_vouch_participation_rows() {
+        // 34j-C1c: the node-local participation face renders one additive
+        // row per observed address (address byte order upstream, missed
+        // derived at display); the default face is an empty array, never
+        // omitted.
+        let i = synthetic(Mode::Ordering);
+        let v = status_snapshot(&i);
+        let rows = v["status"]["vouch_participation"]
+            .as_array()
+            .expect("vouch_participation array present");
+        assert!(rows.is_empty(), "the default face is an empty array");
+        let mut i = synthetic(Mode::Ordering);
+        i.vouch_participation = vec![
+            ParticipationStatusRow {
+                addr: "aa01".into(),
+                expected: 3,
+                vouched: 2,
+                missed: 1,
+            },
+            ParticipationStatusRow {
+                addr: "bb02".into(),
+                expected: 3,
+                vouched: 3,
+                missed: 0,
+            },
+        ];
+        let v = status_snapshot(&i);
+        let rows = v["status"]["vouch_participation"]
+            .as_array()
+            .expect("vouch_participation array present");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["addr"], "aa01");
+        assert_eq!(rows[0]["expected"], 3);
+        assert_eq!(rows[0]["vouched"], 2);
+        assert_eq!(rows[0]["missed"], 1, "missed derives at display");
+        assert_eq!(rows[1]["addr"], "bb02");
+        assert_eq!(rows[1]["missed"], 0);
+    }
+
+    #[test]
     fn status_key_set_is_stable_with_the_state_root_pair() {
         // 31b-a: the two new keys are ALWAYS present (null before the first
         // checkpoint — never omitted), and the top-level key set does not
@@ -7814,6 +8049,10 @@ mod e5_status_tests {
             "listeners",
             "metrics",
             "slashing",
+            // 34j-C1c: the node-local participation face joins the set —
+            // additive only, the pre-existing fourteen keep their names and
+            // order (metrics_tests precedent: keys are added, none renamed)
+            "vouch_participation",
         ] {
             assert!(
                 st.contains_key(k),
@@ -7821,9 +8060,9 @@ mod e5_status_tests {
                 st.keys().collect::<Vec<_>>()
             );
         }
-        // batch 34i M2a: the fee intake face joins the key set (14 keys) —
-        // additive, the pre-existing twelve keep their names and order
-        assert_eq!(st.len(), 14, "exactly these keys, no churn");
+        // 34j-C1c: the participation face joins the key set (15 keys) —
+        // additive, the pre-existing fourteen keep their names and order
+        assert_eq!(st.len(), 15, "exactly these keys, no churn");
         // genesis boundary: None renders as null, never omitted
         assert_eq!(
             v.pointer("/status/state_root"),
@@ -9437,6 +9676,8 @@ mod fee_schedule_tests {
             vouch_buffer: Default::default(),
             fee_prev_base: 1000,
             fee_prev_weight: 0,
+            expected_committees: BTreeMap::new(),
+            vouch_participation: BTreeMap::new(),
             hash_to_height: HashMap::new(),
         };
         // batch 34i M2b flip: the check is LIVE. The schedule's demand at
@@ -9481,6 +9722,8 @@ mod mempool_fee_floor_tests {
             vouch_buffer: Default::default(),
             fee_prev_base: 0,
             fee_prev_weight: 0,
+            expected_committees: BTreeMap::new(),
+            vouch_participation: BTreeMap::new(),
             hash_to_height: HashMap::new(),
         }
     }
@@ -9867,6 +10110,8 @@ mod block_index_tests {
             vouch_buffer: Default::default(),
             fee_prev_base: 0,
             fee_prev_weight: 0,
+            expected_committees: BTreeMap::new(),
+            vouch_participation: BTreeMap::new(),
             hash_to_height: HashMap::new(),
         };
         let b1 = mk(1, anchor, base1);
@@ -9922,6 +10167,8 @@ mod vouch_gossip_tests {
             vouch_buffer: Default::default(),
             fee_prev_base: 0,
             fee_prev_weight: 0,
+            expected_committees: BTreeMap::new(),
+            vouch_participation: BTreeMap::new(),
             hash_to_height: HashMap::new(),
         }
     }
@@ -10080,6 +10327,8 @@ mod vouch_acceptance_tests {
             vouch_buffer: Default::default(),
             fee_prev_base: 0,
             fee_prev_weight: 0,
+            expected_committees: BTreeMap::new(),
+            vouch_participation: BTreeMap::new(),
             hash_to_height: HashMap::new(),
         }
     }
@@ -10310,6 +10559,324 @@ mod vouch_acceptance_tests {
     }
 }
 
+/// Batch 34j-C1c — the node-local vouch participation observation. Hand-held
+/// fixtures (pre-block stake table + held-row hash index) drive
+/// `observe_participation_with` with an injected activation verdict (34v
+/// seam doctrine) because the shipped `VOUCH_ACTIVATION_HEIGHT` stays None.
+/// Every path here is advisory by construction: nothing feeds consensus,
+/// state_root, or any anchor. The structural trailing-height lag is honored
+/// in the tests: a committee drawn for the CURRENT height cannot have its
+/// vouches observed yet (they ride the NEXT block), so the full-participation
+/// cases neutralize the trailing height by drawing it EMPTY (stakers below
+/// min_stake — legal state evolution).
+#[cfg(test)]
+mod vouch_participation_tests {
+    use super::*;
+    // test-seam only: the production build must not carry this import
+    use tnet_core::v03::assemble_block_with_vouch_verdict;
+    use tnet_core::{keys, START_BITS};
+
+    const TWO_T: u64 = 2_000_000_000; // >= VOUCH_MIN_STAKE_TESTNET (1 tVIDI)
+
+    /// A wide-tag address so the boundedness test can mint hundreds of
+    /// distinct participants (tag packs into bytes 1-2). Vouch-carrying
+    /// tests instead derive addresses from real keypairs (the assembled
+    /// block hashes the canonical vouch face, whose sig is length-checked).
+    fn tag_addr(tag: usize) -> [u8; 33] {
+        let mut a = [0u8; 33];
+        a[0] = 0x01;
+        a[1] = (tag >> 8) as u8;
+        a[2] = tag as u8;
+        a
+    }
+
+    fn signed_vouch(sk: &[u8], pk: &[u8], target: [u8; 32]) -> VouchV03 {
+        let mut v = VouchV03 {
+            signer: tnet_core::v03::addr_bytes_of_pk(pk),
+            block_hash: target,
+            sig: vec![],
+        };
+        tnet_core::v03::sign_vouch(sk, pk, &mut v).expect("vouch sign");
+        v
+    }
+
+    /// A fixture chain: `locked` is the PRE-block stake table, `held` the
+    /// held-row hashes (height, hash) the target resolution reads. rows stay
+    /// empty — `observe_participation_with` touches only the stake table,
+    /// the tip hash and `hash_to_height`.
+    fn part_chain(locked: &[([u8; 33], u64)], held: &[(u64, [u8; 32])]) -> Chain {
+        let mut c = Chain {
+            rows: vec![],
+            hashes: vec![],
+            state: StateV03::default(),
+            mempool: vec![],
+            mempool_ids: HashSet::new(),
+            snapshot_at: None,
+            snapshot_anchor: None,
+            vouch_buffer: Default::default(),
+            fee_prev_base: 0,
+            fee_prev_weight: 0,
+            expected_committees: BTreeMap::new(),
+            vouch_participation: BTreeMap::new(),
+            hash_to_height: HashMap::new(),
+        };
+        for (a, w) in locked {
+            c.state.locked.insert(*a, *w);
+        }
+        for (h, hash) in held {
+            c.hashes.push(*hash);
+            c.hash_to_height.insert(*hash, *h);
+        }
+        c
+    }
+
+    /// A well-formed carrying block for height `h` (seam assembly: the
+    /// shipped assemble gate stays closed). observe reads only the height
+    /// and the vouches; the vouches here are really signed so the assembly's
+    /// canonical-face hashing accepts them (the live path reaches this face
+    /// only AFTER acceptance's signature/registry/window validation).
+    fn carrying_block(prev: [u8; 32], h: u64, vouches: Vec<VouchV03>) -> BlockV03 {
+        let params = AssembleParams {
+            height: h,
+            prev,
+            ts: 1_700_000_000 + h,
+            bits: START_BITS as u8,
+            miner: [h as u8; 33],
+            state_root: None,
+            base_fee: expected_base_fee(h, 0, 0),
+            fee_burned: 0,
+        };
+        assemble_block_with_vouch_verdict(
+            &params,
+            &BodyV03 {
+                txs: vec![],
+                seals: vec![],
+                vouches,
+            },
+            true,
+        )
+        .expect("seam assemble of a carrying block")
+    }
+
+    /// The full-participation case: a known two-member committee, both
+    /// members' vouches ride the next block — vouched==expected, missed==0.
+    /// The trailing height (5) draws EMPTY (both stakers drop below
+    /// min_stake), so every counted expectation has had its chance to vouch.
+    #[test]
+    fn participation_counts_expected_and_vouched() {
+        let (sk_a, pk_a) = keys::keypair_from_seed(&[0xD1u8; 32]);
+        let (sk_b, pk_b) = keys::keypair_from_seed(&[0xD2u8; 32]);
+        let a = tnet_core::v03::addr_bytes_of_pk(&pk_a);
+        let b = tnet_core::v03::addr_bytes_of_pk(&pk_b);
+        let mut committee_ab = vec![a, b];
+        committee_ab.sort(); // the committee is a SET in address byte order
+        let (h1h, h2h, h3h, h4h) = ([0x11u8; 32], [0x22u8; 32], [0x33u8; 32], [0x44u8; 32]);
+        let mut c = part_chain(&[(a, TWO_T), (b, TWO_T)], &[(1, h1h), (2, h2h)]);
+        // h=3 commits empty: its targets (2, 1) predate the fresh tables —
+        // the boot lag is by design, and the block's own committee draws in
+        assert_eq!(c.tip_hash(), h2h, "the draw uses the parent hash");
+        let b3 = carrying_block(h2h, 3, vec![]);
+        observe_participation_with(&mut c, &b3, true);
+        assert_eq!(
+            c.expected_committees.get(&3),
+            Some(&committee_ab),
+            "k=2 over two eligible stakers draws the whole table, address order"
+        );
+        assert_eq!(c.vouch_participation[&a].expected, 1);
+        assert_eq!(c.vouch_participation[&a].vouched, 0, "targets 2/1 predate boot");
+        // block 3's hash enters the held index (the commit that followed the
+        // observation) — exactly the live commit_row ordering
+        c.hashes.push(h3h);
+        c.hash_to_height.insert(h3h, 3);
+        // h=4 carries BOTH members' vouches for target 3
+        let b4 = carrying_block(
+            h3h,
+            4,
+            vec![
+                signed_vouch(&sk_a, &pk_a, h3h),
+                signed_vouch(&sk_b, &pk_b, h3h),
+            ],
+        );
+        observe_participation_with(&mut c, &b4, true);
+        assert_eq!(c.vouch_participation[&a].expected, 2, "heights 3 and 4");
+        assert_eq!(c.vouch_participation[&a].vouched, 1, "target 3 observed");
+        // both stakers drop below min_stake: h=5 draws an EMPTY committee,
+        // so nothing new counts as expected while the target-4 vouches land
+        c.state.locked.insert(a, 0);
+        c.state.locked.insert(b, 0);
+        c.hashes.push(h4h);
+        c.hash_to_height.insert(h4h, 4);
+        let b5 = carrying_block(
+            h4h,
+            5,
+            vec![
+                signed_vouch(&sk_a, &pk_a, h4h),
+                signed_vouch(&sk_b, &pk_b, h4h),
+            ],
+        );
+        observe_participation_with(&mut c, &b5, true);
+        assert_eq!(
+            c.vouch_participation[&a],
+            Participation {
+                expected: 2,
+                vouched: 2,
+                last_height: 5
+            }
+        );
+        assert_eq!(
+            c.vouch_participation[&b],
+            Participation {
+                expected: 2,
+                vouched: 2,
+                last_height: 5
+            }
+        );
+        assert_eq!(
+            c.vouch_participation[&a].expected - c.vouch_participation[&a].vouched,
+            0,
+            "vouched==expected, missed==0"
+        );
+    }
+
+    /// The committee draws two members, only one shows up: the silent member
+    /// accrues missed, the present one squares out.
+    #[test]
+    fn missing_vouch_increments_missed() {
+        let (sk_a, pk_a) = keys::keypair_from_seed(&[0xD3u8; 32]);
+        let (_sk_b, pk_b) = keys::keypair_from_seed(&[0xD4u8; 32]);
+        let a = tnet_core::v03::addr_bytes_of_pk(&pk_a);
+        let b = tnet_core::v03::addr_bytes_of_pk(&pk_b);
+        let (h1h, h2h, h3h, h4h) = ([0x55u8; 32], [0x66u8; 32], [0x77u8; 32], [0x88u8; 32]);
+        let mut c = part_chain(&[(a, TWO_T), (b, TWO_T)], &[(1, h1h), (2, h2h)]);
+        let b3 = carrying_block(h2h, 3, vec![]);
+        observe_participation_with(&mut c, &b3, true);
+        // both drop below min_stake: heights 4+ draw empty, so the ONLY
+        // expectations on the books are height 3's
+        c.state.locked.insert(a, 0);
+        c.state.locked.insert(b, 0);
+        c.hashes.push(h3h);
+        c.hash_to_height.insert(h3h, 3);
+        c.hashes.push(h4h);
+        c.hash_to_height.insert(h4h, 4);
+        // h=4 carries only `a`'s vouch for target 3 — `b` went silent
+        let b4 = carrying_block(h4h, 4, vec![signed_vouch(&sk_a, &pk_a, h3h)]);
+        observe_participation_with(&mut c, &b4, true);
+        assert_eq!(
+            c.vouch_participation[&a],
+            Participation {
+                expected: 1,
+                vouched: 1,
+                last_height: 4
+            },
+            "the present member: missed derives 0"
+        );
+        assert_eq!(
+            c.vouch_participation[&b],
+            Participation {
+                expected: 1,
+                vouched: 0,
+                last_height: 3
+            },
+            "the silent member: missed derives 1"
+        );
+        assert_eq!(
+            c.vouch_participation[&b].expected - c.vouch_participation[&b].vouched,
+            1
+        );
+    }
+
+    /// The shipped gate stays closed: both the production entry (real
+    /// `vouches_active_at` verdict over the None height) and the seam with an
+    /// injected `false` leave zero accounting and zero state change.
+    #[test]
+    fn participation_is_dead_while_inactive() {
+        let (sk_a, pk_a) = keys::keypair_from_seed(&[0xD5u8; 32]);
+        let (sk_b, pk_b) = keys::keypair_from_seed(&[0xD6u8; 32]);
+        let a = tnet_core::v03::addr_bytes_of_pk(&pk_a);
+        let b = tnet_core::v03::addr_bytes_of_pk(&pk_b);
+        let h1h = [0x99u8; 32];
+        let mut c = part_chain(&[(a, TWO_T), (b, TWO_T)], &[(1, h1h)]);
+        let b2 = carrying_block(
+            h1h,
+            2,
+            vec![
+                signed_vouch(&sk_a, &pk_a, h1h),
+                signed_vouch(&sk_b, &pk_b, h1h),
+            ],
+        );
+        // production entry: the shipped gate verdict (None -> false at every
+        // height) — the dead path this node actually runs today
+        observe_participation(&mut c, &b2);
+        assert!(c.expected_committees.is_empty(), "zero draws recorded");
+        assert!(c.vouch_participation.is_empty(), "zero accounting");
+        // seam entry with the verdict forced off: same dead shape
+        observe_participation_with(&mut c, &b2, false);
+        assert!(c.expected_committees.is_empty());
+        assert!(c.vouch_participation.is_empty());
+    }
+
+    /// The committee window stays VOUCH_WINDOW+1 heights deep: each
+    /// observation prunes everything older than h−VOUCH_WINDOW.
+    #[test]
+    fn expected_committees_are_pruned() {
+        let staker = tag_addr(7);
+        let mut c = part_chain(&[(staker, TWO_T)], &[(1, [0x01u8; 32])]);
+        for h in 2..=5u64 {
+            let prev = *c.hashes.last().expect("held tip");
+            let bh = carrying_block(prev, h, vec![]);
+            observe_participation_with(&mut c, &bh, true);
+            let min_kept = h - VOUCH_WINDOW;
+            assert!(
+                c.expected_committees.keys().all(|k| *k >= min_kept),
+                "height {h}: nothing older than h−{VOUCH_WINDOW} survives"
+            );
+        }
+        let keys: Vec<u64> = c.expected_committees.keys().copied().collect();
+        assert_eq!(keys, vec![3, 4, 5], "exactly the last VOUCH_WINDOW+1 heights");
+        assert!(!c.expected_committees.contains_key(&2), "height 2 pruned");
+    }
+
+    /// The participation table never grows past the cap: churning staker
+    /// pairs round after round evict the least-recently-active rows, the
+    /// freshest pair always survives.
+    #[test]
+    fn participation_table_is_bounded() {
+        let mut c = part_chain(&[], &[]);
+        let cap = VOUCH_PARTICIPATION_CAP;
+        let rounds = cap / 2 + 64; // well past the cap: evictions run
+        for i in 0..rounds {
+            // each round: two fresh stakers, the old ones gone (churn)
+            c.state.locked.clear();
+            c.state.locked.insert(tag_addr(i * 2), TWO_T);
+            c.state.locked.insert(tag_addr(i * 2 + 1), TWO_T);
+            let bh = carrying_block([0xbbu8; 32], (i as u64) + 2, vec![]);
+            observe_participation_with(&mut c, &bh, true);
+            assert!(
+                c.vouch_participation.len() <= cap,
+                "round {i}: the cap binds at every step"
+            );
+        }
+        assert_eq!(c.vouch_participation.len(), cap, "the table sits at the cap");
+        let fresh1 = tag_addr((rounds - 1) * 2);
+        let fresh2 = tag_addr((rounds - 1) * 2 + 1);
+        assert_eq!(
+            c.vouch_participation[&fresh1],
+            Participation {
+                expected: 1,
+                vouched: 0,
+                last_height: rounds as u64 + 1
+            },
+            "the freshest draw survives with its own counts"
+        );
+        assert!(c.vouch_participation.contains_key(&fresh2));
+        assert!(
+            !c.vouch_participation.contains_key(&tag_addr(0)),
+            "the oldest pair evicted"
+        );
+        assert!(!c.vouch_participation.contains_key(&tag_addr(1)));
+    }
+}
+
 /// 34j-B1: governance tx kinds are refused EVERYWHERE while governance is
 /// inactive — the state-machine apply gate (production `state_transition`,
 /// the same function the live acceptance path runs) and the mempool
@@ -10332,6 +10899,8 @@ mod gov_tx_tests {
             vouch_buffer: Default::default(),
             fee_prev_base: 0,
             fee_prev_weight: 0,
+            expected_committees: BTreeMap::new(),
+            vouch_participation: BTreeMap::new(),
             hash_to_height: HashMap::new(),
         }
     }
