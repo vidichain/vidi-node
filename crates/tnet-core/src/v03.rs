@@ -1143,9 +1143,20 @@ pub fn decode_vouch_v03(buf: &[u8]) -> Result<VouchV03, String> {
     })
 }
 
-/// Vouch signature message: DOMAIN_VOUCH || signer(33B) || block_hash(32B).
+/// Vouch signature message: varint(chain_id) || DOMAIN_VOUCH || signer(33B) ||
+/// block_hash(32B) — 34w: structurally IDENTICAL to the tx face
+/// (`tx_sign_msg`: varint(chain_id) || DOMAIN_TX || body). Two layers bind a
+/// vouch to its network: the ML-DSA signing CONTEXT (keys::CTX_V03, derived
+/// from keys::NETWORK, carried inside every signature — a signature made
+/// under one network's context never verifies under another's) and, since
+/// 34w, the explicit chain_id prefix in the preimage itself, which closes the
+/// same-NETWORK-different-chain-id cross-replay face (two networks sharing a
+/// NETWORK string but not a chain id can no longer exchange vouch
+/// signatures). The wire face is untouched: the sig is still SIG_LEN bytes,
+/// so VOUCH_WIRE_BYTES / vouches_root / MAX_VOUCHES all hold.
 pub fn vouch_msg_bytes(v: &VouchV03) -> Result<Vec<u8>, String> {
-    let mut m = DOMAIN_VOUCH.as_bytes().to_vec();
+    let mut m = varint_bytes(CHAIN_ID_TESTNET);
+    m.extend_from_slice(DOMAIN_VOUCH.as_bytes());
     m.extend_from_slice(&v.signer);
     m.extend_from_slice(&v.block_hash);
     Ok(m)
@@ -4058,6 +4069,85 @@ mod tests {
         let mut bad = v.clone();
         bad.block_hash = fake_hash(2);
         assert!(!verify_vouch(&bad, &pk).unwrap());
+    }
+
+    /// 34w: the vouch preimage binds the chain id — the cross-replay proof.
+    /// A signature made over the preimage of a DIFFERENT chain id (same
+    /// NETWORK string, the exact gap 34w closes) must fail verification under
+    /// this chain's face, through BOTH the pure face (`verify_vouch`) and the
+    /// acceptance rule (`check_vouch_one`, the node's verbatim text); the
+    /// same-chain roundtrip still passes; the preimage is byte-pinned as
+    /// varint(chain_id) || DOMAIN_VOUCH || signer || block_hash — structurally
+    /// identical to the tx face.
+    #[test]
+    fn vouch_preimage_binds_chain_id_cross_replay_proof() {
+        let (sk, pk) = keys::keypair_from_seed(&[0x34u8; 32]);
+        let signer = addr_bytes_of_pk(&pk);
+        let target = fake_hash(1);
+
+        // byte pin: the preimage leads with varint(chain_id), then the domain
+        let mut v = VouchV03 {
+            signer,
+            block_hash: target,
+            sig: Vec::new(),
+        };
+        let msg = vouch_msg_bytes(&v).unwrap();
+        let prefix = varint_bytes(CHAIN_ID_TESTNET);
+        assert!(
+            msg.starts_with(&prefix),
+            "preimage must lead with varint(chain_id)"
+        );
+        assert_eq!(&msg[prefix.len()..prefix.len() + DOMAIN_VOUCH.len()], DOMAIN_VOUCH.as_bytes());
+        assert_eq!(
+            &msg[prefix.len() + DOMAIN_VOUCH.len()..],
+            &[&signer[..], &target[..]].concat()[..],
+            "preimage tail = signer(33B) || block_hash(32B)"
+        );
+
+        // same-chain roundtrip under the new preimage
+        sign_vouch(&sk, &pk, &mut v).unwrap();
+        assert!(verify_vouch(&v, &pk).unwrap());
+
+        // cross-replay: sign the preimage of a DIFFERENT chain id (2, this
+        // chain is 1), hand the signature to THIS chain's faces
+        let alt_chain_id: u64 = CHAIN_ID_TESTNET + 1;
+        assert_ne!(alt_chain_id, CHAIN_ID_TESTNET);
+        let mut alt = varint_bytes(alt_chain_id);
+        alt.extend_from_slice(DOMAIN_VOUCH.as_bytes());
+        alt.extend_from_slice(&signer);
+        alt.extend_from_slice(&target);
+        let foreign_sig = keys::sign_checked(&sk, &pk, &alt).expect("sign under foreign preimage");
+        let mut foreign = VouchV03 {
+            signer,
+            block_hash: target,
+            sig: foreign_sig,
+        };
+        // pure face: the signature does not match THIS chain's preimage
+        assert!(
+            !verify_vouch(&foreign, &pk).unwrap(),
+            "a foreign-chain-id vouch signature must not verify here"
+        );
+        // acceptance rule: the node's verbatim rule-3 text
+        let err = check_vouch_one(
+            10,
+            &foreign,
+            |a| {
+                if a == &signer {
+                    Some(pk.clone())
+                } else {
+                    None
+                }
+            },
+            |h| (h == 9).then_some(target),
+        )
+        .unwrap_err();
+        assert_eq!(err, "vouch signature invalid");
+        // and the SAME foreign sig verifies fine on its OWN chain face —
+        // the signature itself is valid, only the chain binding rejects it
+        assert!(
+            keys::verify(&pk, &alt, &foreign.sig),
+            "the foreign signature is a valid signature of the foreign preimage"
+        );
     }
 
     /// Batch 34q: the vouch cap is derived from the in-block byte budget,
