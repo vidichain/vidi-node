@@ -27,8 +27,9 @@
 //! `escrow_claimed + escrow_outstanding + escrow_burned == coinbase_miner_total`.
 
 use crate::gov::{
-    effective_height, gov_active_at, gov_param_set, gov_proposal_commitment, proposal_passes,
-    GovParams, GovProposal, GovTally, GOV_PROPOSAL_DEPOSIT, GOV_VOTE_WINDOW_BLOCKS,
+    apply_bps, check_vouch_equivocation, effective_height, gov_active_at, gov_param_set,
+    gov_proposal_commitment, proposal_passes, GovParams, GovProposal, GovTally,
+    GOV_PROPOSAL_DEPOSIT, GOV_VOTE_WINDOW_BLOCKS,
 };
 use crate::stake::MATURITY;
 use crate::v03::{
@@ -85,6 +86,10 @@ pub enum StateLeafComp {
     /// (effective_height LE8 || param_id) -> new_value: passed proposals
     /// awaiting their timelock (34j-B3). u64 leaf — the value is a u16.
     GovScheduled = 15,
+    /// (signer || target_height) -> the amount actually confiscated by a
+    /// vouch-equivocation challenge (34j-C1b). The key IS the idempotency
+    /// key: one crime, one slash, forever.
+    SlashedVouch = 16,
 }
 
 /// Full v0.3 consensus state.
@@ -140,6 +145,11 @@ pub struct StateV03 {
     /// the finalize tick, consumed (and emptied) by the effectuate tick at
     /// exactly `effective_height`.
     pub scheduled: BTreeMap<(u64, u8), u16>,
+    /// Vouch-equivocation confiscations (34j-C1b): keyed
+    /// `(signer, target_height)` -> the amount actually taken. The key is
+    /// the idempotency key (one crime, one slash); the amount records the
+    /// applied `vouch_slash_bps` at conviction time.
+    pub slashed_vouch: BTreeMap<([u8; 33], u64), u64>,
 }
 
 fn state_leaf(comp: StateLeafComp, key: &[u8], value: u64) -> [u8; 32] {
@@ -289,6 +299,11 @@ fn collect_state_leaves(st: &StateV03, legacy: bool) -> Vec<[u8; 32]> {
         let mut key = eff.to_le_bytes().to_vec();
         key.push(*param_id);
         leaves.push(state_leaf(StateLeafComp::GovScheduled, &key, *v as u64));
+    }
+    for ((signer, height), amount) in &st.slashed_vouch {
+        let mut key = signer.to_vec();
+        key.extend_from_slice(&height.to_le_bytes());
+        leaves.push(state_leaf(StateLeafComp::SlashedVouch, &key, *amount));
     }
     leaves
 }
@@ -778,12 +793,79 @@ impl StateV03 {
             );
         }
         TX_KIND_GOV_CHALLENGE => {
-            // 34j-C1a ships the WIRE face and the pure evidence check
-            // (gov::check_vouch_equivocation); the slash/reward application
-            // lands with 34j-C1b. Unreachable while GOV_ACTIVATION_HEIGHT
-            // is None — the gate above refuses first — and still
-            // fail-closed if a future height ever reaches here early.
-            return Err("gov challenge application lands in 34j-C1b".into());
+            // 34j-C1b: the slash state machine. Everything below happens on
+            // the projection — any failing step leaves no confiscation, no
+            // reward, no burn, no nonce.
+            let Some(GovOp::Challenge {
+                header_a,
+                vouch_a,
+                header_b,
+                vouch_b,
+            }) = &t.gov
+            else {
+                return Err("gov payload mismatch".into());
+            };
+            // (1) the evidence must stand on its own (pure check, verbatim
+            //     texts from gov::check_vouch_equivocation)
+            let pk_of = |a: &[u8; 33]| proj.pubkeys.get(a).cloned();
+            let (signer, height) =
+                check_vouch_equivocation(header_a, vouch_a, header_b, vouch_b, pk_of)?;
+            // (2) idempotency: one crime, one slash — the same
+            //     (signer, target_height) can never be convicted twice
+            if proj.slashed_vouch.contains_key(&(signer, height)) {
+                return Err("duplicate vouch challenge".into());
+            }
+            // (3) the base is the signer's TOTAL holdings (user ruling C,
+            //     2026-11-23): locked + balance — unlocking before the
+            //     challenge cannot shrink the crime below the balance line
+            let locked_amt = proj.locked.get(&signer).copied().unwrap_or(0);
+            let bal_amt = proj.balances.get(&signer).copied().unwrap_or(0);
+            let base = locked_amt
+                .checked_add(bal_amt)
+                .ok_or_else(|| "gov slash base overflow".to_string())?;
+            let slash = apply_bps(base, proj.gov_params.vouch_slash_bps);
+            // (4) locked first, balance makes up the rest (user ruling C).
+            //     from_balance <= balance holds by construction
+            //     (slash <= base = locked + balance); the check is
+            //     defense in depth, never the intended path.
+            let from_locked = locked_amt.min(slash);
+            let from_balance = slash - from_locked;
+            if from_balance > bal_amt {
+                return Err("insufficient holdings for vouch slash".into());
+            }
+            if from_locked > 0 {
+                *proj
+                    .locked
+                    .get_mut(&signer)
+                    .ok_or_else(|| "locked entry vanished (internal)".to_string())? -=
+                    from_locked;
+            }
+            if from_balance > 0 {
+                *proj.balances.entry(signer).or_insert(0) -= from_balance;
+            }
+            // emptied stake loses its establishment record (same rule as
+            // slash_double_seal)
+            if locked_amt - from_locked == 0 {
+                proj.locked_since.remove(&signer);
+            }
+            // (5) challenger reward out of the slash, remainder burns
+            let reward = apply_bps(slash, proj.gov_params.challenger_share_bps);
+            let burn = slash - reward;
+            if reward > 0 {
+                let cur = proj.balances.entry(t.from).or_insert(0);
+                *cur = cur
+                    .checked_add(reward)
+                    .ok_or_else(|| "balance overflow (gov challenge reward)".to_string())?;
+            }
+            if burn > 0 {
+                proj.burned = proj
+                    .burned
+                    .checked_add(burn)
+                    .ok_or_else(|| "burned overflow (gov challenge forfeit)".to_string())?;
+            }
+            // (6) the conviction is recorded even at slash = 0 (bps = 0):
+            //     the idempotency key must still bite
+            proj.slashed_vouch.insert((signer, height), slash);
         }
         TX_KIND_GOV_VOTE => {
             // 34j-B3: weights are NOT recorded here — the finalize tick
@@ -2388,6 +2470,14 @@ mod gov_state_tests {
         let mut s = StateV03::default();
         s.scheduled.insert((500, 1), 2500);
         assert_ne!(state_root_v03(&s), base, "a scheduled leaf moves the root");
+        // a confiscation record moves the root too (34j-C1b)
+        let mut v = StateV03::default();
+        v.slashed_vouch.insert((fixed_addr(0x47), 300), 200);
+        assert_ne!(
+            state_root_v03(&v),
+            base,
+            "a slashed_vouch leaf moves the root"
+        );
 
         let mut r = StateV03::default();
         r.locked_since.insert(fixed_addr(0x46), 42);
@@ -2424,7 +2514,10 @@ mod gov_lifecycle_tests {
         GOV_VOTE_WINDOW_BLOCKS,
     };
     use crate::keys;
-    use crate::v03::{addr_bytes_of_pk, tx_id_v03, TX_KIND_GOV_PROPOSE, TX_KIND_GOV_VOTE};
+    use crate::v03::{
+        addr_bytes_of_pk, header_hash_v03, sign_vouch, tx_id_v03, HeaderV03, VouchV03,
+        TX_KIND_GOV_PROPOSE, TX_KIND_GOV_VOTE,
+    };
 
     /// local copy of the sibling tests-module helper (module-private there)
     fn fixed_addr(tag: u8) -> [u8; 33] {
@@ -2965,6 +3058,280 @@ mod gov_lifecycle_tests {
         assert_eq!(x.gov_params.vouch_slash_bps, 1500);
         assert!(x.proposals.is_empty() && x.scheduled.is_empty());
     }
+
+    /// 34j-C1b evidence fixture: a genuine equivocation by the key at
+    /// `seed`, packaged as a challenge tx from the fixed challenger. The
+    /// signer's address, the target height and the registered pk come back
+    /// for state setup and assertions.
+    fn challenge_evidence(
+        seed: u8,
+        challenger: [u8; 33],
+        nonce: u64,
+    ) -> (crate::v03::TxV03, [u8; 33], u64, Vec<u8>) {
+        let mk_header = |prev_byte: u8| crate::v03::HeaderV03 {
+            height: 300,
+            prev: {
+                use sha2::{Digest, Sha256};
+                Sha256::digest([prev_byte]).into()
+            },
+            ts: 1_700_000_000 + 300,
+            bits: 4,
+            unit: crate::v03::UnitV03 {
+                seed: [prev_byte; 32],
+                nonce: 0,
+                prompt_sha: [0u8; 32],
+                toks: vec![0, 0, 0, 0],
+                logits_digest: [0u8; 32],
+                pow_digest: [0u8; 32],
+            },
+            miner: fixed_addr(0x71),
+            tx_count: 0,
+            tx_root: [0u8; 32],
+            state_root: None,
+            seals_count: 0,
+            seals_root: [0u8; 32],
+            vouches_count: 0,
+            vouches_root: [0u8; 32],
+            base_fee: 0,
+            fee_burned: 0,
+        };
+        let (sk, pk) = keys::keypair_from_seed(&[seed; 32]);
+        let signer = addr_bytes_of_pk(&pk);
+        let ha = mk_header(1);
+        let hb = mk_header(2);
+        let mut va = VouchV03 {
+            signer,
+            block_hash: header_hash_v03(&ha).expect("hash a"),
+            sig: Vec::new(),
+        };
+        crate::v03::sign_vouch(&sk, &pk, &mut va).expect("sign a");
+        let mut vb = VouchV03 {
+            signer,
+            block_hash: header_hash_v03(&hb).expect("hash b"),
+            sig: Vec::new(),
+        };
+        crate::v03::sign_vouch(&sk, &pk, &mut vb).expect("sign b");
+        let t = crate::v03::TxV03 {
+            kind: TX_KIND_GOV_CHALLENGE,
+            from: challenger,
+            nonce,
+            fee: 0,
+            to: [0u8; 33],
+            amount: 0,
+            ops: vec![],
+            gov: Some(GovOp::Challenge {
+                header_a: ha,
+                vouch_a: va,
+                header_b: hb,
+                vouch_b: vb,
+            }),
+            first_pk: None,
+            sig: Vec::new(),
+        };
+        (t, signer, 300, pk)
+    }
+
+    /// The core C ruling (user verdict 2026-11-23): the slash base is the
+    /// signer's TOTAL holdings. locked=1000 + balance=1000 at bps=1000 ->
+    /// slash=200, taken locked-first (100 from locked, 100 from balance);
+    /// the challenger's share leaves the remainder to burn; the signer's
+    /// stake is not emptied, so its locked_since record survives.
+    #[test]
+    fn challenge_slashes_total_holdings() {
+        let challenger = fixed_addr(0x60);
+        let (tx, signer, height, _pk) = challenge_evidence(0xD1, challenger, 0);
+        let mut st = StateV03::default();
+        // the challenger (tx.from) must pass the registry pre-check too
+        st.pubkeys.insert(challenger, Vec::new());
+        st.pubkeys.insert(signer, {
+            let (_s, p) = keys::keypair_from_seed(&[0xD1; 32]);
+            p
+        });
+        st.balances.insert(signer, 2000); // total holdings: 1000 locked + 1000 balance
+        lock_at(&mut st, &signer, 0, 1000, 50);
+        st.apply_tx_with_gov_verdict(100, &tx, 0, &fixed_addr(0x10), true)
+            .expect("challenge applies");
+        assert_eq!(st.slashed_vouch.get(&(signer, height)), Some(&200));
+        assert_eq!(
+            st.locked.get(&signer).copied(),
+            Some(800),
+            "locked covers the whole slash first (min(1000, 200))"
+        );
+        assert_eq!(
+            st.balances.get(&signer).copied(),
+            Some(1000),
+            "balance only makes up what locked cannot cover"
+        );
+        assert_eq!(
+            st.locked_since.get(&signer).copied(),
+            Some(50),
+            "stake not emptied: the establishment record survives"
+        );
+        // reward = apply_bps(200, challenger_share_bps=1000) = 20; burn = 180
+        assert_eq!(st.balances.get(&challenger).copied(), Some(20));
+        assert_eq!(st.burned, 180);
+    }
+
+    /// The reason ruling C exists: unlocking EVERYTHING before the challenge
+    /// cannot escape — the base falls back to the balance and the whole
+    /// slash lands on it.
+    #[test]
+    fn unlock_before_challenge_still_slashes_balance() {
+        let challenger = fixed_addr(0x60);
+        let (tx, signer, height, _pk) = challenge_evidence(0xD2, challenger, 0);
+        let mut st = StateV03::default();
+        // the challenger (tx.from) must pass the registry pre-check too
+        st.pubkeys.insert(challenger, Vec::new());
+        st.pubkeys.insert(signer, {
+            let (_s, p) = keys::keypair_from_seed(&[0xD2; 32]);
+            p
+        });
+        st.balances.insert(signer, 6000);
+        lock_at(&mut st, &signer, 0, 1000, 50);
+        unlock_at(&mut st, &signer, 1, 1000, 80);
+        assert_eq!(st.locked.get(&signer).copied(), Some(0));
+        assert_eq!(st.locked_since.get(&signer).copied(), None);
+        st.apply_tx_with_gov_verdict(100, &tx, 0, &fixed_addr(0x10), true)
+            .expect("challenge applies");
+        // base = 0 locked + 5000 balance -> slash = 500, ALL from balance
+        assert_eq!(st.slashed_vouch.get(&(signer, height)), Some(&500));
+        assert_eq!(st.locked.get(&signer).copied(), Some(0), "nothing to lock-take");
+        assert_eq!(
+            st.balances.get(&signer).copied(),
+            Some(4500),
+            "the full slash came off the balance"
+        );
+        assert_eq!(st.balances.get(&challenger).copied(), Some(50));
+        assert_eq!(st.burned, 450);
+        assert_eq!(st.locked_since.get(&signer).copied(), None);
+    }
+
+    /// One crime, one slash: resubmitting the same (signer, height)
+    /// evidence is refused verbatim and changes nothing.
+    #[test]
+    fn challenge_is_idempotent() {
+        let challenger = fixed_addr(0x60);
+        let (tx, signer, height, pk) = challenge_evidence(0xD3, challenger, 0);
+        let mut st = StateV03::default();
+        st.pubkeys.insert(challenger, Vec::new());
+        st.pubkeys.insert(signer, pk);
+        st.balances.insert(signer, 1000);
+        lock_at(&mut st, &signer, 0, 1000, 50);
+        st.apply_tx_with_gov_verdict(100, &tx, 0, &fixed_addr(0x10), true)
+            .expect("first conviction");
+        let before = st.clone();
+        // same evidence, fresh challenger, nonce advanced (the convicts'
+        // state must be irrelevant to the refusal)
+        let (tx2, signer2, height2, _pk2) = challenge_evidence(0xD3, challenger, 1);
+        assert_eq!((signer2, height2), (signer, height), "same crime rebuilt");
+        assert_eq!(
+            st.apply_tx_with_gov_verdict(110, &tx2, 0, &fixed_addr(0x10), true)
+                .unwrap_err(),
+            "duplicate vouch challenge"
+        );
+        assert_eq!(st, before, "the refused replay changes nothing");
+    }
+
+    /// Every negative rides the pure check's verbatim texts through the
+    /// apply arm: unregistered signer / broken signature / heights differ /
+    /// identical hash / (duplicate covered by its own test).
+    #[test]
+    fn challenge_negatives_verbatim() {
+        let challenger = fixed_addr(0x60);
+        // unregistered signer: the evidence's key never enters pubkeys
+        let (tx, _signer, _h, _pk) = challenge_evidence(0xD5, challenger, 0);
+        let mut st = StateV03::default();
+        st.pubkeys.insert(challenger, Vec::new());
+        st.balances.insert(fixed_addr(0x71), 1000);
+        assert_eq!(
+            st.apply_tx_with_gov_verdict(100, &tx, 0, &fixed_addr(0x10), true)
+                .unwrap_err(),
+            "unregistered vouch signer"
+        );
+        // broken signature
+        let (mut tx, signer, _h, _pk) = challenge_evidence(0xD6, challenger, 0);
+        let mut st2 = StateV03::default();
+        st2.pubkeys.insert(challenger, Vec::new());
+        st2.pubkeys.insert(signer, {
+            let (_s, p) = keys::keypair_from_seed(&[0xD6; 32]);
+            p
+        });
+        if let Some(GovOp::Challenge { vouch_a, .. }) = &mut tx.gov {
+            vouch_a.sig[0] ^= 0x01;
+        }
+        assert_eq!(
+            st2.apply_tx_with_gov_verdict(100, &tx, 0, &fixed_addr(0x10), true)
+                .unwrap_err(),
+            "vouch signature invalid"
+        );
+        // heights differ: header B binds its own hash at another height
+        let (mut tx, signer3, _h, pk3) = challenge_evidence(0xD7, challenger, 0);
+        let mut st3 = StateV03::default();
+        st3.pubkeys.insert(challenger, Vec::new());
+        st3.pubkeys.insert(signer3, pk3);
+        {
+            let Some(GovOp::Challenge { header_b, vouch_b, .. }) = &mut tx.gov else {
+                unreachable!()
+            };
+            header_b.height = 200;
+            vouch_b.block_hash = header_hash_v03(header_b).expect("hash at 200");
+            // re-sign honestly with the same deterministic key
+            let (sk3, pk3b) = keys::keypair_from_seed(&[0xD7; 32]);
+            let mut vb = VouchV03 {
+                signer: addr_bytes_of_pk(&pk3b),
+                block_hash: vouch_b.block_hash,
+                sig: Vec::new(),
+            };
+            crate::v03::sign_vouch(&sk3, &pk3b, &mut vb).expect("re-sign");
+            vouch_b.sig = vb.sig;
+        }
+        assert_eq!(
+            st3.apply_tx_with_gov_verdict(100, &tx, 0, &fixed_addr(0x10), true)
+                .unwrap_err(),
+            "vouch equivocation: heights differ"
+        );
+        // identical hash: header B replaced by a copy of A, vouch B over it
+        let (mut tx, signer4, _h, pk4) = challenge_evidence(0xD8, challenger, 0);
+        let mut st4 = StateV03::default();
+        st4.pubkeys.insert(challenger, Vec::new());
+        st4.pubkeys.insert(signer4, pk4);
+        {
+            let Some(GovOp::Challenge { header_a, vouch_a, header_b, vouch_b }) = &mut tx.gov
+            else {
+                unreachable!()
+            };
+            *header_b = header_a.clone();
+            vouch_b.block_hash = vouch_a.block_hash;
+        }
+        assert_eq!(
+            st4.apply_tx_with_gov_verdict(100, &tx, 0, &fixed_addr(0x10), true)
+                .unwrap_err(),
+            "vouch equivocation: identical block hash"
+        );
+    }
+
+    /// The whole conviction flow replayed twice from scratch yields
+    /// byte-identical states.
+    #[test]
+    fn challenge_replay_is_identical() {
+        let build = || -> StateV03 {
+            let challenger = fixed_addr(0x60);
+            let (tx, signer, _height, pk) = challenge_evidence(0xD9, challenger, 0);
+            let mut st = StateV03::default();
+            st.pubkeys.insert(challenger, Vec::new());
+            st.pubkeys.insert(signer, pk);
+            st.balances.insert(signer, 1000);
+            lock_at(&mut st, &signer, 0, 1000, 50);
+            st.apply_tx_with_gov_verdict(100, &tx, 0, &fixed_addr(0x10), true)
+                .expect("challenge applies");
+            st
+        };
+        let x = build();
+        let y = build();
+        assert_eq!(x, y, "two independent conviction runs agree byte-for-byte");
+        assert_eq!(state_root_v03(&x), state_root_v03(&y));
+    }
+
 
     /// The commitment of a proposal binds the voter set (the finalize reads
     /// weights from state, but the leaf still witnesses WHO voted and in

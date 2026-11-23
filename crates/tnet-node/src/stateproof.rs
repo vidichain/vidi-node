@@ -201,6 +201,15 @@ pub fn gov_scheduled_leaf(effective_height: u64, param_id: u8, new_value: u64) -
     account_leaf(StateLeafComp::GovScheduled, &key, new_value)
 }
 
+/// Vouch-equivocation confiscation leaf (tag 16, 34j-C1b): key = signer(33)
+/// || target_height LE8, value = the amount actually taken (u64 LE).
+pub fn slashed_vouch_leaf(signer: &[u8; 33], target_height: u64, amount: u64) -> [u8; 32] {
+    let mut key = Vec::with_capacity(41);
+    key.extend_from_slice(signer);
+    key.extend_from_slice(&target_height.to_le_bytes());
+    account_leaf(StateLeafComp::SlashedVouch, &key, amount)
+}
+
 /// The three fixed GovParams keys in canonical leaf order.
 pub const GOV_PARAM_KEYS: [&[u8]; 3] = [
     b"vouch_slash_bps",
@@ -284,6 +293,10 @@ pub fn state_leaves(st: &StateV03) -> Vec<[u8; 32]> {
     for ((eff, param_id), v) in &st.scheduled {
         leaves.push(gov_scheduled_leaf(*eff, *param_id, *v as u64));
     }
+    // tag 16 (34j-C1b): vouch-equivocation confiscations
+    for ((signer, height), amount) in &st.slashed_vouch {
+        leaves.push(slashed_vouch_leaf(signer, *height, *amount));
+    }
     leaves
 }
 
@@ -347,6 +360,10 @@ pub fn state_leaves_legacy(st: &StateV03) -> Vec<[u8; 32]> {
     // tag 15 (34j-B3): passed proposals awaiting their timelock
     for ((eff, param_id), v) in &st.scheduled {
         leaves.push(gov_scheduled_leaf(*eff, *param_id, *v as u64));
+    }
+    // tag 16 (34j-C1b): vouch-equivocation confiscations
+    for ((signer, height), amount) in &st.slashed_vouch {
+        leaves.push(slashed_vouch_leaf(signer, *height, *amount));
     }
     leaves
 }

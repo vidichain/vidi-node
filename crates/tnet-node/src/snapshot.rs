@@ -121,6 +121,10 @@ struct StateWire {
     /// declaration order); a B2 envelope fails at its now-unknown
     /// `yes_stake`/`no_stake` proposal fields.
     scheduled: Vec<(u64, u8, u16)>,
+    /// vouch-equivocation confiscations: (signer, target_height, amount)
+    /// — 34j-C1b. Appended after the B3 fields; a B3 envelope fails at its
+    /// missing `slashed_vouch` field.
+    slashed_vouch: Vec<(String, u64, u64)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -233,6 +237,11 @@ fn state_to_wire(st: &StateV03) -> StateWire {
             .iter()
             .map(|((eff, pid), v)| (*eff, *pid, *v))
             .collect(),
+        slashed_vouch: st
+            .slashed_vouch
+            .iter()
+            .map(|((a, h), v)| (hex_encode(a), *h, *v))
+            .collect(),
     }
 }
 
@@ -335,6 +344,9 @@ fn wire_to_state(w: StateWire) -> Result<StateV03, String> {
             return Err(format!("scheduled entry names unknown gov param id {pid}"));
         }
         st.scheduled.insert((eff, pid), v);
+    }
+    for (a, h, v) in w.slashed_vouch {
+        st.slashed_vouch.insert((addr_of_hex(&a)?, h), v);
     }
     Ok(st)
 }
@@ -577,6 +589,8 @@ mod tests {
         st.locked_since.insert(addr(1), 3_950);
         // 34j-B3: one scheduled timelock entry
         st.scheduled.insert((4_030, 1), 5000);
+        // 34j-C1b: one vouch-equivocation confiscation
+        st.slashed_vouch.insert((addr(3), 300), 777);
         st
     }
 
@@ -587,7 +601,7 @@ mod tests {
         let dec = decode_snapshot(&enc, None).expect("decode");
         assert_eq!(dec.height, 50);
         assert_eq!(dec.state_root, state_root_v03(&st));
-        assert_eq!(dec.state, st, "all 21 fields must survive the roundtrip");
+        assert_eq!(dec.state, st, "all 22 fields must survive the roundtrip");
         // deterministic: a second encode is byte-identical
         assert_eq!(encode_snapshot(50, &st).expect("encode 2"), enc);
     }
@@ -608,6 +622,7 @@ mod tests {
         assert_eq!(dec.state.locked_since.get(&addr(1)), Some(&3_950));
         assert_eq!(dec.state.gov_params.vouch_slash_bps, 2500);
         assert_eq!(dec.state.scheduled.get(&(4_030, 1)), Some(&5000));
+        assert_eq!(dec.state.slashed_vouch.get(&(addr(3), 300)), Some(&777));
         // and the commitment recomputed from the DECODED proposal equals the
         // one computed pre-encode (the wire preserves the commitment input)
         let orig = st.proposals.get(&[0xABu8; 32]).unwrap();

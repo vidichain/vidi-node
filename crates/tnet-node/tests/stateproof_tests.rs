@@ -20,9 +20,9 @@ use stateproof::{
     account_leaf, account_leaf_index, account_proof, balance_leaf, burned_leaf, escrow_leaf,
     escrow_leaf_index, fee_pool_leaf, gov_param_leaf, gov_proposal_leaf, gov_scheduled_leaf,
     locked_leaf, locked_since_leaf, nonce_leaf, pool_leaf, prove_account, prove_escrow_entry,
-    prove_unlocking_entry, pubkey_leaf, sealed_leaf, slashed_leaf, state_leaves,
-    state_leaves_legacy, unlocking_leaf, unlocking_leaf_index, verify_account_proof,
-    verify_proof, AccountField, GOV_PARAM_KEYS,
+    prove_unlocking_entry, pubkey_leaf, sealed_leaf, slashed_leaf, slashed_vouch_leaf,
+    state_leaves, state_leaves_legacy, unlocking_leaf, unlocking_leaf_index,
+    verify_account_proof, verify_proof, AccountField, GOV_PARAM_KEYS,
 };
 use tnet_core::keys;
 use tnet_core::state_v03::{state_root_v03, state_root_v03_legacy, StateLeafComp, StateV03};
@@ -130,6 +130,8 @@ fn synthetic_state() -> StateV03 {
     st.locked_since.insert(a1, 400);
     // tag 15 (34j-B3): one scheduled timelock entry
     st.scheduled.insert((900, 2), 4999);
+    // tag 16 (34j-C1b): one vouch-equivocation confiscation
+    st.slashed_vouch.insert((a3, 300), 777);
     st
 }
 
@@ -176,8 +178,8 @@ fn synthetic_state_root_bit_identical_and_leaves_match_encodings() {
     // 2 balances (a3's zero balance holds no leaf under P2) + 2 locked
     // + 2 nonces + 3 unlocking + pool + burned + 3 escrow + 2 pubkeys
     // + 3 sealed + 1 slashed + 1 double-seal + fee_pool + 3 GovParams
-    // + 1 proposal + 1 locked_since + 1 scheduled
-    assert_eq!(leaves.len(), 28);
+    // + 1 proposal + 1 locked_since + 1 scheduled + 1 confiscation
+    assert_eq!(leaves.len(), 29);
     assert_eq!(
         merkle_root(&leaves),
         state_root_v03(&st),
@@ -275,6 +277,8 @@ fn synthetic_state_root_bit_identical_and_leaves_match_encodings() {
     assert_eq!(leaves[26], locked_since_leaf(&fixed_addr(0xA1), 400));
     // tag 15 at 27 (34j-B3): the scheduled timelock entry
     assert_eq!(leaves[27], gov_scheduled_leaf(900, 2, 4999));
+    // tag 16 at 28 (34j-C1b): the confiscation leaf
+    assert_eq!(leaves[28], slashed_vouch_leaf(&fixed_addr(0xC3), 300, 777));
 }
 
 /// Structural finding pin: conservation counters (fee_burned_total here) are
@@ -363,8 +367,8 @@ fn every_account_proof_roundtrips() {
     let legacy_leaves = state_leaves_legacy(&st);
     assert_eq!(
         legacy_leaves.len(),
-        29,
-        "the legacy face keeps the zero leaf (+ the gov leaves): live 28 + the zero balance"
+        30,
+        "the legacy face keeps the zero leaf (+ the gov leaves): live 29 + the zero balance"
     );
     assert_eq!(legacy_leaves[2], balance_leaf(&a3, 0));
     let legacy_proof = account_proof(&legacy_leaves, 2).unwrap();
@@ -477,7 +481,7 @@ fn missing_accounts_fail_closed() {
     let err = prove_unlocking_entry(&st, &a2, 50).unwrap_err();
     assert!(err.contains("missing entry"), "{err}");
     // out-of-range / empty sequences
-    let err = account_proof(&state_leaves(&st), 28).unwrap_err();
+    let err = account_proof(&state_leaves(&st), 29).unwrap_err();
     assert!(err.contains("out of range"), "{err}");
     let err = account_proof(&[], 0).unwrap_err();
     assert!(err.contains("empty"), "{err}");
