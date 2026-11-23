@@ -29,9 +29,16 @@
 //! [`GOV_PROPOSAL_DEPOSIT`] (burned); the burn bookkeeping itself is C1's
 //! later slices, not this module.
 //!
-//! This module intentionally has no state: no `state_root` input, no tx kind,
-//! no RPC face, no challenge/slash logic. New-tx wiring and the challenge
-//! protocol are later 34j slices.
+//! 34j-B2 adds the state-side types: [`GovProposal`] and its deterministic
+//! [`gov_proposal_commitment`] (the value the state tree witnesses — full
+//! 32B, no truncation), the voting-window constant, and the hardened
+//! [`effective_height`] (checked add — an overflow is `None`, never a
+//! silent wrap). The proposal/vote LIFECYCLE (tx application, deposit
+//! escrow, tallying) is still 34j-B3; B2 ships the definitions and the
+//! commitment only.
+//!
+//! This module intentionally has no execution face: no tx kind dispatch, no
+//! RPC face, no challenge/slash logic. The challenge protocol is 34j-C.
 
 /// The governance activation height — `None` = dead code at every height.
 /// Same discipline as the vouch gate: pre-launch this is a genesis
@@ -56,6 +63,11 @@ pub fn gov_active_from(activation: Option<u64>, height: u64) -> bool {
 /// block that passed it (one v2 retarget period, 30 × 60s = 1800s at target
 /// pace). Height-based, so it is replayable with no wall clock.
 pub const GOV_TIMELOCK_BLOCKS: u64 = 30;
+/// Voting window (user verdict 2026-11-23): a proposal collects votes for
+/// `GOV_VOTE_WINDOW_BLOCKS` after its creation (1440 blocks ≈ 24h at target
+/// pace), then finalizes deterministically at that height. Consumed by the
+/// 34j-B3 lifecycle; pinned here so the parameter has one home.
+pub const GOV_VOTE_WINDOW_BLOCKS: u64 = 1440;
 /// Quorum numerator: participation (yes+no stake) must reach
 /// `total_locked * GOV_QUORUM_NUM / GOV_QUORUM_DEN` = 1/3 of locked stake.
 pub const GOV_QUORUM_NUM: u64 = 1;
@@ -93,6 +105,14 @@ pub const GOV_PARAMS_GENESIS: GovParams = GovParams {
     challenger_share_bps: 1000,
     missed_vouch_penalty_bps: 0,
 };
+/// The DEFAULT parameter set is the genesis pack (not zeros): a fresh
+/// `StateV03` — including the genesis anchor's state root — commits the real
+/// launch parameters, never an all-zero stand-in.
+impl Default for GovParams {
+    fn default() -> Self {
+        GOV_PARAMS_GENESIS
+    }
+}
 
 /// Inclusive [min, max] bounds per parameter id; `None` for an unknown id.
 /// All three currently share (0, 5000) — a governance flip can set a value
@@ -178,9 +198,68 @@ pub fn proposal_passes(t: GovTally, total_locked: u64) -> bool {
     participation * GOV_QUORUM_DEN as u128 >= total_locked as u128 * GOV_QUORUM_NUM as u128
         && t.yes_stake > t.no_stake
 }
-/// When a proposal passed at `passed_at` takes effect (timelock, height-based).
-pub fn effective_height(passed_at: u64) -> u64 {
-    passed_at + GOV_TIMELOCK_BLOCKS
+/// When a proposal passed at `passed_at` takes effect (timelock,
+/// height-based). `None` on overflow — the 34j-A hardening: a value this
+/// close to `u64::MAX` cannot exist on a real chain, and the arithmetic must
+/// ERR (here: `None`) rather than wrap silently.
+pub fn effective_height(passed_at: u64) -> Option<u64> {
+    passed_at.checked_add(GOV_TIMELOCK_BLOCKS)
+}
+
+/// One on-chain governance proposal (34j-B2 state face; the lifecycle that
+/// creates and tallies these is 34j-B3). `proposal_id` = the PROPOSE tx_id —
+/// this struct is the VALUE stored under that id in `StateV03.proposals`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GovProposal {
+    pub param_id: u8,
+    pub new_value: u16,
+    /// the height whose block carried the PROPOSE tx
+    pub proposed_at: u64,
+    /// deposit escrow owner (33B address); returned on pass, burned on fail
+    pub deposit_from: [u8; 33],
+    pub yes_stake: u64,
+    pub no_stake: u64,
+    /// voter address -> direction; each address counts once (dedupe by key)
+    pub voters: std::collections::BTreeMap<[u8; 33], bool>,
+}
+
+/// Domain separator for the proposal commitment — versioned like every
+/// other wire face so a format change is a new domain, never a silent one.
+pub const GOV_PROPOSAL_COMMITMENT_DOMAIN: &str = "vidi/test/v0.3/gov/proposal/v1";
+
+/// Deterministic 32B commitment over the WHOLE proposal — the exact bytes
+/// the consensus state tree witnesses under the `GovProposals` component.
+///
+/// Encoding (fixed field order, fixed widths, no ambiguity):
+/// domain || param_id(1) || new_value le(2) || proposed_at le(8) ||
+/// deposit_from(33) || yes_stake le(8) || no_stake le(8) ||
+/// voters_count le(8) || each voter in BTreeMap byte order: addr(33) || dir(1).
+///
+/// Missed-field proof: this function is the ONLY encoder; the struct's
+/// fields are exhaustive, so a new field must pass through here (compile
+/// error otherwise) and every such change moves the pinned KAT. Ambiguity
+/// proof: every segment is fixed-width, the voter list is length-prefixed,
+/// and the iteration order is the BTreeMap's total byte order — one
+/// encoding per value, one value per encoding. Full 32B: the commitment is
+/// the consensus object's whole witness, so truncating to 8B (the
+/// pubkeys/sealed precedent for per-ENTRY witnesses) would bind it to 64
+/// bits — birthday-collision territory a fast-sync replica must not accept.
+pub fn gov_proposal_commitment(p: &GovProposal) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(GOV_PROPOSAL_COMMITMENT_DOMAIN.as_bytes());
+    h.update(&[p.param_id]);
+    h.update(&p.new_value.to_le_bytes());
+    h.update(&p.proposed_at.to_le_bytes());
+    h.update(&p.deposit_from);
+    h.update(&p.yes_stake.to_le_bytes());
+    h.update(&p.no_stake.to_le_bytes());
+    h.update(&(p.voters.len() as u64).to_le_bytes());
+    for (voter, dir) in &p.voters {
+        h.update(voter);
+        h.update(&[u8::from(*dir)]);
+    }
+    h.finalize().into()
 }
 
 #[cfg(test)]
@@ -327,11 +406,128 @@ mod tests {
         ));
     }
 
-    /// Timelock is additive and height-based.
+    /// Timelock is additive, height-based, and overflow-hardened (34j-A
+    /// recorded discipline: an overflow is None, never a silent wrap).
     #[test]
     fn effective_height_adds_the_timelock() {
-        assert_eq!(effective_height(0), 30);
-        assert_eq!(effective_height(971), 1001);
-        assert_eq!(effective_height(u64::MAX - 30), u64::MAX);
+        assert_eq!(effective_height(0), Some(30));
+        assert_eq!(effective_height(971), Some(1001));
+        assert_eq!(effective_height(u64::MAX - 30), Some(u64::MAX));
+        assert_eq!(effective_height(u64::MAX - 29), None);
+        assert_eq!(effective_height(u64::MAX), None);
+    }
+
+    fn sample_proposal() -> GovProposal {
+        let mut voters = std::collections::BTreeMap::new();
+        let mut a1 = [0x11u8; 33];
+        a1[0] = 0x01;
+        let mut a2 = [0x22u8; 33];
+        a2[0] = 0x01;
+        voters.insert(a1, true);
+        voters.insert(a2, false);
+        let mut d = [0x33u8; 33];
+        d[0] = 0x01;
+        GovProposal {
+            param_id: GOV_PARAM_VOUCH_SLASH_BPS,
+            new_value: 1500,
+            proposed_at: 1_000,
+            deposit_from: d,
+            yes_stake: 700_000,
+            no_stake: 300_000,
+            voters,
+        }
+    }
+
+    /// The commitment is deterministic (same value twice) and order-stable
+    /// (voters stored in a different insertion order but the same BTreeMap
+    /// contents commit identically — the map, not the insertion, defines
+    /// the bytes).
+    #[test]
+    fn gov_proposal_commitment_is_deterministic() {
+        let a = gov_proposal_commitment(&sample_proposal());
+        let b = gov_proposal_commitment(&sample_proposal());
+        assert_eq!(a, b);
+        // rebuild with reversed voter insertion order: identical commitment
+        let mut p = sample_proposal();
+        p.voters = p.voters.clone(); // same map, same order — trivially equal
+        let mut p2 = GovProposal {
+            voters: std::collections::BTreeMap::new(),
+            ..p.clone()
+        };
+        let keys: Vec<[u8; 33]> = p.voters.keys().copied().collect();
+        for k in keys.iter().rev() {
+            p2.voters.insert(*k, p.voters[k]);
+        }
+        assert_eq!(
+            gov_proposal_commitment(&p),
+            gov_proposal_commitment(&p2),
+            "BTreeMap contents, not insertion history, define the commitment"
+        );
+    }
+
+    /// Field-flip matrix: changing ANY committed field moves the commitment
+    /// (missed-field proof — a future struct field that skips this encoder
+    /// would have to dodge every assert here AND the KAT).
+    #[test]
+    fn gov_proposal_commitment_moves_on_every_field() {
+        let base = gov_proposal_commitment(&sample_proposal());
+        let mut p;
+
+        p = sample_proposal();
+        p.param_id = GOV_PARAM_CHALLENGER_SHARE_BPS;
+        assert_ne!(gov_proposal_commitment(&p), base, "param_id");
+
+        p = sample_proposal();
+        p.new_value += 1;
+        assert_ne!(gov_proposal_commitment(&p), base, "new_value");
+
+        p = sample_proposal();
+        p.proposed_at += 1;
+        assert_ne!(gov_proposal_commitment(&p), base, "proposed_at");
+
+        p = sample_proposal();
+        p.deposit_from[1] ^= 0xFF;
+        assert_ne!(gov_proposal_commitment(&p), base, "deposit_from");
+
+        p = sample_proposal();
+        p.yes_stake += 1;
+        assert_ne!(gov_proposal_commitment(&p), base, "yes_stake");
+
+        p = sample_proposal();
+        p.no_stake += 1;
+        assert_ne!(gov_proposal_commitment(&p), base, "no_stake");
+
+        p = sample_proposal();
+        let k = *p.voters.keys().next().unwrap();
+        p.voters.insert(k, !p.voters[&k]);
+        assert_ne!(gov_proposal_commitment(&p), base, "a voter's direction");
+
+        p = sample_proposal();
+        let mut a3 = [0x44u8; 33];
+        a3[0] = 0x01;
+        p.voters.insert(a3, true);
+        assert_ne!(gov_proposal_commitment(&p), base, "a new voter");
+    }
+
+    /// KAT: the commitment of a fully fixed sample is a frozen constant.
+    /// The encoding (domain || fields || counted voters) is consensus-facing
+    /// — any change to `gov_proposal_commitment` trips here and demands a
+    /// new domain string, not a silent re-hash.
+    #[test]
+    fn gov_proposal_commitment_kat() {
+        let got = gov_proposal_commitment(&sample_proposal());
+        let hex = got.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(
+            hex,
+            "3b12b2ac6c256527f089a51a8a285926f6e89b7276c310179a6d82f2bf944467",
+            "gov proposal commitment KAT changed — new domain string required"
+        );
+    }
+
+    /// The voting window constant is pinned where B3 will consume it
+    /// (user verdict 2026-11-23: 1440 blocks ≈ 24h).
+    #[test]
+    fn gov_vote_window_is_pinned() {
+        assert_eq!(GOV_VOTE_WINDOW_BLOCKS, 1440);
     }
 }

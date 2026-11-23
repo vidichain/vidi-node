@@ -26,7 +26,7 @@
 //! Conservation (SPEC-2, full identity incl. outstanding):
 //! `escrow_claimed + escrow_outstanding + escrow_burned == coinbase_miner_total`.
 
-use crate::gov::gov_active_at;
+use crate::gov::{gov_active_at, gov_proposal_commitment, GovParams, GovProposal};
 use crate::stake::MATURITY;
 use crate::v03::{
     coinbase_for, merkle_root, tx_weight, BatchOp, SealRelease, SealedRange, DOMAIN_STATE_LEAF,
@@ -50,7 +50,9 @@ pub fn zero_addr() -> [u8; 33] {
     [0u8; 33]
 }
 
-/// state_root component tags (spec §2.5; pinned order).
+/// state_root component tags (spec §2.5; pinned order). 12-14 are the
+/// governance components (34j-B2) — appended after the pre-existing tags so
+/// the pre-gov leaf sequence is a prefix of the new one.
 #[derive(Clone, Copy)]
 pub enum StateLeafComp {
     Balances = 1,
@@ -64,6 +66,19 @@ pub enum StateLeafComp {
     Sealed = 9,
     Slashed = 10,
     FeePool = 11,
+    /// three fixed-key scalar leaves (never bundled into one packed leaf:
+    /// each parameter stays independently auditable, and the genesis
+    /// missed=0 remains an explicit leaf)
+    GovParams = 12,
+    /// one leaf per open proposal; the value is the proposal's FULL 32B
+    /// commitment (`gov_proposal_commitment`) — consensus-object witnesses
+    /// are never truncated (the 8B faces of Pubkeys/Sealed are per-entry
+    /// helpers, a different trust level)
+    GovProposals = 13,
+    /// addr -> the height the CURRENT locked amount was established at;
+    /// reset on every locked increase, kept on partial decrease, removed
+    /// when locked empties (see the StateV03.locked_since doc)
+    LockedSince = 14,
 }
 
 /// Full v0.3 consensus state.
@@ -96,6 +111,24 @@ pub struct StateV03 {
     pub fee_pool: u64,
     /// cumulative burned base charges (header fee_burned sums to this)
     pub fee_burned_total: u64,
+    /// the governable parameters (34j-B2). Default = [`crate::gov::GOV_PARAMS_GENESIS`]
+    /// — a fresh state commits the real launch parameters, never zeros.
+    pub gov_params: GovParams,
+    /// open proposals keyed by proposal_id (= the PROPOSE tx_id). Writers
+    /// are 34j-B3's lifecycle; B2 ships the storage, the tree leaf, and the
+    /// commitment — the map stays empty until governance activates.
+    pub proposals: BTreeMap<[u8; 32], GovProposal>,
+    /// addr -> the height the address's CURRENT locked amount was
+    /// established at. Vote-eligibility input (34j-B3): a vote counts only
+    /// if this is <= the proposal's creation height. Maintenance (conservative
+    /// anti-flash-stake rule, 34j-B2 dispatch): ANY locked increase resets it
+    /// to the current height (adding stake forfeits seniority — a whale
+    /// cannot top up right before a proposal and vote with the old
+    /// timestamp); a partial decrease keeps it (the stake existed
+    /// continuously); emptying removes it; slash confiscation removes it.
+    /// Vote weight = the current locked amount; it counts only if this
+    /// height predates the proposal.
+    pub locked_since: BTreeMap<[u8; 33], u64>,
 }
 
 fn state_leaf(comp: StateLeafComp, key: &[u8], value: u64) -> [u8; 32] {
@@ -105,6 +138,20 @@ fn state_leaf(comp: StateLeafComp, key: &[u8], value: u64) -> [u8; 32] {
     h.update(key);
     h.update(&[0x00]);
     h.update(value.to_le_bytes());
+    sha(&h.finalize())
+}
+
+/// 32B-value leaf variant (34j-B2): the 0x01 separator domain-splits it from
+/// [`state_leaf`]'s 0x00, so a u64 leaf and a full-commitment leaf can never
+/// collide on the same (comp, key). Used ONLY by GovProposals — a consensus
+/// object's whole witness binds at full width, never 8 truncated bytes.
+fn state_leaf32(comp: StateLeafComp, key: &[u8], value32: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(DOMAIN_STATE_LEAF.as_bytes());
+    h.update(&[comp as u8]);
+    h.update(key);
+    h.update(&[0x01]);
+    h.update(value32);
     sha(&h.finalize())
 }
 
@@ -202,6 +249,31 @@ fn collect_state_leaves(st: &StateV03, legacy: bool) -> Vec<[u8; 32]> {
         leaves.push(state_leaf(StateLeafComp::Slashed, &key, *total));
     }
     leaves.push(state_leaf(StateLeafComp::FeePool, b"fee_pool", st.fee_pool));
+    // 34j-B2 governance components, appended after the pre-existing tags so
+    // the pre-gov leaf sequence is a strict prefix of the new one.
+    for (name, v) in [
+        (
+            &b"vouch_slash_bps"[..],
+            st.gov_params.vouch_slash_bps as u64,
+        ),
+        (
+            &b"challenger_share_bps"[..],
+            st.gov_params.challenger_share_bps as u64,
+        ),
+        (
+            &b"missed_vouch_penalty_bps"[..],
+            st.gov_params.missed_vouch_penalty_bps as u64,
+        ),
+    ] {
+        leaves.push(state_leaf(StateLeafComp::GovParams, name, v));
+    }
+    for (id, p) in &st.proposals {
+        let commitment = gov_proposal_commitment(p);
+        leaves.push(state_leaf32(StateLeafComp::GovProposals, id, &commitment));
+    }
+    for (addr, since) in &st.locked_since {
+        leaves.push(state_leaf(StateLeafComp::LockedSince, addr, *since));
+    }
     leaves
 }
 
@@ -238,6 +310,9 @@ impl StateV03 {
         }
         self.balances.insert(*addr, 0);
         self.locked.insert(*addr, 0);
+        // 34j-B2: confiscation empties the locked stake, so the establishment
+        // record goes with it (a post-slash re-lock starts fresh).
+        self.locked_since.remove(addr);
         self.burned += total;
         self.slashed_double_seal.insert(*addr, (total, height));
         total
@@ -574,6 +649,14 @@ impl StateV03 {
                 *cur = cur
                     .checked_add(amount)
                     .ok_or_else(|| "locked overflow (lock op)".to_string())?;
+                // 34j-B2 anti-flash-stake rule: ANY locked increase — the
+                // first stake AND a top-up alike — resets the establishment
+                // height to NOW. Seniority is forfeited by adding stake, so
+                // a whale cannot top up right before a proposal and vote
+                // with the old timestamp. (+0 is not an increase.)
+                if amount > 0 {
+                    self.locked_since.insert(from, h);
+                }
             }
             TX_KIND_UNLOCK => {
                 // fail-closed on every degenerate path (BUG-1 fix): a signed
@@ -594,6 +677,12 @@ impl StateV03 {
                     .locked
                     .get_mut(&from)
                     .ok_or_else(|| "locked entry vanished (internal)".to_string())? -= amount;
+                // 34j-B2: a partial decrease keeps the establishment height
+                // (the stake existed continuously); emptying the stake
+                // removes the record (a re-lock starts fresh).
+                if lk - amount == 0 {
+                    self.locked_since.remove(&from);
+                }
                 self.unlocking.push((from, amount, h + MATURITY));
             }
             TX_KIND_SEND => {
@@ -1683,10 +1772,13 @@ mod tests {
             "count/sig/pk must stay out of the state leaf"
         );
         // absolute freeze of the sealed leaf inputs (slice-b gate 1); any
-        // change to the leaf formula must trip this pin
+        // change to the leaf formula must trip this pin. (Re-pinned at
+        // 34j-B2: the state tree gained the three GovParams leaves, so the
+        // root over this fixed state moved — the SEALED inputs themselves
+        // are unchanged, as the mutation check above still proves.)
         assert_eq!(
             hexs(&root),
-            "da735a66b6d642dff191d00d213316aa22f288f92f4f75f3d8ea4113932e25fc"
+            "93df7e8b0b7d44adacbfc90f48a6c63ce3039fa06f04c209be7020fa11840072"
         );
     }
 
@@ -1899,6 +1991,227 @@ mod tests {
             total_balances + burned,
             5_000_000,
             "fees transfer sender→burn+miner, never mint"
+        );
+    }
+}
+
+/// 34j-B2: the governance state components — locked_since maintenance
+/// matrix, the new leaves' effect on the state root, and the default-root
+/// pin that feeds the genesis anchor.
+#[cfg(test)]
+mod gov_state_tests {
+    use super::*;
+    use crate::keys;
+    use crate::v03::TX_KIND_LOCK;
+    use crate::v03::TX_KIND_UNLOCK;
+    use crate::v03::addr_bytes_of_pk;
+
+    /// local copy of the sibling tests-module helper (module-private there)
+    fn fixed_addr(tag: u8) -> [u8; 33] {
+        let mut a = [0u8; 33];
+        a[0] = 0x01;
+        for b in a.iter_mut().skip(1) {
+            *b = tag;
+        }
+        a
+    }
+
+    fn lock_tx(from: [u8; 33], nonce: u64, amount: u64) -> crate::v03::TxV03 {
+        crate::v03::TxV03 {
+            kind: TX_KIND_LOCK,
+            from,
+            nonce,
+            fee: 0,
+            to: [0u8; 33],
+            amount,
+            ops: vec![],
+            gov: None,
+            first_pk: None,
+            sig: Vec::new(),
+        }
+    }
+
+    fn unlock_tx(from: [u8; 33], nonce: u64, amount: u64) -> crate::v03::TxV03 {
+        crate::v03::TxV03 {
+            kind: TX_KIND_UNLOCK,
+            from,
+            nonce,
+            fee: 0,
+            to: [0u8; 33],
+            amount,
+            ops: vec![],
+            gov: None,
+            first_pk: None,
+            sig: Vec::new(),
+        }
+    }
+
+    /// The maintenance matrix, one advance per case:
+    /// 0→>0 sets since=h; >0→bigger RESETS since=h'; partial decrease keeps
+    /// it; emptying removes it; slash confiscation removes it.
+    #[test]
+    fn locked_since_maintenance_matrix() {
+        let (_sk, pk) = keys::keypair_from_seed(&[0xB2u8; 32]);
+        let alice = addr_bytes_of_pk(&pk);
+        let miner = fixed_addr(0x10);
+        let mut st = StateV03::default();
+        st.balances.insert(alice, 1_000_000);
+        st.pubkeys.insert(alice, pk.clone()); // registered spender (advance's pre-check)
+
+        // (1) 0→>0 at h=5: since=5
+        st.advance_block_v03(5, miner, &[lock_tx(alice, 0, 100)], 0, &[])
+            .unwrap();
+        assert_eq!(st.locked.get(&alice).copied(), Some(100));
+        assert_eq!(st.locked_since.get(&alice).copied(), Some(5));
+
+        // (2) >0→bigger at h=9: since RESET to 9 (anti-flash-stake rule)
+        st.advance_block_v03(9, miner, &[lock_tx(alice, 1, 5_000)], 0, &[])
+            .unwrap();
+        assert_eq!(st.locked.get(&alice).copied(), Some(5_100));
+        assert_eq!(
+            st.locked_since.get(&alice).copied(),
+            Some(9),
+            "any locked increase resets the establishment height"
+        );
+
+        // (3) partial decrease at h=12: since stays 9
+        st.advance_block_v03(12, miner, &[unlock_tx(alice, 2, 100)], 0, &[])
+            .unwrap();
+        assert_eq!(st.locked.get(&alice).copied(), Some(5_000));
+        assert_eq!(
+            st.locked_since.get(&alice).copied(),
+            Some(9),
+            "a partial decrease keeps the establishment height"
+        );
+
+        // (4) emptying at h=15: record removed
+        st.advance_block_v03(15, miner, &[unlock_tx(alice, 3, 5_000)], 0, &[])
+            .unwrap();
+        assert_eq!(st.locked.get(&alice).copied(), Some(0));
+        assert_eq!(
+            st.locked_since.get(&alice).copied(),
+            None,
+            "emptying the stake removes the record"
+        );
+
+        // (5) slash confiscation removes the record (balance pre-drained so
+        // the confiscation total is exactly the locked stake)
+        st.advance_block_v03(20, miner, &[lock_tx(alice, 4, 777)], 0, &[])
+            .unwrap();
+        assert_eq!(st.locked_since.get(&alice).copied(), Some(20));
+        st.balances.insert(alice, 0);
+        let burned = st.slash_double_seal(&alice, 21);
+        assert_eq!(burned, 777);
+        assert_eq!(
+            st.locked_since.get(&alice).copied(),
+            None,
+            "slash confiscation removes the record"
+        );
+
+        // (6) +0 is not an increase: a zero-amount lock leaves since alone
+        st.advance_block_v03(30, miner, &[lock_tx(alice, 5, 50)], 0, &[])
+            .unwrap();
+        assert_eq!(st.locked_since.get(&alice).copied(), Some(30));
+        st.advance_block_v03(31, miner, &[lock_tx(alice, 6, 0)], 0, &[])
+            .unwrap();
+        assert_eq!(
+            st.locked_since.get(&alice).copied(),
+            Some(30),
+            "a zero-amount lock is not an increase"
+        );
+    }
+
+    /// Replay consistency: the same tx sequence advanced twice from scratch
+    /// yields byte-identical states — locked_since included (the reorg/boot
+    /// replay rides advance_block_v03, so this pins the whole path).
+    #[test]
+    fn locked_since_replay_is_identical() {
+        let (_sk, pk) = keys::keypair_from_seed(&[0xB3u8; 32]);
+        let alice = addr_bytes_of_pk(&pk);
+        let miner = fixed_addr(0x11);
+        let txs_by_h = |h: u64| -> Vec<crate::v03::TxV03> {
+            match h {
+                3 => vec![lock_tx(alice, 0, 1_000)],
+                7 => vec![lock_tx(alice, 1, 2_000)],
+                11 => vec![unlock_tx(alice, 2, 500)],
+                _ => vec![],
+            }
+        };
+        let mut a = StateV03::default();
+        let mut b = StateV03::default();
+        a.pubkeys.insert(alice, pk.clone());
+        b.pubkeys.insert(alice, pk.clone());
+        a.balances.insert(alice, 1_000_000);
+        b.balances.insert(alice, 1_000_000);
+        for h in 1..=15u64 {
+            let txs = txs_by_h(h);
+            a.advance_block_v03(h, miner, &txs, 0, &[]).unwrap();
+            b.advance_block_v03(h, miner, &txs, 0, &[]).unwrap();
+        }
+        assert_eq!(a, b, "two independent replays agree byte-for-byte");
+        assert_eq!(a.locked_since.get(&alice).copied(), Some(7));
+        assert_eq!(state_root_v03(&a), state_root_v03(&b));
+    }
+
+    /// The governance leaves are real commitments: flipping gov_params,
+    /// adding a proposal, or adding a locked_since entry each move the
+    /// root; the proposal leaf carries the FULL 32B commitment.
+    #[test]
+    fn gov_leaves_move_the_state_root() {
+        let base = state_root_v03(&StateV03::default());
+
+        let mut p = StateV03::default();
+        p.gov_params.vouch_slash_bps = 1001;
+        assert_ne!(
+            state_root_v03(&p),
+            base,
+            "a gov_params change moves the root"
+        );
+        p.gov_params = crate::gov::GOV_PARAMS_GENESIS;
+        assert_eq!(state_root_v03(&p), base, "genesis values reproduce the base");
+
+        let mut q = StateV03::default();
+        let mut prop = crate::gov::GovProposal {
+            param_id: 0,
+            new_value: 1500,
+            proposed_at: 100,
+            deposit_from: fixed_addr(0x44),
+            yes_stake: 1,
+            no_stake: 0,
+            voters: std::collections::BTreeMap::new(),
+        };
+        let id = [7u8; 32];
+        q.proposals.insert(id, prop.clone());
+        let with_prop = state_root_v03(&q);
+        assert_ne!(with_prop, base, "a proposal leaf moves the root");
+        // the leaf binds the FULL commitment: mutate one voter → new root
+        prop.voters.insert(fixed_addr(0x45), true);
+        q.proposals.insert(id, prop);
+        assert_ne!(
+            state_root_v03(&q),
+            with_prop,
+            "the proposal leaf carries the full commitment, not a truncation"
+        );
+
+        let mut r = StateV03::default();
+        r.locked_since.insert(fixed_addr(0x46), 42);
+        assert_ne!(
+            state_root_v03(&r),
+            base,
+            "a locked_since leaf moves the root"
+        );
+    }
+
+    /// The DEFAULT state's root is a frozen constant — this is the value
+    /// the genesis header commits, so it IS the genesis anchor's feed.
+    /// (Moved at 34j-B2: the tree gained the three GovParams leaves with
+    /// the real launch parameters 1000/1000/0.)
+    #[test]
+    fn default_state_root_is_pinned() {
+        let root = state_root_v03(&StateV03::default());
+        assert_eq!(
+            hexs(&root),
+            "6df1482250b5d0981a77b9e20870e032cdb28fd7f759af294d5cd0f652e0eb07"
         );
     }
 }

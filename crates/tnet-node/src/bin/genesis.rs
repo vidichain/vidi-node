@@ -7059,7 +7059,10 @@ fn run_selftest() {
     let anchor = genesis_anchor().unwrap();
     assert_eq!(
         hexs(&anchor),
-        "f98598e1cb7c56345ebf65ecd689710f918a58eebe8c18c32eac968f940b4ace",
+        // 34j-B2: the state tree gained the three GovParams leaves, so the
+        // genesis header's state_root (the default-state root) moved the
+        // anchor. Old value: f98598e1cb7c56345ebf65ecd689710f918a58eebe8c18c32eac968f940b4ace
+        "7b222f342bdc5cef40eec1347ec3259da39537eb3230d1a20f77227d0d2f1db0",
         "genesis anchor drifted"
     );
     println!("vidid-genesis selftest: anchor OK");

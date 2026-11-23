@@ -158,6 +158,46 @@ pub fn fee_pool_leaf(fee_pool: u64) -> [u8; 32] {
     account_leaf(StateLeafComp::FeePool, b"fee_pool", fee_pool)
 }
 
+/// 32B-value leaf variant (34j-B2), byte-for-byte the private
+/// `state_v03::state_leaf32`: `sha256(DOMAIN || tag || key || 0x01 || value32)`.
+/// The 0x01 separator domain-splits it from [`account_leaf`]'s 0x00 — a u64
+/// leaf and a full-commitment leaf can never collide on the same (tag, key).
+pub fn account_leaf32(comp: StateLeafComp, key: &[u8], value32: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(DOMAIN_STATE_LEAF.as_bytes());
+    h.update(&[comp as u8]);
+    h.update(key);
+    h.update(&[0x01]);
+    h.update(value32);
+    sha(&h.finalize())
+}
+
+/// GovParam scalar leaf (tag 12, 34j-B2): one of three fixed ASCII keys,
+/// value = the u16 parameter as u64 LE. Always present (genesis 1000/1000/0).
+pub fn gov_param_leaf(key: &[u8], value: u64) -> [u8; 32] {
+    account_leaf(StateLeafComp::GovParams, key, value)
+}
+
+/// Open-proposal leaf (tag 13, 34j-B2): key = proposal_id (32B), value = the
+/// proposal's FULL 32B commitment — a consensus object's whole witness is
+/// never truncated.
+pub fn gov_proposal_leaf(proposal_id: &[u8; 32], commitment: &[u8; 32]) -> [u8; 32] {
+    account_leaf32(StateLeafComp::GovProposals, proposal_id, commitment)
+}
+
+/// Locked-since leaf (tag 14, 34j-B2): key = 33B address, value = the
+/// establishment height u64 LE.
+pub fn locked_since_leaf(addr: &[u8; 33], since: u64) -> [u8; 32] {
+    account_leaf(StateLeafComp::LockedSince, addr, since)
+}
+
+/// The three fixed GovParams keys in canonical leaf order.
+pub const GOV_PARAM_KEYS: [&[u8]; 3] = [
+    b"vouch_slash_bps",
+    b"challenger_share_bps",
+    b"missed_vouch_penalty_bps",
+];
+
 // ---------------- canonical leaf sequence ----------------
 
 /// The canonical leaf sequence whose Merkle root IS `state_root_v03(st)`:
@@ -214,6 +254,22 @@ pub fn state_leaves(st: &StateV03) -> Vec<[u8; 32]> {
         leaves.push(slashed_leaf(0x02, addr, *total, *height));
     }
     leaves.push(fee_pool_leaf(st.fee_pool));
+    // 34j-B2 governance components (tag order 12/13/14), mirroring
+    // state_v03::collect_state_leaves line for line.
+    let gp = st.gov_params;
+    for (key, v) in [
+        (GOV_PARAM_KEYS[0], gp.vouch_slash_bps as u64),
+        (GOV_PARAM_KEYS[1], gp.challenger_share_bps as u64),
+        (GOV_PARAM_KEYS[2], gp.missed_vouch_penalty_bps as u64),
+    ] {
+        leaves.push(gov_param_leaf(key, v));
+    }
+    for (id, p) in &st.proposals {
+        leaves.push(gov_proposal_leaf(id, &tnet_core::gov::gov_proposal_commitment(p)));
+    }
+    for (addr, since) in &st.locked_since {
+        leaves.push(locked_since_leaf(addr, *since));
+    }
     leaves
 }
 
@@ -258,6 +314,22 @@ pub fn state_leaves_legacy(st: &StateV03) -> Vec<[u8; 32]> {
         leaves.push(slashed_leaf(0x02, addr, *total, *height));
     }
     leaves.push(fee_pool_leaf(st.fee_pool));
+    // 34j-B2 governance components: the LEGACY face is "pre-P2 zero-balance
+    // inclusion", not "pre-governance" — the gov leaves belong to both faces.
+    let gp = st.gov_params;
+    for (key, v) in [
+        (GOV_PARAM_KEYS[0], gp.vouch_slash_bps as u64),
+        (GOV_PARAM_KEYS[1], gp.challenger_share_bps as u64),
+        (GOV_PARAM_KEYS[2], gp.missed_vouch_penalty_bps as u64),
+    ] {
+        leaves.push(gov_param_leaf(key, v));
+    }
+    for (id, p) in &st.proposals {
+        leaves.push(gov_proposal_leaf(id, &tnet_core::gov::gov_proposal_commitment(p)));
+    }
+    for (addr, since) in &st.locked_since {
+        leaves.push(locked_since_leaf(addr, *since));
+    }
     leaves
 }
 

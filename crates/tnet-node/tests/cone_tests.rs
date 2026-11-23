@@ -186,7 +186,7 @@ fn tamper_matrix_all_mutations_fail_closed() {
     let q = ConeQuery::balance(a1);
     let p = prove_cone(&st, &q).unwrap();
     assert!(verify_cone(&cp, &q, &p));
-    assert_eq!(p.path.len(), 5, "23 leaves -> 5 sibling levels");
+    assert_eq!(p.path.len(), 5, "27 leaves -> 5 sibling levels (padded to 32)");
 
     // flip one byte in a shallow path node
     let mut bad = p.clone();

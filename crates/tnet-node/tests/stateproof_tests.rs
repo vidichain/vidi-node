@@ -9,7 +9,7 @@
 //! is included by path — the standard module-first compile surface. The total
 //! bit-consistency gate is `merkle_root(&state_leaves(st)) ==
 //! state_root_v03(st)` on the empty state and on a synthetic state touching
-//! all eleven components; proof/verify exercise ONLY the tnet-core merkle
+//! all fourteen components; proof/verify exercise ONLY the tnet-core merkle
 //! (`merkle_proof`/`merkle_verify`) through the stateproof wrappers.
 
 #[path = "../src/stateproof.rs"]
@@ -18,10 +18,11 @@ mod stateproof;
 use sha2::{Digest, Sha256};
 use stateproof::{
     account_leaf, account_leaf_index, account_proof, balance_leaf, burned_leaf, escrow_leaf,
-    escrow_leaf_index, fee_pool_leaf, locked_leaf, nonce_leaf, pool_leaf, prove_account,
-    prove_escrow_entry, prove_unlocking_entry, pubkey_leaf, sealed_leaf, slashed_leaf,
-    state_leaves, state_leaves_legacy, unlocking_leaf, unlocking_leaf_index,
-    verify_account_proof, verify_proof, AccountField,
+    escrow_leaf_index, fee_pool_leaf, gov_param_leaf, gov_proposal_leaf, locked_leaf,
+    locked_since_leaf, nonce_leaf, pool_leaf, prove_account, prove_escrow_entry,
+    prove_unlocking_entry, pubkey_leaf, sealed_leaf, slashed_leaf, state_leaves,
+    state_leaves_legacy, unlocking_leaf, unlocking_leaf_index, verify_account_proof,
+    verify_proof, AccountField, GOV_PARAM_KEYS,
 };
 use tnet_core::keys;
 use tnet_core::state_v03::{state_root_v03, state_root_v03_legacy, StateLeafComp, StateV03};
@@ -113,29 +114,54 @@ fn synthetic_state() -> StateV03 {
     st.slashed_double_seal.insert(a3, (5_000, 71));
     // counters are NOT in the root (see the fee_burned_total pin below)
     st.fee_burned_total = 3;
+    // tags 13/14 (34j-B2): one open proposal + one locked-since record
+    let mut voters = std::collections::BTreeMap::new();
+    voters.insert(a2, true);
+    st.proposals.insert(
+        [0x5Du8; 32],
+        tnet_core::gov::GovProposal {
+            param_id: 0,
+            new_value: 2500,
+            proposed_at: 500,
+            deposit_from: a4,
+            yes_stake: 500,
+            no_stake: 700,
+            voters,
+        },
+    );
+    st.locked_since.insert(a1, 400);
     st
 }
 
-/// Empty state: exactly three leaves (pool/burned/fee_pool at 0), root equals
+/// Empty state: exactly six leaves (pool/burned/fee_pool at 0 + the three
+/// GovParams leaves at the genesis values), root equals
 /// `state_root_v03(default)`, and the scalar leaves are individually pinned.
 #[test]
 fn empty_state_minimal_tree_and_root_bit_identical() {
     let st = StateV03::default();
     let leaves = state_leaves(&st);
-    assert_eq!(leaves.len(), 3, "empty state = pool + burned + fee_pool");
+    assert_eq!(
+        leaves.len(),
+        6,
+        "empty state = pool + burned + fee_pool + the three GovParams leaves"
+    );
     assert_eq!(leaves[0], pool_leaf(0));
     assert_eq!(leaves[1], burned_leaf(0));
     assert_eq!(leaves[2], fee_pool_leaf(0));
+    // 34j-B2: the genesis parameters are explicit leaves, in fixed-key order
+    assert_eq!(leaves[3], gov_param_leaf(GOV_PARAM_KEYS[0], 1000));
+    assert_eq!(leaves[4], gov_param_leaf(GOV_PARAM_KEYS[1], 1000));
+    assert_eq!(leaves[5], gov_param_leaf(GOV_PARAM_KEYS[2], 0));
     assert_eq!(
         merkle_root(&leaves),
         state_root_v03(&st),
         "bit-consistency on the empty state"
     );
-    // the scalars are provable too (idx 0..=2); beyond that fails closed
+    // the scalars are provable too (idx 0..=5); beyond that fails closed
     let proof = prove_account(&st, AccountField::Balance, &fixed_addr(0xEE));
     assert!(proof.is_err(), "no accounts in the empty state");
     assert!(verify_proof(&state_root_v03(&st), &account_proof(&leaves, 0).unwrap()));
-    let err = account_proof(&leaves, 3).unwrap_err();
+    let err = account_proof(&leaves, 6).unwrap_err();
     assert!(err.contains("out of range"), "{err}");
 }
 
@@ -149,8 +175,9 @@ fn synthetic_state_root_bit_identical_and_leaves_match_encodings() {
     let leaves = state_leaves(&st);
     // 2 balances (a3's zero balance holds no leaf under P2) + 2 locked
     // + 2 nonces + 3 unlocking + pool + burned + 3 escrow + 2 pubkeys
-    // + 3 sealed + 1 slashed + 1 double-seal + fee_pool
-    assert_eq!(leaves.len(), 22);
+    // + 3 sealed + 1 slashed + 1 double-seal + fee_pool + 3 GovParams
+    // + 1 proposal + 1 locked_since
+    assert_eq!(leaves.len(), 27);
     assert_eq!(
         merkle_root(&leaves),
         state_root_v03(&st),
@@ -230,6 +257,22 @@ fn synthetic_state_root_bit_identical_and_leaves_match_encodings() {
     assert_eq!(leaves[20], slashed_leaf(0x02, &a3, 5_000, 71));
     // tag 11 fee_pool at 21
     assert_eq!(leaves[21], fee_pool_leaf(0));
+    // tag 12 GovParams at 22/23/24 (34j-B2): the synthetic state keeps the
+    // genesis parameter values — explicit leaves even at genesis
+    assert_eq!(leaves[22], gov_param_leaf(GOV_PARAM_KEYS[0], 1000));
+    assert_eq!(leaves[23], gov_param_leaf(GOV_PARAM_KEYS[1], 1000));
+    assert_eq!(leaves[24], gov_param_leaf(GOV_PARAM_KEYS[2], 0));
+    // tags 13/14 at 25/26 (34j-B2): the proposal leaf carries the FULL 32B
+    // commitment recomputed from the stored proposal
+    let prop = st.proposals.get(&[0x5Du8; 32]).unwrap();
+    assert_eq!(
+        leaves[25],
+        gov_proposal_leaf(
+            &[0x5Du8; 32],
+            &tnet_core::gov::gov_proposal_commitment(prop)
+        )
+    );
+    assert_eq!(leaves[26], locked_since_leaf(&fixed_addr(0xA1), 400));
 }
 
 /// Structural finding pin: conservation counters (fee_burned_total here) are
@@ -316,7 +359,11 @@ fn every_account_proof_roundtrips() {
     // replay needs exactly this) — a3's zero leaf sits at legacy index 2
     let legacy_root = state_root_v03_legacy(&st);
     let legacy_leaves = state_leaves_legacy(&st);
-    assert_eq!(legacy_leaves.len(), 23, "the legacy face keeps the zero leaf");
+    assert_eq!(
+        legacy_leaves.len(),
+        28,
+        "the legacy face keeps the zero leaf (+ the gov leaves): live 27 + the zero balance"
+    );
     assert_eq!(legacy_leaves[2], balance_leaf(&a3, 0));
     let legacy_proof = account_proof(&legacy_leaves, 2).unwrap();
     assert!(verify_proof(&legacy_root, &legacy_proof));
@@ -356,7 +403,7 @@ fn tampering_leaf_path_index_or_root_is_rejected() {
     let root = state_root_v03(&st);
     let a2 = fixed_addr(0xB2);
     let proof = prove_account(&st, AccountField::Balance, &a2).unwrap();
-    assert_eq!(proof.path.len(), 5, "23 leaves -> 5 sibling levels");
+    assert_eq!(proof.path.len(), 5, "27 leaves -> 5 sibling levels (padded to 32)");
     assert!(verify_proof(&root, &proof));
 
     // leaf: flip one bit
@@ -428,26 +475,27 @@ fn missing_accounts_fail_closed() {
     let err = prove_unlocking_entry(&st, &a2, 50).unwrap_err();
     assert!(err.contains("missing entry"), "{err}");
     // out-of-range / empty sequences
-    let err = account_proof(&state_leaves(&st), 23).unwrap_err();
+    let err = account_proof(&state_leaves(&st), 27).unwrap_err();
     assert!(err.contains("out of range"), "{err}");
     let err = account_proof(&[], 0).unwrap_err();
     assert!(err.contains("empty"), "{err}");
 }
 
-/// Minimal one-account state: four leaves, balance at index 0, path length 2.
+/// Minimal one-account state: seven leaves (balance + the four pre-gov
+/// scalars + the three GovParams leaves), balance at index 0, path length 3.
 #[test]
 fn minimal_state_shape_and_path_length() {
     let a1 = fixed_addr(0xA1);
     let mut st = StateV03::default();
     st.balances.insert(a1, 777);
     let leaves = state_leaves(&st);
-    assert_eq!(leaves.len(), 4);
+    assert_eq!(leaves.len(), 7);
     assert_eq!(account_leaf_index(&st, AccountField::Balance, &a1), Some(0));
     assert_eq!(leaves[0], balance_leaf(&a1, 777));
     let root = state_root_v03(&st);
     assert_eq!(merkle_root(&leaves), root);
     let proof = prove_account(&st, AccountField::Balance, &a1).unwrap();
-    assert_eq!(proof.path.len(), 2, "4 leaves -> two sibling levels");
+    assert_eq!(proof.path.len(), 3, "7 leaves -> three sibling levels (padded to 8)");
     assert!(verify_proof(&root, &proof));
     // the scalar leaves still prove; the address has no locked entry
     assert!(verify_proof(&root, &account_proof(&leaves, 1).unwrap()));

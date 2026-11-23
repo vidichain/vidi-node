@@ -107,6 +107,27 @@ struct StateWire {
     slashed_double_seal: Vec<(String, (u64, u64))>,
     fee_pool: u64,
     fee_burned_total: u64,
+    /// 34j-B2 governance state. Field order is format: appended after the
+    /// pre-gov fields so the old payload is a prefix of the new one, but an
+    /// OLD envelope still fails decode (missing fields → parse error, and
+    /// its root can never re-verify under the extended leaf set) — the
+    /// pre-launch format break, accepted and documented.
+    /// vouch_slash_bps / challenger_share_bps / missed_vouch_penalty_bps
+    gov_params: [u64; 3],
+    proposals: Vec<(String, ProposalWire)>,
+    locked_since: Vec<(String, u64)>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProposalWire {
+    param_id: u8,
+    new_value: u16,
+    proposed_at: u64,
+    deposit_from: String,
+    yes_stake: u64,
+    no_stake: u64,
+    voters: Vec<(String, bool)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -174,6 +195,38 @@ fn state_to_wire(st: &StateV03) -> StateWire {
             .collect(),
         fee_pool: st.fee_pool,
         fee_burned_total: st.fee_burned_total,
+        gov_params: [
+            st.gov_params.vouch_slash_bps as u64,
+            st.gov_params.challenger_share_bps as u64,
+            st.gov_params.missed_vouch_penalty_bps as u64,
+        ],
+        proposals: st
+            .proposals
+            .iter()
+            .map(|(id, p)| {
+                (
+                    hex_encode(id),
+                    ProposalWire {
+                        param_id: p.param_id,
+                        new_value: p.new_value,
+                        proposed_at: p.proposed_at,
+                        deposit_from: hex_encode(&p.deposit_from),
+                        yes_stake: p.yes_stake,
+                        no_stake: p.no_stake,
+                        voters: p
+                            .voters
+                            .iter()
+                            .map(|(a, d)| (hex_encode(a), *d))
+                            .collect(),
+                    },
+                )
+            })
+            .collect(),
+        locked_since: st
+            .locked_since
+            .iter()
+            .map(|(a, s)| (hex_encode(a), *s))
+            .collect(),
     }
 }
 
@@ -234,6 +287,43 @@ fn wire_to_state(w: StateWire) -> Result<StateV03, String> {
     }
     st.fee_pool = w.fee_pool;
     st.fee_burned_total = w.fee_burned_total;
+    // 34j-B2: governance state. Fail-closed on the way in — the parameter
+    // triple must be a valid GovParams (real validation, not a cast), the
+    // deposit owner is a 33B address, every voter is a 33B address, and the
+    // decoded proposals must re-commit to the ids they are stored under
+    // (the state-root check over the GovProposals leaves enforces the same
+    // thing independently — this is the human-readable half of the pair).
+    let [vs, cs, mv] = w.gov_params;
+    let to_u16 = |v: u64, what: &str| -> Result<u16, String> {
+        u16::try_from(v).map_err(|_| format!("gov_params.{what}: {v} exceeds u16"))
+    };
+    let gp = tnet_core::gov::GovParams {
+        vouch_slash_bps: to_u16(vs, "vouch_slash_bps")?,
+        challenger_share_bps: to_u16(cs, "challenger_share_bps")?,
+        missed_vouch_penalty_bps: to_u16(mv, "missed_vouch_penalty_bps")?,
+    };
+    tnet_core::gov::validate_gov_params(&gp)?;
+    st.gov_params = gp;
+    for (id_hex, p) in w.proposals {
+        let id = root_of_hex(&id_hex)?;
+        let mut voters = std::collections::BTreeMap::new();
+        for (a, d) in p.voters {
+            voters.insert(addr_of_hex(&a)?, d);
+        }
+        let prop = tnet_core::gov::GovProposal {
+            param_id: p.param_id,
+            new_value: p.new_value,
+            proposed_at: p.proposed_at,
+            deposit_from: addr_of_hex(&p.deposit_from)?,
+            yes_stake: p.yes_stake,
+            no_stake: p.no_stake,
+            voters,
+        };
+        st.proposals.insert(id, prop);
+    }
+    for (a, s) in w.locked_since {
+        st.locked_since.insert(addr_of_hex(&a)?, s);
+    }
     Ok(st)
 }
 
@@ -454,6 +544,27 @@ mod tests {
         );
         st.slashed.insert(addr(2), (12, 100));
         st.slashed_double_seal.insert(addr(3), (50, 12345));
+        // 34j-B2 governance components: flipped params (NOT the genesis
+        // values, so a default-shaped payload cannot pass for this state),
+        // one open proposal with two voters, one locked_since entry.
+        st.gov_params.vouch_slash_bps = 2500;
+        st.gov_params.challenger_share_bps = 4999;
+        let mut voters = std::collections::BTreeMap::new();
+        voters.insert(addr(4), true);
+        voters.insert(addr(5), false);
+        st.proposals.insert(
+            [0xABu8; 32],
+            tnet_core::gov::GovProposal {
+                param_id: 1,
+                new_value: 5000,
+                proposed_at: 4_000,
+                deposit_from: addr(6),
+                yes_stake: 12_000,
+                no_stake: 3_400,
+                voters,
+            },
+        );
+        st.locked_since.insert(addr(1), 3_950);
         st
     }
 
@@ -464,9 +575,63 @@ mod tests {
         let dec = decode_snapshot(&enc, None).expect("decode");
         assert_eq!(dec.height, 50);
         assert_eq!(dec.state_root, state_root_v03(&st));
-        assert_eq!(dec.state, st, "all 17 fields must survive the roundtrip");
+        assert_eq!(dec.state, st, "all 20 fields must survive the roundtrip");
         // deterministic: a second encode is byte-identical
         assert_eq!(encode_snapshot(50, &st).expect("encode 2"), enc);
+    }
+
+    /// 34j-B2: the governance state rides the envelope and the decoded
+    /// proposals re-commit under the ids they were stored with.
+    #[test]
+    fn gov_state_roundtrips_exactly() {
+        let st = rich_state();
+        let enc = encode_snapshot(50, &st).expect("encode");
+        let dec = decode_snapshot(&enc, None).expect("decode");
+        let prop = dec.state.proposals.get(&[0xABu8; 32]).expect("proposal id");
+        assert_eq!(prop.param_id, 1);
+        assert_eq!(prop.new_value, 5000);
+        assert_eq!(prop.deposit_from, addr(6));
+        assert_eq!(prop.voters.len(), 2);
+        assert_eq!(prop.voters.get(&addr(4)), Some(&true));
+        assert_eq!(dec.state.locked_since.get(&addr(1)), Some(&3_950));
+        assert_eq!(dec.state.gov_params.vouch_slash_bps, 2500);
+        // and the commitment recomputed from the DECODED proposal equals the
+        // one computed pre-encode (the wire preserves the commitment input)
+        let orig = st.proposals.get(&[0xABu8; 32]).unwrap();
+        assert_eq!(
+            tnet_core::gov::gov_proposal_commitment(prop),
+            tnet_core::gov::gov_proposal_commitment(orig)
+        );
+    }
+
+    /// A PRE-34j-B2 payload (no governance fields) is refused: the wire is
+    /// the frozen snapshot format, and an old envelope can never re-verify
+    /// under the extended leaf set anyway. Hand-built old-shape JSON, real
+    /// envelope wrapper.
+    #[test]
+    fn pre_gov_payload_is_refused() {
+        let old_payload = format!(
+            r#"{{"balances":[["{a}",1]],"locked":[],"unlocking":[],"pool":0,"burned":0,"nonces":[],"escrow":[],"escrow_claimed":0,"escrow_burned":0,"coinbase_miner_total":0,"coinbase_stake_total":0,"pubkeys":[],"sealed_ranges":[],"slashed":[],"slashed_double_seal":[],"fee_pool":0,"fee_burned_total":0}}"#,
+            a = hex_encode(&addr(1))
+        );
+        // pre-gov root over the equivalent state (the gov leaves absent)
+        let mut old_state = StateV03::default();
+        old_state.balances.insert(addr(1), 1);
+        let root = state_root_v03(&old_state);
+        let mut env = Vec::new();
+        env.extend_from_slice(&SNAPSHOT_MAGIC);
+        env.extend_from_slice(&50u64.to_le_bytes());
+        env.extend_from_slice(&root);
+        env.extend_from_slice(&(old_payload.len() as u64).to_le_bytes());
+        env.extend_from_slice(old_payload.as_bytes());
+        let mut h = Sha256::new();
+        h.update(&env);
+        env.extend_from_slice(&h.finalize());
+        let err = decode_snapshot(&env, Some(&root)).unwrap_err();
+        assert!(
+            err.contains("gov_params") || err.contains("payload parse"),
+            "old payload refused at the wire: {err}"
+        );
     }
 
     #[test]
