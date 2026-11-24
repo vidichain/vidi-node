@@ -198,7 +198,7 @@ use tnet_core::v03::{
     decode_block_v03, decode_seal_v03, decode_tx_v03, encode_block_v03, encode_seal_v03,
     encode_tx_v03, genesis_anchor, merkle_root, pow_seed_v03, seal_id_v03, tx_id_v03,
     tx_root_of_body, tx_weight, validate_seal, validate_state_root_rule, validate_ts_v03,
-    vouch_id_v03, decode_vouch_v03, expected_base_fee, AssembleParams, BlockV03,
+    vouch_id_v03, decode_vouch_v03, expected_base_fee, AssembleParams, BlockV03, HeaderV03,
     BodyV03, SealCtx, SealRelease,
     SealV03, SealVerdict, SealedRange, TxV03, CHAIN_ID_TESTNET, FEES_ACTIVE, MAX_SEALS, MAX_TXS,
     STATE_ROOT_EVERY, TX_KIND_GOV_CHALLENGE, TX_KIND_GOV_PROPOSE, TX_KIND_GOV_VOTE,
@@ -365,17 +365,47 @@ impl Mode {
     }
 }
 
-/// One accepted block + its header hash + honest gpu flag.
+/// The tail-body decode window (34z-10): the last TAIL_WINDOW committed
+/// block faces ride in RAM so the template/vouch/BLKS/tail-catch-up faces
+/// never touch the disk. Beyond the window, bodies are decoded on demand
+/// through the ledger offset (append-only — offsets never move). The
+/// invariant is load-bearing: every in-RAM consumer looks back at most
+/// VOUCH_WINDOW+2 heights, and the gossip answer is at most SYNC_WINDOW
+/// blocks — the window must dominate both, checked at compile time below
+/// and re-asserted at boot.
+const TAIL_WINDOW: u64 = 128;
+/// The ledger offset sentinel for rows that never touched a ledger file
+/// (snapshot-booted / catch-up rows are ephemeral by design). NOT zero:
+/// byte offset 0 is the first record's perfectly valid home.
+const NO_LEDGER_OFFSET: u64 = u64::MAX;
+const _: () = assert!(
+    TAIL_WINDOW >= tnet_core::v03::VOUCH_WINDOW + 2 && TAIL_WINDOW >= SYNC_WINDOW,
+    "TAIL_WINDOW must dominate every in-RAM body lookback (vouch +2, BLKS window)"
+);
+
+/// One accepted block, HEAD-ONLY in RAM (34z-10): the header, its hash, the
+/// honest gpu flag, the block's byte offset in the ledger record file (the
+/// on-demand body-read face — append-only, offsets never move), and the
+/// body weight the fee schedule steps on (stamped at commit from the block
+/// in hand — never read back). The body itself lives in the ledger record,
+/// byte-retrievable through `face_of_height`.
 #[derive(Clone, Debug)]
 struct Row {
-    block: BlockV03,
+    header: HeaderV03,
     hash: [u8; 32],
     gpu_verified: bool,
+    ledger_offset: u64,
+    body_weight: u64,
 }
 
 struct Chain {
     rows: Vec<Row>,
     hashes: Vec<[u8; 32]>,
+    /// 34z-10: the tail body cache — the last TAIL_WINDOW committed faces
+    /// (height, canonical face bytes). Bounded constant, never grows with
+    /// chain length; beyond-window faces decode on demand through the row's
+    /// ledger offset.
+    body_cache: std::collections::VecDeque<(u64, Vec<u8>)>,
     state: StateV03,
     mempool: Vec<TxV03>,
     /// 34u-2a: the bounded, verified vouch receive buffer behind the
@@ -482,7 +512,7 @@ impl Chain {
     /// so only the header carries the truth (D4 catch-up).
     fn tip_height(&self) -> u64 {
         match self.rows.last() {
-            Some(r) => r.block.header.height,
+            Some(r) => r.header.height,
             None => 0,
         }
     }
@@ -832,6 +862,7 @@ fn fresh_replay_chain() -> Chain {
     Chain {
         rows: vec![],
         hashes: vec![],
+        body_cache: Default::default(),
         state: StateV03::default(),
         mempool: vec![],
         mempool_ids: HashSet::new(),
@@ -957,7 +988,7 @@ fn convert_ledger(target: &Path) -> Result<(), String> {
                 ));
             }
         };
-        if let Err(e) = replay_ledger_record(&mut new_chain, &rec) {
+        if let Err(e) = replay_ledger_record(&mut new_chain, &rec, noff as u64) {
             cleanup();
             return Err(format!(
                 "converted record {} does not replay ({e}) — temp files removed, old ledger untouched",
@@ -1074,7 +1105,7 @@ fn load_chain(data: &Path) -> Chain {
     // never silent loss).
     let mut quarantined: Option<(u64, String)> = None;
     for (i, rec) in records.iter().enumerate() {
-        if let Err(e) = replay_ledger_record(&mut c, rec) {
+        if let Err(e) = replay_ledger_record(&mut c, rec, idx_offsets[i]) {
             if i + 1 == records.len() {
                 quarantined = Some((idx_offsets[i], format!("replay failed: {e}")));
                 idx_offsets.truncate(i);
@@ -1123,6 +1154,11 @@ fn load_chain(data: &Path) -> Chain {
         "genesis ledger replay: {} blocks ok (tip={})",
         c.rows.len(),
         c.tip_height()
+    );
+    // 34z-10: the window invariant is compile-time pinned; re-assert at
+    // boot so a future constant drift cannot boot silently under-sized.
+    debug_assert!(
+        TAIL_WINDOW >= tnet_core::v03::VOUCH_WINDOW + 2 && TAIL_WINDOW >= SYNC_WINDOW
     );
     sweep_snapshot_marker_tmp(data);
     if snapshot_marker_path(data).exists() {
@@ -1279,6 +1315,7 @@ fn install_snapshot_marker(data: &Path) -> Chain {
     Chain {
         rows: vec![],
         hashes: vec![],
+        body_cache: Default::default(),
         state: dec.state,
         mempool: vec![],
         mempool_ids: HashSet::new(),
@@ -1492,7 +1529,7 @@ fn replay_ledger_line(c: &mut Chain, line: &str) -> Result<(), String> {
     // `ledger_vldg::decode_v03_jsonl_row` (one implementation, shared with
     // the auditor); this wrapper adds the replay against the chain.
     let rec = tnet_core::ledger_vldg::decode_v03_jsonl_row(line)?;
-    replay_ledger_record(c, &rec)
+    replay_ledger_record(c, &rec, NO_LEDGER_OFFSET)
 }
 
 /// Replay one VLDG record against a chain: the integrity check
@@ -1503,16 +1540,24 @@ fn replay_ledger_line(c: &mut Chain, line: &str) -> Result<(), String> {
 fn replay_ledger_record(
     c: &mut Chain,
     rec: &tnet_core::ledger_vldg::LedgerRecord,
+    ledger_offset: u64,
 ) -> Result<(), String> {
     let block = tnet_core::ledger_vldg::decode_record_block(rec)?;
     let hash = block_hash_v03(&block)?;
-    replay_row(c, block, hash, rec.gpu)
+    replay_row(c, block, hash, rec.gpu, ledger_offset, &rec.face)
 }
 
 /// Apply one block to a replay chain: the shared body of the ledger-line
 /// replay and the in-memory row replay (D1 snapshot serve at pre-tip
 /// checkpoint heights).
-fn replay_row(c: &mut Chain, block: BlockV03, hash: [u8; 32], gpu: bool) -> Result<(), String> {
+fn replay_row(
+    c: &mut Chain,
+    block: BlockV03,
+    hash: [u8; 32],
+    gpu: bool,
+    ledger_offset: u64,
+    face: &[u8],
+) -> Result<(), String> {
     let prev_ok = block.header.prev == *c.hashes.last().unwrap_or(&c.anchor());
     if !prev_ok {
         return Err("prev mismatch".into());
@@ -1565,11 +1610,19 @@ fn replay_row(c: &mut Chain, block: BlockV03, hash: [u8; 32], gpu: bool) -> Resu
     // batch 34k M2: the by-hash index rides every row the replay builds —
     // this is the boot-time rebuild path (D-g2: rebuilt, never persisted)
     c.hash_to_height.insert(hash, block.header.height);
+    let weight = body_weight(&block.body.txs)?;
+    let height = block.header.height;
     c.rows.push(Row {
-        block,
+        header: block.header.clone(),
         hash,
         gpu_verified: gpu,
+        ledger_offset,
+        body_weight: weight,
     });
+    // 34z-10: the face rides into the tail cache — boot fills it here (pass
+    // 2 has every block in hand), so the node serves window faces without
+    // waiting for its first live block.
+    push_body_cache(c, height, face.to_vec());
     Ok(())
 }
 
@@ -1577,33 +1630,31 @@ fn replay_row(c: &mut Chain, block: BlockV03, hash: [u8; 32], gpu: bool) -> Resu
 /// accepted rows in memory (snapshot serve at h < tip). Same code path as
 /// the ledger replay, so the served state is bit-identical to what a node
 /// at that height would have held.
-fn replay_rows_upto(rows: &[Row], upto: u64) -> Result<StateV03, String> {
-    let mut c = Chain {
-        rows: vec![],
-        hashes: vec![],
-        state: StateV03::default(),
-        mempool: vec![],
-        mempool_ids: HashSet::new(),
-        snapshot_at: None,
-        snapshot_anchor: None,
-        vouch_buffer: Default::default(),
-        fee_prev_base: 0,
-        fee_prev_weight: 0,
-        expected_committees: BTreeMap::new(),
-        vouch_participation: BTreeMap::new(),
-        hash_to_height: HashMap::new(),
-    };
+fn replay_rows_upto(data: &Path, rows: &[Row], upto: u64) -> Result<StateV03, String> {
+    let mut c = fresh_replay_chain();
     for row in rows.iter().take(upto as usize) {
-        replay_row(&mut c, row.block.clone(), row.hash, row.gpu_verified)?;
+        // 34z-10: bodies are no longer in RAM — decode each row's body on
+        // demand through its ledger offset (the snapshot serve is a rare
+        // operation; the cost is the same full replay it always was).
+        let face = read_face_at_offset(data, row.ledger_offset)?;
+        let block = tnet_core::v03::decode_block_v03(&face)
+            .map_err(|e| format!("row body decode at offset {}: {e}", row.ledger_offset))?;
+        replay_row(
+            &mut c,
+            block,
+            row.hash,
+            row.gpu_verified,
+            row.ledger_offset,
+            &face,
+        )?;
     }
     Ok(c.state)
 }
 
-fn append_ledger(data: &Path, row: &Row) -> Result<(), String> {
+fn append_ledger(data: &Path, hash: &[u8; 32], gpu: bool, face: &[u8]) -> Result<u64, String> {
     use std::fs::OpenOptions;
     use std::io::Write as _;
-    let face = encode_block_v03(&row.block)?;
-    let rec = tnet_core::ledger_vldg::encode_record(&row.hash, row.gpu_verified, &face);
+    let rec = tnet_core::ledger_vldg::encode_record(hash, gpu, face);
     let ledger = ledger_path(data);
     let mut f = OpenOptions::new()
         .create(true)
@@ -1628,7 +1679,7 @@ fn append_ledger(data: &Path, row: &Row) -> Result<(), String> {
         .map_err(|e| format!("ledger index write: {e}"))?;
     idx.sync_all()
         .map_err(|e| format!("ledger index sync: {e}"))?;
-    Ok(())
+    Ok(offset)
 }
 
 /// E1: sidecar height->offset index over the append-only ledger — one
@@ -1690,7 +1741,7 @@ fn validate_body_seals(
                 let row_ok = view
                     .rows
                     .get(idx.checked_sub(1)?)
-                    .is_some_and(|r| r.block.header.height == hh);
+                    .is_some_and(|r| r.header.height == hh);
                 if row_ok {
                     view.hashes.get(idx).copied()
                 } else {
@@ -1700,7 +1751,7 @@ fn validate_body_seals(
                 let row_ok = view
                     .rows
                     .get(hh.checked_sub(1)? as usize)
-                    .is_some_and(|r| r.block.header.height == hh);
+                    .is_some_and(|r| r.header.height == hh);
                 if row_ok {
                     Some(view.hashes[(hh - 1) as usize])
                 } else {
@@ -1713,11 +1764,11 @@ fn validate_body_seals(
                 let idx = hh.checked_sub(view.horizon)? as usize;
                 view.rows
                     .get(idx.checked_sub(1)?)
-                    .is_some_and(|r| r.block.header.height == hh && r.block.header.miner == *m)
+                    .is_some_and(|r| r.header.height == hh && r.header.miner == *m)
             } else {
                 view.rows
                     .get(hh.checked_sub(1)? as usize)
-                    .is_some_and(|r| r.block.header.height == hh && r.block.header.miner == *m)
+                    .is_some_and(|r| r.header.height == hh && r.header.miner == *m)
             };
             if mined_here {
                 hash_of(hh)
@@ -1801,13 +1852,13 @@ fn accept_phase1_with(
     if b.header.prev != c.tip_hash() {
         return Err("prev != tip hash".into());
     }
-    let prev_ts = c.rows.last().map(|r| r.block.header.ts).unwrap_or(0);
+    let prev_ts = c.rows.last().map(|r| r.header.ts).unwrap_or(0);
     validate_ts_v03(&b.header, prev_ts, now_s())?;
     let exp_bits = bits_for_height_v03(b.header.height, |hh| {
         // GEN-3: height-checked — a full chain answers every hh ≤ tip; a
         // fast-sync replica answers only its held tail (it never validates
         // against history it does not hold)
-        row_at(&c, hh).map(|r| r.block.header.ts).unwrap_or(0)
+        row_at(&c, hh).map(|r| r.header.ts).unwrap_or(0)
     });
     if b.header.bits as u32 != exp_bits {
         return Err(format!(
@@ -1910,8 +1961,8 @@ fn accept_phase1_with(
         let grandparent_prev = c
             .rows
             .last()
-            .filter(|r| r.block.header.height + 1 == b.header.height)
-            .map(|r| r.block.header.prev);
+            .filter(|r| r.header.height + 1 == b.header.height)
+            .map(|r| r.header.prev);
         check_vouch_set(
             b.header.height,
             &b.body.vouches,
@@ -2019,7 +2070,7 @@ fn body_weight(txs: &[TxV03]) -> Result<u64, String> {
 /// genesis). Single source for every consumer that names the next height.
 fn fee_next_height(c: &Chain) -> u64 {
     match c.rows.last() {
-        Some(r) => r.block.header.height + 1,
+        Some(r) => r.header.height + 1,
         None => c.snapshot_at.map_or(1, |s| s + 1),
     }
 }
@@ -2031,15 +2082,14 @@ fn fee_next_height(c: &Chain) -> u64 {
 /// consensus face is FEE_BASE_INITIAL — the M2a bug made a wallet read 0,
 /// sign fee 0, and the launch chain's first tx die at acceptance).
 fn fee_intake_face(c: &Chain) -> (u64, u64) {
+    // 34z-10: the tip weight rides the row (stamped at commit through the
+    // single body_weight formula — overflow refuses the block at commit, so
+    // the field is always a plain u64 here)
     let (current, w) = match c.rows.last() {
-        Some(r) => (
-            r.block.header.base_fee,
-            body_weight(&r.block.body.txs),
-        ),
-        None if c.snapshot_at.is_some() => (c.fee_prev_base, Ok(c.fee_prev_weight)),
-        None => (0, Ok(0)),
+        Some(r) => (r.header.base_fee, r.body_weight),
+        None if c.snapshot_at.is_some() => (c.fee_prev_base, c.fee_prev_weight),
+        None => (0, 0),
     };
-    let w = w.unwrap_or(0);
     (current, expected_base_fee(fee_next_height(c), current, w))
 }
 
@@ -2056,7 +2106,7 @@ fn check_fee_schedule(c: &Chain, b: &BlockV03) -> Result<(), String> {
         return Ok(());
     }
     let (prev_base, prev_weight) = match c.rows.last() {
-        Some(r) => (r.block.header.base_fee, body_weight(&r.block.body.txs)?),
+        Some(r) => (r.header.base_fee, r.body_weight),
         None => (c.fee_prev_base, c.fee_prev_weight),
     };
     let want = expected_base_fee(b.header.height, prev_base, prev_weight);
@@ -2226,14 +2276,8 @@ fn commit_row(
         return Err("chain advanced during verification".into());
     }
     let hash = block_hash_v03(b)?;
-    append_ledger(
-        data,
-        &Row {
-            block: b.clone(),
-            hash,
-            gpu_verified: gpu_flag,
-        },
-    )?;
+    let face = encode_block_v03(b).map_err(|e| format!("ledger face encode: {e}"))?;
+    let ledger_offset = append_ledger(data, &hash, gpu_flag, &face)?;
     // S2 WAL convergence: the pooled txs this block consumes (their mined
     // copies and any same-(from,nonce) supersedes) are tombstoned before the
     // pool mutation, right after the durable ledger append. A failed tombstone
@@ -2285,10 +2329,14 @@ fn commit_row(
     // non-replay row insertion site)
     c.hash_to_height.insert(hash, b.header.height);
     c.rows.push(Row {
-        block: b.clone(),
+        header: b.header.clone(),
         hash,
         gpu_verified: gpu_flag,
+        ledger_offset,
+        body_weight: body_weight(&b.body.txs)?,
     });
+    // 34z-10: the face rides into the tail cache at commit (block in hand)
+    push_body_cache(c, b.header.height, face);
     // 34u-2a: the tip advanced — drop vouch-buffer entries whose target fell
     // out of the TTL horizon (node-local cache upkeep, never a correctness
     // input; cheap at the cap of 1024). Live commit only: the replay path
@@ -2683,26 +2731,81 @@ impl Drop for GossipConnGuard {
 /// inside it. The tip is always the last row on any chain shape; every
 /// other height must verify its own header. None means this node does not
 /// hold height h, whatever its tip says.
+/// 34z-10: the on-demand body face — seek to the row's ledger offset, read
+/// the record's 14-byte fixed prefix for its length, read the rest, decode
+/// through the shared codec (checksum re-verified on every read).
+fn read_face_at_offset(data: &Path, offset: u64) -> Result<Vec<u8>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(ledger_path(data))
+        .map_err(|e| format!("ledger open: {e}"))?;
+    f.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("ledger seek {offset}: {e}"))?;
+    let mut pre = [0u8; 14];
+    f.read_exact(&mut pre)
+        .map_err(|e| format!("ledger prefix read at {offset}: {e}"))?;
+    if pre[0..4] != tnet_core::ledger_vldg::LEDGER_MAGIC {
+        return Err(format!("ledger record magic mismatch at offset {offset}"));
+    }
+    let face_len = u64::from_le_bytes(pre[6..14].try_into().expect("len is 8B")) as usize;
+    let rest_len = tnet_core::ledger_vldg::RECORD_FIXED + face_len - 14;
+    let mut rest = vec![0u8; rest_len];
+    f.read_exact(&mut rest)
+        .map_err(|e| format!("ledger record read at {offset}: {e}"))?;
+    let mut buf = pre.to_vec();
+    buf.extend_from_slice(&rest);
+    let (rec, used) = tnet_core::ledger_vldg::decode_record(&buf)
+        .map_err(|e| format!("ledger record decode at offset {offset}: {e}"))?;
+    debug_assert_eq!(used, buf.len(), "single-record read must consume exactly");
+    Ok(rec.face)
+}
+
+/// Push a face into the bounded tail cache (34z-10) — commit and boot both
+/// land here; the window never grows with the chain.
+fn push_body_cache(c: &mut Chain, height: u64, face: Vec<u8>) {
+    c.body_cache.push_back((height, face));
+    while c.body_cache.len() as u64 > TAIL_WINDOW {
+        c.body_cache.pop_front();
+    }
+}
+
+/// The one body face for a held height: tail cache first, ledger decode
+/// beyond the window. In-window and beyond-window return the SAME bytes —
+/// pinned by tests at the window boundary. Offset 0 = the row never touched
+/// a ledger (snapshot-booted / catch-up rows are ephemeral by design): the
+/// window cache still serves, beyond it the miss is typed and honest.
+fn face_of_height(data: &Path, c: &Chain, h: u64) -> Result<Vec<u8>, String> {
+    if let Some((_, face)) = c.body_cache.iter().rev().find(|(hh, _)| *hh == h) {
+        return Ok(face.clone());
+    }
+    let row = row_at(c, h).ok_or_else(|| format!("height {h} not held"))?;
+    if row.ledger_offset == NO_LEDGER_OFFSET {
+        return Err(format!(
+            "block h={h} body is not on disk (snapshot-booted node holds no              ledger; only the last {TAIL_WINDOW} faces are served)"
+        ));
+    }
+    read_face_at_offset(data, row.ledger_offset)
+}
+
 fn row_at<'a>(c: &'a Chain, h: u64) -> Option<&'a Row> {
     if h == 0 {
         return None;
     }
     if h == c.tip_height() {
-        return c.rows.last().filter(|r| r.block.header.height == h);
+        return c.rows.last().filter(|r| r.header.height == h);
     }
     c.rows
         .get((h - 1) as usize)
-        .filter(|r| r.block.header.height == h)
+        .filter(|r| r.header.height == h)
 }
 
 /// The {"block"} face response for a HELD height — the single body both the
 /// by-height path and the 34k M2 by-hash path resolve through (one surface,
 /// no drift).
-fn block_face_response(c: &Chain, h: u64) -> serde_json::Value {
+fn block_face_response(data: &Path, c: &Chain, h: u64) -> serde_json::Value {
     match row_at(c, h) {
-        Some(row) => match tnet_core::v03::encode_block_v03(&row.block) {
+        Some(_row) => match face_of_height(data, c, h) {
             Ok(face) => serde_json::json!({"block": {"h": h, "face": hexs(&face)}}),
-            Err(e) => serde_json::json!({"err": format!("encode: {e}")}),
+            Err(e) => serde_json::json!({"err": format!("body decode: {e}")}),
         },
         None => serde_json::json!({"err": format!(
             "block h={h} is not held by this node (tip={}; fast-sync \
@@ -2850,7 +2953,7 @@ fn resolve_vouch_target(c: &Chain, block_hash: [u8; 32]) -> Option<u64> {
     let tip = c.tip_height();
     if c.tip_hash() == block_hash {
         Some(tip)
-    } else if tip >= 1 && c.rows.last().map(|r| r.block.header.prev) == Some(block_hash) {
+    } else if tip >= 1 && c.rows.last().map(|r| r.header.prev) == Some(block_hash) {
         Some(tip - 1)
     } else {
         None
@@ -2878,7 +2981,7 @@ fn vouch_verify_and_buffer(
 ) -> Result<(usize, bool), String> {
     let tip = c.tip_height();
     let tip_hash = c.tip_hash();
-    let prev_of_tip = c.rows.last().map(|r| r.block.header.prev);
+    let prev_of_tip = c.rows.last().map(|r| r.header.prev);
     let Chain { state, vouch_buffer, .. } = &mut *c;
     let state = &*state;
     let pk_of = |a: &[u8; 33]| state.pubkeys.get(a).cloned();
@@ -3068,7 +3171,7 @@ fn template_transition(
     // claims exactly the Σ base charges of the txs riding in this draft —
     // check_header_fee_burned (inside state_transition) verifies the claim.
     let (prev_base, prev_w) = match c.rows.last() {
-        Some(r) => (r.block.header.base_fee, body_weight(&r.block.body.txs)?),
+        Some(r) => (r.header.base_fee, r.body_weight),
         None => (c.fee_prev_base, c.fee_prev_weight),
     };
     let draft_base_fee = if FEES_ACTIVE {
@@ -3177,7 +3280,7 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
     let mut c = lock_ok(&ctx.chain);
     let h = c.tip_height() + 1;
     let prev = c.tip_hash();
-    let prev_ts = c.rows.last().map(|r| r.block.header.ts).unwrap_or(0);
+    let prev_ts = c.rows.last().map(|r| r.header.ts).unwrap_or(0);
     // GEN-3: a fast-sync replica holds only the tail — the retarget closure
     // below would read pre-checkpoint timestamps it does not have. Mining
     // needs the full chain; refuse loudly instead of fabricating a schedule
@@ -3188,7 +3291,7 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
     }
     // node-side retarget: the exact closure shape accept_phase1 enforces
     let bits = bits_for_height_v03(h, |hh| {
-        row_at(&c, hh).map(|r| r.block.header.ts).unwrap_or(0)
+        row_at(&c, hh).map(|r| r.header.ts).unwrap_or(0)
     });
     // shared immutable view for seal validation (same shape accept_phase1 and
     // the ledger replay build)
@@ -3442,14 +3545,14 @@ fn ordering_conn_loop(mut r: BufReader<TcpStream>, peer: SocketAddr, ctx: Gossip
                             // GEN-3: height-checked — this node answers only the
                             // heights it actually holds (a fast-sync replica's
                             // tail never mis-answers by index; it NAKs honestly)
-                            let Some(row) = row_at(&c, h) else {
+                            let Some(_row) = row_at(&c, h) else {
                                 eprintln!(
                                     "gossip: GET asked for h={h} which this node does not hold"
                                 );
                                 bad = true;
                                 break;
                             };
-                            match encode_block_v03(&row.block) {
+                            match face_of_height(&ctx.data, &c, h) {
                                 Ok(face) => {
                                     write_varint(&mut buf, face.len() as u64);
                                     buf.extend_from_slice(&face);
@@ -4025,7 +4128,7 @@ fn classify_tx_reject(err: &str) -> metrics::TxRejectReason {
 fn relay_gate(ctx: &GossipCtx, blocks: &[BlockV03]) -> Result<(), header_relay::RelayError> {
     let anchor_hdr = {
         let c = lock_ok(&ctx.chain);
-        c.rows.last().map(|r| (r.block.header.clone(), r.hash))
+        c.rows.last().map(|r| (r.header.clone(), r.hash))
     };
     let Some((ah, a_hash)) = anchor_hdr else {
         return Ok(()); // no trusted header to bind to (handled by the caller)
@@ -4074,12 +4177,12 @@ fn catchup_apply(ctx: &GossipCtx, blocks: &[BlockV03]) {
             // the snapshot checkpoint + 1) — always read the height off the
             // header itself.
             Some(r) => (
-                r.block.header.height + 1,
+                r.header.height + 1,
                 SnapshotAnchor {
-                    height: r.block.header.height,
+                    height: r.header.height,
                     hash: r.hash,
-                    ts: r.block.header.ts,
-                    bits: r.block.header.bits,
+                    ts: r.header.ts,
+                    bits: r.header.bits,
                 },
             ),
             None => match (c.snapshot_at, c.snapshot_anchor) {
@@ -4201,7 +4304,17 @@ fn catchup_apply(ctx: &GossipCtx, blocks: &[BlockV03]) {
                 std::process::exit(2);
             }
         };
-        if let Err(e) = replay_row(&mut c, b.clone(), bh, false) {
+        // 34z-10: catch-up rows are ephemeral (a marker-booted node holds no
+        // ledger) — the NO_LEDGER sentinel, the face rides into the tail
+        // cache from the block in hand
+        let catchup_face = match encode_block_v03(b) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("gossip: catch-up face encode at h={h}: {e}");
+                std::process::exit(2);
+            }
+        };
+        if let Err(e) = replay_row(&mut c, b.clone(), bh, false, NO_LEDGER_OFFSET, &catchup_face) {
             // gpu=false is the honest follower flag (never recomputes)
             eprintln!(
                 "gossip: catch-up replay failed at h={h}: {e} — restart reinstalls \
@@ -4257,7 +4370,7 @@ fn follower_on_tip(ctx: &GossipCtx, p_h: u64, p_hash: [u8; 32]) {
         let next = {
             let c = lock_ok(&ctx.chain);
             match c.rows.last() {
-                Some(r) => r.block.header.height + 1,
+                Some(r) => r.header.height + 1,
                 None => sh + 1,
             }
         };
@@ -4434,14 +4547,23 @@ fn follower_on_blks(ctx: &GossipCtx, blocks: Vec<BlockV03>) {
                     let mut local_tail: u64 = 0;
                     for r in &c.rows[(fork as usize)..] {
                         local_tail = local_tail.saturating_add(
-                            tnet_core::fork_choice::block_work(r.block.header.bits).unwrap_or(0),
+                            tnet_core::fork_choice::block_work(r.header.bits).unwrap_or(0),
                         );
                     }
                     let ordering_tail = chain_work(&plan.apply).unwrap_or(0);
                     let local_h = c.tip_height();
+                    // 34z-10: bodies leave RAM at commit — the requeue
+                    // decodes each rolled-back face through its ledger
+                    // offset (rare operation; not chasing zero-decode)
                     let backlog: Vec<TxV03> = c.rows[(fork as usize)..]
                         .iter()
-                        .flat_map(|r| r.block.body.txs.iter().cloned())
+                        .flat_map(|r| {
+                            face_of_height(&ctx.data, &c, r.header.height)
+                                .ok()
+                                .and_then(|face| tnet_core::v03::decode_block_v03(&face).ok())
+                                .map(|blk| blk.body.txs)
+                                .unwrap_or_default()
+                        })
                         .collect();
                     Outcome::Plan(
                         plan,
@@ -4541,6 +4663,7 @@ fn execute_reorg(
     let pool = std::mem::take(&mut c.mempool);
     *c = Chain {
         rows: rebuilt.rows,
+        body_cache: rebuilt.body_cache,
         hashes: rebuilt.hashes,
         state: rebuilt.state,
         mempool: pool,
@@ -5071,10 +5194,10 @@ fn nearest_checkpoint_root(rows: &[Row]) -> (Option<[u8; 32]>, Option<u64>) {
     rows.iter()
         .rev()
         .find_map(|row| {
-            row.block
+            row
                 .header
                 .state_root
-                .map(|r| (Some(r), Some(row.block.header.height)))
+                .map(|r| (Some(r), Some(row.header.height)))
         })
         .unwrap_or((None, None))
 }
@@ -5743,7 +5866,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                                     Ok(hash) => {
                                         let c = lock_ok(&ctx.chain);
                                         match c.height_of_hash(&hash) {
-                                            Some(h) => block_face_response(&c, h),
+                                            Some(h) => block_face_response(&ctx.data, &c, h),
                                             None => serde_json::json!({
                                                 "err": format!(
                                                     "unknown block hash {}… (not held by this node; tip={})",
@@ -5763,7 +5886,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                                         "err": format!("no block at h={h} (tip={})", c.tip_height())
                                     })
                                 } else {
-                                    block_face_response(&c, h)
+                                    block_face_response(&ctx.data, &c, h)
                                 }
                             }
                         }
@@ -5802,13 +5925,13 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                                         .rows
                                         .iter()
                                         .filter(|r| {
-                                            r.block.header.height >= from
-                                                && r.block.header.height <= to
-                                                && r.block.header.miner == addr
+                                            r.header.height >= from
+                                                && r.header.height <= to
+                                                && r.header.miner == addr
                                         })
                                         .map(|r| {
                                             serde_json::json!([
-                                                r.block.header.height,
+                                                r.header.height,
                                                 hexs(&r.hash)
                                             ])
                                         })
@@ -6028,7 +6151,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                                         fast-sync replica holds (snapshot {:?}); serve {} \
                                         or fetch from a full node", c.snapshot_at, tip)}}));
                             } else {
-                                replay_rows_upto(&c.rows, h).map_err(|e| {
+                                replay_rows_upto(&ctx.data, &c.rows, h).map_err(|e| {
                                     serde_json::json!({"snapshot": {"ok": false, "err": e}})
                                 })?
                             };
@@ -6053,11 +6176,11 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                                 } else {
                                     c.rows
                                         .get((h - 1) as usize)
-                                        .filter(|r| r.block.header.height == h)
+                                        .filter(|r| r.header.height == h)
                                 };
                                 match row {
                                     Some(r) => {
-                                        let hdr = &r.block.header;
+                                        let hdr = &r.header;
                                         let carrier = tnet_core::v03::BlockV03 {
                                             header: hdr.clone(),
                                             body: tnet_core::v03::BodyV03 {
@@ -6325,7 +6448,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                                         fast-sync replica holds (snapshot {:?}); serve {} \
                                         or fetch from a full node", c.snapshot_at, tip)}}));
                             } else {
-                                replay_rows_upto(&c.rows, h).map_err(|e| {
+                                replay_rows_upto(&ctx.data, &c.rows, h).map_err(|e| {
                                     serde_json::json!({"snapshot_chunk": {"ok": false, "err": e}})
                                 })?
                             };
@@ -6342,11 +6465,11 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                                 } else {
                                     c.rows
                                         .get((h - 1) as usize)
-                                        .filter(|r| r.block.header.height == h)
+                                        .filter(|r| r.header.height == h)
                                 };
                                 match row {
                                     Some(r) => {
-                                        let hdr = &r.block.header;
+                                        let hdr = &r.header;
                                         let carrier = tnet_core::v03::BlockV03 {
                                             header: hdr.clone(),
                                             body: tnet_core::v03::BodyV03 {
@@ -7144,7 +7267,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                                                 at {} or fetch from a full node",
                                                 c.snapshot_at, tip)}}));
                                     } else {
-                                        replay_rows_upto(&c.rows, h).map_err(|e| {
+                                        replay_rows_upto(&ctx.data, &c.rows, h).map_err(|e| {
                                             serde_json::json!({"cone": {"ok": false, "err": e}})
                                         })?
                                     };
@@ -8071,6 +8194,7 @@ mod e5_status_tests {
         let empty = Chain {
             rows: vec![],
             hashes: vec![],
+            body_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
             mempool_ids: HashSet::new(),
@@ -8094,6 +8218,7 @@ mod e5_status_tests {
         let mut snap = Chain {
             rows: vec![],
             hashes: vec![],
+            body_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
             mempool_ids: HashSet::new(),
@@ -8341,16 +8466,11 @@ mod e5_status_tests {
             header.height = h;
             header.state_root = root;
             Row {
-                block: BlockV03 {
-                    header,
-                    body: BodyV03 {
-                        txs: vec![],
-                        seals: vec![],
-                        vouches: vec![],
-                    },
-                },
+                header,
                 hash: [0_u8; 32],
                 gpu_verified: false,
+                ledger_offset: 0,
+                body_weight: 0,
             }
         };
         // non-checkpoint tip 53 with the h=50 checkpoint below -> (root, 50)
@@ -9841,7 +9961,7 @@ mod snapshot_marker_atomic_tests {
 mod fee_schedule_tests {
     use super::*;
 
-    fn row(base_fee: u64, height: u64, txs: &[TxV03]) -> Row {
+    fn row(base_fee: u64, height: u64, txs: &[TxV03]) -> (BlockV03, Row) {
         let params = AssembleParams {
             height,
             prev: [0u8; 32],
@@ -9863,11 +9983,15 @@ mod fee_schedule_tests {
         .expect("assemble schedule block");
         blk.header.unit.seed =
             pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
-        Row {
-            block: blk,
+        let weight = body_weight(&blk.body.txs).unwrap_or(0);
+        let row = Row {
+            header: blk.header.clone(),
             hash: [0u8; 32],
             gpu_verified: false,
-        }
+            ledger_offset: 0,
+            body_weight: weight,
+        };
+        (blk, row)
     }
 
     /// Temporarily re-enable the schedule (the M2b flip shape): the gate is
@@ -9906,6 +10030,7 @@ mod fee_schedule_tests {
         let c = Chain {
             rows: vec![],
             hashes: vec![],
+            body_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
             mempool_ids: HashSet::new(),
@@ -9924,14 +10049,14 @@ mod fee_schedule_tests {
         // carry-in is honored, never skipped.
         let want = expected_base_fee(51, 1000, 0);
         assert_eq!(want, 875, "the carry-in walk: 1000 - max(1, 1000>>3)");
-        let good = row(want, 51, &[]);
+        let (good_blk, _good_row) = row(want, 51, &[]);
         assert!(
-            check_fee_schedule(&c, &good.block).is_ok(),
+            check_fee_schedule(&c, &good_blk).is_ok(),
             "the schedule's demand passes on a snapshot-anchored chain"
         );
-        let bad = row(want.saturating_add(1), 51, &[]);
+        let (bad_blk, _bad_row) = row(want.saturating_add(1), 51, &[]);
         assert!(
-            check_fee_schedule(&c, &bad.block).is_err(),
+            check_fee_schedule(&c, &bad_blk).is_err(),
             "deviation from the carry-in walk is typed-rejected"
         );
     }
@@ -9952,6 +10077,7 @@ mod mempool_fee_floor_tests {
         Chain {
             rows: vec![],
             hashes: vec![],
+            body_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
             mempool_ids: HashSet::new(),
@@ -9997,9 +10123,11 @@ mod mempool_fee_floor_tests {
         let hash = block_hash_v03(&blk).expect("hash");
         let mut c = chain_empty();
         c.rows.push(Row {
-            block: blk,
+            header: blk.header.clone(),
             hash,
             gpu_verified: false,
+            ledger_offset: 0,
+            body_weight: 0,
         });
         c.hashes.push(hash);
         c.hash_to_height.insert(hash, 1);
@@ -10340,6 +10468,7 @@ mod block_index_tests {
         let mut c = Chain {
             rows: vec![],
             hashes: vec![],
+            body_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
             mempool_ids: HashSet::new(),
@@ -10356,8 +10485,10 @@ mod block_index_tests {
         let h1 = block_hash_v03(&b1).expect("hash1");
         let b2 = mk(2, h1, base2);
         let h2 = block_hash_v03(&b2).expect("hash2");
-        replay_row(&mut c, b1, h1, false).expect("replay 1");
-        replay_row(&mut c, b2, h2, false).expect("replay 2");
+        let f1 = encode_block_v03(&b1).expect("face1");
+        replay_row(&mut c, b1, h1, false, 0, &f1).expect("replay 1");
+        let f2 = encode_block_v03(&b2).expect("face2");
+        replay_row(&mut c, b2, h2, false, 0, &f2).expect("replay 2");
         assert_eq!(c.height_of_hash(&h1), Some(1));
         assert_eq!(c.height_of_hash(&h2), Some(2));
         assert_eq!(c.height_of_hash(&[0xab; 32]), None, "miss is a None");
@@ -10397,6 +10528,7 @@ mod vouch_gossip_tests {
         Chain {
             rows: vec![],
             hashes: vec![],
+            body_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
             mempool_ids: HashSet::new(),
@@ -10557,6 +10689,7 @@ mod vouch_acceptance_tests {
         Chain {
             rows: vec![],
             hashes: vec![],
+            body_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
             mempool_ids: HashSet::new(),
@@ -10615,7 +10748,8 @@ mod vouch_acceptance_tests {
             blk.header.unit.seed =
                 pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
             let hash = block_hash_v03(&blk).expect("hash");
-            replay_row(&mut c, blk, hash, false).expect("replay");
+            let face = encode_block_v03(&blk).expect("face");
+            replay_row(&mut c, blk, hash, false, 0, &face).expect("replay");
             prev_base = base;
             hashes.push(hash);
         }
@@ -10628,8 +10762,8 @@ mod vouch_acceptance_tests {
         let h = c.tip_height() + 1;
         let (prev_base, prev_weight) = match c.rows.last() {
             Some(r) => (
-                r.block.header.base_fee,
-                body_weight(&r.block.body.txs).unwrap_or(0),
+                r.header.base_fee,
+                r.body_weight,
             ),
             None => (0u64, 0u64),
         };
@@ -10846,6 +10980,7 @@ mod vouch_participation_tests {
         let mut c = Chain {
             rows: vec![],
             hashes: vec![],
+            body_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
             mempool_ids: HashSet::new(),
@@ -11129,6 +11264,7 @@ mod gov_tx_tests {
         Chain {
             rows: vec![],
             hashes: vec![],
+            body_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
             mempool_ids: HashSet::new(),
@@ -11174,7 +11310,8 @@ mod gov_tx_tests {
             blk.header.unit.seed =
                 pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
             let hash = block_hash_v03(&blk).expect("hash");
-            replay_row(&mut c, blk, hash, false).expect("replay");
+            let face = encode_block_v03(&blk).expect("face");
+            replay_row(&mut c, blk, hash, false, 0, &face).expect("replay");
             prev_base = base;
             hashes.push(hash);
         }
@@ -11186,8 +11323,8 @@ mod gov_tx_tests {
         let h = c.tip_height() + 1;
         let (prev_base, prev_weight) = match c.rows.last() {
             Some(r) => (
-                r.block.header.base_fee,
-                body_weight(&r.block.body.txs).unwrap_or(0),
+                r.header.base_fee,
+                r.body_weight,
             ),
             None => (0u64, 0u64),
         };
@@ -11535,7 +11672,7 @@ mod vldg_ledger_tests {
             let back =
                 tnet_core::ledger_vldg::decode_record_block(&rec).expect("record face decodes");
             assert_eq!(&back, block, "the record face roundtrips to the same block");
-            replay_ledger_record(&mut via_records, &rec).expect("record replays");
+            replay_ledger_record(&mut via_records, &rec, i as u64).expect("record replays");
             assert_eq!(via_rows.tip_height(), via_records.tip_height());
             assert_eq!(
                 tnet_core::state_v03::state_root_v03(&via_rows.state),
@@ -11620,7 +11757,7 @@ mod vldg_ledger_tests {
         let mut off = 0usize;
         while off < bytes.len() {
             let (rec, used) = tnet_core::ledger_vldg::decode_record(&bytes[off..]).unwrap();
-            replay_ledger_record(&mut via_records, &rec).unwrap();
+            replay_ledger_record(&mut via_records, &rec, off as u64).unwrap();
             off += used;
         }
         let mut via_rows = fresh_replay_chain();
@@ -11643,5 +11780,161 @@ mod vldg_ledger_tests {
 
         std::fs::remove_dir_all(&dir).ok();
         std::fs::remove_dir_all(&dir2).ok();
+    }
+}
+
+
+#[cfg(test)]
+mod vldg_tail_window_tests {
+    //! 34z-10 Tier 1: head-only rows + the bounded tail body cache. Pins:
+    //! the boot-serves-without-a-new-block face, the window boundary (cache
+    //! hit vs on-demand ledger decode return the SAME bytes), and the
+    //! snapshot serve's on-demand decode path.
+    use super::*;
+    use tnet_core::v03::{
+        assemble_block, expected_base_fee, genesis_anchor, pow_seed_v03, AssembleParams, BodyV03,
+    };
+
+    fn tw_tmp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "tw-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn near_empty_block(
+        height: u64,
+        prev: [u8; 32],
+        ts: u64,
+    ) -> (tnet_core::v03::BlockV03, [u8; 32], Vec<u8>) {
+        let mut base = 0u64;
+        for k in 1..=height {
+            base = expected_base_fee(k, base, 0);
+        }
+        let miner = {
+            let mut a = [0u8; 33];
+            a[0] = 0x01;
+            for b in a.iter_mut().skip(1) {
+                *b = 0xE1;
+            }
+            a
+        };
+        let params = AssembleParams {
+            height,
+            prev,
+            ts,
+            bits: tnet_core::START_BITS as u8,
+            miner,
+            state_root: None,
+            base_fee: base,
+            fee_burned: 0,
+        };
+        let mut blk = assemble_block(
+            &params,
+            &BodyV03 {
+                txs: vec![],
+                seals: vec![],
+                vouches: vec![],
+            },
+        )
+        .expect("assemble");
+        blk.header.unit.seed =
+            pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
+        let hash = block_hash_v03(&blk).expect("hash");
+        let face = encode_block_v03(&blk).expect("encode");
+        (blk, hash, face)
+    }
+
+    /// Write a small chain ON DISK exactly as the node would have (records +
+    /// idx), then boot through the real load_chain.
+    fn boot_chain(dir: &std::path::Path, n: u64) -> (Chain, Vec<(Vec<u8>, [u8; 32])>) {
+        let mut prev = genesis_anchor().expect("anchor");
+        let mut ts = 1_700_300_000u64;
+        let mut fixtures = Vec::new();
+        let mut records: Vec<Vec<u8>> = Vec::new();
+        let mut offsets: Vec<u64> = Vec::new();
+        let mut off = 0u64;
+        for h in 1..=n {
+            ts += 1;
+            let (_blk, hash, face) = near_empty_block(h, prev, ts);
+            let rec = tnet_core::ledger_vldg::encode_record(&hash, true, &face);
+            offsets.push(off);
+            off += rec.len() as u64;
+            records.push(rec);
+            fixtures.push((face, hash));
+            prev = hash;
+        }
+        let mut bytes = Vec::new();
+        for r in &records {
+            bytes.extend_from_slice(r);
+        }
+        std::fs::write(ledger_path(dir), &bytes).expect("write ledger");
+        let mut idx_bytes = Vec::new();
+        for o in &offsets {
+            idx_bytes.extend_from_slice(&o.to_le_bytes());
+        }
+        std::fs::write(ledger_index_path(dir), &idx_bytes).expect("write idx");
+        let c = load_chain(dir);
+        (c, fixtures)
+    }
+
+    /// THE boot pin: after load_chain — no new block anywhere — every
+    /// in-window height serves its canonical face byte for byte (pass 2
+    /// fills the tail cache from the blocks in hand).
+    #[test]
+    fn boot_serves_window_faces_without_new_blocks() {
+        let dir = tw_tmp_dir("bootserve");
+        let (c, fixtures) = boot_chain(&dir, 8);
+        assert_eq!(c.body_cache.len(), 8, "boot fills the tail cache");
+        for (i, (face, _hash)) in fixtures.iter().enumerate() {
+            let served = face_of_height(&dir, &c, (i + 1) as u64).expect("served");
+            assert_eq!(&served, face, "h={}: face byte-identical from boot", i + 1);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// THE window-boundary pin: push TAIL_WINDOW+2 filler faces so the real
+    /// entries fall out the front — the on-demand decode path must return
+    /// the very same bytes the cached path returned.
+    #[test]
+    fn beyond_window_face_decodes_to_the_same_bytes() {
+        let dir = tw_tmp_dir("beyond");
+        let (mut c, fixtures) = boot_chain(&dir, 3);
+        // in-window: the cache hit path
+        let hit = face_of_height(&dir, &c, 1).unwrap();
+        assert_eq!(&hit, &fixtures[0].0, "in-window face from the cache");
+        // filler (dummy-first so the real entries fall out the front)
+        for k in 0..(TAIL_WINDOW as u64 + 2) {
+            push_body_cache(&mut c, 10_000 + k, vec![0xEE; 64]);
+        }
+        assert_eq!(c.body_cache.len() as u64, TAIL_WINDOW, "cache is capped");
+        for (i, (face, _hash)) in fixtures.iter().enumerate() {
+            let served =
+                face_of_height(&dir, &c, (i + 1) as u64).expect("decoded beyond window");
+            assert_eq!(&served, face, "h={}: identical beyond the window", i + 1);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// THE snapshot-serve pin: replay_rows_upto through the on-demand decode
+    /// reproduces the boot state exactly.
+    #[test]
+    fn snapshot_serve_replays_through_on_demand_decode() {
+        let dir = tw_tmp_dir("snapserve");
+        let (c, _fixtures) = boot_chain(&dir, 5);
+        let st = replay_rows_upto(&dir, &c.rows, 5).expect("serve replay");
+        assert_eq!(
+            tnet_core::state_v03::state_root_v03(&st),
+            tnet_core::state_v03::state_root_v03(&c.state),
+            "served state == boot state"
+        );
+        assert_eq!(c.tip_height(), 5);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
