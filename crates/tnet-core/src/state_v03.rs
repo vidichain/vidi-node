@@ -3349,4 +3349,405 @@ mod gov_lifecycle_tests {
         p.voters.insert(fixed_addr(0x45), true);
         assert_ne!(gov_proposal_commitment(&p), base);
     }
+
+    // ---- 34z-2: the gov lifecycle under REAL signatures (live fire) ----
+    //
+    // B3's lifecycle tests above drive the seams with unsigned fixtures:
+    // the state machine trusts its caller (the node verifies signatures at
+    // acceptance, before the state is touched). These tests close the loop
+    // the way production does: every tx carries a real ML-DSA-87 signature
+    // over the canonical preimage (keys::sign_checked — the exact signing
+    // function the SDK builders call; builder-output byte-equality is
+    // pinned in vidi-sdk's 34z-1 golden test), proven valid before it is
+    // fed in, and the lifecycle is walked through the PRODUCTION advance
+    // face (advance_block_v03) wherever the injected verdict is not
+    // needed — locks, unlocks, maturity claims, the whole wait window.
+
+    /// Real keypair, registered in `st`, balance funded as a fixture (the
+    /// funding path itself is covered by the transfer tests).
+    fn real_key(seed: u8, st: &mut StateV03, balance: u64) -> ([u8; 33], Vec<u8>) {
+        let (sk, pk) = keys::keypair_from_seed(&[seed; 32]);
+        let addr = addr_bytes_of_pk(&pk);
+        st.pubkeys.insert(addr, pk.clone());
+        if balance > 0 {
+            st.balances.insert(addr, balance);
+        }
+        (addr, sk)
+    }
+
+    /// Sign like the builders sign (tx_sign_msg preimage, self-verifying
+    /// witness) and PROVE the signature before returning — the test only
+    /// ever feeds genuinely signed txs to the machine.
+    fn signed_real(sk: &[u8], pk: &[u8], mut t: crate::v03::TxV03) -> crate::v03::TxV03 {
+        let msg = crate::v03::tx_sign_msg(&t).expect("sign msg");
+        t.sig = keys::sign_checked(sk, pk, &msg).expect("sign_checked");
+        assert!(keys::verify(pk, &msg, &t.sig), "signature must verify");
+        t
+    }
+
+    /// One height with governance ACTIVE, via the injected-verdict seams
+    /// (34v doctrine): mirrors advance_block_v03's own first-line hook with
+    /// the verdict the activation constant would supply. The production
+    /// face stays dead and is separately proven dead below.
+    fn step_active(st: &mut StateV03, h: u64, txs: &[crate::v03::TxV03]) {
+        st.gov_lifecycle_tick_with(h, true).expect("lifecycle tick");
+        for t in txs {
+            st.apply_tx_with_gov_verdict(h, t, 0, &fixed_addr(0x10), true)
+                .unwrap_or_else(|e| panic!("h={h} gov apply: {e}"));
+        }
+    }
+
+    /// Assert the REAL signature is load-bearing: the same tx with one
+    /// payload unit flipped no longer verifies under the signer's key.
+    fn tamper_kills_signature(t: &crate::v03::TxV03, pk: &[u8]) {
+        let mut bad = t.clone();
+        match &mut bad.gov {
+            Some(GovOp::Propose { new_value, .. }) => *new_value += 1,
+            Some(GovOp::Vote { proposal_id, .. }) => proposal_id[0] ^= 0x01,
+            other => panic!("gov tx expected: {other:?}"),
+        }
+        let msg = crate::v03::tx_sign_msg(&bad).expect("msg");
+        assert!(
+            !keys::verify(pk, &msg, &t.sig),
+            "the signature must NOT verify over the mutated payload"
+        );
+    }
+
+    fn unsigned_lock(from: [u8; 33], nonce: u64, amount: u64) -> crate::v03::TxV03 {
+        crate::v03::TxV03 {
+            kind: TX_KIND_LOCK,
+            from,
+            nonce,
+            fee: 0,
+            to: [0u8; 33],
+            amount,
+            ops: vec![],
+            gov: None,
+            first_pk: None,
+            sig: Vec::new(),
+        }
+    }
+
+    fn unsigned_unlock(from: [u8; 33], nonce: u64, amount: u64) -> crate::v03::TxV03 {
+        crate::v03::TxV03 {
+            kind: TX_KIND_UNLOCK,
+            from,
+            nonce,
+            fee: 0,
+            to: [0u8; 33],
+            amount,
+            ops: vec![],
+            gov: None,
+            first_pk: None,
+            sig: Vec::new(),
+        }
+    }
+
+    /// MATRIX 1 — the positive lifecycle end to end under real signatures:
+    /// a really-signed PROPOSE escrows the deposit from BALANCES (locked
+    /// untouched), really-signed votes from two staked voters land inside
+    /// the window, the finalize tick at `proposed_at + GOV_VOTE_WINDOW + 1`
+    /// settles on the CURRENT locked weights, the passed change schedules
+    /// for `passed_at + GOV_TIMELOCK`, and the effectuate tick flips the
+    /// parameter in state. The production advance face stays dead the whole
+    /// way (proven: empty production advances never finalize the open
+    /// proposal), and the whole run replays with byte-identical per-height
+    /// state roots.
+    #[test]
+    fn gov_lifecycle_full_pass_real_signed() {
+        const PROPOSE_H: u64 = 100;
+        const FINALIZE_H: u64 = PROPOSE_H + GOV_VOTE_WINDOW_BLOCKS + 1;
+        const EFFECT_H: u64 = FINALIZE_H + crate::gov::GOV_TIMELOCK_BLOCKS;
+        let miner = fixed_addr(0x10);
+
+        fn run_pass(miner: [u8; 33], roots: &mut Vec<[u8; 32]>) -> StateV03 {
+            let mut st = StateV03::default();
+            let (proposer, sk_p) = real_key(0xE1, &mut st, GOV_PROPOSAL_DEPOSIT * 10);
+            let (a, sk_a) = real_key(0xE2, &mut st, 100_000);
+            let (b, sk_b) = real_key(0xE3, &mut st, 100_000);
+            let pk = |st: &StateV03, w: &[u8; 33]| st.pubkeys[w].clone();
+
+            // h=50: the voters stake BEFORE the proposal exists — the vote
+            // eligibility rule requires locked_since <= proposed_at (the
+            // anti-flash-stake rule), so the locks come first
+            let lock_a = signed_real(&sk_a, &pk(&st, &a), unsigned_lock(a, 0, 500));
+            let lock_b = signed_real(&sk_b, &pk(&st, &b), unsigned_lock(b, 0, 400));
+            st.advance_block_v03(50, miner, &[lock_a, lock_b], 0, &[])
+                .expect("production advance with real-signed locks");
+            assert_eq!(st.locked[&a], 500);
+            assert_eq!(st.locked[&b], 400);
+            assert_eq!(st.locked_since[&a], 50);
+            roots.push(state_root_v03(&st));
+
+            // h=100: real-signed PROPOSE (deposit escrowed from balances)
+            let propose = signed_real(
+                &sk_p,
+                &pk(&st, &proposer),
+                gov_propose(proposer, 0, 0, 1500),
+            );
+            tamper_kills_signature(&propose, &pk(&st, &proposer));
+            step_active(&mut st, PROPOSE_H, &[propose]);
+            let (&id, prop) = st.proposals.iter().next().expect("proposal open");
+            assert_eq!(prop.param_id, 0);
+            assert_eq!(prop.proposed_at, PROPOSE_H);
+            assert_eq!(
+                st.balances[&proposer],
+                GOV_PROPOSAL_DEPOSIT * 9,
+                "deposit escrowed from BALANCES"
+            );
+            assert!(!st.locked.contains_key(&proposer), "locked stake untouched");
+            roots.push(state_root_v03(&st));
+
+            // h=102: real-signed votes inside the window
+            let vote_a = signed_real(&sk_a, &pk(&st, &a), gov_vote(a, 1, id, true));
+            let vote_b = signed_real(&sk_b, &pk(&st, &b), gov_vote(b, 1, id, false));
+            step_active(&mut st, PROPOSE_H + 2, &[vote_a, vote_b]);
+            assert_eq!(st.proposals[&id].voters.len(), 2, "both votes recorded");
+            roots.push(state_root_v03(&st));
+
+            // the wait window on the PRODUCTION face: gov_active_at(h) is
+            // false at every height, so the open proposal must survive
+            // every production advance untouched
+            for h in (PROPOSE_H + 3)..FINALIZE_H {
+                st.advance_block_v03(h, miner, &[], 0, &[])
+                    .expect("empty production advance");
+                roots.push(state_root_v03(&st));
+            }
+            assert_eq!(
+                st.proposals.len(),
+                1,
+                "the production face never finalizes while governance is inactive"
+            );
+
+            // finalize at proposed_at + window + 1: CURRENT locked weights
+            // settle it (yes 500 > no 400, participation 900 >= 900/3)
+            step_active(&mut st, FINALIZE_H, &[]);
+            assert!(st.proposals.is_empty(), "finalized");
+            assert_eq!(
+                st.scheduled.get(&(EFFECT_H, 0)),
+                Some(&1500),
+                "passed change scheduled for passed_at + timelock"
+            );
+            assert_eq!(
+                st.balances[&proposer],
+                GOV_PROPOSAL_DEPOSIT * 10,
+                "deposit refunded on pass"
+            );
+            assert_eq!(st.burned, 0, "nothing burned on pass");
+            assert_eq!(st.locked[&a], 500, "voter stake untouched by the lifecycle");
+            roots.push(state_root_v03(&st));
+
+            // timelock wait on the production face
+            for h in (FINALIZE_H + 1)..EFFECT_H {
+                st.advance_block_v03(h, miner, &[], 0, &[])
+                    .expect("timelock advance");
+                roots.push(state_root_v03(&st));
+            }
+            assert_eq!(
+                st.gov_params.vouch_slash_bps, 1000,
+                "genesis value until effectuation"
+            );
+
+            // effectuation at exactly passed_at + GOV_TIMELOCK
+            step_active(&mut st, EFFECT_H, &[]);
+            assert_eq!(
+                st.gov_params.vouch_slash_bps, 1500,
+                "the parameter REALLY changed"
+            );
+            assert_eq!(crate::gov::gov_param_get(&st.gov_params, 0), Some(1500));
+            assert!(st.scheduled.is_empty(), "timelock queue consumed");
+            roots.push(state_root_v03(&st));
+            st
+        }
+
+        let mut roots_a = Vec::new();
+        let _st_a = run_pass(miner, &mut roots_a);
+        // replay from an identical fixture: every per-height state root
+        // must come out byte-identical
+        let mut roots_b = Vec::new();
+        let _st_b = run_pass(miner, &mut roots_b);
+        assert_eq!(
+            roots_a, roots_b,
+            "state root recomputed byte-identically at every height"
+        );
+        assert!(roots_a.len() >= 4, "roots recorded at every height");
+    }
+
+    /// MATRIX 2 — settle-time weights, real-signed: the majority decider
+    /// UNLOCKS (through the production advance face, really-signed) after
+    /// voting; at the tally their locked is gone, the proposal that would
+    /// have passed on vote-time weights FAILS, and the deposit burns. The
+    /// dumped stake matures back through the production face during the
+    /// wait.
+    #[test]
+    fn gov_vote_then_unlock_zeroes_weight_real_signed() {
+        let miner = fixed_addr(0x10);
+        const PROPOSE_H: u64 = 100;
+        const FINALIZE_H: u64 = PROPOSE_H + GOV_VOTE_WINDOW_BLOCKS + 1;
+        let mut st = StateV03::default();
+        let (proposer, sk_p) = real_key(0xE4, &mut st, GOV_PROPOSAL_DEPOSIT * 10);
+        let (a, sk_a) = real_key(0xE5, &mut st, 100_000); // no 500, stands
+        let (b, sk_b) = real_key(0xE6, &mut st, 100_000); // yes 400, stands
+        let (c, sk_c) = real_key(0xE7, &mut st, 100_000); // yes 500, DUMPS
+        let pk = |st: &StateV03, w: &[u8; 33]| st.pubkeys[w].clone();
+
+        // h=50: the voters stake BEFORE the proposal (locked_since must
+        // predate proposed_at — the anti-flash-stake rule)
+        let locks = [
+            signed_real(&sk_a, &pk(&st, &a), unsigned_lock(a, 0, 500)),
+            signed_real(&sk_b, &pk(&st, &b), unsigned_lock(b, 0, 400)),
+            signed_real(&sk_c, &pk(&st, &c), unsigned_lock(c, 0, 500)),
+        ];
+        st.advance_block_v03(50, miner, &locks, 0, &[])
+            .expect("real-signed locks");
+        assert_eq!(st.locked[&c], 500);
+        assert_eq!(st.locked_since[&c], 50);
+
+        // h=100: real-signed PROPOSE
+        let propose = signed_real(
+            &sk_p,
+            &pk(&st, &proposer),
+            gov_propose(proposer, 0, 1, 2000),
+        );
+        step_active(&mut st, PROPOSE_H, &[propose]);
+        let &id = st.proposals.keys().next().unwrap();
+
+        // h=102: real-signed votes inside the window
+        let votes = [
+            signed_real(&sk_a, &pk(&st, &a), gov_vote(a, 1, id, false)),
+            signed_real(&sk_b, &pk(&st, &b), gov_vote(b, 1, id, true)),
+            signed_real(&sk_c, &pk(&st, &c), gov_vote(c, 1, id, true)),
+        ];
+        step_active(&mut st, PROPOSE_H + 2, &votes);
+        assert_eq!(st.proposals[&id].voters.len(), 3);
+        // vote-time weights: yes 900 > no 500 — this passes as voted
+
+        // c dumps the WHOLE stake after voting (production face, real sig)
+        let dump = signed_real(&sk_c, &pk(&st, &c), unsigned_unlock(c, 2, 500));
+        st.advance_block_v03(130, miner, &[dump], 0, &[]).expect("unlock");
+        assert_eq!(
+            st.locked[&c], 0,
+            "locked amount dropped to zero at unlock request (the entry stays)"
+        );
+        assert_eq!(
+            st.locked_since.get(&c),
+            None,
+            "emptied stake loses its establishment record"
+        );
+
+        for h in 131..FINALIZE_H {
+            st.advance_block_v03(h, miner, &[], 0, &[]).expect("wait");
+        }
+        // the matured unlock (130 + MATURITY) was claimed by the production
+        // face along the way — `unlocking` is drained. (Production advance
+        // also mints real block rewards — the miner coinbase and the 30%
+        // stake share — so exact balance asserts on staked addresses are
+        // not meaningful here; the unstaked, unmined proposer is the
+        // exact-balance face in the other tests.)
+        assert!(
+            st.unlocking.iter().all(|(addr, _, _)| *addr != c),
+            "c's matured unlock was claimed"
+        );
+        assert_eq!(st.locked[&c], 0);
+
+        // settle-time weights: yes 400 < no 500 — the would-pass proposal fails
+        step_active(&mut st, FINALIZE_H, &[]);
+        assert!(st.proposals.is_empty(), "finalized");
+        assert!(
+            st.scheduled.is_empty(),
+            "vote-time pass (900>500) flipped to settle-time fail (400<500)"
+        );
+        assert_eq!(
+            st.burned,
+            GOV_PROPOSAL_DEPOSIT,
+            "deposit burned on the flipped fail"
+        );
+        assert_eq!(
+            st.gov_params.challenger_share_bps, 1000,
+            "parameter unchanged"
+        );
+    }
+
+    /// MATRIX 3 — quorum miss burns the deposit, real-signed: a lone
+    /// proposal nobody votes on finalizes FAILED at the window close; the
+    /// deposit is gone into burned (NOT refunded), nothing is scheduled,
+    /// the parameter keeps its genesis value.
+    #[test]
+    fn gov_unvoted_proposal_burns_deposit_real_signed() {
+        let miner = fixed_addr(0x10);
+        const PROPOSE_H: u64 = 100;
+        const FINALIZE_H: u64 = PROPOSE_H + GOV_VOTE_WINDOW_BLOCKS + 1;
+        let mut st = StateV03::default();
+        let (proposer, sk_p) = real_key(0xE8, &mut st, GOV_PROPOSAL_DEPOSIT * 10);
+        let pk = |st: &StateV03, w: &[u8; 33]| st.pubkeys[w].clone();
+
+        let propose = signed_real(
+            &sk_p,
+            &pk(&st, &proposer),
+            gov_propose(proposer, 0, 2, 2500),
+        );
+        step_active(&mut st, PROPOSE_H, &[propose]);
+        assert_eq!(st.balances[&proposer], GOV_PROPOSAL_DEPOSIT * 9);
+        for h in (PROPOSE_H + 1)..FINALIZE_H {
+            st.advance_block_v03(h, miner, &[], 0, &[]).expect("wait");
+        }
+        step_active(&mut st, FINALIZE_H, &[]);
+        assert!(st.proposals.is_empty(), "finalized");
+        assert!(st.scheduled.is_empty(), "a failed change schedules nothing");
+        assert_eq!(st.burned, GOV_PROPOSAL_DEPOSIT, "deposit burned");
+        assert_eq!(
+            st.balances[&proposer],
+            GOV_PROPOSAL_DEPOSIT * 9,
+            "deposit NOT refunded on fail"
+        );
+        assert_eq!(
+            st.gov_params.missed_vouch_penalty_bps, 0,
+            "genesis value kept"
+        );
+    }
+
+    /// MATRIX 4 — one open proposal per parameter, real-signed: the second
+    /// PROPOSE for the SAME parameter is refused VERBATIM (and consumes no
+    /// nonce); a proposal for a DIFFERENT parameter opens fine.
+    #[test]
+    fn gov_duplicate_open_proposal_refused_real_signed() {
+        let mut st = StateV03::default();
+        let (proposer, sk_p) = real_key(0xE9, &mut st, GOV_PROPOSAL_DEPOSIT * 10);
+        let pk = |st: &StateV03, w: &[u8; 33]| st.pubkeys[w].clone();
+
+        let first = signed_real(
+            &sk_p,
+            &pk(&st, &proposer),
+            gov_propose(proposer, 0, 0, 1500),
+        );
+        step_active(&mut st, 100, &[first]);
+        assert_eq!(st.proposals.len(), 1);
+
+        // same parameter again: refused verbatim, nonce untouched
+        let dup = signed_real(
+            &sk_p,
+            &pk(&st, &proposer),
+            gov_propose(proposer, 1, 0, 2000),
+        );
+        let err = st
+            .apply_tx_with_gov_verdict(101, &dup, 0, &fixed_addr(0x10), true)
+            .unwrap_err();
+        assert_eq!(err, "duplicate open proposal for this parameter");
+        assert_eq!(
+            st.nonces[&proposer],
+            1,
+            "only the first PROPOSE burned a nonce — the refused tx consumed none"
+        );
+        assert_eq!(st.proposals.len(), 1);
+
+        // different parameter: opens (three parameters -> at most three open)
+        let other = signed_real(
+            &sk_p,
+            &pk(&st, &proposer),
+            gov_propose(proposer, 1, 1, 500),
+        );
+        st.apply_tx_with_gov_verdict(102, &other, 0, &fixed_addr(0x10), true)
+            .expect("a different parameter opens");
+        assert_eq!(st.proposals.len(), 2);
+    }
 }
