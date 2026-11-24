@@ -39,6 +39,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tnet_core::ledger_vldg;
 use tnet_core::tx::hex_to_bytes;
 use tnet_core::v03::{
     assemble_block, block_hash_v03, encode_block_v03, pow_seed_v03, AssembleParams, BodyV03,
@@ -80,7 +81,24 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 }
 
 fn ledger_of(dir: &Path) -> PathBuf {
-    dir.join("genesis_ledger.jsonl")
+    dir.join("genesis_ledger.vldg")
+}
+
+fn idx_of(dir: &Path) -> PathBuf {
+    dir.join("genesis_ledger.vldg.idx")
+}
+
+/// Count complete VLDG records (34z-9) — panics on any malformed record,
+/// which is what these drills want from a well-formed ledger read.
+fn record_count(bytes: &[u8]) -> usize {
+    let mut n = 0;
+    let mut off = 0usize;
+    while off < bytes.len() {
+        let (_, used) = ledger_vldg::decode_record(&bytes[off..]).expect("f4lt: record decodes");
+        off += used;
+        n += 1;
+    }
+    n
 }
 
 // ---------------- node process handling ----------------
@@ -347,7 +365,7 @@ fn f4_external_ledger_tampering_while_live_is_bounded() {
         &dir_a.join("ordering-stderr.log"),
     );
     commit_blocks(&rpc_a, 2);
-    assert_eq!(fs::read(ledger_of(&dir_a)).unwrap().lines().count(), 2);
+    assert_eq!(record_count(&fs::read(ledger_of(&dir_a)).unwrap()), 2);
 
     // the tampering: a foreign process appends garbage behind the live node
     {
@@ -364,7 +382,8 @@ fn f4_external_ledger_tampering_while_live_is_bounded() {
     // commits ok and the in-memory tip advances (runtime acceptance and the
     // on-disk tail are decoupled until restart)
     let prev3 = tip_hash_of(&rpc_a);
-    let (face3, _hash3) = build_block(3, &prev3);
+    let (face3, hash3) = build_block(3, &prev3);
+    let hash3_raw = hex_to_bytes(&hash3).expect("f4lt: h3 hash hex");
     let hitr3 = submit_hit(&rpc_a, &face3);
     assert_eq!(
         hitr3["hitr"]["ok"].as_bool(),
@@ -380,12 +399,17 @@ fn f4_external_ledger_tampering_while_live_is_bounded() {
             .is_none(),
         "f4lt: the node must survive foreign tail garbage"
     );
-    // the block landed AFTER the garbage line on disk
-    let tampered = fs::read_to_string(ledger_of(&dir_a)).unwrap();
-    assert_eq!(tampered.lines().count(), 4, "f4lt: 2 good + garbage + h3");
+    // the h3 record landed AFTER the garbage bytes on disk (raw hash present)
+    let tampered = fs::read(ledger_of(&dir_a)).unwrap();
     assert!(
-        tampered.contains("GARBAGE NOT JSON"),
-        "f4lt: the garbage line must still be on disk"
+        tampered.windows(32).any(|w| w == hash3_raw.as_slice()),
+        "f4lt: the committed h3 block must be on disk past the garbage"
+    );
+    // the block landed AFTER the garbage line on disk
+    let garbage = b"GARBAGE NOT JSON";
+    assert!(
+        tampered.windows(garbage.len()).any(|w| w == garbage),
+        "f4lt: the garbage bytes must still be on disk"
     );
     println!("f4lt: phase A runtime face measured: foreign tail garbage, node unaware, h3 committed after it");
 
@@ -400,7 +424,7 @@ fn f4_external_ledger_tampering_while_live_is_bounded() {
     let err_text = fs::read_to_string(dir_a.join("refused-restart-stderr.log")).unwrap_or_default();
     let out_text = fs::read_to_string(dir_a.join("refused-restart-stdout.log")).unwrap_or_default();
     assert!(
-        (err_text.clone() + &out_text).contains("a mid-file replay failure is fail-closed"),
+        (err_text.clone() + &out_text).contains("a mid-file failure is fail-closed"),
         "f4lt: the refusal must name the fail-closed rule; stderr: {err_text:?} stdout: {out_text:?}"
     );
     println!("f4lt: phase A restart face: refuse-to-start, loud mid-file replay failure");
@@ -416,20 +440,19 @@ fn f4_external_ledger_tampering_while_live_is_bounded() {
     );
     let hashes_b = commit_blocks(&rpc_b, 3);
     let good = fs::read(ledger_of(&dir_b)).expect("f4lt: ledger before truncation");
-    assert_eq!(good.lines().count(), 3);
+    assert_eq!(record_count(&good), 3);
 
-    // the tampering: truncate the ledger to its first committed line
-    let first_line_end = good
-        .iter()
-        .position(|b| *b == b'\n')
-        .expect("f4lt: ledger lines end with newline")
-        + 1;
-    fs::write(ledger_of(&dir_b), &good[..first_line_end])
+    // the tampering: truncate the ledger to its first committed record
+    let first_record_end = {
+        let (_, used) = ledger_vldg::decode_record(&good).expect("f4lt: first record decodes");
+        used
+    };
+    fs::write(ledger_of(&dir_b), &good[..first_record_end])
         .expect("f4lt: foreign truncation write");
     assert_eq!(
-        fs::read(ledger_of(&dir_b)).unwrap().lines().count(),
+        record_count(&fs::read(ledger_of(&dir_b)).unwrap()),
         1,
-        "f4lt: the ledger now holds only line 1"
+        "f4lt: the ledger now holds only record 1"
     );
 
     // MEASURED: the live node keeps its in-memory chain and commits the next
@@ -443,19 +466,37 @@ fn f4_external_ledger_tampering_while_live_is_bounded() {
         "f4lt: MEASURED phase B: the live node accepts the next block despite foreign truncation: {hitr4}"
     );
     assert_eq!(tip_height(&rpc_b), 4);
-    let on_disk = fs::read_to_string(ledger_of(&dir_b)).unwrap();
+    let on_disk = fs::read(ledger_of(&dir_b)).unwrap();
     assert_eq!(
-        on_disk.lines().count(),
+        record_count(&on_disk),
         2,
-        "f4lt: the h4 line landed after the surviving line 1"
+        "f4lt: the h4 record landed after the surviving record 1"
     );
-    println!("f4lt: phase B runtime face measured: foreign truncation, in-memory tip kept, h4 committed after line 1");
+    println!("f4lt: phase B runtime face measured: foreign truncation, in-memory tip kept, h4 committed after record 1");
 
-    // restart: the h4 line fails prev-mismatch AS THE LAST LINE -> quarantine
+    // restart: the h4 record fails prev-mismatch AS THE LAST RECORD ->
+    // quarantine. But the foreign truncation left the live node's index
+    // (4 entries) disagreeing with the truncated ledger (2 records) — and
+    // under the 34z-9 contract a mismatched index REFUSES the boot first
+    // (fail-closed, named recovery). The drill walks that exact path:
+    // refuse -> delete the .idx -> boot -> quarantine + honest rewind.
     // batch 34n 2b-ii: the restart chain (ib2/ib3) has no external peer and
     // no same-port consumer — the PLAIN class: each restart takes a fresh
     // `:0` and relearns (learning = readiness), overwriting rpc_b, no pin.
     kill_and_reap(&mut kids, ib, "ordering");
+    let refused_b = spawn_expect_refusal(&dir_b, "idx-refuse");
+    let st_b = wait_exit(refused_b, "idx-refuse");
+    assert!(
+        !st_b.success(),
+        "f4lt: the mismatched index must refuse the boot (exit status: {st_b})"
+    );
+    let err_b = fs::read_to_string(dir_b.join("idx-refuse-stderr.log")).unwrap_or_default();
+    let out_b = fs::read_to_string(dir_b.join("idx-refuse-stdout.log")).unwrap_or_default();
+    assert!(
+        (err_b.clone() + &out_b).contains("refusing to boot"),
+        "f4lt: the refusal must name the index disagreement"
+    );
+    fs::remove_file(idx_of(&dir_b)).expect("f4lt: delete the mismatched index");
     let ib2 = kids.spawn(&dir_b, "restart");
     let rpc_b = common::wait_listening_port(
         kids.stdout_path_of(ib2),
@@ -481,17 +522,18 @@ fn f4_external_ledger_tampering_while_live_is_bounded() {
         "f4lt: the rpc tip must honestly rewind to the surviving prefix"
     );
     // the rolled-back h4 bytes are preserved, never silently dropped
-    let corrupt = fs::read_to_string(dir_b.join("genesis_ledger.jsonl.corrupt"))
+    let corrupt = fs::read(dir_b.join("genesis_ledger.vldg.corrupt"))
         .expect("f4lt: quarantine file must exist");
+    let hash4_raw = hex_to_bytes(&hash4).expect("f4lt: h4 hash hex");
     assert!(
-        corrupt.contains(&hash4),
-        "f4lt: the quarantined h4 line must carry its hash in .corrupt: {corrupt:?}"
+        corrupt.windows(32).any(|w| w == hash4_raw.as_slice()),
+        "f4lt: the quarantined h4 record must carry its raw hash in .corrupt"
     );
     // the ledger is truncated back to exactly the surviving prefix
     let healed = fs::read(ledger_of(&dir_b)).unwrap();
     assert_eq!(
         healed,
-        good[..first_line_end],
+        good[..first_record_end],
         "f4lt: the ledger must be truncated to the good prefix"
     );
     println!("f4lt: phase B restart face: TAIL QUARANTINE, corrupt bytes preserved, tip rewound to 1");

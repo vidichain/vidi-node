@@ -3,16 +3,21 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! E1 ledger-integrity drills: fsync'd appends with a height->offset index,
-//! torn-tail quarantine, mid-file fail-closed, and index self-healing.
+//! E1 ledger-integrity drills (34z-9 VLDG face): fsync'd record appends
+//! with a height->offset index, torn-tail quarantine, mid-file fail-closed,
+//! and the index-mismatch boot refusal.
 //!
-//! The crash window being drilled is kill-mid-append: a partial final line in
-//! the ledger. The replay contract:
-//!   - final line failing  -> quarantine to genesis_ledger.jsonl.corrupt,
-//!     truncate the ledger to the good prefix, LOUD log, replay proceeds
-//!   - any earlier failing -> panic (a mid-file replay failure is fail-closed)
-//!   - the index is rebuilt from the replayed prefix on every start, so a
-//!     damaged/stale .idx self-heals
+//! The crash window being drilled is kill-mid-append: a truncated final
+//! RECORD in the binary ledger. The replay contract (34z-9):
+//!   - a truncated final record -> quarantine the raw tail bytes to
+//!     genesis_ledger.vldg.corrupt, truncate the ledger to the good prefix,
+//!     LOUD log, replay proceeds
+//!   - a final record failing REPLAY (state-level) -> same quarantine
+//!   - any truncated/mis-decoding failure EARLIER, or any checksum failure
+//!     anywhere (tampering, not tearing), or a mid-file replay failure ->
+//!     panic (fail-closed, never auto-dropped)
+//!   - a present-but-mismatched .idx REFUSES the boot (fail-closed, names
+//!     the recovery: delete the .idx and reboot); a missing .idx self-heals
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -21,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{io::BufRead, io::BufReader};
+use tnet_core::ledger_vldg;
 use tnet_core::tx::hex_to_bytes;
 use tnet_core::v03::{
     assemble_block, block_hash_v03, encode_block_v03, pow_seed_v03, AssembleParams, BodyV03,
@@ -121,6 +127,26 @@ fn wait_file_contains(path: &Path, needle: &str, cap_secs: u64) -> String {
     }
 }
 
+/// Spawn a node that must REFUSE to boot; returns (exit ok?, combined logs).
+fn spawn_refused(exe: &str, args: &[String], data: &Path, tag: &str) -> (bool, String, String) {
+    let out_f = File::create(data.join(format!("{tag}-stdout.log")))
+        .expect("e1: create refused stdout");
+    let err_f = File::create(data.join(format!("{tag}-stderr.log")))
+        .expect("e1: create refused stderr");
+    let mut child = Command::new(exe)
+        .args(args)
+        .env("TN_TEST_SKIP_GPU", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out_f))
+        .stderr(Stdio::from(err_f))
+        .spawn()
+        .expect("e1: spawn refused node");
+    let st = child.wait().expect("e1: wait refused node");
+    let out = fs::read_to_string(data.join(format!("{tag}-stdout.log"))).unwrap_or_default();
+    let err = fs::read_to_string(data.join(format!("{tag}-stderr.log"))).unwrap_or_default();
+    (st.success(), out, err)
+}
+
 fn rpc_call(addr: &str, body: &str) -> serde_json::Value {
     let stream = TcpStream::connect(addr).expect("e1: rpc connect");
     stream
@@ -192,15 +218,26 @@ fn build_block(height: u64, tip_hash: &str) -> (String, String) {
 }
 
 fn ledger_of(dir: &Path) -> PathBuf {
-    dir.join("genesis_ledger.jsonl")
+    dir.join("genesis_ledger.vldg")
 }
 
 fn idx_of(dir: &Path) -> PathBuf {
-    dir.join("genesis_ledger.jsonl.idx")
+    dir.join("genesis_ledger.vldg.idx")
+}
+
+fn record_count(bytes: &[u8]) -> usize {
+    let mut n = 0;
+    let mut off = 0usize;
+    while off < bytes.len() {
+        let (_, used) = ledger_vldg::decode_record(&bytes[off..]).expect("e1: record decodes");
+        off += used;
+        n += 1;
+    }
+    n
 }
 
 #[test]
-fn e1_ledger_torn_tail_and_index_self_heal() {
+fn e1_ledger_torn_tail_index_refusal_and_self_heal() {
     let _fleet = common::FleetLock::acquire("e1");
     let exe = env!("CARGO_BIN_EXE_vidid-genesis");
 
@@ -209,7 +246,7 @@ fn e1_ledger_torn_tail_and_index_self_heal() {
     // reserve->drop->spawn handoff windows are gone by construction; this
     // drill has no gossip-address consumer, and the phase-3 restart has no
     // same-port consumer either (fresh `:0`, relearned, no pin needed)
-    let args = vec![
+    let mut args = vec![
         "--mode".into(),
         "ordering".into(),
         "--data".into(),
@@ -245,9 +282,9 @@ fn e1_ledger_torn_tail_and_index_self_heal() {
     kill_and_reap(&mut node, "ordering");
     let good_ledger = fs::read(ledger_of(&dir)).expect("e1: ledger after phase 1");
     assert_eq!(
-        good_ledger.lines().count(),
+        record_count(&good_ledger),
         3,
-        "e1: three committed blocks = three ledger lines"
+        "e1: three committed blocks = three ledger records"
     );
     let idx_before = fs::read(idx_of(&dir)).expect("e1: idx after phase 1");
     assert_eq!(
@@ -256,16 +293,30 @@ fn e1_ledger_torn_tail_and_index_self_heal() {
         "e1: index must carry three u64 offsets"
     );
 
-    // ---- phase 2: simulate kill-mid-append (torn final line) + damaged index ----
+    // ---- phase 2: torn final record + damaged index ----
+    // a real torn write: a partial copy of the would-be NEXT record (magic +
+    // version + flags + len + the first bytes of the hash), never a newline
+    let next = ledger_vldg::encode_record(&[0xEF; 32], false, &[7u8; 100]);
+    let torn_tail = &next[..21];
     let mut torn = good_ledger.clone();
-    torn.extend_from_slice(b"{\"hash\":\"dea"); // no newline: the real crash shape
+    torn.extend_from_slice(torn_tail);
     fs::write(ledger_of(&dir), &torn).unwrap();
-    // index damaged: only one entry survives (the rebuild must heal this)
+    // index damaged: only one entry survives — under the 34z-9 contract a
+    // present-but-mismatched index REFUSES the boot (fail-closed); the
+    // recovery is named in the refusal: delete the .idx and reboot.
     fs::write(idx_of(&dir), &idx_before[..8]).unwrap();
 
-    // ---- phase 3: restart -> quarantine + clean replay + index rebuilt ----
-    // batch 34n 2b-ii: the restart rebinds a fresh `:0` port — learning the
-    // listening line IS the readiness gate (no same-port consumer here)
+    // ---- phase 2b: the mismatched index refuses the boot ----
+    let (ok, out2, err2) = spawn_refused(exe, &args, &dir, "idxrefuse");
+    assert!(!ok, "e1: a mismatched .idx must refuse the boot (stdout: {out2})");
+    let combined2 = format!("{out2}{err2}");
+    assert!(
+        combined2.contains("refusing to boot") && combined2.contains("delete the .idx"),
+        "e1: the refusal must name the failure and the recovery: {combined2}"
+    );
+
+    // ---- phase 3: delete the index -> quarantine + clean replay + rebuild ----
+    fs::remove_file(idx_of(&dir)).expect("e1: delete the damaged index");
     let (mut node2, log2) = spawn_node(exe, &args, &dir, "restart");
     let rpc = common::wait_listening_port(
         &log2,
@@ -292,12 +343,12 @@ fn e1_ledger_torn_tail_and_index_self_heal() {
         Some(hashes[2].as_str()),
         "e1: zero silent loss - the tip hash must match the pre-kill chain"
     );
-    // the torn bytes are preserved
-    let corrupt = fs::read_to_string(dir.join("genesis_ledger.jsonl.corrupt"))
+    // the torn bytes are preserved raw
+    let corrupt = fs::read(dir.join("genesis_ledger.vldg.corrupt"))
         .expect("e1: quarantine file must exist");
     assert!(
-        corrupt.contains("{\"hash\":\"dea"),
-        "e1: torn bytes preserved: {corrupt:?}"
+        corrupt.starts_with(torn_tail),
+        "e1: torn bytes preserved raw ({} B)", corrupt.len()
     );
     // the ledger is truncated back to the good prefix
     let healed = fs::read(ledger_of(&dir)).unwrap();
@@ -305,7 +356,7 @@ fn e1_ledger_torn_tail_and_index_self_heal() {
         healed, good_ledger,
         "e1: ledger truncated to the good prefix"
     );
-    // the index self-healed: three offsets, each pointing at a line start
+    // the index self-healed: three offsets, each pointing at a record start
     let idx_after = fs::read(idx_of(&dir)).expect("e1: idx rebuilt");
     assert_eq!(
         idx_after.len(),
@@ -315,8 +366,9 @@ fn e1_ledger_torn_tail_and_index_self_heal() {
     for (i, chunk) in idx_after.chunks_exact(8).enumerate() {
         let off = u64::from_le_bytes(chunk.try_into().unwrap()) as usize;
         assert_eq!(
-            healed[off], b'{',
-            "e1: offset {i} must point at a line start"
+            &healed[off..off + 4],
+            b"VLDG",
+            "e1: offset {i} must point at a record start"
         );
     }
     assert_eq!(
@@ -326,53 +378,53 @@ fn e1_ledger_torn_tail_and_index_self_heal() {
     );
     kill_and_reap(&mut node2, "restart");
 
-    // ---- phase 4: mid-file corruption stays fail-closed ----
+    // ---- phase 4: mid-file corruption stays fail-closed (two shapes) ----
+    // (a) garbage that is not a record at all
     let dir2 = unique_temp_dir("midcorrupt");
     fs::create_dir_all(&dir2).unwrap();
-    let lines: Vec<String> = String::from_utf8(good_ledger.clone())
-        .unwrap()
-        .lines()
-        .map(String::from)
-        .collect();
     let mut bad = Vec::new();
-    bad.extend_from_slice(lines[0].as_bytes());
-    bad.push(b'\n');
-    bad.extend_from_slice(b"GARBAGE NOT JSON");
-    bad.push(b'\n');
-    bad.extend_from_slice(lines[2].as_bytes());
-    bad.push(b'\n');
+    bad.extend_from_slice(&good_ledger[..good_ledger.len() / 3]);
+    bad.extend_from_slice(b"GARBAGE NOT A RECORD");
+    bad.extend_from_slice(&good_ledger[2 * (good_ledger.len() / 3)..]);
     fs::write(ledger_of(&dir2), &bad).unwrap();
     let mut args2 = args.clone();
-    args2[3] = dir2.to_string_lossy().into_owned();
-    // find the --data value position robustly instead of index arithmetic
     for i in 0..args2.len() - 1 {
         if args2[i] == "--data" {
             args2[i + 1] = dir2.to_string_lossy().into_owned();
         }
     }
-    let out2 = File::create(dir2.join("mc-stdout.log")).unwrap();
-    let err2 = File::create(dir2.join("mc-stderr.log")).unwrap();
-    let mut mc = Command::new(exe)
-        .args(&args2)
-        .env("TN_TEST_SKIP_GPU", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(out2))
-        .stderr(Stdio::from(err2))
-        .spawn()
-        .expect("e1: spawn mid-corrupt node");
-    let st = mc.wait().expect("e1: wait mid-corrupt node");
+    let (ok, out3, err3) = spawn_refused(exe, &args2, &dir2, "midgarbage");
+    assert!(!ok, "e1: mid-file garbage must refuse to start (stdout: {out3})");
     assert!(
-        !st.success(),
-        "e1: mid-file corruption must refuse to start"
+        (format!("{out3}{err3}")).contains("a mid-file failure is fail-closed"),
+        "e1: the panic must name the fail-closed rule"
     );
-    let err_text = fs::read_to_string(dir2.join("mc-stderr.log")).unwrap();
-    let combined = err_text.clone();
-    let out_text = fs::read_to_string(dir2.join("mc-stdout.log")).unwrap();
+
+    // (b) a checksum flip INSIDE a mid-file record (tampering, not tearing —
+    // even at the final record position a checksum failure is corruption)
+    let dir3 = unique_temp_dir("midflip");
+    fs::create_dir_all(&dir3).unwrap();
+    let mut flipped = good_ledger.clone();
+    // flip one bit inside the MIDDLE record's face region (record 1's
+    // extent + a delta past its fixed prefix) — mid-file by construction
+    let mid = good_ledger.len() / 3 + 20;
+    flipped[mid] ^= 0x01;
+    fs::write(ledger_of(&dir3), &flipped).unwrap();
+    let mut args3 = args.clone();
+    for i in 0..args3.len() - 1 {
+        if args3[i] == "--data" {
+            args3[i + 1] = dir3.to_string_lossy().into_owned();
+        }
+    }
+    let (ok, out4, err4) = spawn_refused(exe, &args3, &dir3, "midflip");
+    assert!(!ok, "e1: a mid-file checksum flip must refuse to start (stdout: {out4})");
     assert!(
-        (err_text + &out_text).contains("a mid-file replay failure is fail-closed"),
-        "e1: the panic must name the fail-closed rule; stderr: {combined} stdout: {out_text}"
+        (format!("{out4}{err4}")).contains("checksum mismatch"),
+        "e1: the panic must name the checksum failure: {}",
+        format!("{out4}{err4}")
     );
 
     fs::remove_dir_all(&dir).ok();
     fs::remove_dir_all(&dir2).ok();
+    fs::remove_dir_all(&dir3).ok();
 }

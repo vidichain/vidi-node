@@ -82,6 +82,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tnet_core::keys;
+use tnet_core::ledger_vldg;
 use tnet_core::state_v03::{state_root_v03, StateV03};
 use tnet_core::tx;
 use tnet_core::v03::{
@@ -388,7 +389,7 @@ fn sync_replay_10k() {
     let anchor = genesis_anchor().expect("anchor");
     let mut prev: [u8; 32] = anchor;
     let mut st = StateV03::default();
-    let mut faces: Vec<(String, String)> = Vec::with_capacity(N as usize); // (hash_hex, face_hex)
+    let mut faces: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(N as usize); // (hash, face bytes)
     for h in 1..=N {
         // deterministic ts=h means the retarget window elapsed is always
         // 30s << 3/4 ideal -> the schedule ramps +1 bit per 30-block epoch
@@ -419,7 +420,7 @@ fn sync_replay_10k() {
             .unwrap_or_else(|e| panic!("advance h{h}: {e}"));
         prev = hash;
         let face = encode_block_v03(&block).expect("face");
-        faces.push((to_hex(&hash), to_hex(&face)));
+        faces.push((hash.to_vec(), face));
     }
     let construct = t0.elapsed();
 
@@ -446,7 +447,7 @@ fn sync_replay_10k() {
     kid.kill();
 
     // ---- incremental replay curve: append 1000 lines, boot, measure ----
-    let ledger = dir_data.join("genesis_ledger.jsonl");
+    let ledger = dir_data.join("genesis_ledger.vldg");
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -467,13 +468,23 @@ fn sync_replay_10k() {
 
     for k in 1..=10u64 {
         let t0 = Instant::now();
-        for (hash_hex, face_hex) in &faces[((k - 1) * 1000) as usize..(k * 1000) as usize] {
-            let line = format!(r#"{{"hash":"{hash_hex}","face":"{face_hex}","gpu":false}}"#);
-            ledger_bytes += line.len() as u64 + 1;
-            writeln!(f, "{line}").expect("ledger write");
+        for (hash, face) in &faces[((k - 1) * 1000) as usize..(k * 1000) as usize] {
+            // 34z-9: the ledger is VLDG binary records now
+            let rec = ledger_vldg::encode_record(
+                &<[u8; 32]>::try_from(hash.as_slice()).expect("hash 32B"),
+                false,
+                face,
+            );
+            ledger_bytes += rec.len() as u64;
+            f.write_all(&rec).expect("ledger write");
         }
         f.sync_all().expect("ledger sync");
         let write = t0.elapsed();
+        // 34z-9: the hand-appended records leave the previous boot's index
+        // stale — under the mismatch-refusal contract the boot would refuse,
+        // so drop the .idx (the operator recovery the refusal names) and let
+        // the boot rebuild it.
+        drop(std::fs::remove_file(dir_data.join("genesis_ledger.vldg.idx")));
         write_ms_total += write.as_secs_f64() * 1000.0;
 
         let t0 = Instant::now();

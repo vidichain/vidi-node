@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tnet_core::ledger_vldg;
 use tnet_core::tx::hex_to_bytes;
 use tnet_core::v03::{
     assemble_block, block_hash_v03, encode_block_v03, pow_seed_v03, AssembleParams, BodyV03,
@@ -43,6 +44,19 @@ fn now_unix() -> u64 {
         .duration_since(UNIX_EPOCH)
         .expect("system clock is after the unix epoch")
         .as_secs()
+}
+
+/// Count complete VLDG records (34z-9) — panics on any malformed record,
+/// which is what these drills want from a well-formed ledger read.
+fn record_count(bytes: &[u8]) -> usize {
+    let mut n = 0;
+    let mut off = 0usize;
+    while off < bytes.len() {
+        let (_, used) = ledger_vldg::decode_record(&bytes[off..]).expect("f4: record decodes");
+        off += used;
+        n += 1;
+    }
+    n
 }
 
 fn to_hex(bytes: &[u8]) -> String {
@@ -213,8 +227,8 @@ fn f4_ledger_write_refusal_is_atomic_and_recoverable() {
             "f4: hit h{h}: {hitr}"
         );
     }
-    let ledger = dir.join("genesis_ledger.jsonl");
-    assert_eq!(fs::read(&ledger).unwrap().lines().count(), 2);
+    let ledger = dir.join("genesis_ledger.vldg");
+    assert_eq!(record_count(&fs::read(&ledger).unwrap()), 2);
 
     // ---- chaos: the ledger refuses writes (the disk-full class) ----
     let mut perms = fs::metadata(&ledger).unwrap().permissions();
@@ -241,7 +255,7 @@ fn f4_ledger_write_refusal_is_atomic_and_recoverable() {
         "f4: tip must not advance under write refusal"
     );
     assert_eq!(
-        fs::read(&ledger).unwrap().lines().count(),
+        record_count(&fs::read(&ledger).unwrap()),
         2,
         "f4: ledger untouched"
     );
@@ -259,9 +273,9 @@ fn f4_ledger_write_refusal_is_atomic_and_recoverable() {
     let (tip_h_final, _) = get_tip(&rpc);
     assert_eq!(tip_h_final, 3, "f4: tip advances after recovery");
     assert_eq!(
-        fs::read(&ledger).unwrap().lines().count(),
+        record_count(&fs::read(&ledger).unwrap()),
         3,
-        "f4: exactly three lines"
+        "f4: exactly three records"
     );
     let _replay = wait_file_contains(&log, "genesis ledger replay:", 1); // log exists; replay check happens on restart below
 

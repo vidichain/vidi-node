@@ -13,6 +13,7 @@
 /// Fork choice (charter stage 2): sum-of-work selection, reorg planning, tx requeue.
 pub mod fork_choice;
 pub mod keys;
+pub mod ledger_vldg;
 pub mod stake;
 /// Committee SELECTION for the vouch confidence policy (34u-3): a pure
 /// client/relay strategy — never a consensus rule; see the module docs.

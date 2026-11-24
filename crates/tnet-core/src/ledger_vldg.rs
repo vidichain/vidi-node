@@ -1,0 +1,259 @@
+// Copyright 2026 The VIDI Project Authors
+// SPDX-License-Identifier: Apache-2.0
+// Licensed under the Apache License, Version 2.0 — see the LICENSE file
+// shipped alongside this crate. You may not use this file except in
+// compliance with the License.
+//! The v0.3 binary ledger record codec (VLDG, batch 34z-9) — ONE
+//! implementation shared by the node (write + boot replay + conversion),
+//! the independent auditor (`vidi-verify`), and the tests. The ledger is
+//! append-only audit evidence: every historical block must stay
+//! byte-retrievable through this face.
+//!
+//! Record layout (little-endian where wider than a byte):
+//!
+//! ```text
+//! magic "VLDG" (4) | version u8 (1) | flags u8 (1) | face_len u64 (8)
+//! hash 32B         | face bytes (face_len) | sha256(everything above) 32B
+//! ```
+//!
+//! `flags` bit 0 = the honest gpu flag; every other bit must be zero
+//! (fail-closed against future silent semantics). The checksum covers the
+//! whole record prefix — a flipped bit anywhere dies at decode. The
+//! legacy pre-binary A3 row face (`{"hash":"..","face":"..","gpu":..}`
+//! JSONL) is ALSO decoded here ([`decode_v03_jsonl_row`]): historical
+//! archives must stay verifiable forever, and one format must have one
+//! parser (the node itself never reads JSONL — conversion is one-time).
+
+use sha2::{Digest, Sha256};
+
+/// The record magic — a ledger that does not start with it is not a VLDG
+/// ledger (the auditor refuses rather than guessing).
+pub const LEDGER_MAGIC: [u8; 4] = *b"VLDG";
+/// The record format version. A higher version in the wild means the file
+/// was written by a newer writer — refuse, never guess.
+pub const LEDGER_VERSION: u8 = 1;
+/// magic + version + flags + len + hash + checksum.
+pub const RECORD_FIXED: usize = 4 + 1 + 1 + 8 + 32 + 32;
+
+/// One decoded ledger record: the block hash, the honest gpu flag, and the
+/// canonical `encode_block_v03` bytes (audit evidence, byte-retrievable).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LedgerRecord {
+    pub hash: [u8; 32],
+    pub gpu: bool,
+    pub face: Vec<u8>,
+}
+
+/// Encode one ledger record. The checksum is `sha256` over the entire
+/// record prefix (magic through the last face byte).
+pub fn encode_record(hash: &[u8; 32], gpu: bool, face: &[u8]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(RECORD_FIXED + face.len());
+    b.extend_from_slice(&LEDGER_MAGIC);
+    b.push(LEDGER_VERSION);
+    b.push(if gpu { 1 } else { 0 });
+    b.extend_from_slice(&(face.len() as u64).to_le_bytes());
+    b.extend_from_slice(hash);
+    b.extend_from_slice(face);
+    let sum = Sha256::digest(&b);
+    b.extend_from_slice(&sum);
+    b
+}
+
+/// Decode one record from the front of `buf`. Returns the record and the
+/// total bytes it occupies so callers can walk a file record by record.
+/// Every failure is typed-by-text and fail-closed: short buffer, wrong
+/// magic, unknown version, unknown flag bits, truncated face or checksum,
+/// checksum mismatch.
+pub fn decode_record(buf: &[u8]) -> Result<(LedgerRecord, usize), String> {
+    if buf.len() < RECORD_FIXED {
+        return Err(format!(
+            "record truncated: {0} B on disk < fixed prefix {RECORD_FIXED} B",
+            buf.len()
+        ));
+    }
+    if buf[0..4] != LEDGER_MAGIC {
+        return Err(format!(
+            "bad ledger record magic {:02x?} (expected VLDG)",
+            &buf[0..4]
+        ));
+    }
+    if buf[4] != LEDGER_VERSION {
+        return Err(format!(
+            "unsupported ledger record version {} (this reader knows {LEDGER_VERSION})",
+            buf[4]
+        ));
+    }
+    if buf[5] & !1 != 0 {
+        return Err(format!("unknown ledger record flag bits: {:#04x}", buf[5]));
+    }
+    let face_len =
+        u64::from_le_bytes(buf[6..14].try_into().expect("len is 8 bytes")) as usize;
+    let total = RECORD_FIXED + face_len;
+    if buf.len() < total {
+        return Err(format!(
+            "record truncated: {0} B on disk < full record {total} B",
+            buf.len()
+        ));
+    }
+    let body = &buf[..total - 32];
+    let expect = &buf[total - 32..total];
+    let got = Sha256::digest(body);
+    if got.as_slice() != expect {
+        return Err("record checksum mismatch (sha256 over record prefix)".into());
+    }
+    let hash: [u8; 32] = buf[14..46].try_into().expect("hash is 32 bytes");
+    let face = buf[46..46 + face_len].to_vec();
+    Ok((
+        LedgerRecord {
+            hash,
+            gpu: buf[5] & 1 == 1,
+            face,
+        },
+        total,
+    ))
+}
+
+/// Decode the legacy A3 JSONL row (`{"hash":"<hex64>","face":"<hex>",
+/// "gpu":<bool-optional>}`) into the same record shape. The auditor reads
+/// pre-binary historical archives through this face forever; the node's
+/// boot path never calls it (conversion is one-time, dual-read stays off
+/// the node).
+pub fn decode_v03_jsonl_row(line: &str) -> Result<LedgerRecord, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(line).map_err(|e| format!("parse: {e}"))?;
+    let hash_hex = v["hash"].as_str().ok_or("missing hash")?;
+    let face_hex = v["face"].as_str().ok_or("missing face")?;
+    let gpu = v["gpu"].as_bool().unwrap_or(false);
+    let hash_b = crate::tx::hex_to_bytes(hash_hex).map_err(|e| format!("bad hash hex: {e}"))?;
+    let hash: [u8; 32] = hash_b
+        .as_slice()
+        .try_into()
+        .map_err(|_| format!("hash must be 32 bytes (64 hex), got {}", hash_b.len()))?;
+    let face = crate::tx::hex_to_bytes(face_hex).map_err(|e| format!("bad face hex: {e}"))?;
+    Ok(LedgerRecord { hash, gpu, face })
+}
+
+/// Decode a record's face into a block and verify the record hash is the
+/// block's own hash — the integrity check every ledger reader owes every
+/// record (the codec alone proves the record is intact; this proves the
+/// record is what it claims to be).
+pub fn decode_record_block(
+    rec: &LedgerRecord,
+) -> Result<crate::v03::BlockV03, String> {
+    let block =
+        crate::v03::decode_block_v03(&rec.face).map_err(|e| format!("decode failed: {e}"))?;
+    let hash = crate::v03::block_hash_v03(&block)?;
+    if &hash != &rec.hash {
+        return Err("hash mismatch".into());
+    }
+    Ok(block)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> (LedgerRecord, Vec<u8>) {
+        let face = vec![7u8; 100];
+        let rec = LedgerRecord {
+            hash: [0xAB; 32],
+            gpu: true,
+            face: face.clone(),
+        };
+        let bytes = encode_record(&rec.hash, rec.gpu, &face);
+        (rec, bytes)
+    }
+
+    #[test]
+    fn record_roundtrip_and_fixed_size() {
+        let (rec, bytes) = sample();
+        assert_eq!(bytes.len(), RECORD_FIXED + 100);
+        let (back, used) = decode_record(&bytes).unwrap();
+        assert_eq!(back, rec);
+        assert_eq!(used, bytes.len(), "one record consumes the whole buffer");
+        // gpu=false rides as flag bit 0 clear
+        let b2 = encode_record(&rec.hash, false, &rec.face);
+        assert_eq!(b2[5], 0);
+        assert_eq!(decode_record(&b2).unwrap().0.gpu, false);
+    }
+
+    #[test]
+    fn record_rejections_are_typed_and_fail_closed() {
+        let (_, mut bytes) = sample();
+        // wrong magic
+        let mut bad = bytes.clone();
+        bad[0] = b'X';
+        assert!(decode_record(&bad).unwrap_err().contains("magic"));
+        // unknown version
+        let mut bad = bytes.clone();
+        bad[4] = 2;
+        assert!(decode_record(&bad).unwrap_err().contains("version"));
+        // unknown flag bits
+        let mut bad = bytes.clone();
+        bad[5] = 0xFE;
+        assert!(decode_record(&bad).unwrap_err().contains("flag"));
+        // checksum flip (last byte)
+        let mut bad = bytes.clone();
+        let n = bad.len();
+        bad[n - 1] ^= 1;
+        assert!(decode_record(&bad).unwrap_err().contains("checksum"));
+        // a flipped FACE bit must also die (checksum covers the face)
+        let mut bad = bytes.clone();
+        bad[RECORD_FIXED] ^= 1;
+        assert!(decode_record(&bad).unwrap_err().contains("checksum"));
+        // truncated face / truncated prefix
+        let (rec, bytes) = sample();
+        assert!(decode_record(&bytes[..bytes.len() - 1])
+            .unwrap_err()
+            .contains("truncated"));
+        assert!(decode_record(&bytes[..10]).unwrap_err().contains("truncated"));
+        let _ = rec;
+    }
+
+    #[test]
+    fn records_walk_a_concatenated_file() {
+        let mut file = Vec::new();
+        let mut recs = Vec::new();
+        for i in 0..3u8 {
+            let r = LedgerRecord {
+                hash: [i; 32],
+                gpu: i % 2 == 0,
+                face: vec![i; 10 * (i as usize + 1)],
+            };
+            file.extend_from_slice(&encode_record(&r.hash, r.gpu, &r.face));
+            recs.push(r);
+        }
+        let mut off = 0usize;
+        for want in &recs {
+            let (got, used) = decode_record(&file[off..]).unwrap();
+            assert_eq!(&got, want);
+            off += used;
+        }
+        assert_eq!(off, file.len(), "records tile the file exactly");
+    }
+
+    #[test]
+    fn legacy_jsonl_rows_parse_and_refuse_fail_closed() {
+        let rec = decode_v03_jsonl_row(
+            r#"{"hash":"abababababababababababababababababababababababababababababababab","face":"00010203","gpu":true}"#,
+        )
+        .unwrap();
+        assert_eq!(rec.hash, [0xAB; 32]);
+        assert_eq!(rec.face, vec![0, 1, 2, 3]);
+        assert!(rec.gpu);
+        // gpu optional (older faces)
+        let r2 = decode_v03_jsonl_row(
+            r#"{"hash":"abababababababababababababababababababababababababababababababab","face":""}"#,
+        )
+        .unwrap();
+        assert!(!r2.gpu);
+        assert_eq!(r2.face, Vec::<u8>::new());
+        // fail-closed refusals
+        assert!(decode_v03_jsonl_row("not json").unwrap_err().contains("parse"));
+        assert!(decode_v03_jsonl_row(r#"{"face":"00"}"#)
+            .unwrap_err()
+            .contains("missing hash"));
+        // short hash
+        assert!(decode_v03_jsonl_row(r#"{"hash":"ab","face":"00"}"#).is_err());
+    }
+}

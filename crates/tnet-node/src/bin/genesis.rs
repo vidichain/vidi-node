@@ -525,11 +525,16 @@ struct ChainView<'a> {
     horizon: u64,
 }
 
-/// A3 interim ledger: one JSON object per line — hash hex, hex-encoded v0.3 face,
-/// honest gpu flag. The BINARY ledger (hash 32B + face) lands with A4's block
-/// index; this format replays through decode_block_v03 unchanged.
+/// The v0.3 ledger: append-only VLDG binary records (batch 34z-9 — the A3
+/// interim JSONL face is gone from the node; one-time conversion via
+/// `--convert-ledger`, and the auditor still reads historical JSONL
+/// archives through tnet-core's `ledger_vldg::decode_v03_jsonl_row`). One
+/// record per accepted block: hash 32B, honest gpu flag, and the canonical
+/// `encode_block_v03` bytes (audit evidence, byte-retrievable). The codec
+/// is tnet-core's `ledger_vldg` — ONE implementation shared with the
+/// auditor and the tests; the node never parses its own format by hand.
 fn ledger_path(data: &Path) -> PathBuf {
-    data.join("genesis_ledger.jsonl")
+    data.join("genesis_ledger.vldg")
 }
 
 // ---------------- mempool WAL (S2: restart-safe tx pool) ----------------
@@ -821,11 +826,10 @@ fn replay_check_add(
     Ok((id_hex, t))
 }
 
-fn load_chain(data: &Path) -> Chain {
-    // batch 34f: sweep marker crash-residue on EVERY boot path (ledger,
-    // marker, empty) — placed first so no branch can skip it
-    sweep_snapshot_marker_tmp(data);
-    let mut c = Chain {
+/// An empty replay chain — the construction `load_chain` starts from,
+/// factored out so the conversion tool replays through the identical shape.
+fn fresh_replay_chain() -> Chain {
+    Chain {
         rows: vec![],
         hashes: vec![],
         state: StateV03::default(),
@@ -839,7 +843,167 @@ fn load_chain(data: &Path) -> Chain {
         expected_committees: BTreeMap::new(),
         vouch_participation: BTreeMap::new(),
         hash_to_height: HashMap::new(),
+    }
+}
+
+/// One-time A3-JSONL → VLDG conversion (batch 34z-9, dispatcher ruling):
+/// stop the node, then `vidid-genesis --convert-ledger <data-dir | genesis_ledger.jsonl>`.
+/// Returns `Err` for every policy refusal (mixed-format guard, missing
+/// legacy file, non-UTF-8, rows that do not replay) so the CLI wrapper can
+/// exit(2) — and tests can assert the refusals in-process. Records go to
+/// temp names and are renamed only after BOTH replays agree (the old rows
+/// and the converted file must produce the same tip and the same
+/// state_root); any I/O failure on the way is a loud panic that leaves the
+/// temp files on disk for inspection and the old ledger untouched. The old
+/// file is renamed `.jsonl.converted-<unix-ts>` and KEPT — audit evidence
+/// is never deleted; permanent dual-read stays off the node.
+fn convert_ledger(target: &Path) -> Result<(), String> {
+    let (dir, old) = if target.is_dir() {
+        (target.to_path_buf(), target.join("genesis_ledger.jsonl"))
+    } else {
+        let dir = target.parent().unwrap_or(Path::new(".")).to_path_buf();
+        (dir, target.to_path_buf())
     };
+    let new_ledger = dir.join("genesis_ledger.vldg");
+    let new_idx = dir.join("genesis_ledger.vldg.idx");
+    if new_ledger.exists() {
+        return Err(format!(
+            "{} already exists — refusing to convert into a mixed-format directory",
+            new_ledger.display()
+        ));
+    }
+    if !old.exists() {
+        return Err(format!(
+            "no legacy JSONL ledger at {} — nothing to convert",
+            old.display()
+        ));
+    }
+    let raw = std::fs::read(&old).map_err(|e| format!("read {}: {e}", old.display()))?;
+    let text = String::from_utf8(raw)
+        .map_err(|_| format!("{} is not UTF-8 — not a legacy JSONL ledger", old.display()))?;
+    // pass 1: parse + replay the old rows (the reference chain), encoding
+    // each row as a VLDG record along the way
+    let mut old_chain = fresh_replay_chain();
+    let mut records: Vec<Vec<u8>> = Vec::new();
+    let mut offsets: Vec<u64> = Vec::new();
+    let mut off = 0u64;
+    for (i, chunk) in text.split_inclusive('\n').enumerate() {
+        let line = chunk.trim_end_matches(['\n', '\r']);
+        if line.trim().is_empty() {
+            off += chunk.len() as u64;
+            continue;
+        }
+        if let Err(e) = replay_ledger_line(&mut old_chain, line) {
+            return Err(format!(
+                "old ledger line {} does not replay ({e}) — fix or quarantine the archive first; nothing was converted",
+                i + 1
+            ));
+        }
+        let rec = tnet_core::ledger_vldg::decode_v03_jsonl_row(line)
+            .map_err(|e| format!("line {} re-parse: {e}", i + 1))?;
+        records.push(tnet_core::ledger_vldg::encode_record(
+            &rec.hash,
+            rec.gpu,
+            &rec.face,
+        ));
+        offsets.push(off);
+        off += chunk.len() as u64;
+    }
+    // pass 2: write temp names only
+    let tmp_ledger = dir.join("genesis_ledger.vldg.tmp");
+    let tmp_idx = dir.join("genesis_ledger.vldg.idx.tmp");
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_ledger)
+            .map_err(|e| format!("tmp open: {e}"))?;
+        for r in &records {
+            f.write_all(r).map_err(|e| format!("tmp write: {e}"))?;
+        }
+        f.sync_all().map_err(|e| format!("tmp sync: {e}"))?;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_idx)
+            .map_err(|e| format!("idx tmp open: {e}"))?;
+        for o in &offsets {
+            f.write_all(&o.to_le_bytes())
+                .map_err(|e| format!("idx tmp write: {e}"))?;
+        }
+        f.sync_all().map_err(|e| format!("idx tmp sync: {e}"))?;
+    }
+    let cleanup = || {
+        let _ = std::fs::remove_file(&tmp_ledger);
+        let _ = std::fs::remove_file(&tmp_idx);
+    };
+    // pass 3: the final check — replay the temp bytes through the SAME
+    // record path boot uses and require the two chains to agree exactly
+    let tmp_bytes = std::fs::read(&tmp_ledger).expect("read back temp ledger");
+    let mut new_chain = fresh_replay_chain();
+    let mut noff = 0usize;
+    let mut record_count = 0usize;
+    while noff < tmp_bytes.len() {
+        let (rec, used) = match tnet_core::ledger_vldg::decode_record(&tmp_bytes[noff..]) {
+            Ok(x) => x,
+            Err(e) => {
+                cleanup();
+                return Err(format!(
+                    "converted record {} does not decode ({e}) — temp files removed, old ledger untouched",
+                    record_count + 1
+                ));
+            }
+        };
+        if let Err(e) = replay_ledger_record(&mut new_chain, &rec) {
+            cleanup();
+            return Err(format!(
+                "converted record {} does not replay ({e}) — temp files removed, old ledger untouched",
+                record_count + 1
+            ));
+        }
+        noff += used;
+        record_count += 1;
+    }
+    let old_root = tnet_core::state_v03::state_root_v03(&old_chain.state);
+    let new_root = tnet_core::state_v03::state_root_v03(&new_chain.state);
+    if old_chain.tip_height() != new_chain.tip_height()
+        || old_chain.hashes.last() != new_chain.hashes.last()
+        || old_root != new_root
+    {
+        cleanup();
+        return Err(format!(
+            "conversion verification FAILED (old tip={} root={} vs new tip={} root={}) — temp files removed, old ledger untouched",
+            old_chain.tip_height(),
+            hexs(&old_root),
+            new_chain.tip_height(),
+            hexs(&new_root)
+        ));
+    }
+    // commit: temp → real names, old → kept archive name
+    std::fs::rename(&tmp_ledger, &new_ledger).map_err(|e| format!("commit ledger: {e}"))?;
+    std::fs::rename(&tmp_idx, &new_idx).map_err(|e| format!("commit index: {e}"))?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let kept = dir.join(format!("genesis_ledger.jsonl.converted-{ts}"));
+    std::fs::rename(&old, &kept).map_err(|e| format!("archive rename: {e}"))?;
+    println!(
+        "LEDGER CONVERTED: {record_count} blocks; old JSONL kept as {}; new VLDG ledger + .idx verified by double replay (state_root {} both sides)",
+        kept.display(),
+        hexs(&old_root)
+    );
+    Ok(())
+}
+
+fn load_chain(data: &Path) -> Chain {
+    // batch 34f: sweep marker crash-residue on EVERY boot path (ledger,
+    // marker, empty) — placed first so no branch can skip it
+    sweep_snapshot_marker_tmp(data);
+    let mut c = fresh_replay_chain();
     let path = ledger_path(data);
     if !path.exists() {
         // D1 fast-sync boot: a snapshot marker with no ledger restores the
@@ -852,44 +1016,79 @@ fn load_chain(data: &Path) -> Chain {
         let _ = rebuild_ledger_index(data, &[]);
         return c;
     }
-    // E1: byte-offset-tracked entries — (line-start offset, line text).
+    // 34z-9: the ledger is VLDG binary records, read in TWO passes so a
+    // refusing boot never mutates anything.
+    //
+    // Pass 1 — the structural walk: record boundaries only (codec decode,
+    // no state). A "truncated" failure marks the torn-tail crash boundary
+    // (kill mid-append); ANY other decode failure (bad magic, checksum
+    // mismatch — tampering, not tearing) is real corruption and panics
+    // immediately, fail-closed, wherever it sits.
     let raw = std::fs::read(&path).unwrap();
-    let mut entries: Vec<(u64, String)> = Vec::new();
-    let mut off = 0u64;
-    for chunk in raw.split_inclusive(|b| *b == b'\n') {
-        let s = String::from_utf8_lossy(chunk);
-        let t = s.trim_end_matches(['\n', '\r']);
-        if !t.trim().is_empty() {
-            entries.push((off, t.to_string()));
-        }
-        off += chunk.len() as u64;
-    }
-    // E1 torn-tail quarantine: a kill mid-append leaves a truncated FINAL
-    // line. Only the LAST entry may fail — that is the crash window; its raw
-    // bytes are preserved in `genesis_ledger.jsonl.corrupt` and the ledger is
-    // truncated to the good prefix (loud). Any EARLIER failure is real
-    // corruption and stays a loud panic (fail-closed, never auto-dropped).
     let mut idx_offsets: Vec<u64> = Vec::new();
-    let mut quarantined: Option<(u64, String, String)> = None;
-    for (i, (off, line)) in entries.iter().enumerate() {
-        let is_last = i + 1 == entries.len();
-        match replay_ledger_line(&mut c, line) {
-            Ok(()) => idx_offsets.push(*off),
+    let mut records: Vec<tnet_core::ledger_vldg::LedgerRecord> = Vec::new();
+    let mut torn_tail: Option<(u64, String)> = None;
+    let mut off = 0u64;
+    while (off as usize) < raw.len() {
+        match tnet_core::ledger_vldg::decode_record(&raw[off as usize..]) {
+            Ok((rec, used)) => {
+                idx_offsets.push(off);
+                records.push(rec);
+                off += used as u64;
+            }
             Err(e) => {
-                if is_last {
-                    quarantined = Some((*off, line.clone(), e));
+                if e.contains("truncated") {
+                    torn_tail = Some((off, e));
                 } else {
                     panic!(
-                        "ledger line {} replay failed: {e} (a mid-file replay failure is fail-closed)",
-                        i + 1
+                        "ledger record at byte {off} failed: {e} (a mid-file failure is fail-closed — the crash window only ever covers the final record)"
                     );
                 }
                 break;
             }
         }
     }
-    if let Some((qoff, qline, reason)) = quarantined {
-        let corrupt = path.with_extension("jsonl.corrupt");
+    // 34z-9 dispatch: a present-but-mismatched .idx refuses the boot BEFORE
+    // anything is mutated (fail-closed, named recovery: delete the .idx and
+    // reboot). A healthy boot rebuilds the index afterwards anyway, so the
+    // check only ever fires on real disagreement.
+    let idx_path = ledger_index_path(data);
+    if idx_path.exists() {
+        let want = (idx_offsets.len() as u64) * 8;
+        let got = std::fs::metadata(&idx_path).map(|m| m.len()).unwrap_or(0);
+        if got != want {
+            panic!(
+                "ledger index {} carries {got} bytes but the ledger replays {} records ({} B expected) — refusing to boot; delete the .idx and reboot to regenerate it",
+                idx_path.display(),
+                idx_offsets.len(),
+                want
+            );
+        }
+    }
+    // Pass 2 — apply the records to the state. Only the FINAL record may
+    // fail here (the crash window extends to the state level: a record that
+    // decodes but does not replay is still a torn tail); any earlier replay
+    // failure is real corruption and stays a loud panic. The raw bytes from
+    // the failing offset on are preserved in `*.vldg.corrupt` and the
+    // ledger truncated to the good prefix (loud — crash-window recovery,
+    // never silent loss).
+    let mut quarantined: Option<(u64, String)> = None;
+    for (i, rec) in records.iter().enumerate() {
+        if let Err(e) = replay_ledger_record(&mut c, rec) {
+            if i + 1 == records.len() {
+                quarantined = Some((idx_offsets[i], format!("replay failed: {e}")));
+                idx_offsets.truncate(i);
+            } else {
+                panic!(
+                    "ledger record {} replay failed: {e} (a mid-file failure is fail-closed — the crash window only ever covers the final record)",
+                    i + 1
+                );
+            }
+        }
+    }
+    let quarantine = torn_tail.or(quarantined);
+    if let Some((qoff, reason)) = quarantine {
+        let corrupt = path.with_extension("vldg.corrupt");
         {
             use std::io::Write as _;
             let mut f = std::fs::OpenOptions::new()
@@ -897,7 +1096,8 @@ fn load_chain(data: &Path) -> Chain {
                 .append(true)
                 .open(&corrupt)
                 .unwrap_or_else(|e| panic!("quarantine open {}: {e}", corrupt.display()));
-            writeln!(f, "{qline}").unwrap_or_else(|e| panic!("quarantine write: {e}"));
+            f.write_all(&raw[qoff as usize..])
+                .unwrap_or_else(|e| panic!("quarantine write: {e}"));
             f.sync_all()
                 .unwrap_or_else(|e| panic!("quarantine sync: {e}"));
         }
@@ -912,7 +1112,7 @@ fn load_chain(data: &Path) -> Chain {
                 .unwrap_or_else(|e| panic!("ledger truncate sync: {e}"));
         }
         println!(
-            "LEDGER TAIL QUARANTINE: final line failed ({reason}); raw bytes preserved in {} and the ledger truncated to {} good bytes — crash-window recovery, not silent loss",
+            "LEDGER TAIL QUARANTINE: final record failed ({reason}); raw bytes preserved in {} and the ledger truncated to {} good bytes — crash-window recovery, not silent loss",
             corrupt.display(),
             qoff
         );
@@ -1286,17 +1486,27 @@ fn chunk_put_bounds(total: u64, index: u64) -> Result<(), String> {
 /// Replay ONE ledger line into the chain. All failure paths return Err —
 /// the caller decides panic (mid-file) vs quarantine (final line).
 fn replay_ledger_line(c: &mut Chain, line: &str) -> Result<(), String> {
-    let v: serde_json::Value = serde_json::from_str(line).map_err(|e| format!("parse: {e}"))?;
-    let hash_hex = v["hash"].as_str().ok_or("missing hash")?;
-    let face_hex = v["face"].as_str().ok_or("missing face")?;
-    let gpu = v["gpu"].as_bool().unwrap_or(false);
-    let face = unhex(face_hex).map_err(|e| format!("bad face hex: {e}"))?;
-    let block = decode_block_v03(&face).map_err(|e| format!("decode failed: {e}"))?;
+    // 34z-9: this is now the CONVERSION path only (`--convert-ledger`'s
+    // reference replay of a legacy JSONL archive) — the node's boot never
+    // parses JSON rows. The row judgment lives in tnet-core's
+    // `ledger_vldg::decode_v03_jsonl_row` (one implementation, shared with
+    // the auditor); this wrapper adds the replay against the chain.
+    let rec = tnet_core::ledger_vldg::decode_v03_jsonl_row(line)?;
+    replay_ledger_record(c, &rec)
+}
+
+/// Replay one VLDG record against a chain: the integrity check
+/// (record hash == the block's own hash) rides inside
+/// `decode_record_block`; the state application is the shared
+/// `replay_row` — the SAME body the old JSONL replay used, which is what
+/// makes the boot replay bit-identical across the format switch.
+fn replay_ledger_record(
+    c: &mut Chain,
+    rec: &tnet_core::ledger_vldg::LedgerRecord,
+) -> Result<(), String> {
+    let block = tnet_core::ledger_vldg::decode_record_block(rec)?;
     let hash = block_hash_v03(&block)?;
-    if hexs(&hash) != hash_hex {
-        return Err("hash mismatch".into());
-    }
-    replay_row(c, block, hash, gpu)
+    replay_row(c, block, hash, rec.gpu)
 }
 
 /// Apply one block to a replay chain: the shared body of the ledger-line
@@ -1391,26 +1601,23 @@ fn replay_rows_upto(rows: &[Row], upto: u64) -> Result<StateV03, String> {
 
 fn append_ledger(data: &Path, row: &Row) -> Result<(), String> {
     use std::fs::OpenOptions;
+    use std::io::Write as _;
     let face = encode_block_v03(&row.block)?;
-    let line = serde_json::json!({
-        "hash": hexs(&row.hash),
-        "face": hexs(&face),
-        "gpu": row.gpu_verified,
-    });
+    let rec = tnet_core::ledger_vldg::encode_record(&row.hash, row.gpu_verified, &face);
     let ledger = ledger_path(data);
     let mut f = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&ledger)
         .map_err(|e| format!("ledger open: {e}"))?;
-    // E1: the byte offset of the line we are about to write becomes the
+    // E1: the byte offset of the record we are about to write becomes the
     // height->offset index entry; fsync both files before returning so a
     // crash cannot leave the ledger and its index disagreeing about a block.
     let offset = f
         .metadata()
         .map_err(|e| format!("ledger metadata: {e}"))?
         .len();
-    writeln!(f, "{line}").map_err(|e| format!("ledger write: {e}"))?;
+    f.write_all(&rec).map_err(|e| format!("ledger write: {e}"))?;
     f.sync_all().map_err(|e| format!("ledger sync: {e}"))?;
     let mut idx = OpenOptions::new()
         .create(true)
@@ -1426,9 +1633,11 @@ fn append_ledger(data: &Path, row: &Row) -> Result<(), String> {
 
 /// E1: sidecar height->offset index over the append-only ledger — one
 /// little-endian u64 per height, height h = entry h-1. Fsynced on every
-/// append; rebuilt from the ledger at every replay (atomic temp+rename).
+/// append; its byte-length is validated against the ledger at every boot
+/// (34z-9: a present-but-mismatched index refuses the boot — fail-closed
+/// with a named recovery; a missing index is simply rebuilt).
 fn ledger_index_path(data: &Path) -> PathBuf {
-    ledger_path(data).with_extension("jsonl.idx")
+    ledger_path(data).with_extension("vldg.idx")
 }
 
 /// Rebuild the ledger index from the good prefix's line-start offsets,
@@ -1436,7 +1645,7 @@ fn ledger_index_path(data: &Path) -> PathBuf {
 fn rebuild_ledger_index(data: &Path, offsets: &[u64]) -> Result<(), String> {
     use std::fs::OpenOptions;
     let idx = ledger_index_path(data);
-    let tmp = idx.with_extension("jsonl.idx.tmp");
+    let tmp = idx.with_extension("vldg.idx.tmp");
     let mut f = OpenOptions::new()
         .create(true)
         .write(true)
@@ -4284,13 +4493,22 @@ fn execute_reorg(
     // completion line. Numbers only, no budget line.
     let reorg_t0 = std::time::Instant::now();
     let path = ledger_path(data);
-    let all = std::fs::read_to_string(&path).map_err(|e| format!("ledger read: {e}"))?;
-    let kept: Vec<&str> = all.lines().take(plan.fork_height as usize).collect();
-    let mut out = kept.join("\n");
-    if !kept.is_empty() {
-        out.push('\n');
+    // 34z-9: the ledger is VLDG records — keep the first fork_height
+    // RECORDS verbatim (boundary walk with the shared codec; the old
+    // read_to_string/lines face would die on binary). Fewer records than
+    // fork_height keeps everything, exactly like the old lines().take(k).
+    let all = std::fs::read(&path).map_err(|e| format!("ledger read: {e}"))?;
+    let mut kept: Vec<u8> = Vec::new();
+    let mut kept_n = 0usize;
+    let mut walk = 0usize;
+    while walk < all.len() && kept_n < plan.fork_height as usize {
+        let (_rec, used) = tnet_core::ledger_vldg::decode_record(&all[walk..])
+            .map_err(|e| format!("ledger record {kept_n} at byte {walk}: {e}"))?;
+        kept.extend_from_slice(&all[walk..walk + used]);
+        walk += used;
+        kept_n += 1;
     }
-    let tmp = path.with_extension("jsonl.reorg");
+    let tmp = path.with_extension("vldg.reorg");
     // P2-6 (batch 13, B lane): the rewrite previously relied on
     // std::fs::write + rename with NO fsync — a crash in the window could
     // leave the ledger on disk zero-length or half-written while the
@@ -4307,13 +4525,18 @@ fn execute_reorg(
         .open(&tmp)
         .map_err(|e| format!("ledger tmp open: {e}"))?;
     reorg_tmp
-        .write_all(out.as_bytes())
+        .write_all(&kept)
         .map_err(|e| format!("ledger tmp write: {e}"))?;
     reorg_tmp
         .sync_all()
         .map_err(|e| format!("ledger tmp sync: {e}"))?;
     drop(reorg_tmp);
     std::fs::rename(&tmp, &path).map_err(|e| format!("ledger rename: {e}"))?;
+    // 34z-9: the truncated ledger no longer matches the on-disk index (the
+    // old flow's load_chain rebuilt it unconditionally, so the stale index
+    // never mattered — the new mismatch-refusal boot would refuse right
+    // here). Drop it: the boot rebuilds a missing index by contract.
+    let _ = std::fs::remove_file(ledger_index_path(data));
     let rebuilt = load_chain(data);
     let pool = std::mem::take(&mut c.mempool);
     *c = Chain {
@@ -7082,6 +7305,21 @@ fn main() {
             }
             "--mode" => mode = Mode::parse(&args.next().unwrap_or_default()),
             "--selftest" => selftest = true,
+            // 34z-9: one-time legacy-JSONL → VLDG conversion (offline, stop
+            // the node first). Exits the process; never boots a chain.
+            "--convert-ledger" => {
+                let target = args.next().unwrap_or_else(|| {
+                    eprintln!(
+                        "usage: vidid-genesis --convert-ledger <data-dir | genesis_ledger.jsonl>"
+                    );
+                    std::process::exit(2);
+                });
+                if let Err(e) = convert_ledger(Path::new(&target)) {
+                    eprintln!("FATAL: {e}");
+                    std::process::exit(2);
+                }
+                std::process::exit(0);
+            }
             x => panic!("unknown arg {x}"),
         }
     }
@@ -11186,5 +11424,224 @@ mod gov_tx_tests {
         );
         assert!(c2.mempool.is_empty(), "the refused challenge must not pool");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod vldg_ledger_tests {
+    //! 34z-9: the VLDG ledger face — record/boot duality, conversion tool
+    //! guards, and the red-line pin: the format switch must be invisible to
+    //! consensus (per-height state roots identical across the legacy-row and
+    //! VLDG-record replays).
+    use super::*;
+    use tnet_core::v03::{
+        assemble_block, expected_base_fee, genesis_anchor, pow_seed_v03, AssembleParams, BodyV03,
+    };
+
+    fn vldg_tmp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "vldg-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// The drill schedule: the base fee a near-empty block at `height`
+    /// carries (walks from the genesis 0 with underweight bodies — mirrors
+    /// tests/common::drill_base_fee; separate compile units).
+    fn drill_base(height: u64) -> u64 {
+        let mut f = 0u64;
+        for h in 1..=height {
+            f = expected_base_fee(h, f, 0);
+        }
+        f
+    }
+
+    fn drill_miner(fill: u8) -> [u8; 33] {
+        let mut a = [0u8; 33];
+        a[0] = 0x01;
+        for b in a.iter_mut().skip(1) {
+            *b = fill;
+        }
+        a
+    }
+
+    /// A deterministic honest near-empty block: (block, hash, wire face).
+    fn near_empty_block(
+        height: u64,
+        prev: [u8; 32],
+        ts: u64,
+    ) -> (tnet_core::v03::BlockV03, [u8; 32], Vec<u8>) {
+        let params = AssembleParams {
+            height,
+            prev,
+            ts,
+            bits: tnet_core::START_BITS as u8,
+            miner: drill_miner(0xE1),
+            state_root: None,
+            base_fee: drill_base(height),
+            fee_burned: 0,
+        };
+        let mut block = assemble_block(
+            &params,
+            &BodyV03 {
+                txs: vec![],
+                seals: vec![],
+                vouches: vec![],
+            },
+        )
+        .expect("assemble");
+        block.header.unit.seed =
+            pow_seed_v03(&block.header, block.header.unit.nonce).expect("seed");
+        let hash = block_hash_v03(&block).expect("hash");
+        let face = encode_block_v03(&block).expect("encode");
+        (block, hash, face)
+    }
+
+    #[test]
+    fn vldg_replay_matches_legacy_rows_bit_for_bit() {
+        // one honest chain, two serializations; the per-height state roots,
+        // tips and hashes must be identical across the legacy-row and
+        // VLDG-record replays — the 34z-9 red line in one pin.
+        let mut prev = genesis_anchor().expect("anchor");
+        let mut legacy = String::new();
+        let mut records: Vec<Vec<u8>> = Vec::new();
+        let mut blocks = Vec::new();
+        let mut ts = 1_700_000_000u64;
+        for h in 1..=6u64 {
+            ts += 1;
+            let (block, hash, face) = near_empty_block(h, prev, ts);
+            legacy.push_str(&format!(
+                "{{\"hash\":\"{}\",\"face\":\"{}\",\"gpu\":true}}\n",
+                hexs(&hash),
+                hexs(&face)
+            ));
+            records.push(tnet_core::ledger_vldg::encode_record(&hash, true, &face));
+            blocks.push((block, hash));
+            prev = hash;
+        }
+        let mut via_rows = fresh_replay_chain();
+        let mut via_records = fresh_replay_chain();
+        for (i, (block, _hash)) in blocks.iter().enumerate() {
+            let line = legacy.lines().nth(i).unwrap();
+            replay_ledger_line(&mut via_rows, line).expect("legacy row replays");
+            let (rec, _used) = tnet_core::ledger_vldg::decode_record(&records[i][..])
+                .expect("record decodes");
+            let back =
+                tnet_core::ledger_vldg::decode_record_block(&rec).expect("record face decodes");
+            assert_eq!(&back, block, "the record face roundtrips to the same block");
+            replay_ledger_record(&mut via_records, &rec).expect("record replays");
+            assert_eq!(via_rows.tip_height(), via_records.tip_height());
+            assert_eq!(
+                tnet_core::state_v03::state_root_v03(&via_rows.state),
+                tnet_core::state_v03::state_root_v03(&via_records.state),
+                "height {}: state roots must match across formats",
+                i + 1
+            );
+            assert_eq!(via_rows.hashes.last(), via_records.hashes.last());
+        }
+        // the records tile into a file that decodes back record for record
+        let file: Vec<u8> = records.concat();
+        let mut off = 0usize;
+        let mut count = 0usize;
+        while off < file.len() {
+            let (rec, used) = tnet_core::ledger_vldg::decode_record(&file[off..]).unwrap();
+            assert_eq!(rec.hash, blocks[count].1);
+            off += used;
+            count += 1;
+        }
+        assert_eq!((count, off), (6, file.len()), "records tile the file exactly");
+    }
+
+    #[test]
+    fn convert_ledger_roundtrip_and_guards() {
+        let dir = vldg_tmp_dir("convert");
+        let mut prev = genesis_anchor().expect("anchor");
+        let mut legacy = String::new();
+        let mut ts = 1_700_100_000u64;
+        for h in 1..=4u64 {
+            ts += 1;
+            let (_b, hash, face) = near_empty_block(h, prev, ts);
+            legacy.push_str(&format!(
+                "{{\"hash\":\"{}\",\"face\":\"{}\",\"gpu\":false}}\n",
+                hexs(&hash),
+                hexs(&face)
+            ));
+            prev = hash;
+        }
+        std::fs::write(dir.join("genesis_ledger.jsonl"), &legacy).unwrap();
+
+        // guard: a VLDG ledger already present refuses (mixed-format)
+        std::fs::write(dir.join("genesis_ledger.vldg"), b"x").unwrap();
+        let e = convert_ledger(&dir).unwrap_err();
+        assert!(e.contains("mixed-format"), "guard text: {e}");
+        std::fs::remove_file(dir.join("genesis_ledger.vldg")).unwrap();
+
+        // guard: no legacy file
+        let dir2 = vldg_tmp_dir("noold");
+        let e = convert_ledger(&dir2).unwrap_err();
+        assert!(e.contains("nothing to convert"), "guard text: {e}");
+
+        // happy path
+        convert_ledger(&dir).expect("conversion succeeds");
+        let vldg = dir.join("genesis_ledger.vldg");
+        assert!(vldg.exists(), "the VLDG ledger is committed");
+        assert!(
+            dir.join("genesis_ledger.vldg.idx").exists(),
+            "the index is committed"
+        );
+        assert!(!dir.join("genesis_ledger.vldg.tmp").exists(), "no temp residue");
+        assert!(
+            !dir.join("genesis_ledger.vldg.idx.tmp").exists(),
+            "no temp residue"
+        );
+        // the old file is renamed and KEPT, byte-identical
+        let kept: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("genesis_ledger.jsonl.converted-"))
+            .collect();
+        assert_eq!(kept.len(), 1, "exactly one kept archive: {kept:?}");
+        assert_eq!(
+            std::fs::read(dir.join(&kept[0])).unwrap(),
+            legacy.as_bytes(),
+            "the kept archive is byte-identical to the original (audit evidence)"
+        );
+
+        // the converted file replays identically to the legacy rows
+        let bytes = std::fs::read(&vldg).unwrap();
+        let mut via_records = fresh_replay_chain();
+        let mut off = 0usize;
+        while off < bytes.len() {
+            let (rec, used) = tnet_core::ledger_vldg::decode_record(&bytes[off..]).unwrap();
+            replay_ledger_record(&mut via_records, &rec).unwrap();
+            off += used;
+        }
+        let mut via_rows = fresh_replay_chain();
+        for line in legacy.lines() {
+            replay_ledger_line(&mut via_rows, line).unwrap();
+        }
+        assert_eq!(via_records.tip_height(), 4, "four records on the tip");
+        assert_eq!(via_rows.tip_height(), via_records.tip_height());
+        assert_eq!(via_rows.hashes.last(), via_records.hashes.last());
+        assert_eq!(
+            tnet_core::state_v03::state_root_v03(&via_rows.state),
+            tnet_core::state_v03::state_root_v03(&via_records.state),
+            "conversion is consensus-invisible"
+        );
+        // boot-style load_chain over the converted directory succeeds with
+        // the same tip (the real contract: boot just works)
+        let c = load_chain(&dir);
+        assert_eq!(c.tip_height(), 4);
+        assert_eq!(c.hashes.last(), via_rows.hashes.last());
+
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&dir2).ok();
     }
 }
