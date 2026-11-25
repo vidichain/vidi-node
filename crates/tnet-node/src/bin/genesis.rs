@@ -1519,9 +1519,15 @@ fn load_chain_pruned(data: &Path, path: &Path) -> Chain {
         Ok(x) => x,
         Err(e) => panic!("pruned boot failed: {e}"),
     };
-    // archive quarantine discipline, carried over verbatim: only the FINAL
-    // record may fail, its bytes land in `*.vldg.corrupt`, the ledger
-    // truncates to the good prefix — loud, never silent loss.
+    // The index must agree with the FULL walked record set BEFORE any
+    // quarantine mutates anything (archive order: check → quarantine →
+    // rebuild the good prefix).
+    check_ledger_index(data, &offsets);
+    let mut good_offsets = offsets.clone();
+    // the crash window extends to the state level (archive discipline,
+    // verbatim): only the FINAL record may fail, its bytes land in
+    // `*.vldg.corrupt`, the ledger truncates to the good prefix — loud,
+    // never silent loss.
     if let Some((qoff, reason)) = quarantine {
         let corrupt = path.with_extension("vldg.corrupt");
         {
@@ -1546,20 +1552,24 @@ fn load_chain_pruned(data: &Path, path: &Path) -> Chain {
             f.sync_all()
                 .unwrap_or_else(|e| panic!("ledger truncate sync: {e}"));
         }
+        good_offsets = offsets
+            .iter()
+            .copied()
+            .take_while(|o| *o < qoff)
+            .collect();
         println!(
             "LEDGER TAIL QUARANTINE: final record failed ({reason}); raw bytes preserved in {} and the ledger truncated to {} good bytes — crash-window recovery, not silent loss",
             corrupt.display(),
             qoff
         );
     }
-    check_ledger_index(data, &offsets);
-    rebuild_ledger_index(data, &offsets)
+    rebuild_ledger_index(data, &good_offsets)
         .unwrap_or_else(|e| panic!("ledger index rebuild: {e}"));
     println!(
         "pruned ledger boot: snapshot h={} (tip={}, {} ledger record(s), earliest full record h={}, prunable {}B)",
         c.snapshot_at.unwrap_or(0),
         c.tip_height(),
-        offsets.len(),
+        good_offsets.len(),
         c.pruned_before.max(1),
         c.prunable_body_bytes
     );
@@ -1885,8 +1895,11 @@ fn pruned_boot_build(
                             hexs(&recomputed)[..16].to_string()
                         );
                         if is_final {
+                            // offsets stay FULL here — the caller checks the
+                            // on-disk index against the complete walked set
+                            // BEFORE quarantining anything (archive order:
+                            // check → quarantine → rebuild the good prefix)
                             quarantine = Some((offsets[k], msg));
-                            offsets.truncate(k);
                             break;
                         }
                         return Err(format!(
@@ -1897,8 +1910,9 @@ fn pruned_boot_build(
             }
             Err(e) => {
                 if is_final {
+                    // offsets stay FULL — same caller-side ordering as the
+                    // checkpoint-mismatch site above
                     quarantine = Some((offsets[k], format!("replay failed: {e}")));
-                    offsets.truncate(k);
                     break;
                 }
                 return Err(format!(
@@ -2332,17 +2346,34 @@ fn pruned_compact_if_due(
         fail("tmp verification", "tmp bytes quarantined".into());
         return false;
     }
-    let start: usize = if c.snapshot_anchor.is_some() {
-        (base - c.snapshot_at.unwrap_or(base)) as usize
+    // The suffix indexes: c.hashes/c.rows do NOT always start at height 1.
+    // Three boot shapes meet here — the classic ledger chain (hash 0 and row
+    // 0 = height 1), the prefix boot with base > 1 (hash 0 and row 0 = the
+    // base height itself), and the anchor-seeded marker join (hash 0 = the
+    // anchor at the snapshot height, row 0 = the ledger base). Derive both
+    // suffix starts from what each array actually starts at, never from an
+    // assumed height 1.
+    let hash_base = if c.snapshot_anchor.is_some() {
+        c.snapshot_at.unwrap_or(base)
     } else {
-        (base - 1) as usize
+        c.rows
+            .first()
+            .map(|r| r.header.height)
+            .unwrap_or(base)
     };
+    let row_base = c
+        .rows
+        .first()
+        .map(|r| r.header.height)
+        .unwrap_or(base);
+    let hash_start = base.saturating_sub(hash_base) as usize;
+    let row_start = base.saturating_sub(row_base) as usize;
     let reproduces = vc.tip_height() == tip
-        && start < c.hashes.len()
-        && vc.hashes[..] == c.hashes[start..]
+        && hash_start < c.hashes.len()
+        && vc.hashes[..] == c.hashes[hash_start..]
         && tnet_core::state_v03::state_root_v03(&vc.state)
             == tnet_core::state_v03::state_root_v03(&c.state)
-        && vc.rows.iter().zip(c.rows[start..].iter()).all(|(vr, lr)| {
+        && vc.rows.iter().zip(c.rows[row_start..].iter()).all(|(vr, lr)| {
             vr.hash == lr.hash && vr.head_only == (vr.header.height < cut)
         });
     if !reproduces {
@@ -13758,6 +13789,88 @@ mod pruned_node_tests {
             p.with_extension("vldg.corrupt").exists(),
             "the torn bytes are preserved"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The state-level crash window: a final record whose CHECKSUM is clean
+    /// but whose payload does not replay (a lying hash field) quarantines
+    /// exactly like a torn tail — and the on-disk index (which HAS that
+    /// record's entry, since the append fsynced both) is checked against the
+    /// FULL walked set BEFORE quarantine, then rebuilt to the good prefix.
+    #[test]
+    fn pruned_boot_quarantines_a_checksum_clean_replay_failure() {
+        let dir = pn_tmp_dir("replay-q");
+        let (blocks, hashes, faces, _a) = pn_mint(52);
+        let at50 = pn_replay_upto(&blocks, &faces, 50);
+        pruned_write_marker(&at50, &dir, &blocks[49]).expect("marker");
+        // ledger 1..=52 with the FINAL record re-encoded around a lying hash
+        // (checksum recomputed over the lie — decode passes, replay refuses)
+        let mut bytes = Vec::new();
+        let mut idx = Vec::new();
+        for (i, (face, hash)) in faces.iter().zip(hashes.iter()).enumerate() {
+            let rec = if i + 1 == 52 {
+                tnet_core::ledger_vldg::encode_record(&[0xEE; 32], true, face)
+            } else {
+                tnet_core::ledger_vldg::encode_record(hash, true, face)
+            };
+            idx.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(&rec);
+        }
+        std::fs::write(ledger_path(&dir), &bytes).unwrap();
+        std::fs::write(ledger_index_path(&dir), &idx).unwrap();
+        let p = ledger_path(&dir);
+        let c = load_chain(&dir, Mode::Pruned);
+        assert_eq!(c.tip_height(), 51, "the lying final record is quarantined");
+        assert!(p.with_extension("vldg.corrupt").exists(), "bytes preserved");
+        // the rebuilt index now matches the good prefix — a second boot is clean
+        let c2 = load_chain(&dir, Mode::Pruned);
+        assert_eq!(c2.tip_height(), 51);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// THE marker-join compaction pin: a ledger whose records start ABOVE
+    /// height 1 (this node entered at the h=50 marker and committed from 51)
+    /// with the on-disk marker INSIDE the record range — boot takes the
+    /// prefix path (base 51, marker 150), and the compaction's double
+    /// verification must derive its suffix indexes from what the hash/row
+    /// arrays ACTUALLY start at (hash 0 = height 51 here, not height 1 —
+    /// the pre-fix arithmetic compared height 101 against 51 and always
+    /// aborted, fail-closed but wrong).
+    #[test]
+    fn pruned_compaction_maps_suffixes_from_the_real_chain_base() {
+        let dir = pn_tmp_dir("join-compact");
+        let (blocks, hashes, faces, _a) = pn_mint(200);
+        for cp in [50u64, 100, 150] {
+            let at = pn_replay_upto(&blocks, &faces, cp);
+            pruned_write_marker(&at, &dir, &blocks[cp as usize - 1]).expect("marker");
+        }
+        let mut bytes = Vec::new();
+        let mut idx = Vec::new();
+        for h in 51..=200u64 {
+            let rec = tnet_core::ledger_vldg::encode_record(
+                &hashes[h as usize - 1],
+                true,
+                &faces[h as usize - 1],
+            );
+            idx.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(&rec);
+        }
+        std::fs::write(ledger_path(&dir), &bytes).unwrap();
+        std::fs::write(ledger_index_path(&dir), &idx).unwrap();
+        let mut c = load_chain(&dir, Mode::Pruned);
+        assert_eq!(c.tip_height(), 200);
+        assert_eq!(c.snapshot_at, Some(150), "the on-disk marker height");
+        assert_eq!(c.pruned_before, 51, "earliest full record = the ledger base");
+        assert!(c.snapshot_anchor.is_none(), "prefix held ⇒ no anchor carry");
+        assert!(
+            pruned_compact_if_due(&mut c, &dir, 10, 1, u64::MAX),
+            "compaction fires on the join shape (the verify maps real bases)"
+        );
+        assert_eq!(c.pruned_before, 72, "cut = 200 − 128; records 51..71 flipped");
+        let c2 = load_chain(&dir, Mode::Pruned);
+        assert_eq!(c2.tip_height(), 200);
+        assert_eq!(c2.hashes, c.hashes);
+        assert_eq!(c2.pruned_before, 72);
         std::fs::remove_dir_all(&dir).ok();
     }
 
