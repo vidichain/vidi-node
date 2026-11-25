@@ -1524,10 +1524,9 @@ fn load_chain_pruned(data: &Path, path: &Path) -> Chain {
     // rebuild the good prefix).
     check_ledger_index(data, &offsets);
     let mut good_offsets = offsets.clone();
-    // the crash window extends to the state level (archive discipline,
-    // verbatim): only the FINAL record may fail, its bytes land in
-    // `*.vldg.corrupt`, the ledger truncates to the good prefix — loud,
-    // never silent loss.
+    // quarantine rules carried over from the archive boot verbatim: only
+    // the FINAL record may fail, its bytes land in `*.vldg.corrupt`, the
+    // ledger truncates to the good prefix — loud, never silent loss.
     if let Some((qoff, reason)) = quarantine {
         let corrupt = path.with_extension("vldg.corrupt");
         {
