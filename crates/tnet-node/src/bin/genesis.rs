@@ -1519,10 +1519,9 @@ fn load_chain_pruned(data: &Path, path: &Path) -> Chain {
         Ok(x) => x,
         Err(e) => panic!("pruned boot failed: {e}"),
     };
-    // the crash window extends to the state level (archive discipline,
-    // verbatim): only the FINAL record may fail, its bytes land in
-    // `*.vldg.corrupt`, the ledger truncates to the good prefix — loud,
-    // never silent loss.
+    // archive quarantine discipline, carried over verbatim: only the FINAL
+    // record may fail, its bytes land in `*.vldg.corrupt`, the ledger
+    // truncates to the good prefix — loud, never silent loss.
     if let Some((qoff, reason)) = quarantine {
         let corrupt = path.with_extension("vldg.corrupt");
         {
