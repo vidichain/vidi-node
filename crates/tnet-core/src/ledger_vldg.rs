@@ -36,12 +36,20 @@ pub const LEDGER_VERSION: u8 = 1;
 pub const RECORD_FIXED: usize = 4 + 1 + 1 + 8 + 32 + 32;
 
 /// One decoded ledger record: the block hash, the honest gpu flag, and the
-/// canonical `encode_block_v03` bytes (audit evidence, byte-retrievable).
+/// face bytes. Full records carry the canonical `encode_block_v03` face
+/// (audit evidence, byte-retrievable); HEAD-ONLY records (34z-18, flag
+/// bit 1) carry the standalone `encode_header_v03` face instead — the body
+/// bytes were pruned, and the header is the block's full commitment (block
+/// hash = sha256(header)), which makes the record self-verifying:
+/// sha256(face) == hash, checked on every read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LedgerRecord {
     pub hash: [u8; 32],
     pub gpu: bool,
     pub face: Vec<u8>,
+    /// 34z-18: flag bit 1 — the face is a bare header (body pruned), not a
+    /// block face. Old binaries refuse the bit outright (fail-closed).
+    pub head_only: bool,
 }
 
 /// Encode one ledger record. The checksum is `sha256` over the entire
@@ -54,6 +62,26 @@ pub fn encode_record(hash: &[u8; 32], gpu: bool, face: &[u8]) -> Vec<u8> {
     b.extend_from_slice(&(face.len() as u64).to_le_bytes());
     b.extend_from_slice(hash);
     b.extend_from_slice(face);
+    let sum = Sha256::digest(&b);
+    b.extend_from_slice(&sum);
+    b
+}
+
+/// Encode one HEAD-ONLY ledger record (34z-18): flag bit 1 set, the face is
+/// the standalone header face (`encode_header_v03` bytes — no varint
+/// prefix, no body_id). The caller passes the block hash; the codec stores
+/// it verbatim and `decode_record` re-verifies sha256(face) == hash on
+/// every read (for a head-only record that identity holds by construction:
+/// block hash = sha256(header) and the face IS the header). The
+/// full-record writer [`encode_record`] is byte-for-byte unchanged.
+pub fn encode_record_head_only(hash: &[u8; 32], gpu: bool, header_face: &[u8]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(RECORD_FIXED + header_face.len());
+    b.extend_from_slice(&LEDGER_MAGIC);
+    b.push(LEDGER_VERSION);
+    b.push(0b10 | if gpu { 1 } else { 0 });
+    b.extend_from_slice(&(header_face.len() as u64).to_le_bytes());
+    b.extend_from_slice(hash);
+    b.extend_from_slice(header_face);
     let sum = Sha256::digest(&b);
     b.extend_from_slice(&sum);
     b
@@ -83,7 +111,7 @@ pub fn decode_record(buf: &[u8]) -> Result<(LedgerRecord, usize), String> {
             buf[4]
         ));
     }
-    if buf[5] & !1 != 0 {
+    if buf[5] & !3 != 0 {
         return Err(format!("unknown ledger record flag bits: {:#04x}", buf[5]));
     }
     let face_len =
@@ -103,11 +131,24 @@ pub fn decode_record(buf: &[u8]) -> Result<(LedgerRecord, usize), String> {
     }
     let hash: [u8; 32] = buf[14..46].try_into().expect("hash is 32 bytes");
     let face = buf[46..46 + face_len].to_vec();
+    let head_only = buf[5] & 2 == 2;
+    if head_only {
+        // 34z-18 head-only self-verification: the face is the bare header and
+        // the hash field IS sha256(face) (block hash = sha256(header)) — the
+        // strongest integrity check the format offers, done on every read.
+        let got = Sha256::digest(&face);
+        if got.as_slice() != hash {
+            return Err(
+                "head-only face/hash mismatch (sha256(header face) != record hash)".into(),
+            );
+        }
+    }
     Ok((
         LedgerRecord {
             hash,
             gpu: buf[5] & 1 == 1,
             face,
+            head_only,
         },
         total,
     ))
@@ -130,16 +171,28 @@ pub fn decode_v03_jsonl_row(line: &str) -> Result<LedgerRecord, String> {
         .try_into()
         .map_err(|_| format!("hash must be 32 bytes (64 hex), got {}", hash_b.len()))?;
     let face = crate::tx::hex_to_bytes(face_hex).map_err(|e| format!("bad face hex: {e}"))?;
-    Ok(LedgerRecord { hash, gpu, face })
+    Ok(LedgerRecord {
+        hash,
+        gpu,
+        face,
+        head_only: false,
+    })
 }
 
 /// Decode a record's face into a block and verify the record hash is the
 /// block's own hash — the integrity check every ledger reader owes every
 /// record (the codec alone proves the record is intact; this proves the
-/// record is what it claims to be).
+/// record is what it claims to be). A HEAD-ONLY record (34z-18) has no body
+/// to decode: typed refusal, never a confusing parse failure.
 pub fn decode_record_block(
     rec: &LedgerRecord,
 ) -> Result<crate::v03::BlockV03, String> {
+    if rec.head_only {
+        return Err(
+            "head-only record carries no body (the face is a bare header; body bytes are pruned)"
+                .into(),
+        );
+    }
     let block =
         crate::v03::decode_block_v03(&rec.face).map_err(|e| format!("decode failed: {e}"))?;
     let hash = crate::v03::block_hash_v03(&block)?;
@@ -159,6 +212,7 @@ mod tests {
             hash: [0xAB; 32],
             gpu: true,
             face: face.clone(),
+            head_only: false,
         };
         let bytes = encode_record(&rec.hash, rec.gpu, &face);
         (rec, bytes)
@@ -219,6 +273,7 @@ mod tests {
                 hash: [i; 32],
                 gpu: i % 2 == 0,
                 face: vec![i; 10 * (i as usize + 1)],
+                head_only: false,
             };
             file.extend_from_slice(&encode_record(&r.hash, r.gpu, &r.face));
             recs.push(r);
@@ -230,6 +285,75 @@ mod tests {
             off += used;
         }
         assert_eq!(off, file.len(), "records tile the file exactly");
+    }
+
+    // ---------------- 34z-18: head-only records ----------------
+
+    /// Roundtrip: encode_record_head_only -> decode_record is byte-exact,
+    /// head_only=true, the gpu bit rides bit 0 beside the head-only bit 1,
+    /// and the codec-level self-verification (sha256(face) == hash) passes
+    /// for a consistent (hash, face) pair.
+    #[test]
+    fn head_only_record_roundtrips_and_self_verifies() {
+        let face = vec![9u8; 40];
+        let hash: [u8; 32] = Sha256::digest(&face).into();
+        let bytes = encode_record_head_only(&hash, true, &face);
+        assert_eq!(bytes[5], 0b11, "head-only bit 1 + gpu bit 0");
+        let (back, used) = decode_record(&bytes).unwrap();
+        assert_eq!(used, bytes.len());
+        assert!(back.head_only);
+        assert!(back.gpu);
+        assert_eq!(back.hash, hash);
+        assert_eq!(back.face, face);
+        // gpu=false variant rides bit 0 clear beside the head-only bit
+        let b2 = encode_record_head_only(&hash, false, &face);
+        assert_eq!(b2[5], 0b10);
+        assert_eq!(decode_record(&b2).unwrap().0.gpu, false);
+    }
+
+    /// Self-verification refuses a consistent-checksum record whose stored
+    /// hash is NOT sha256(face) — a lying record, not a torn one (the
+    /// checksum alone cannot catch this: it covers the bytes, not their
+    /// meaning).
+    #[test]
+    fn head_only_hash_mismatch_is_refused_loudly() {
+        let face = vec![9u8; 40];
+        let bytes = encode_record_head_only(&[0xEE; 32], false, &face);
+        let err = decode_record(&bytes).unwrap_err();
+        assert!(
+            err.contains("head-only face/hash mismatch"),
+            "typed self-verification error, got: {err}"
+        );
+    }
+
+    /// The unknown-bit refusal stays fail-closed under the widened mask: an
+    /// unknown bit (0b100) still dies with the SAME error face as before
+    /// (deployment note: old binaries' refusal text is unchanged), even with
+    /// a freshly recomputed checksum that would otherwise let it through.
+    #[test]
+    fn unknown_flag_bit_still_refused_under_widened_mask() {
+        let face = vec![7u8; 100];
+        let bytes = encode_record(&[0xAB; 32], true, &face);
+        let mut bad = bytes.clone();
+        bad[5] = 0b100; // bit 2: unknown under the widened mask
+        let n = bad.len();
+        let sum = Sha256::digest(&bad[..n - 32]);
+        bad[n - 32..].copy_from_slice(&sum);
+        assert!(decode_record(&bad).unwrap_err().contains("flag"));
+    }
+
+    /// Zero-drift pin: the full-record writer's flag byte stays exactly
+    /// 0b01/0b00 (gpu on/off) — the head-only twin is additive, the
+    /// existing byte layout untouched.
+    #[test]
+    fn full_record_writer_is_byte_unchanged() {
+        let face = vec![7u8; 100];
+        let on = encode_record(&[0xAB; 32], true, &face);
+        let off = encode_record(&[0xAB; 32], false, &face);
+        assert_eq!(on[5], 0b01);
+        assert_eq!(off[5], 0b00);
+        let (back, _) = decode_record(&on).unwrap();
+        assert!(!back.head_only, "full records never set the head-only bit");
     }
 
     #[test]

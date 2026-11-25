@@ -12,8 +12,11 @@
 //!   reconnect.
 //! - `--mode solo`: an ordering point that refuses peers entirely.
 //! - `--mode archive`: ordering with explicit full retention (loud startup log).
-//! - `--mode pruned`: ACCEPTED BUT NOT IMPLEMENTED — runs with full retention and
-//!   a loud startup warning; body pruning lands with A4's block index.
+//! - `--mode pruned`: the lossy retention profile (34z-18) — checkpoint-cadence
+//!   body compaction past a 128-block retention window, a rolling snapshot
+//!   marker, fail-closed boot (a pruned ledger requires its marker) and typed
+//!   pruned faces on body requests. Archive stays the full profile; the pruned
+//!   ledger's head-only prefix is not audit input (vidi-verify boundary).
 //!
 //! Wire face (frozen contract, ops doc 2026-11-17):
 //! frames `[u32 LE payload+2][u8 ver=1][u8 mtype][payload]`, mtypes
@@ -265,6 +268,24 @@ const WAL_COMPACT_CAP_BYTES: u64 = 64 * 1024 * 1024;
 /// live set that itself sits near the cap would re-compact — and on failure
 /// re-log — every single block.
 const WAL_COMPACT_HYSTERESIS_BYTES: u64 = WAL_COMPACT_CAP_BYTES / 2;
+
+/// 34z-18 pruned retention knobs (34z-11 design page §2.3; dispatcher-picked
+/// defaults, user-tunable like the WAL compaction cap above). The checkpoint-
+/// cadence compaction fires only when the prunable body bytes reach the max
+/// of an absolute floor and a fraction of the current ledger file (integer
+/// num/den arithmetic — no floats on any consensus-adjacent path).
+/// Source: 34z-11 §2.3 threshold `max(4 MiB, 25% file)`.
+const PRUNED_COMPACT_MIN_BYTES: u64 = 4 * 1024 * 1024;
+const PRUNED_COMPACT_MIN_FRACTION_NUM: u64 = 1;
+const PRUNED_COMPACT_MIN_FRACTION_DEN: u64 = 4;
+/// 34z-18: the disk retention window — records above tip−W stay FULL, records
+/// below it become head-only at the checkpoint-cadence compaction. Pinned to
+/// the RAM tail window (one window, one beat — the 34z-11 open-question-1
+/// recommendation the dispatcher adopted): every in-RAM consumer looks back
+/// at most TAIL_WINDOW heights, so a body decode through a ledger offset can
+/// never cross a head-only record. The compile-time dominance assert on
+/// TAIL_WINDOW rides on this identity.
+const PRUNED_RETENTION_WINDOW: u64 = TAIL_WINDOW;
 /// Follower reconnect backoff and TIP cadence.
 const RECONNECT_BACKOFF_S: u64 = 2;
 const TIP_CADENCE_S: u64 = 10;
@@ -408,6 +429,10 @@ struct Row {
     gpu_verified: bool,
     ledger_offset: u64,
     body_weight: u64,
+    /// 34z-18: the block's body bytes are NOT on this node (the ledger
+    /// record was compacted to head-only). The header/hash remain the full
+    /// commitment; body requests get the typed pruned face.
+    head_only: bool,
 }
 
 struct Chain {
@@ -483,6 +508,23 @@ struct Chain {
     /// here is dead while `vouches_active_at` is false (shipped height None).
     expected_committees: BTreeMap<u64, Vec<[u8; 33]>>,
     vouch_participation: BTreeMap<[u8; 33], Participation>,
+    /// 34z-18: this node runs the pruned retention profile — bodies outside
+    /// the tail window are dropped at checkpoint cadence, a rolling snapshot
+    /// marker is maintained, and boot requires that marker (head-only
+    /// prefixes cannot replay from genesis). Set once at boot from the mode;
+    /// every pruned-only behavior gates on it, the archive paths never see
+    /// it true.
+    pruned: bool,
+    /// 34z-18 (D-g4): the earliest FULL-record height — every block below it
+    /// is head-only on this node. 0 = nothing pruned yet. Surfaced as the
+    /// additive `status.pruned_before` key; never a consensus input.
+    pruned_before: u64,
+    /// 34z-18: running total of body bytes that compaction WOULD drop if it
+    /// ran now (per-full-record saving = face len − header face len,
+    /// accumulated exactly at boot and at every commit; decremented exactly
+    /// during a compaction rewrite). The compaction threshold knob reads
+    /// this — zero content scans on the hot path.
+    prunable_body_bytes: u64,
 }
 
 /// See [`Chain::snapshot_anchor`].
@@ -1049,6 +1091,9 @@ fn fresh_replay_chain() -> Chain {
         mempool_ids: HashSet::new(),
         snapshot_at: None,
         snapshot_anchor: None,
+        pruned: false,
+        pruned_before: 0,
+        prunable_body_bytes: 0,
         vouch_buffer: Default::default(),
         fee_prev_base: 0,
         fee_prev_weight: 0,
@@ -1098,11 +1143,16 @@ fn convert_ledger(target: &Path) -> Result<(), String> {
     let mut old_chain = fresh_replay_chain();
     let mut records: Vec<Vec<u8>> = Vec::new();
     let mut offsets: Vec<u64> = Vec::new();
-    let mut off = 0u64;
+    // 34z-18 fix (found by the new idx CONTENT check): the index must carry
+    // the VLDG record offsets, not the legacy file's line offsets — the old
+    // code pushed the JSONL byte positions here, which every boot then
+    // silently repaired by rebuilding the index (the size-only check could
+    // not see the values were wrong). The converted .idx is now correct the
+    // moment it lands.
+    let mut voff = 0u64;
     for (i, chunk) in text.split_inclusive('\n').enumerate() {
         let line = chunk.trim_end_matches(['\n', '\r']);
         if line.trim().is_empty() {
-            off += chunk.len() as u64;
             continue;
         }
         if let Err(e) = replay_ledger_line(&mut old_chain, line) {
@@ -1113,13 +1163,10 @@ fn convert_ledger(target: &Path) -> Result<(), String> {
         }
         let rec = tnet_core::ledger_vldg::decode_v03_jsonl_row(line)
             .map_err(|e| format!("line {} re-parse: {e}", i + 1))?;
-        records.push(tnet_core::ledger_vldg::encode_record(
-            &rec.hash,
-            rec.gpu,
-            &rec.face,
-        ));
-        offsets.push(off);
-        off += chunk.len() as u64;
+        let vrec = tnet_core::ledger_vldg::encode_record(&rec.hash, rec.gpu, &rec.face);
+        offsets.push(voff);
+        voff += vrec.len() as u64;
+        records.push(vrec);
     }
     // pass 2: write temp names only
     let tmp_ledger = dir.join("genesis_ledger.vldg.tmp");
@@ -1211,12 +1258,22 @@ fn convert_ledger(target: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn load_chain(data: &Path) -> Chain {
+fn load_chain(data: &Path, mode: Mode) -> Chain {
     // batch 34f: sweep marker crash-residue on EVERY boot path (ledger,
     // marker, empty) — placed first so no branch can skip it
     sweep_snapshot_marker_tmp(data);
-    let mut c = fresh_replay_chain();
+    // 34z-18: the compaction's tmp residue gets the same sweep (the atomic
+    // compaction can only ever leave .tmp files behind, never torn bytes)
+    sweep_ledger_compact_tmp(data);
     let path = ledger_path(data);
+    // 34z-18 pruned dispatch (34z-11 §3.2): the pruned boot is a different
+    // retention profile, NOT a fallback — snapshot install, pruned ledger
+    // boot (marker + head-only prefix + tail replay), or the §5 refusal.
+    // Every archive-path behavior below this point is byte-unchanged.
+    if mode == Mode::Pruned {
+        return load_chain_pruned(data, &path);
+    }
+    let mut c = fresh_replay_chain();
     if !path.exists() {
         // D1 fast-sync boot: a snapshot marker with no ledger restores the
         // checkpoint state (re-verified against its pinned root every time —
@@ -1260,23 +1317,15 @@ fn load_chain(data: &Path) -> Chain {
             }
         }
     }
-    // 34z-9 dispatch: a present-but-mismatched .idx refuses the boot BEFORE
-    // anything is mutated (fail-closed, named recovery: delete the .idx and
-    // reboot). A healthy boot rebuilds the index afterwards anyway, so the
-    // check only ever fires on real disagreement.
-    let idx_path = ledger_index_path(data);
-    if idx_path.exists() {
-        let want = (idx_offsets.len() as u64) * 8;
-        let got = std::fs::metadata(&idx_path).map(|m| m.len()).unwrap_or(0);
-        if got != want {
-            panic!(
-                "ledger index {} carries {got} bytes but the ledger replays {} records ({} B expected) — refusing to boot; delete the .idx and reboot to regenerate it",
-                idx_path.display(),
-                idx_offsets.len(),
-                want
-            );
-        }
-    }
+    // 34z-9 dispatch, hardened in 34z-18: a present-but-mismatched .idx
+    // refuses the boot BEFORE anything is mutated (fail-closed, named
+    // recovery: delete the .idx and reboot). 34z-18 adds a CONTENT check on
+    // top of the size check — see `check_ledger_index`; it is what turns a
+    // crash between the compaction's two renames into the same named
+    // recovery instead of a silent stale-offset misread. A healthy boot
+    // rebuilds the index afterwards anyway, so the check only ever fires on
+    // real disagreement.
+    check_ledger_index(data, &idx_offsets);
     // Pass 2 — apply the records to the state. Only the FINAL record may
     // fail here (the crash window extends to the state level: a record that
     // decodes but does not replay is still a torn tail); any earlier replay
@@ -1350,6 +1399,530 @@ fn load_chain(data: &Path) -> Chain {
         );
     }
     c
+}
+
+/// 34z-18: sweep ledger compaction tmp residue on EVERY boot path (the same
+/// idiom as the marker tmp sweep — the atomic compaction can only ever leave
+/// `.vldg.tmp` / `.vldg.idx.tmp` files behind, never torn bytes at the final
+/// paths, and neither residue may linger or be mistaken for the real thing).
+fn sweep_ledger_compact_tmp(data: &Path) {
+    let ledger = ledger_path(data);
+    for tmp in [
+        ledger.with_extension("vldg.tmp"),
+        ledger.with_extension("vldg.idx.tmp"),
+    ] {
+        if tmp.exists() {
+            eprintln!(
+                "ledger compaction: removing crash residue {} (the compacted \
+                 ledger/index is only ever renamed into place)",
+                tmp.display()
+            );
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+/// 34z-9 dispatch, hardened in 34z-18: a present-but-mismatched .idx refuses
+/// the boot BEFORE anything is mutated (fail-closed, named recovery: delete
+/// the .idx and reboot). The check now compares SIZE (one u64 per record)
+/// AND CONTENT (the walked offsets vs the stored entries) — the content
+/// comparison is what turns a crash between the compaction's ledger-rename
+/// and idx-rename into the same named recovery instead of a silent
+/// stale-offset misread (size alone cannot see it: compaction re-encodes
+/// every record, so the count never changes). A healthy boot rebuilds the
+/// index afterwards anyway, so the check only ever fires on real
+/// disagreement. Shared by the archive boot and the pruned boot.
+fn check_ledger_index(data: &Path, idx_offsets: &[u64]) {
+    let idx_path = ledger_index_path(data);
+    if !idx_path.exists() {
+        return;
+    }
+    let want = (idx_offsets.len() as u64) * 8;
+    let got = std::fs::metadata(&idx_path).map(|m| m.len()).unwrap_or(0);
+    if got != want {
+        panic!(
+            "ledger index {} carries {got} bytes but the ledger replays {} records ({} B expected) — refusing to boot; delete the .idx and reboot to regenerate it",
+            idx_path.display(),
+            idx_offsets.len(),
+            want
+        );
+    }
+    let mut ib = Vec::new();
+    std::fs::File::open(&idx_path)
+        .unwrap_or_else(|e| panic!("ledger index open: {e}"))
+        .read_to_end(&mut ib)
+        .unwrap_or_else(|e| panic!("ledger index read: {e}"));
+    for (k, off) in idx_offsets.iter().enumerate() {
+        let got = u64::from_le_bytes(ib[k * 8..k * 8 + 8].try_into().expect("idx entry is 8B"));
+        if got != *off {
+            panic!(
+                "ledger index entry {k} names offset {got} but the ledger's record {k} sits at {off} — stale or corrupted index — refusing to boot; delete the .idx and reboot to regenerate it"
+            );
+        }
+    }
+}
+
+/// The §5 fail-closed boot refusal, verbatim (factored so the pin test can
+/// hold the exact face; the wrapper prints it and exits non-zero).
+fn pruned_boot_refusal_text(marker_path: &Path) -> String {
+    format!(
+        "pruned boot refused: no valid snapshot marker at {} — pruned \
+         ledgers cannot replay from genesis (head-only prefix); reinstall \
+         from an archive peer via snapshot sync or restore an archive backup",
+        marker_path.display()
+    )
+}
+
+/// 34z-18 pruned boot dispatch (34z-11 §3.2). The pruned retention profile's
+/// boot matrix, in order:
+/// - ledger + marker → the pruned ledger boot ([`pruned_boot_build`]): the
+///   state comes from the marker's snapshot envelope, the head-only prefix
+///   contributes its hash chain (and its full records' fee weights), the
+///   tail replays through the shared `replay_row`, the FINAL record may
+///   quarantine exactly like the archive boot, and the marker is re-verified
+///   in full against the ledger's own witnesses (it is data, not trust).
+/// - marker, no ledger → the standard fast-sync install (existing path), now
+///   flagged `pruned` — the standard pruned join.
+/// - neither → a fresh pruned node participates from genesis (nothing to
+///   prune yet; markers and compaction engage from the first checkpoint).
+/// - ledger WITHOUT marker → the §5 fail-closed refusal, exit non-zero: a
+///   head-only prefix cannot replay from genesis, and guessing is the one
+///   thing this node never does.
+fn load_chain_pruned(data: &Path, path: &Path) -> Chain {
+    let marker_path = snapshot_marker_path(data);
+    if !path.exists() {
+        if marker_path.exists() {
+            let mut c = install_snapshot_marker(data);
+            c.pruned = true;
+            return c;
+        }
+        // fresh pruned: genesis-start with pruned retention engaged from the
+        // first checkpoint (the boot line below is printed by nothing — there
+        // is nothing to report yet)
+        let mut c = fresh_replay_chain();
+        c.pruned = true;
+        // defensive: a ledger-less data dir must not inherit a stale index
+        let _ = rebuild_ledger_index(data, &[]);
+        return c;
+    }
+    if !marker_path.exists() {
+        // 34z-11 §5 fail-closed table, verbatim; exit non-zero
+        eprintln!("{}", pruned_boot_refusal_text(&marker_path));
+        std::process::exit(2);
+    }
+    let raw_marker = std::fs::read_to_string(&marker_path)
+        .unwrap_or_else(|e| panic!("snapshot marker read: {e}"));
+    let v: serde_json::Value = serde_json::from_str(&raw_marker)
+        .unwrap_or_else(|e| panic!("snapshot marker parse: {e}"));
+    let raw = std::fs::read(path).unwrap();
+    let (c, offsets, quarantine) = match pruned_boot_build(&raw, &v) {
+        Ok(x) => x,
+        Err(e) => panic!("pruned boot failed: {e}"),
+    };
+    // the crash window extends to the state level (archive discipline,
+    // verbatim): only the FINAL record may fail, its bytes land in
+    // `*.vldg.corrupt`, the ledger truncates to the good prefix — loud,
+    // never silent loss.
+    if let Some((qoff, reason)) = quarantine {
+        let corrupt = path.with_extension("vldg.corrupt");
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&corrupt)
+                .unwrap_or_else(|e| panic!("quarantine open {}: {e}", corrupt.display()));
+            f.write_all(&raw[qoff as usize..])
+                .unwrap_or_else(|e| panic!("quarantine write: {e}"));
+            f.sync_all()
+                .unwrap_or_else(|e| panic!("quarantine sync: {e}"));
+        }
+        {
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap_or_else(|e| panic!("ledger truncate open: {e}"));
+            f.set_len(qoff)
+                .unwrap_or_else(|e| panic!("ledger truncate to {qoff}: {e}"));
+            f.sync_all()
+                .unwrap_or_else(|e| panic!("ledger truncate sync: {e}"));
+        }
+        println!(
+            "LEDGER TAIL QUARANTINE: final record failed ({reason}); raw bytes preserved in {} and the ledger truncated to {} good bytes — crash-window recovery, not silent loss",
+            corrupt.display(),
+            qoff
+        );
+    }
+    check_ledger_index(data, &offsets);
+    rebuild_ledger_index(data, &offsets)
+        .unwrap_or_else(|e| panic!("ledger index rebuild: {e}"));
+    println!(
+        "pruned ledger boot: snapshot h={} (tip={}, {} ledger record(s), earliest full record h={}, prunable {}B)",
+        c.snapshot_at.unwrap_or(0),
+        c.tip_height(),
+        offsets.len(),
+        c.pruned_before.max(1),
+        c.prunable_body_bytes
+    );
+    c
+}
+
+/// The height of the first ledger-anchored row (the base the ledger's records
+/// map to: record k ↔ height base+k). Marker-joined nodes carry ephemeral
+/// catch-up rows below the base (NO_LEDGER_OFFSET — never on this node's
+/// disk).
+fn ledger_base_of(c: &Chain) -> u64 {
+    c.rows
+        .iter()
+        .find(|r| r.ledger_offset != NO_LEDGER_OFFSET)
+        .map(|r| r.header.height)
+        .unwrap_or(1)
+}
+
+/// The height the FIRST ledger record names — head-only records decode as
+/// bare headers, full records as blocks; either way the header carries the
+/// height. This is what lets a pruned ledger whose records do not start at
+/// height 1 (the marker-join shape) map records to heights without an index.
+fn first_record_height(
+    rec: &tnet_core::ledger_vldg::LedgerRecord,
+) -> Result<u64, String> {
+    if rec.head_only {
+        let h = tnet_core::v03::decode_header_v03(&rec.face)
+            .map_err(|e| format!("first record header decode: {e}"))?
+            .height;
+        Ok(h)
+    } else {
+        let blk = tnet_core::ledger_vldg::decode_record_block(rec)
+            .map_err(|e| format!("first record decode: {e}"))?;
+        Ok(blk.header.height)
+    }
+}
+
+/// 34z-18: build the pruned chain from ledger bytes + a parsed marker. PURE —
+/// no disk mutation, no process exits: the boot wrapper applies the
+/// quarantine policy and the compaction's double-verification calls this on
+/// its tmp bytes and demands a clean, exactly-reproducing result.
+///
+/// The boot contract (34z-11 §3.2):
+/// 1. the structural walk — identical discipline to the archive boot (a
+///    truncated FINAL record is the crash boundary; ANY other decode failure
+///    is fail-closed);
+/// 2. the marker verified in full: anchor face re-derives the hash/ts/bits
+///    triple, the envelope decodes through the seven-step fail-closed
+///    `decode_snapshot` against the marker's pinned root, AND the ledger
+///    witnesses a fast-sync install cannot add — the marker-height header's
+///    own `state_root` must equal the pinned root, and the anchor hash must
+///    BE the ledger's hash at the marker height (a tampered envelope cannot
+///    both checksum-pass and match the header the hash chain vouches for);
+/// 3. the prefix (base..=marker height) rebuilds as rows: head-only records
+///    contribute their hash chain with weight 0, full records their real
+///    weights (the marker row itself is FULL by the checkpoint-cadence
+///    invariant — `{STATE_ROOT_EVERY}` < `{PRUNED_RETENTION_WINDOW}` — and
+///    its real body weight is the fee schedule's carry-in, exactly like an
+///    archive boot);
+/// 4. the tail (marker..tip) replays through the shared `replay_row`, with
+///    the checkpoint-root assertion riding every tail checkpoint: the
+///    envelope + replay must reproduce every checkpoint commitment up to the
+///    tip.
+fn pruned_boot_build(
+    raw: &[u8],
+    marker: &serde_json::Value,
+) -> Result<(Chain, Vec<u64>, Option<(u64, String)>), String> {
+    // ---- pass 1: the structural walk ----
+    let mut offsets: Vec<u64> = Vec::new();
+    let mut records: Vec<tnet_core::ledger_vldg::LedgerRecord> = Vec::new();
+    let mut torn_tail: Option<(u64, String)> = None;
+    let mut off = 0u64;
+    while (off as usize) < raw.len() {
+        match tnet_core::ledger_vldg::decode_record(&raw[off as usize..]) {
+            Ok((rec, used)) => {
+                offsets.push(off);
+                records.push(rec);
+                off += used as u64;
+            }
+            Err(e) => {
+                if e.contains("truncated") {
+                    torn_tail = Some((off, e));
+                } else {
+                    return Err(format!(
+                        "ledger record at byte {off} failed: {e} (a mid-file failure is fail-closed — the crash window only ever covers the final record)"
+                    ));
+                }
+                break;
+            }
+        }
+    }
+    if records.is_empty() {
+        return Err("pruned ledger holds no records — nothing to boot".into());
+    }
+    // ---- the marker: parse + verify (install discipline, Result-shaped) ----
+    let height = marker["height"]
+        .as_u64()
+        .ok_or("snapshot marker: missing height")?;
+    let root_hex = marker["root"]
+        .as_str()
+        .ok_or("snapshot marker: missing root")?;
+    let env_hex = marker["envelope"]
+        .as_str()
+        .ok_or("snapshot marker: missing envelope")?;
+    let env = unhex(env_hex).map_err(|e| format!("snapshot marker envelope hex: {e}"))?;
+    let root_raw = unhex(root_hex).map_err(|e| format!("snapshot marker root hex: {e}"))?;
+    let root: [u8; 32] = root_raw
+        .try_into()
+        .map_err(|_| "snapshot marker root not 32B".to_string())?;
+    let anchor_v = &marker["anchor"];
+    let anchor_hash_hex = anchor_v["hash"]
+        .as_str()
+        .ok_or("snapshot marker: missing anchor.hash (checkpoint header hash)")?;
+    let anchor_ts = anchor_v["ts"]
+        .as_u64()
+        .ok_or("snapshot marker: missing anchor.ts (checkpoint header ts)")?;
+    let anchor_bits = anchor_v["bits"]
+        .as_u64()
+        .ok_or("snapshot marker: missing anchor.bits (checkpoint header bits)")?
+        as u8;
+    let anchor_hash_raw =
+        unhex(anchor_hash_hex).map_err(|e| format!("snapshot marker anchor hash hex: {e}"))?;
+    let anchor_hash: [u8; 32] = anchor_hash_raw
+        .try_into()
+        .map_err(|_| "snapshot marker anchor hash not 32B".to_string())?;
+    // the face is the authority: re-derive the triple from it (a full block
+    // face for pruned-written markers — the fee carry-in reads its real body
+    // weight; the empty-body carrier face for serve-written markers)
+    let a_face_hex = anchor_v["face"]
+        .as_str()
+        .ok_or("snapshot marker: missing anchor.face")?;
+    let a_face_raw =
+        unhex(a_face_hex).map_err(|e| format!("snapshot marker anchor face hex: {e}"))?;
+    let carrier = decode_block_v03(&a_face_raw)
+        .map_err(|e| format!("snapshot marker anchor face decode: {e}"))?;
+    let face_hash =
+        block_hash_v03(&carrier).map_err(|e| format!("snapshot marker anchor face hash: {e}"))?;
+    if face_hash != anchor_hash
+        || carrier.header.ts != anchor_ts
+        || carrier.header.bits != anchor_bits
+    {
+        return Err(
+            "snapshot marker anchor triple inconsistent with anchor face — the marker was tampered or written by a mixed version (fail-closed)".into(),
+        );
+    }
+    let dec = snapshot::decode_snapshot(&env, Some(&root))
+        .map_err(|e| format!("snapshot marker verify failed: {e}"))?;
+    if dec.height != height {
+        return Err(format!(
+            "snapshot marker height {height} != envelope height {}",
+            dec.height
+        ));
+    }
+    // ---- ledger witnesses ----
+    let base = first_record_height(&records[0])?;
+    if base == 0 {
+        return Err("first ledger record names height 0 (blocks start at 1)".into());
+    }
+    let mut c = fresh_replay_chain();
+    let mut savings: Vec<(u64, u64)> = Vec::new();
+    let mut earliest_full = 0u64;
+    let mut prefix_len = 0usize;
+    if height >= base {
+        // the marker row is a ledger record — the strong-witness boot
+        let mi = (height - base) as usize;
+        if mi >= records.len() {
+            return Err(format!(
+                "snapshot marker height {height} is beyond the ledger (records cover heights {base}..={})",
+                base + records.len() as u64 - 1
+            ));
+        }
+        let mrec = &records[mi];
+        if mrec.head_only {
+            return Err(format!(
+                "snapshot marker height {height} names a HEAD-ONLY ledger record — \
+                 the checkpoint-cadence invariant (markers are written every \
+                 {STATE_ROOT_EVERY} blocks, inside the {PRUNED_RETENTION_WINDOW}-block \
+                 retention window, and compaction never crosses an uncovered \
+                 height) is broken; refusing to boot"
+            ));
+        }
+        let mblock = tnet_core::ledger_vldg::decode_record_block(mrec)
+            .map_err(|e| format!("snapshot marker height {height} record does not decode: {e}"))?;
+        if mblock.header.height != height {
+            return Err(format!(
+                "snapshot marker height {height} != ledger record height {}",
+                mblock.header.height
+            ));
+        }
+        let hdr_root = mblock.header.state_root.ok_or_else(|| {
+            format!(
+                "snapshot marker height {height} header carries no state_root (not a checkpoint row) — pruned boot fail-closed"
+            )
+        })?;
+        if hdr_root != root {
+            return Err(format!(
+                "snapshot marker root {} disagrees with the ledger header's own state_root at h={height} ({}) — tampered marker or mixed chain (fail-closed)",
+                hexs(&root),
+                hexs(&hdr_root)
+            ));
+        }
+        if anchor_hash != mrec.hash {
+            return Err(
+                "snapshot marker anchor hash is not the ledger's hash at the marker height — tampered marker (fail-closed)".into(),
+            );
+        }
+        prefix_len = mi + 1;
+    }
+    // ---- prefix rows (base..=marker height when the marker row is held) ----
+    for k in 0..prefix_len {
+        let rec = &records[k];
+        let h = base + k as u64;
+        let (header, weight, head_only);
+        if rec.head_only {
+            // the codec already proved sha256(face) == hash (the strongest
+            // integrity check the format offers) — the header decodes, the
+            // body weight is honestly unknown (0: nothing reads a prefix
+            // row's weight — the schedule reads only rows.last(), always a
+            // full record)
+            let hdr = tnet_core::v03::decode_header_v03(&rec.face)
+                .map_err(|e| format!("ledger record {k} header decode: {e}"))?;
+            header = hdr;
+            weight = 0;
+            head_only = true;
+        } else {
+            let blk = tnet_core::ledger_vldg::decode_record_block(rec)
+                .map_err(|e| format!("ledger record {k} decode: {e}"))?;
+            let hf = tnet_core::v03::encode_header_v03(&blk.header)
+                .map_err(|e| format!("ledger record {k} header encode: {e}"))?;
+            savings.push((h, (rec.face.len().saturating_sub(hf.len())) as u64));
+            if earliest_full == 0 {
+                earliest_full = h;
+            }
+            header = blk.header;
+            weight = body_weight(&blk.body.txs)?;
+            head_only = false;
+        }
+        if header.height != h {
+            return Err(format!(
+                "ledger record {k} names height {} but sits at ledger position {h} (base {base}) — non-contiguous ledger",
+                header.height
+            ));
+        }
+        // prev-chain: height 1 binds to the genesis anchor; height base > 1
+        // has no verifiable parent on this node (the integrity case is
+        // carried by the marker witnesses above)
+        if k > 0 {
+            let expected_prev = c.hashes.last().expect("prefix pushed a hash");
+            if header.prev != *expected_prev {
+                return Err(format!("pruned prefix prev mismatch at h={h}"));
+            }
+        } else if base == 1 && header.prev != c.anchor() {
+            return Err("pruned prefix prev mismatch at h=1 (genesis anchor)".into());
+        }
+        c.hashes.push(rec.hash);
+        c.hash_to_height.insert(rec.hash, h);
+        c.rows.push(Row {
+            header,
+            hash: rec.hash,
+            gpu_verified: rec.gpu,
+            ledger_offset: offsets[k],
+            body_weight: weight,
+            head_only,
+        });
+    }
+    // ---- the state + the tail ----
+    c.state = dec.state;
+    c.snapshot_at = Some(height);
+    if prefix_len == 0 {
+        // marker-join shape: the marker row predates this node's ledger —
+        // install-shaped boot. The anchor binds the tail's first prev (the
+        // catch-up seeding discipline) and carries the fee schedule's
+        // carry-in from the anchor face.
+        c.snapshot_anchor = Some(SnapshotAnchor {
+            height,
+            hash: anchor_hash,
+            ts: anchor_ts,
+            bits: anchor_bits,
+        });
+        c.fee_prev_base = carrier.header.base_fee;
+        let mut w: u64 = 0;
+        for t in &carrier.body.txs {
+            let tw = tnet_core::v03::tx_weight(t)
+                .map_err(|e| format!("snapshot anchor face tx weight: {e}"))?;
+            w = w
+                .checked_add(tw)
+                .ok_or("anchor body weight overflow (fail-closed)")?;
+        }
+        c.fee_prev_weight = w;
+        c.hashes.push(anchor_hash);
+    }
+    let tail_start = prefix_len;
+    let mut quarantine = torn_tail;
+    for k in tail_start..records.len() {
+        let rec = &records[k];
+        let h = base + k as u64;
+        if rec.head_only {
+            return Err(format!(
+                "ledger record {k} (h={h}) is head-only inside the tail — records above the retention cut must stay full (the tail is never compacted)"
+            ));
+        }
+        let is_final = k + 1 == records.len();
+        match replay_ledger_record(&mut c, rec, offsets[k]) {
+            Ok(()) => {
+                // the checkpoint-root assertion rides every tail checkpoint:
+                // envelope + replay must reproduce the header's own
+                // commitment — the strongest end-to-end check a pruned boot
+                // can run
+                if h % STATE_ROOT_EVERY == 0 {
+                    let row = c.rows.last().expect("replay pushed a row");
+                    let recomputed = tnet_core::state_v03::state_root_v03(&c.state);
+                    let ok = match row.header.state_root {
+                        Some(sr) => sr == recomputed,
+                        None => false,
+                    };
+                    if !ok {
+                        let msg = format!(
+                            "checkpoint root mismatch at h={h} (header {:?}, recomputed {})",
+                            row
+                                .header
+                                .state_root
+                                .map(|x| hexs(&x)[..16].to_string()),
+                            hexs(&recomputed)[..16].to_string()
+                        );
+                        if is_final {
+                            quarantine = Some((offsets[k], msg));
+                            offsets.truncate(k);
+                            break;
+                        }
+                        return Err(format!(
+                            "ledger record {k} {msg} (a mid-file failure is fail-closed — the crash window only ever covers the final record)"
+                        ));
+                    }
+                }
+            }
+            Err(e) => {
+                if is_final {
+                    quarantine = Some((offsets[k], format!("replay failed: {e}")));
+                    offsets.truncate(k);
+                    break;
+                }
+                return Err(format!(
+                    "ledger record {k} replay failed: {e} (a mid-file failure is fail-closed — the crash window only ever covers the final record)"
+                ));
+            }
+        }
+    }
+    if earliest_full == 0 && tail_start < records.len() {
+        earliest_full = base + tail_start as u64;
+    }
+    // ---- counters ----
+    let tip = c.tip_height();
+    let cut = tip.saturating_sub(PRUNED_RETENTION_WINDOW);
+    let prunable: u64 = savings
+        .iter()
+        .filter(|(h, _)| *h < cut)
+        .map(|(_, s)| *s)
+        .sum();
+    c.pruned = true;
+    c.pruned_before = earliest_full;
+    c.prunable_body_bytes = prunable;
+    Ok((c, offsets, quarantine))
 }
 
 /// D1 snapshot marker: written by the {"snapshot_apply"} verb on a replica,
@@ -1524,10 +2097,296 @@ fn install_snapshot_marker(data: &Path) -> Chain {
             ts: anchor_ts,
             bits: anchor_bits,
         }),
+        pruned: false,
+        pruned_before: 0,
+        prunable_body_bytes: 0,
         expected_committees: BTreeMap::new(),
         vouch_participation: BTreeMap::new(),
         hash_to_height: HashMap::new(),
     }
+}
+
+/// 34z-18: the ROLLING marker write — the atomic discipline of
+/// [`write_snapshot_marker_atomic`] (tmp → write → fsync → rename) minus the
+/// refuse-overwrite gate: a pruned node rewrites its marker at every
+/// checkpoint by design. This divergence from the one-install contract is
+/// mode-scoped: only the pruned checkpoint writer calls this; the replica
+/// install path keeps its refusing writer. Same honesty as the atomic
+/// writer: the rename's visibility is atomic (a reader sees old or new,
+/// never torn), its power-loss persistence stays the documented untested
+/// window (house idiom, no directory-fsync on Windows), and a crash
+/// mid-write leaves only a `.tmp` residue (swept loudly at boot).
+fn replace_snapshot_marker(marker: &Path, record: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+    let tmp = marker.with_extension("tmp");
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&tmp)
+        .map_err(|e| format!("marker create: {e}"))?;
+    f.write_all(record)
+        .map_err(|e| format!("marker write: {e}"))?;
+    f.sync_all()
+        .map_err(|e| format!("marker fsync: {e}"))?;
+    drop(f);
+    std::fs::rename(&tmp, marker).map_err(|e| format!("marker rename: {e}"))
+}
+
+/// 34z-18: the pruned node's own checkpoint marker (34z-11 §3.2 — "the only
+/// genuinely new file"). At every STATE_ROOT_EVERY commit the node snapshots
+/// its post-block state into the EXISTING VSNAP1 envelope format and rolls
+/// the marker forward with [`replace_snapshot_marker`]. Zero new format: the
+/// file is byte-shaped exactly like a serve-install marker, so the same
+/// installer verifies it at every boot. The anchor face is the checkpoint
+/// block's FULL face (not the empty-body carrier the {"snapshot"} serve
+/// sends) so the install's fee-schedule carry-in reads the REAL body weight
+/// — the installer loops the carrier's txs and is forward-compatible by its
+/// own doc. Failures are loud non-fatal: the previous marker stays in place
+/// (an older marker still outruns the compaction cut — see
+/// [`pruned_compact_if_due`]) and boot re-verifies whatever is on disk.
+fn pruned_write_marker(c: &Chain, data: &Path, b: &BlockV03) -> Result<(), String> {
+    let h = b.header.height;
+    let root = tnet_core::state_v03::state_root_v03(&c.state);
+    if b.header.state_root != Some(root) {
+        return Err(format!(
+            "header state_root at h={h} disagrees with the recomputed state ({} vs {}) — refusing to write a lying marker",
+            b.header
+                .state_root
+                .map(|x| hexs(&x)[..16].to_string())
+                .unwrap_or_else(|| "none".into()),
+            hexs(&root)[..16].to_string()
+        ));
+    }
+    let env = snapshot::encode_snapshot(h, &c.state)?;
+    let face = encode_block_v03(b).map_err(|e| format!("pruned marker anchor face: {e}"))?;
+    let hash = block_hash_v03(b).map_err(|e| format!("pruned marker anchor hash: {e}"))?;
+    let marker = serde_json::json!({
+        "height": h,
+        "root": hexs(&root),
+        "envelope": hexs(&env),
+        "anchor": {
+            "hash": hexs(&hash),
+            "ts": b.header.ts,
+            "bits": b.header.bits,
+            "face": hexs(&face),
+        },
+    });
+    replace_snapshot_marker(&snapshot_marker_path(data), marker.to_string().as_bytes())
+}
+
+/// 34z-18: the checkpoint-cadence ledger compaction (34z-11 §2.3). Called
+/// from commit_row under the chain lock, AFTER the checkpoint marker is
+/// written: records below the retention cut re-encode as head-only (body
+/// bytes dropped), the tail copies verbatim, and the whole rewrite goes
+/// through the house atomic idiom — tmp write + fsync, DOUBLE VERIFICATION
+/// (the tmp bytes are booted through the SAME pruned boot path against the
+/// on-disk marker and must reproduce the live chain exactly — the converter
+/// pass-3 discipline, upgraded), then rename. Threshold: the running
+/// `prunable_body_bytes` counter vs max(min_bytes, frac_num/frac_den of the
+/// file) — zero content scans on the hot path; the counters were accumulated
+/// exactly at boot and at every commit. Every failure before the rename
+/// leaves the original ledger byte-identical and is loud non-fatal (the next
+/// checkpoint re-evaluates); the only panics are structural-bug stops after
+/// the file booted clean this session (fail-closed, nothing half-written).
+fn pruned_compact_if_due(
+    c: &mut Chain,
+    data: &Path,
+    min_bytes: u64,
+    frac_num: u64,
+    frac_den: u64,
+) -> bool {
+    let path = ledger_path(data);
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return false; // no ledger yet (marker-join before the first commit)
+    };
+    let size = meta.len();
+    let tip = c.tip_height();
+    let cut = tip.saturating_sub(PRUNED_RETENTION_WINDOW);
+    if cut == 0 {
+        return false; // nothing below the retention window yet
+    }
+    let frac_bytes = if frac_den == 0 {
+        u64::MAX
+    } else {
+        size / frac_den * frac_num
+    };
+    let threshold = min_bytes.max(frac_bytes);
+    if c.prunable_body_bytes < threshold {
+        return false;
+    }
+    // §3.2: compaction may only cross heights the on-disk marker covers —
+    // compacting past an uncovered height would make the next pruned boot
+    // impossible (the marker row would boot head-only: a fail-closed dead
+    // end). A missing/unreadable marker skips the compaction (loud); an
+    // older marker still covers any cut, because checkpoints (50) outpace
+    // the retention window (128) — this check makes that invariant enforced
+    // rather than assumed.
+    let marker_path = snapshot_marker_path(data);
+    let marker_v = std::fs::read_to_string(&marker_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    let marker_height = marker_v.as_ref().and_then(|v| v["height"].as_u64());
+    match marker_height {
+        Some(mh) if mh > cut => {}
+        other => {
+            eprintln!(
+                "pruned compaction skipped: on-disk marker height {other:?} does not cover the cut {cut} (fail-closed — the marker must always outrun the compaction horizon)"
+            );
+            return false;
+        }
+    }
+    // ---- rewrite: head-only prefix (records < cut) + verbatim tail ----
+    let raw = match std::fs::read(&path) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("pruned compaction failed (ledger read: {e}); original file untouched");
+            return false;
+        }
+    };
+    let base = ledger_base_of(c);
+    let mut out: Vec<u8> = Vec::with_capacity(raw.len());
+    let mut new_offsets: Vec<u64> = Vec::new();
+    let mut saved: u64 = 0;
+    let mut off = 0usize;
+    while off < raw.len() {
+        // the file booted clean this session; a mid-walk decode failure is a
+        // structural bug — fail-closed loud, nothing written
+        let (rec, used) = match tnet_core::ledger_vldg::decode_record(&raw[off..]) {
+            Ok(x) => x,
+            Err(e) => panic!(
+                "pruned compaction walk failed at byte {off}: {e} (the ledger booted clean — refusing to touch anything)"
+            ),
+        };
+        let h = base + new_offsets.len() as u64;
+        new_offsets.push(out.len() as u64);
+        // 红线断言 (34g §, design §2.3): a record may only be pruned below
+        // tip − W. Cutting into the retention window (and thereby into the
+        // reorg depth and every in-RAM lookback) is a structural bug — panic,
+        // never act.
+        if h < cut && !rec.head_only {
+            assert!(
+                h.saturating_add(PRUNED_RETENTION_WINDOW) <= tip,
+                "pruned compaction tried to cross the retention window: h={h}, cut={cut}, tip={tip}"
+            );
+            let blk = tnet_core::ledger_vldg::decode_record_block(&rec)
+                .unwrap_or_else(|e| panic!("pruned compaction decode h={h}: {e} (nothing written)"));
+            let hf = tnet_core::v03::encode_header_v03(&blk.header)
+                .unwrap_or_else(|e| panic!("pruned compaction header encode h={h}: {e} (nothing written)"));
+            let hash = block_hash_v03(&blk)
+                .unwrap_or_else(|e| panic!("pruned compaction hash h={h}: {e} (nothing written)"));
+            debug_assert_eq!(hash, rec.hash, "compaction flip keeps the block hash");
+            out.extend_from_slice(&tnet_core::ledger_vldg::encode_record_head_only(
+                &hash, rec.gpu, &hf,
+            ));
+            saved += (rec.face.len().saturating_sub(hf.len())) as u64;
+        } else {
+            // verbatim: head-only prefix rows stay as they are, the tail is
+            // byte-preserved (audit faces never degrade inside the window)
+            out.extend_from_slice(&raw[off..off + used]);
+        }
+        off += used;
+    }
+    if saved == 0 {
+        return false; // nothing actually prunable below the cut — counter drift guard
+    }
+    // ---- tmp write + fsync (house atomic idiom) ----
+    let tmp = path.with_extension("vldg.tmp");
+    let fail = |stage: &str, e: String| {
+        let _ = std::fs::remove_file(&tmp);
+        eprintln!("pruned compaction failed ({stage}: {e}); original file untouched");
+    };
+    if let Err(e) = std::fs::write(&tmp, &out) {
+        fail("tmp write", format!("{e}"));
+        return false;
+    }
+    match std::fs::OpenOptions::new().append(true).open(&tmp) {
+        Ok(f) => {
+            if let Err(e) = f.sync_all() {
+                fail("tmp fsync", format!("{e}"));
+                return false;
+            }
+        }
+        Err(e) => {
+            fail("tmp reopen", format!("{e}"));
+            return false;
+        }
+    }
+    // ---- double verification: the tmp bytes boot through the SAME pruned
+    // boot path against the on-disk marker and must reproduce the live
+    // chain exactly ----
+    let marker_value = match marker_v {
+        Some(v) => v,
+        None => {
+            fail("marker re-read", "marker vanished mid-compaction".into());
+            return false;
+        }
+    };
+    let (vc, _voffs, vq) = match pruned_boot_build(&out, &marker_value) {
+        Ok(x) => x,
+        Err(e) => {
+            fail("tmp verification", e);
+            return false;
+        }
+    };
+    if vq.is_some() {
+        fail("tmp verification", "tmp bytes quarantined".into());
+        return false;
+    }
+    let start: usize = if c.snapshot_anchor.is_some() {
+        (base - c.snapshot_at.unwrap_or(base)) as usize
+    } else {
+        (base - 1) as usize
+    };
+    let reproduces = vc.tip_height() == tip
+        && start < c.hashes.len()
+        && vc.hashes[..] == c.hashes[start..]
+        && tnet_core::state_v03::state_root_v03(&vc.state)
+            == tnet_core::state_v03::state_root_v03(&c.state)
+        && vc.rows.iter().zip(c.rows[start..].iter()).all(|(vr, lr)| {
+            vr.hash == lr.hash && vr.head_only == (vr.header.height < cut)
+        });
+    if !reproduces {
+        fail(
+            "tmp verification",
+            "tmp boot does not reproduce the live chain".into(),
+        );
+        return false;
+    }
+    // ---- commit: rename ledger, then rebuild the index in the same
+    // critical section ----
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        fail("rename", format!("{e}"));
+        return false;
+    }
+    // A crash between the ledger rename and this rebuild leaves a
+    // size-equal but stale index — the boot's CONTENT check now refuses it
+    // with the named recovery (delete the .idx and reboot). A failed
+    // rebuild here is a loud panic: continuing with a stale index would
+    // misread every subsequent body request.
+    rebuild_ledger_index(data, &new_offsets)
+        .unwrap_or_else(|e| panic!("pruned compaction index rebuild: {e} (the ledger is compacted and correct; this loud stop beats a stale index)"));
+    // ---- in-memory remap: offsets for every ledger-anchored row, head-only
+    // flags below the cut, the two counters ----
+    for row in c.rows.iter_mut() {
+        if row.ledger_offset == NO_LEDGER_OFFSET {
+            continue;
+        }
+        let k = (row.header.height - base) as usize;
+        row.ledger_offset = new_offsets[k];
+        if row.header.height < cut {
+            row.head_only = true;
+        }
+    }
+    c.pruned_before = c.pruned_before.max(cut);
+    c.prunable_body_bytes -= saved;
+    println!(
+        "pruned compaction: cut={cut} saved={saved}B (ledger {} -> {}B, earliest full record now h={})",
+        size,
+        out.len(),
+        c.pruned_before
+    );
+    true
 }
 
 // ---------------- chunked snapshot staging (batch 34a, candidate A) ----------------
@@ -1799,6 +2658,7 @@ fn replay_row(
         gpu_verified: gpu,
         ledger_offset,
         body_weight: weight,
+        head_only: false,
     });
     // 34z-10: the face rides into the tail cache — boot fills it here (pass
     // 2 has every block in hand), so the node serves window faces without
@@ -2513,6 +3373,29 @@ fn commit_row(
     // house lock rule is what admits a runtime compaction at all. Reorg
     // commits ride the same choke point.
     wal.runtime_compact_if_due(&c.mempool, WAL_COMPACT_CAP_BYTES, WAL_COMPACT_HYSTERESIS_BYTES);
+    // 34z-18: pruned retention upkeep at the checkpoint cadence — first the
+    // rolling marker (§3.2: the snapshot at THIS height must be on disk
+    // before compaction may cross it), then the threshold compaction. Both
+    // loud non-fatal: a failed marker leaves the previous one in place (an
+    // older marker still outruns the cut — the compaction's cover check
+    // enforces that), a failed compaction leaves the ledger untouched.
+    // Neither may fail the commit: the block is already durable in the
+    // ledger, and retention is an ops concern, not a consensus one.
+    if c.pruned && b.header.height % STATE_ROOT_EVERY == 0 {
+        if let Err(e) = pruned_write_marker(c, data, b) {
+            eprintln!(
+                "pruned marker write failed at h={}: {e} (non-fatal — keeping the previous marker)",
+                b.header.height
+            );
+        }
+        pruned_compact_if_due(
+            c,
+            data,
+            PRUNED_COMPACT_MIN_BYTES,
+            PRUNED_COMPACT_MIN_FRACTION_NUM,
+            PRUNED_COMPACT_MIN_FRACTION_DEN,
+        );
+    }
     c.hashes.push(hash);
     // batch 34k M2: the by-hash index tracks the live commit (the only
     // non-replay row insertion site)
@@ -2523,6 +3406,7 @@ fn commit_row(
         gpu_verified: gpu_flag,
         ledger_offset,
         body_weight: body_weight(&b.body.txs)?,
+        head_only: false,
     });
     // 34z-10: the face rides into the tail cache at commit (block in hand)
     push_body_cache(c, b.header.height, face);
@@ -2963,10 +3847,20 @@ fn push_body_cache(c: &mut Chain, height: u64, face: Vec<u8>) {
 /// a ledger (snapshot-booted / catch-up rows are ephemeral by design): the
 /// window cache still serves, beyond it the miss is typed and honest.
 fn face_of_height(data: &Path, c: &Chain, h: u64) -> Result<Vec<u8>, String> {
+    let row = row_at(c, h).ok_or_else(|| format!("height {h} not held"))?;
+    // 34z-18 (§5 fail-closed table, verbatim face): a head-only row's bytes
+    // on disk are the HEADER — returning them as a body face would be a
+    // soft lie. Every body consumer gets the typed refusal; the flag is
+    // checked BEFORE the cache and the offset (defense in depth: no path
+    // may serve a body face for a pruned height, whatever the caches say).
+    if row.head_only {
+        return Err(format!(
+            "block h={h} body is pruned (head-only record; body bytes are not on this node; last {PRUNED_RETENTION_WINDOW} blocks carry bodies; fetch from an archive node)"
+        ));
+    }
     if let Some((_, face)) = c.body_cache.iter().rev().find(|(hh, _)| *hh == h) {
         return Ok(face.clone());
     }
-    let row = row_at(c, h).ok_or_else(|| format!("height {h} not held"))?;
     if row.ledger_offset == NO_LEDGER_OFFSET {
         return Err(format!(
             "block h={h} body is not on disk (snapshot-booted node holds no              ledger; only the last {TAIL_WINDOW} faces are served)"
@@ -2992,10 +3886,25 @@ fn row_at<'a>(c: &'a Chain, h: u64) -> Option<&'a Row> {
 /// no drift).
 fn block_face_response(data: &Path, c: &Chain, h: u64) -> serde_json::Value {
     match row_at(c, h) {
-        Some(_row) => match face_of_height(data, c, h) {
-            Ok(face) => serde_json::json!({"block": {"h": h, "face": hexs(&face)}}),
-            Err(e) => serde_json::json!({"err": format!("body decode: {e}")}),
-        },
+        Some(row) => {
+            // 34z-18 (§5 row 3, the dispatcher-approved option): a head-only
+            // height serves its HEADER face honestly labeled — the header is
+            // the block's full commitment (hash = sha256(header)), the body
+            // bytes are not on this node, and `"pruned": true` says so.
+            // Giving the header is the honest serve; refusing outright
+            // would hide facts this node actually holds.
+            if row.head_only {
+                return match read_face_at_offset(data, row.ledger_offset) {
+                    Ok(face) =>
+                        serde_json::json!({"block": {"h": h, "face": hexs(&face), "pruned": true}}),
+                    Err(e) => serde_json::json!({"err": format!("body decode: {e}")}),
+                };
+            }
+            match face_of_height(data, c, h) {
+                Ok(face) => serde_json::json!({"block": {"h": h, "face": hexs(&face)}}),
+                Err(e) => serde_json::json!({"err": format!("body decode: {e}")}),
+            }
+        }
         None => serde_json::json!({"err": format!(
             "block h={h} is not held by this node (tip={}; fast-sync \
                 replicas answer only their held tail)",
@@ -3721,26 +4630,42 @@ fn ordering_conn_loop(mut r: BufReader<TcpStream>, peer: SocketAddr, ctx: Gossip
             }
             MSG_GET => {
                 let from = read_varint(&payload, &mut 0usize, "GET height").unwrap_or(0);
-                let answer = {
+                // (answer, typed NAK reason — 34z-18 D-g3: a range touching a
+                // pruned height NAKs with b"pruned"; frame shapes unchanged,
+                // the payload is the free-byte face)
+                let (answer, nak_reason): (Option<Vec<u8>>, Option<&[u8]>) = {
                     let c = lock_ok(&ctx.chain);
                     if from == 0 || from > c.tip_height() {
-                        None
+                        (None, None)
                     } else {
                         let end = c.tip_height().min(from + SYNC_WINDOW - 1);
                         let mut buf = Vec::new();
                         write_varint(&mut buf, end - from + 1);
                         let mut bad = false;
+                        let mut reason: Option<&[u8]> = None;
                         for h in from..=end {
                             // GEN-3: height-checked — this node answers only the
                             // heights it actually holds (a fast-sync replica's
                             // tail never mis-answers by index; it NAKs honestly)
-                            let Some(_row) = row_at(&c, h) else {
+                            let Some(row) = row_at(&c, h) else {
                                 eprintln!(
                                     "gossip: GET asked for h={h} which this node does not hold"
                                 );
                                 bad = true;
                                 break;
                             };
+                            // 34z-18: a pruned height inside the range — NAK the
+                            // WHOLE range (serving a partial range would be a
+                            // soft answer; fail-closed: the peer re-asks an
+                            // archive node for those heights)
+                            if row.head_only {
+                                eprintln!(
+                                    "gossip: GET asked for h={h} whose body is pruned on this node"
+                                );
+                                bad = true;
+                                reason = Some(b"pruned");
+                                break;
+                            }
                             match face_of_height(&ctx.data, &c, h) {
                                 Ok(face) => {
                                     write_varint(&mut buf, face.len() as u64);
@@ -3753,11 +4678,7 @@ fn ordering_conn_loop(mut r: BufReader<TcpStream>, peer: SocketAddr, ctx: Gossip
                                 }
                             }
                         }
-                        if bad {
-                            None
-                        } else {
-                            Some(buf)
-                        }
+                        if bad { (None, reason) } else { (Some(buf), None) }
                     }
                 };
                 let mut w = lock_ok(&my_writer);
@@ -3766,7 +4687,11 @@ fn ordering_conn_loop(mut r: BufReader<TcpStream>, peer: SocketAddr, ctx: Gossip
                         let _ = send_frame(&mut w, MSG_BLKS, &p);
                     }
                     None => {
-                        let _ = send_frame(&mut w, MSG_NAK, b"height beyond tip");
+                        let _ = send_frame(
+                            &mut w,
+                            MSG_NAK,
+                            nak_reason.unwrap_or(b"height beyond tip"),
+                        );
                     }
                 }
             }
@@ -4780,7 +5705,9 @@ fn follower_on_blks(ctx: &GossipCtx, blocks: Vec<BlockV03>) {
             );
             let skip_gpu = skip_gpu_env();
             let mut c = lock_ok(&ctx.chain);
-            if execute_reorg(&mut c, &ctx.data, &ctx.wal, plan, backlog, !skip_gpu).is_err() {
+            if execute_reorg(&mut c, &ctx.data, &ctx.wal, ctx.mode, plan, backlog, !skip_gpu)
+                .is_err()
+            {
                 // logged inside; leave the chain as-is (fail-closed)
             }
         }
@@ -4788,13 +5715,18 @@ fn follower_on_blks(ctx: &GossipCtx, blocks: Vec<BlockV03>) {
 }
 
 /// Reorg executor (caller holds the lock): truncate the ledger to the fork
-/// prefix atomically, rebuild by full replay, keep the mempool, apply the
-/// ordering branch through the same acceptance phases, then requeue the
-/// orphaned txs in block order.
+/// prefix atomically, rebuild by replay (pruned mode rebuilds through the
+/// pruned boot — refused outright when the fork boundary predates the
+/// snapshot marker or the ledger base: a head-only prefix cannot replay
+/// state to a fork point above its oldest full record; the ledger is
+/// untouched when this fires), keep the mempool, apply the ordering branch
+/// through the same acceptance phases, then requeue the orphaned txs in
+/// block order.
 fn execute_reorg(
     c: &mut Chain,
     data: &Path,
     wal: &MempoolWal,
+    mode: Mode,
     plan: tnet_core::fork_choice::ReorgPlan,
     backlog: Vec<TxV03>,
     target_check: bool,
@@ -4803,16 +5735,40 @@ fn execute_reorg(
     // rebuild + branch apply + requeue, timed end to end and reported in the
     // completion line. Numbers only, no budget line.
     let reorg_t0 = std::time::Instant::now();
+    // 34z-18: a pruned node cannot reorg across its snapshot marker or below
+    // its ledger base — the head-only prefix cannot replay state to a fork
+    // point that predates the marker's snapshot. Fail-closed BEFORE the
+    // truncate; restart re-syncs from the ordering point. The floor uses the
+    // last committed checkpoint (what the on-disk marker is guaranteed to
+    // cover — it is written at every checkpoint commit, and the compaction's
+    // own cover check keeps it ahead of the cut) and the ledger base (the
+    // marker-join shape's records start above height 1).
+    if c.pruned {
+        let last_checkpoint = c.tip_height() - c.tip_height() % STATE_ROOT_EVERY;
+        let ledger_base = ledger_base_of(c);
+        let floor = last_checkpoint.max(ledger_base);
+        if plan.fork_height < floor {
+            return Err(format!(
+                "pruned reorg refused: fork height {} is below {} (the marker/ledger-base retention boundary — a pruned node cannot replay state to a fork point at or above its oldest full record); restart to re-sync from the ordering point",
+                plan.fork_height, floor
+            ));
+        }
+    }
     let path = ledger_path(data);
-    // 34z-9: the ledger is VLDG records — keep the first fork_height
-    // RECORDS verbatim (boundary walk with the shared codec; the old
-    // read_to_string/lines face would die on binary). Fewer records than
-    // fork_height keeps everything, exactly like the old lines().take(k).
+    // 34z-9: the ledger is VLDG records — keep the records up to the fork
+    // HEIGHT verbatim (boundary walk with the shared codec; the old
+    // read_to_string/lines face would die on binary). For an archive chain
+    // (records = heights 1..tip) that is the first fork_height records,
+    // exactly like the old lines().take(k); the pruned marker-join shape
+    // (records start above 1) keeps fork_height − base + 1 records instead,
+    // and fewer records than that keeps everything.
     let all = std::fs::read(&path).map_err(|e| format!("ledger read: {e}"))?;
+    let ledger_base = ledger_base_of(c);
+    let keep_records = (plan.fork_height + 1).saturating_sub(ledger_base) as usize;
     let mut kept: Vec<u8> = Vec::new();
     let mut kept_n = 0usize;
     let mut walk = 0usize;
-    while walk < all.len() && kept_n < plan.fork_height as usize {
+    while walk < all.len() && kept_n < keep_records {
         let (_rec, used) = tnet_core::ledger_vldg::decode_record(&all[walk..])
             .map_err(|e| format!("ledger record {kept_n} at byte {walk}: {e}"))?;
         kept.extend_from_slice(&all[walk..walk + used]);
@@ -4848,7 +5804,7 @@ fn execute_reorg(
     // never mattered — the new mismatch-refusal boot would refuse right
     // here). Drop it: the boot rebuilds a missing index by contract.
     let _ = std::fs::remove_file(ledger_index_path(data));
-    let rebuilt = load_chain(data);
+    let rebuilt = load_chain(data, mode);
     let pool = std::mem::take(&mut c.mempool);
     *c = Chain {
         rows: rebuilt.rows,
@@ -4862,6 +5818,9 @@ fn execute_reorg(
         mempool_ids: HashSet::new(),
         snapshot_at: rebuilt.snapshot_at,
         snapshot_anchor: rebuilt.snapshot_anchor,
+        pruned: rebuilt.pruned,
+        pruned_before: rebuilt.pruned_before,
+        prunable_body_bytes: rebuilt.prunable_body_bytes,
         vouch_buffer: Default::default(),
         fee_prev_base: rebuilt.fee_prev_base,
         fee_prev_weight: rebuilt.fee_prev_weight,
@@ -5350,6 +6309,10 @@ struct StatusInputs<'a> {
     /// 34j-C1c: the node-local vouch participation rows, gathered under the
     /// chain lock. Additive: empty until vouches activate.
     vouch_participation: Vec<ParticipationStatusRow>,
+    /// 34z-18 (D-g4, additive key): the earliest FULL-record height — every
+    /// block below it is head-only on this node. 0 = nothing pruned yet.
+    /// Identity/observability only, never a consensus input.
+    pruned_before: u64,
 }
 
 /// N-1 (batch 11): slashing counters DERIVED from the state's reason maps —
@@ -5416,6 +6379,10 @@ fn status_snapshot(i: &StatusInputs<'_>) -> serde_json::Value {
             // compaction knob's observability key. Additive, always present,
             // null before the file exists; never a consensus input.
             "mempool_wal_bytes": i.mempool_wal_bytes,
+            // 34z-18 (D-g4): the pruned retention boundary — the earliest
+            // FULL-record height; 0 = nothing pruned yet. Additive,
+            // always present; identity/observability only.
+            "pruned_before": i.pruned_before,
             "gpu": { "test_skip_gpu": i.gpu_skip },
             "listeners": {
                 "rpc": i.rpc_addr,
@@ -6147,7 +7114,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                         // its fans stay empty). `uptime_secs`: process-
                         // local Instant taken once in main — no wall
                         // clock, no persisted state.
-                        let (tip_height, tip_hash, mempool_len, slashing, state_root, state_root_height, base_fee, base_fee_next, vouch_participation) = {
+                        let (tip_height, tip_hash, mempool_len, slashing, state_root, state_root_height, base_fee, base_fee_next, vouch_participation, pruned_before) = {
                             let c = lock_ok(&ctx.chain);
                             // 31b-a: retained headers only — no recompute
                             let (state_root, state_root_height) =
@@ -6176,6 +7143,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                                 base_fee,
                                 base_fee_next,
                                 vouch_participation,
+                                c.pruned_before,
                             )
                         };
                         let peers = if ctx.mode == Mode::Follower {
@@ -6210,6 +7178,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                             base_fee,
                             base_fee_next,
                             vouch_participation,
+                            pruned_before,
                         })
                     }
                     Some(k) if k == "stateproof" => {
@@ -6346,7 +7315,13 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                                 || (c.snapshot_at == Some(h) && c.tip_height() <= h)
                             {
                                 c.state.clone()
-                            } else if c.snapshot_at.is_some() {
+                            } else if c.snapshot_at.is_some() || c.pruned {
+                                // 34z-18: a pruned node joins the fast-sync
+                                // replicas on this face (§5 row 4 — same
+                                // typed refusal): below-tip states replay
+                                // through bodies it may not hold (head-only
+                                // prefix), so no soft answers — serve {tip}
+                                // or fetch from a full node
                                 return Err(serde_json::json!({"snapshot": {"ok": false,
                                     "err": format!("height {h} predates the rows this \
                                         fast-sync replica holds (snapshot {:?}); serve {} \
@@ -6643,7 +7618,13 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                                 || (c.snapshot_at == Some(h) && c.tip_height() <= h)
                             {
                                 c.state.clone()
-                            } else if c.snapshot_at.is_some() {
+                            } else if c.snapshot_at.is_some() || c.pruned {
+                                // 34z-18: a pruned node joins the fast-sync
+                                // replicas on this face (§5 row 4 — same
+                                // typed refusal): below-tip states replay
+                                // through bodies it may not hold (head-only
+                                // prefix), so no soft answers — serve {tip}
+                                // or fetch from a full node
                                 return Err(serde_json::json!({"snapshot_chunk": {"ok": false,
                                     "err": format!("height {h} predates the rows this \
                                         fast-sync replica holds (snapshot {:?}); serve {} \
@@ -7667,8 +8648,10 @@ fn main() {
         );
     }
     if mode == Mode::Pruned {
-        eprintln!(
-            "*** pruned mode: body pruning lands with A4 (block index) — running with FULL retention until then ***"
+        println!(
+            "pruned mode: checkpoint-cadence body compaction (retention window \
+             {PRUNED_RETENTION_WINDOW}), rolling snapshot marker, fail-closed \
+             boot — bodies outside the window are not held (34z-18)"
         );
     }
     // Batch 34d: the compiled network identity is asserted at boot — the
@@ -7696,7 +8679,7 @@ fn main() {
             String::from_utf8_lossy(&tnet_core::keys::CTX_V03),
         );
     }
-    let chain = Arc::new(Mutex::new(load_chain(&data)));
+    let chain = Arc::new(Mutex::new(load_chain(&data, mode)));
     // E5 {"status"} uptime origin: process-local monotonic clock, taken once
     // before any thread exists. Never persisted, never wall-clock-derived.
     let started = Instant::now();
@@ -8343,6 +9326,8 @@ mod e5_status_tests {
             mempool_len: 5,
             // 34z-16: the WAL disk face — additive, always-present key
             mempool_wal_bytes: Some(16_430),
+            // 34z-18 (D-g4): the pruned retention boundary — additive key
+            pruned_before: 7,
             peers: 2,
             uptime_secs: 3601,
             gpu_skip: false,
@@ -8403,6 +9388,9 @@ mod e5_status_tests {
             mempool_ids: HashSet::new(),
             snapshot_at: None,
             snapshot_anchor: None,
+            pruned: false,
+            pruned_before: 0,
+            prunable_body_bytes: 0,
             vouch_buffer: Default::default(),
             fee_prev_base: 0,
             fee_prev_weight: 0,
@@ -8427,6 +9415,9 @@ mod e5_status_tests {
             mempool_ids: HashSet::new(),
             snapshot_at: Some(50),
             snapshot_anchor: None,
+            pruned: false,
+            pruned_before: 0,
+            prunable_body_bytes: 0,
             vouch_buffer: Default::default(),
             fee_prev_base: 1000,
             fee_prev_weight: 0,
@@ -8482,6 +9473,10 @@ mod e5_status_tests {
         assert_eq!(s["peers"], 2);
         assert_eq!(s["mempool"], 5);
         assert_eq!(s["mempool_wal_bytes"], 16_430, "34z-16 additive key");
+        assert_eq!(
+            s["pruned_before"], 7,
+            "34z-18 additive key: the retention boundary renders verbatim"
+        );
         assert_eq!(s["gpu"]["test_skip_gpu"], false);
         assert_eq!(s["listeners"]["rpc"], "127.0.0.1:9211");
         assert_eq!(s["listeners"]["gossip"], "127.0.0.1:9212");
@@ -8650,6 +9645,10 @@ mod e5_status_tests {
             // null before the file exists (same always-present rule as the
             // state_root pair)
             "mempool_wal_bytes",
+            // 34z-18 (D-g4): the pruned retention boundary joins the set —
+            // additive, always present (identity key, never a consensus
+            // input)
+            "pruned_before",
         ] {
             assert!(
                 st.contains_key(k),
@@ -8657,10 +9656,17 @@ mod e5_status_tests {
                 st.keys().collect::<Vec<_>>()
             );
         }
-        // 34j-C1c/34z-16: the participation face and the WAL disk face join
-        // the key set (16 keys) — additive, the pre-existing keys keep
-        // their names and order
-        assert_eq!(st.len(), 16, "exactly these keys, no churn");
+        // 34j-C1c/34z-16/34z-18: the participation face, the WAL disk face
+        // and the pruned boundary join the key set (17 keys) — additive,
+        // the pre-existing keys keep their names and order
+        assert_eq!(st.len(), 17, "exactly these keys, no churn");
+        // 34z-18: the boundary renders verbatim from the input
+        assert_eq!(
+            v.pointer("/status/pruned_before")
+                .and_then(serde_json::Value::as_u64),
+            Some(7),
+            "synthetic carries pruned_before = 7"
+        );
         // genesis boundary: None renders as null, never omitted
         assert_eq!(
             v.pointer("/status/state_root"),
@@ -8706,6 +9712,7 @@ mod e5_status_tests {
                 gpu_verified: false,
                 ledger_offset: 0,
                 body_weight: 0,
+            head_only: false,
             }
         };
         // non-checkpoint tip 53 with the h=50 checkpoint below -> (root, 50)
@@ -10486,6 +11493,7 @@ mod fee_schedule_tests {
             gpu_verified: false,
             ledger_offset: 0,
             body_weight: weight,
+        head_only: false,
         };
         (blk, row)
     }
@@ -10532,6 +11540,9 @@ mod fee_schedule_tests {
             mempool_ids: HashSet::new(),
             snapshot_at: Some(50),
             snapshot_anchor: None,
+            pruned: false,
+            pruned_before: 0,
+            prunable_body_bytes: 0,
             vouch_buffer: Default::default(),
             fee_prev_base: 1000,
             fee_prev_weight: 0,
@@ -10579,6 +11590,9 @@ mod mempool_fee_floor_tests {
             mempool_ids: HashSet::new(),
             snapshot_at: None,
             snapshot_anchor: None,
+            pruned: false,
+            pruned_before: 0,
+            prunable_body_bytes: 0,
             vouch_buffer: Default::default(),
             fee_prev_base: 0,
             fee_prev_weight: 0,
@@ -10624,6 +11638,7 @@ mod mempool_fee_floor_tests {
             gpu_verified: false,
             ledger_offset: 0,
             body_weight: 0,
+            head_only: false,
         });
         c.hashes.push(hash);
         c.hash_to_height.insert(hash, 1);
@@ -10970,6 +11985,9 @@ mod block_index_tests {
             mempool_ids: HashSet::new(),
             snapshot_at: None,
             snapshot_anchor: None,
+            pruned: false,
+            pruned_before: 0,
+            prunable_body_bytes: 0,
             vouch_buffer: Default::default(),
             fee_prev_base: 0,
             fee_prev_weight: 0,
@@ -11030,6 +12048,9 @@ mod vouch_gossip_tests {
             mempool_ids: HashSet::new(),
             snapshot_at: None,
             snapshot_anchor: None,
+            pruned: false,
+            pruned_before: 0,
+            prunable_body_bytes: 0,
             vouch_buffer: Default::default(),
             fee_prev_base: 0,
             fee_prev_weight: 0,
@@ -11191,6 +12212,9 @@ mod vouch_acceptance_tests {
             mempool_ids: HashSet::new(),
             snapshot_at: None,
             snapshot_anchor: None,
+            pruned: false,
+            pruned_before: 0,
+            prunable_body_bytes: 0,
             vouch_buffer: Default::default(),
             fee_prev_base: 0,
             fee_prev_weight: 0,
@@ -11482,6 +12506,9 @@ mod vouch_participation_tests {
             mempool_ids: HashSet::new(),
             snapshot_at: None,
             snapshot_anchor: None,
+            pruned: false,
+            pruned_before: 0,
+            prunable_body_bytes: 0,
             vouch_buffer: Default::default(),
             fee_prev_base: 0,
             fee_prev_weight: 0,
@@ -11766,6 +12793,9 @@ mod gov_tx_tests {
             mempool_ids: HashSet::new(),
             snapshot_at: None,
             snapshot_anchor: None,
+            pruned: false,
+            pruned_before: 0,
+            prunable_body_bytes: 0,
             vouch_buffer: Default::default(),
             fee_prev_base: 0,
             fee_prev_weight: 0,
@@ -12270,7 +13300,7 @@ mod vldg_ledger_tests {
         );
         // boot-style load_chain over the converted directory succeeds with
         // the same tip (the real contract: boot just works)
-        let c = load_chain(&dir);
+        let c = load_chain(&dir, Mode::Archive);
         assert_eq!(c.tip_height(), 4);
         assert_eq!(c.hashes.last(), via_rows.hashes.last());
 
@@ -12376,7 +13406,7 @@ mod vldg_tail_window_tests {
             idx_bytes.extend_from_slice(&o.to_le_bytes());
         }
         std::fs::write(ledger_index_path(dir), &idx_bytes).expect("write idx");
-        let c = load_chain(dir);
+        let c = load_chain(dir, Mode::Archive);
         (c, fixtures)
     }
 
@@ -12431,6 +13461,368 @@ mod vldg_tail_window_tests {
             "served state == boot state"
         );
         assert_eq!(c.tip_height(), 5);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod pruned_node_tests {
+    //! 34z-18: the pruned retention profile's acceptance face. Pins: the
+    //! boot EQUALITY with the archive replay (snapshot + head-only prefix +
+    //! tail replay = the same chain, bit for bit), the §5 fail-closed faces
+    //! verbatim, the compaction flip + double verification + offset remap +
+    //! boot-after-compaction, the torn-tail quarantine parity with the
+    //! archive boot, the pruned reorg refusal, and the marker-join install.
+
+    use super::*;
+    use tnet_core::v03::{
+        assemble_block, encode_header_v03, expected_base_fee, genesis_anchor, pow_seed_v03,
+        AssembleParams, BodyV03,
+    };
+
+    fn pn_tmp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "pn-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn pn_miner() -> [u8; 33] {
+        let mut a = [0u8; 33];
+        a[0] = 0x01;
+        for b in a.iter_mut().skip(1) {
+            *b = 0xE1;
+        }
+        a
+    }
+
+    /// Mint an n-block near-empty chain in memory through the REAL replay
+    /// path. Checkpoint heights (h % STATE_ROOT_EVERY == 0) carry their
+    /// state_root two-pass: predict the post-state on a scratch chain, then
+    /// assemble with the root (the body is root-independent, so the block's
+    /// effects are identical both passes). Returns the blocks, hashes, faces
+    /// and the full replay chain — the equality oracle every pruned boot is
+    /// pinned against.
+    fn pn_mint(n: u64) -> (Vec<BlockV03>, Vec<[u8; 32]>, Vec<Vec<u8>>, Chain) {
+        let mut prev = genesis_anchor().expect("anchor");
+        let mut ts = 1_700_300_000u64;
+        let mut c = fresh_replay_chain();
+        let mut blocks = Vec::new();
+        let mut hashes = Vec::new();
+        let mut faces = Vec::new();
+        for h in 1..=n {
+            ts += 13;
+            let mut base = 0u64;
+            for k in 1..=h {
+                base = expected_base_fee(k, base, 0);
+            }
+            let mk = |sr: Option<[u8; 32]>| {
+                assemble_block(
+                    &AssembleParams {
+                        height: h,
+                        prev,
+                        ts,
+                        bits: tnet_core::START_BITS as u8,
+                        miner: pn_miner(),
+                        state_root: sr,
+                        base_fee: base,
+                        fee_burned: 0,
+                    },
+                    &BodyV03 {
+                        txs: vec![],
+                        seals: vec![],
+                        vouches: vec![],
+                    },
+                )
+                .expect("assemble")
+            };
+            let mut blk = if h % STATE_ROOT_EVERY == 0 {
+                // two-pass: the root must name the post-block state
+                let mut scratch = fresh_replay_chain();
+                scratch.state = c.state.clone();
+                scratch.hashes = c.hashes.clone();
+                let probe = mk(None);
+                let ph = block_hash_v03(&probe).expect("probe hash");
+                replay_row(&mut scratch, probe, ph, true, 0, &[]).expect("probe replay");
+                mk(Some(tnet_core::state_v03::state_root_v03(&scratch.state)))
+            } else {
+                mk(None)
+            };
+            blk.header.unit.seed =
+                pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
+            let hash = block_hash_v03(&blk).expect("hash");
+            let face = encode_block_v03(&blk).expect("face");
+            replay_row(&mut c, blk.clone(), hash, true, 0, &face).expect("replay");
+            blocks.push(blk);
+            hashes.push(hash);
+            faces.push(face);
+            prev = hash;
+        }
+        (blocks, hashes, faces, c)
+    }
+
+    fn pn_replay_upto(blocks: &[BlockV03], faces: &[Vec<u8>], upto: u64) -> Chain {
+        let mut c = fresh_replay_chain();
+        for i in 0..upto as usize {
+            let hash = block_hash_v03(&blocks[i]).expect("hash");
+            replay_row(&mut c, blocks[i].clone(), hash, true, 0, &faces[i]).expect("replay");
+        }
+        c
+    }
+
+    /// Write the ledger on disk: full records, optionally pre-flipped to
+    /// head-only below `flip_below` (the exact shape a compaction leaves).
+    fn pn_write_ledger(dir: &Path, hashes: &[[u8; 32]], faces: &[Vec<u8>], flip_below: u64) {
+        let mut bytes = Vec::new();
+        let mut idx = Vec::new();
+        for (i, (face, hash)) in faces.iter().zip(hashes.iter()).enumerate() {
+            let h = i as u64 + 1;
+            let rec = if h <= flip_below {
+                let blk = decode_block_v03(face).expect("flip decode");
+                let hf = encode_header_v03(&blk.header).expect("flip header");
+                tnet_core::ledger_vldg::encode_record_head_only(hash, true, &hf)
+            } else {
+                tnet_core::ledger_vldg::encode_record(hash, true, face)
+            };
+            idx.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(&rec);
+        }
+        std::fs::write(ledger_path(dir), &bytes).expect("write ledger");
+        std::fs::write(ledger_index_path(dir), &idx).expect("write idx");
+    }
+
+    /// THE boot-equality pin: marker at h=50 (rolled by the REAL writer),
+    /// records 1..49 head-only, tail 51..60 full — the pruned boot must
+    /// reproduce the archive replay bit for bit and answer the §5 faces.
+    #[test]
+    fn pruned_boot_equals_the_archive_replay() {
+        let dir = pn_tmp_dir("boot-eq");
+        let (blocks, hashes, faces, _archive) = pn_mint(60);
+        let at50 = pn_replay_upto(&blocks, &faces, 50);
+        pruned_write_marker(&at50, &dir, &blocks[49]).expect("marker write");
+        pn_write_ledger(&dir, &hashes, &faces, 49);
+        let c = load_chain(&dir, Mode::Pruned);
+        assert!(c.pruned);
+        assert_eq!(c.snapshot_at, Some(50));
+        assert_eq!(c.tip_height(), 60);
+        assert_eq!(c.hashes, hashes.to_vec(), "the hash chain is complete");
+        let full = pn_replay_upto(&blocks, &faces, 60);
+        assert_eq!(
+            tnet_core::state_v03::state_root_v03(&c.state),
+            tnet_core::state_v03::state_root_v03(&full.state),
+            "pruned boot state == archive replay state"
+        );
+        assert_eq!(
+            c.pruned_before, 50,
+            "earliest full record is the marker row itself"
+        );
+        // §5 row 1, verbatim typed refusal for a head-only height
+        let err = face_of_height(&dir, &c, 10).unwrap_err();
+        assert!(
+            err.contains(
+                "block h=10 body is pruned (head-only record; body bytes are not on this node; last 128 blocks carry bodies; fetch from an archive node)"
+            ),
+            "verbatim §5 face, got: {err}"
+        );
+        // the in-window tail serves the full face byte for byte
+        assert_eq!(face_of_height(&dir, &c, 55).unwrap(), faces[54]);
+        // §5 row 3 (the approved option): the head serve is honest + labeled
+        let resp = block_face_response(&dir, &c, 10);
+        assert_eq!(resp["block"]["pruned"], true, "pruned:true label");
+        let hdr = encode_header_v03(&blocks[9].header).unwrap();
+        assert_eq!(resp["block"]["face"], hexs(&hdr), "the served face is the header");
+        // a full height answers without the flag
+        let resp55 = block_face_response(&dir, &c, 55);
+        assert!(resp55["block"].get("pruned").is_none(), "full rows carry no label");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// THE §5 boot-refusal pin: the exact fail-closed face a pruned ledger
+    /// without a marker dies with (the wrapper prints this and exits 2).
+    #[test]
+    fn pruned_boot_refusal_carries_the_verbatim_fail_closed_face() {
+        let dir = pn_tmp_dir("refusal");
+        pn_write_ledger(&dir, &[[7u8; 32]], &[vec![7u8; 40]], 0);
+        let text = pruned_boot_refusal_text(&snapshot_marker_path(&dir));
+        assert!(
+            text.starts_with("pruned boot refused: no valid snapshot marker at "),
+            "got: {text}"
+        );
+        assert!(
+            text.contains("pruned ledgers cannot replay from genesis (head-only prefix)"),
+            "got: {text}"
+        );
+        assert!(
+            text.contains(
+                "reinstall from an archive peer via snapshot sync or restore an archive backup"
+            ),
+            "got: {text}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// THE compaction pin: threshold gate (the product floor holds, a tuned
+    /// knob fires), the flip below the cut only, the double verification
+    /// against the on-disk marker, the offset remap, and the compacted
+    /// ledger booting clean into the archive-equal chain.
+    #[test]
+    fn pruned_compaction_flips_verifies_remaps_and_boots_clean() {
+        let dir = pn_tmp_dir("compact");
+        let (blocks, hashes, faces, _archive) = pn_mint(200);
+        // roll the real markers at the checkpoint cadence
+        for cp in [50u64, 100, 150] {
+            let at = pn_replay_upto(&blocks, &faces, cp);
+            pruned_write_marker(&at, &dir, &blocks[cp as usize - 1]).expect("marker");
+        }
+        pn_write_ledger(&dir, &hashes, &faces, 0); // first run: all records full
+        let mut c = load_chain(&dir, Mode::Pruned);
+        assert_eq!(c.tip_height(), 200);
+        assert_eq!(c.pruned_before, 1, "all records full at first boot");
+        assert!(
+            c.prunable_body_bytes > 0,
+            "records 1..=71 sit below the cut (tip 200 − 128)"
+        );
+        // the product floor holds the compaction on this small chain
+        assert!(
+            !pruned_compact_if_due(&mut c, &dir, 4 * 1024 * 1024, 1, 4),
+            "the product threshold does not fire on a KB-scale ledger"
+        );
+        // a tuned-down threshold fires (the knob is a parameter, like the
+        // WAL compaction's cap; the fraction denominator maxed out so the
+        // absolute floor alone gates)
+        assert!(
+            pruned_compact_if_due(&mut c, &dir, 10, 1, u64::MAX),
+            "a tuned-down threshold fires"
+        );
+        assert_eq!(c.pruned_before, 72, "cut = 200 − 128");
+        assert_eq!(c.prunable_body_bytes, 0, "the counter decremented exactly");
+        assert!(c.rows[0].head_only && c.rows[70].head_only, "below-cut rows flipped");
+        assert!(!c.rows[71].head_only, "h=72 == cut stays full");
+        assert_eq!(c.rows[0].ledger_offset, 0, "offset remap starts at 0");
+        // the remapped offsets decode: h=72 serves byte-identical through
+        // its NEW offset (cache miss → on-demand ledger read)
+        assert_eq!(
+            face_of_height(&dir, &c, 72).unwrap(),
+            faces[71],
+            "remapped in-window face"
+        );
+        // THE pin: the compacted ledger boots clean into the archive-equal chain
+        let c2 = load_chain(&dir, Mode::Pruned);
+        assert_eq!(c2.tip_height(), 200);
+        assert_eq!(c2.hashes, c.hashes, "same hash chain across compaction");
+        assert_eq!(c2.pruned_before, 72);
+        let full = pn_replay_upto(&blocks, &faces, 200);
+        assert_eq!(
+            tnet_core::state_v03::state_root_v03(&c2.state),
+            tnet_core::state_v03::state_root_v03(&full.state),
+            "compacted boot == archive state"
+        );
+        // and the flip really is a head-only record on disk (the codec's
+        // head-only self-verification passes inside decode_record)
+        let raw = std::fs::read(ledger_path(&dir)).unwrap();
+        let (rec, _) = tnet_core::ledger_vldg::decode_record(&raw).unwrap();
+        assert!(rec.head_only, "record 1 is head-only on disk");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Torn-tail parity: a truncated final record quarantines exactly like
+    /// the archive boot (bytes preserved in *.vldg.corrupt, ledger truncated
+    /// to the good prefix, boot succeeds one block short).
+    #[test]
+    fn pruned_boot_quarantines_a_torn_tail_like_the_archive() {
+        let dir = pn_tmp_dir("torn");
+        let (blocks, hashes, faces, _a) = pn_mint(52);
+        let at50 = pn_replay_upto(&blocks, &faces, 50);
+        pruned_write_marker(&at50, &dir, &blocks[49]).expect("marker");
+        pn_write_ledger(&dir, &hashes, &faces, 0);
+        let p = ledger_path(&dir);
+        let mut raw = std::fs::read(&p).unwrap();
+        raw.truncate(raw.len() - 10); // tear the final record
+        std::fs::write(&p, &raw).unwrap();
+        // the real crash order: the ledger fsyncs BEFORE the idx entry, so a
+        // torn ledger always pairs with an idx missing that entry — truncate
+        // the idx the same way (a torn ledger with a full idx is not a
+        // reachable state; the size check refuses it by contract)
+        let ip = ledger_index_path(&dir);
+        let mut iraw = std::fs::read(&ip).unwrap();
+        iraw.truncate(iraw.len() - 8);
+        std::fs::write(&ip, &iraw).unwrap();
+        let c = load_chain(&dir, Mode::Pruned);
+        assert_eq!(c.tip_height(), 51, "the torn final record is gone");
+        assert!(
+            p.with_extension("vldg.corrupt").exists(),
+            "the torn bytes are preserved"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The pruned reorg refusal: a fork boundary below the marker/ledger
+    /// retention floor dies BEFORE the truncate (the ledger is untouched).
+    #[test]
+    fn pruned_reorg_below_the_boundary_is_refused_before_any_mutation() {
+        let dir = pn_tmp_dir("reorg-refuse");
+        let (blocks, hashes, faces, _a) = pn_mint(60);
+        let at50 = pn_replay_upto(&blocks, &faces, 50);
+        pruned_write_marker(&at50, &dir, &blocks[49]).expect("marker");
+        pn_write_ledger(&dir, &hashes, &faces, 49);
+        let mut c = load_chain(&dir, Mode::Pruned);
+        let before = std::fs::read(ledger_path(&dir)).unwrap();
+        let wal = MempoolWal::new(dir.join("mempool.wal"));
+        let plan = tnet_core::fork_choice::ReorgPlan {
+            fork_height: 10, // far below the floor max(last checkpoint 50, base 1)
+            rollback_count: 0,
+            apply: vec![],
+        };
+        let err = execute_reorg(&mut c, &dir, &wal, Mode::Pruned, plan, vec![], false)
+            .expect_err("refused");
+        assert!(err.contains("pruned reorg refused"), "got: {err}");
+        assert_eq!(
+            std::fs::read(ledger_path(&dir)).unwrap(),
+            before,
+            "ledger untouched by the refusal"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The marker-join install: marker without ledger boots through the
+    /// existing fast-sync installer, flagged pruned, with the REAL fee
+    /// carry-in from the full-face carrier.
+    #[test]
+    fn pruned_marker_join_installs_with_the_pruned_flag() {
+        let dir = pn_tmp_dir("join");
+        let (blocks, _hashes, faces, _a) = pn_mint(50);
+        let at50 = pn_replay_upto(&blocks, &faces, 50);
+        pruned_write_marker(&at50, &dir, &blocks[49]).expect("marker");
+        let c = load_chain(&dir, Mode::Pruned);
+        assert!(c.pruned);
+        assert_eq!(c.snapshot_at, Some(50));
+        assert_eq!(
+            tnet_core::state_v03::state_root_v03(&c.state),
+            tnet_core::state_v03::state_root_v03(&at50.state),
+            "install state == the writer's state"
+        );
+        assert!(c.rows.is_empty(), "install rows start empty (catch-up fills)");
+        assert_eq!(
+            c.fee_prev_base, blocks[49].header.base_fee,
+            "fee carry-in from the real carrier face"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A fresh pruned data dir participates from genesis with the retention
+    /// profile armed (markers + compaction engage at the first checkpoint).
+    #[test]
+    fn pruned_fresh_dir_boots_empty_with_the_flag_set() {
+        let dir = pn_tmp_dir("fresh");
+        let c = load_chain(&dir, Mode::Pruned);
+        assert!(c.pruned);
+        assert_eq!(c.tip_height(), 0);
         std::fs::remove_dir_all(&dir).ok();
     }
 }
