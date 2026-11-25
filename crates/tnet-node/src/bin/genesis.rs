@@ -710,7 +710,11 @@ impl MempoolWal {
     /// guard below refuses to rewrite from a divergent view — if the pool
     /// ids and the WAL live set ever disagree, the compaction is skipped
     /// loudly and the file keeps growing (fail-closed: never silently drop
-    /// an add the pool cannot see).
+    /// an add the pool cannot see). The same refusal applies if any pool tx
+    /// fails to RE-ENCODE (structurally unreachable — admission proved
+    /// every pooled tx encodes — but a rewrite there would compact an
+    /// already-fsynced tx out of the file, so the branch refuses rather
+    /// than drops).
     ///
     /// EVERY attempt outcome advances the hysteresis floor — success (floor
     /// = post-compaction size), failure (floor = size at attempt), guard
@@ -763,7 +767,24 @@ impl MempoolWal {
         for t in pool {
             match encode_tx_v03(t) {
                 Ok(f) => body.push_str(&format!("{{\"add\":\"{}\"}}\n", hexs(&f))),
-                Err(e) => eprintln!("mempool WAL: compact re-encode failed ({e}); line dropped"),
+                Err(e) => {
+                    // Defense-in-depth parity with the divergence guard: a
+                    // pool tx that fails to re-encode means an invariant
+                    // elsewhere is already broken (admission proved every
+                    // pooled tx encodes, so this is a structural-bug state,
+                    // not a runtime expectation). Rewriting anyway would
+                    // compact an ALREADY-FSYNCED tx out of the file — a
+                    // crash after that loses a durable tx and breaks the
+                    // WAL contract ("disk has it, memory does not; the
+                    // replay restores it"). Skip the compaction loudly,
+                    // advance the floor, keep the file exactly as it is.
+                    eprintln!(
+                        "mempool WAL: compaction skipped (pool tx re-encode failed: {e}); \
+                         keeping the file as-is"
+                    );
+                    g.compact_floor = size;
+                    return false;
+                }
             }
         }
         match wal_compact_atomic(&self.path, body) {
