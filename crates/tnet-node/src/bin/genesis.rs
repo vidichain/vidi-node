@@ -253,6 +253,18 @@ const MAX_CONNECTIONS: usize = 16;
 /// Max blocks carried in one BLKS answer.
 const SYNC_WINDOW: u64 = 64;
 const MEMPOOL_CAP: usize = 4096;
+/// 34z-16: runtime WAL compaction knob — the mempool.wal size above which
+/// the block-commit path compacts the WAL down to its live set (the same
+/// atomic rewrite the boot replay has always done). User-adjustable knob,
+/// recommended default from the 34z-13 survey (§3 option c, §4 open
+/// question 2); node-local disk hygiene only, never a consensus input.
+const WAL_COMPACT_CAP_BYTES: u64 = 64 * 1024 * 1024;
+/// 34z-16 hysteresis: after a compaction ATTEMPT (success or failure), no
+/// further attempt until the file has grown this far past the size seen at
+/// that attempt (cap/2, same 34z-13 provenance as the cap). Without it, a
+/// live set that itself sits near the cap would re-compact — and on failure
+/// re-log — every single block.
+const WAL_COMPACT_HYSTERESIS_BYTES: u64 = WAL_COMPACT_CAP_BYTES / 2;
 /// Follower reconnect backoff and TIP cadence.
 const RECONNECT_BACKOFF_S: u64 = 2;
 const TIP_CADENCE_S: u64 = 10;
@@ -600,6 +612,12 @@ struct WalInner {
     /// Batch 34b: successful wal fsyncs since construction — the fsync-count
     /// test hook (one group write = one fsync) and cheap observability.
     fsyncs: u64,
+    /// 34z-16: the file size (bytes) seen at the LAST runtime compaction
+    /// attempt — success or failure. 0 = never attempted. The hysteresis
+    /// floor: no further attempt until the file grows past
+    /// floor + WAL_COMPACT_HYSTERESIS_BYTES (rate-limits retries and stops
+    /// a near-cap live set from re-compacting every block).
+    compact_floor: u64,
 }
 
 impl MempoolWal {
@@ -610,6 +628,7 @@ impl MempoolWal {
                 file: None,
                 live: HashSet::new(),
                 fsyncs: 0,
+                compact_floor: 0,
             }),
         }
     }
@@ -669,6 +688,117 @@ impl MempoolWal {
         }
         Ok(())
     }
+
+    /// 34z-16: WAL file size via metadata — no content read. The path is
+    /// immutable for the life of the struct, so the stat itself needs no
+    /// lock; None = the file does not exist (nothing ever appended).
+    fn size_bytes(&self) -> Option<u64> {
+        std::fs::metadata(&self.path).ok().map(|m| m.len())
+    }
+
+    /// 34z-16 runtime threshold compaction (survey 34z-13 §3 option c):
+    /// compact the WAL down to the live set once it outgrows `cap`, with
+    /// `hysteresis` rate-limiting. Called from the block-commit path AFTER
+    /// the tombstones and the pool retain, with the CHAIN LOCK HELD — the
+    /// house rule (the WAL mutex is only ever taken under the chain lock)
+    /// is what makes a runtime compaction safe where a background thread
+    /// would not be (the surveyed option d stays dead).
+    ///
+    /// The rewrite body is re-encoded from `pool`, which at this point IS
+    /// the WAL live set: admission caps before the WAL write, and every del
+    /// site prunes the pool by the same criterion it tombstones by. The
+    /// guard below refuses to rewrite from a divergent view — if the pool
+    /// ids and the WAL live set ever disagree, the compaction is skipped
+    /// loudly and the file keeps growing (fail-closed: never silently drop
+    /// an add the pool cannot see).
+    ///
+    /// EVERY attempt outcome advances the hysteresis floor — success (floor
+    /// = post-compaction size), failure (floor = size at attempt), guard
+    /// skip (floor = size at attempt) — so all three retry no sooner than
+    /// `hysteresis` bytes of further growth: a persistent failure or a
+    /// persistent divergence logs once per window, not once per block.
+    ///
+    /// Order note: the rewrite emits adds in POOL order, so a restart's
+    /// MEMPOOL_CAP replay truncation (first-come-first-served) now keeps
+    /// pool-priority txs — an incidental semantics improvement, not a
+    /// repair.
+    ///
+    /// Returns true iff a compaction ran (test hook).
+    fn runtime_compact_if_due(&self, pool: &[TxV03], cap: u64, hysteresis: u64) -> bool {
+        let Some(size) = self.size_bytes() else {
+            return false; // no file on disk — nothing to compact
+        };
+        let mut g = lock_ok(&self.inner);
+        if size <= cap || size.saturating_sub(g.compact_floor) < hysteresis {
+            return false;
+        }
+        // Divergence guard: the pool must be the WAL live set.
+        let mut pool_ids = HashSet::with_capacity(pool.len());
+        for t in pool {
+            match tx_id_v03(t) {
+                Ok(id) => {
+                    pool_ids.insert(hexs(&id));
+                }
+                Err(e) => {
+                    eprintln!(
+                        "mempool WAL: compaction skipped (pool tx id failed: {e}); \
+                         keeping the file as-is"
+                    );
+                    g.compact_floor = size;
+                    return false;
+                }
+            }
+        }
+        if pool_ids != g.live {
+            eprintln!(
+                "mempool WAL: compaction skipped (live set diverged from pool: {} wal \
+                 ids vs {} pool ids); keeping the file as-is",
+                g.live.len(),
+                pool_ids.len()
+            );
+            g.compact_floor = size;
+            return false;
+        }
+        let mut body = String::new();
+        for t in pool {
+            match encode_tx_v03(t) {
+                Ok(f) => body.push_str(&format!("{{\"add\":\"{}\"}}\n", hexs(&f))),
+                Err(e) => eprintln!("mempool WAL: compact re-encode failed ({e}); line dropped"),
+            }
+        }
+        match wal_compact_atomic(&self.path, body) {
+            Ok(()) => {
+                // The rename replaced the file the old append handle points
+                // at: that handle now writes into the orphaned stream and
+                // would silently bypass the compacted file. Drop it and
+                // pre-open the NEW file under the same lock (same face as
+                // the boot pre-open; on open failure the next append pays
+                // the lazy reopen, the boot path's own tolerance).
+                g.file = None;
+                if let Ok(f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.path)
+                {
+                    g.file = Some(f);
+                }
+                g.compact_floor = self.size_bytes().unwrap_or(0);
+                println!(
+                    "mempool WAL: runtime compaction at {size} bytes (live adds: {})",
+                    pool.len()
+                );
+                true
+            }
+            Err(e) => {
+                eprintln!(
+                    "mempool WAL: runtime compaction failed ({e}); keeping the original \
+                     file — appends continue"
+                );
+                g.compact_floor = size;
+                false
+            }
+        }
+    }
 }
 
 /// Write + fsync one WAL line (or one group buffer), opening the append
@@ -690,6 +820,42 @@ fn wal_write_line(g: &mut WalInner, path: &Path, line: &str) -> Result<(), Strin
     Ok(())
 }
 
+/// Rewrite the WAL in place to `body` (the live adds), atomically: write the
+/// tmp, fsync it, rename over the original. THE one compaction writer —
+/// shared by the boot replay (which compacts to the replayed live set) and
+/// the runtime threshold compaction (34z-16, which compacts to the pool).
+/// On failure the caller keeps the original file and keeps appending to it;
+/// the tmp may then linger as crash residue, swept loudly at the next boot
+/// (same hygiene rule as the snapshot marker sweep).
+fn wal_compact_atomic(path: &Path, body: String) -> Result<(), String> {
+    let tmp = path.with_extension("wal.tmp");
+    std::fs::write(&tmp, body).map_err(|e| format!("tmp write: {e}"))?;
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&tmp)
+        .map_err(|e| format!("tmp reopen: {e}"))?;
+    f.sync_all().map_err(|e| format!("tmp fsync: {e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename: {e}"))
+}
+
+/// Boot hygiene for the WAL compaction tmp (34z-16, same rule as the
+/// snapshot marker sweep): a crash mid-compaction can leave
+/// `mempool.wal.tmp` behind — residue, never the WAL (the final file is only
+/// ever renamed into place, so the WAL itself is never torn). Sweep it
+/// loudly at replay time so it can neither be mistaken for the WAL nor
+/// linger; the next successful compaction would overwrite it anyway.
+fn sweep_mempool_wal_tmp(path: &Path) {
+    let tmp = path.with_extension("wal.tmp");
+    if tmp.exists() {
+        eprintln!(
+            "mempool WAL: removing compaction crash residue {} (the final WAL is \
+             only ever renamed into place)",
+            tmp.display()
+        );
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 /// Startup replay: rebuild the pool from the WAL. Every add record passes the
 /// SAME fail-closed admission surface (canonical decode + genesis fee rule);
 /// a bad line is skipped LOUDLY (line number + reason) — never silently. Live
@@ -701,6 +867,7 @@ fn replay_mempool_wal(data: &Path) -> (Vec<TxV03>, Arc<MempoolWal>) {
 }
 
 fn replay_mempool_wal_at(path: &Path, cap: usize) -> (Vec<TxV03>, Arc<MempoolWal>) {
+    sweep_mempool_wal_tmp(path);
     let existed = path.exists();
     // set only on a SUCCESSFUL read: compaction must never run against an
     // unreadable file (an empty live set would overwrite the original bytes)
@@ -790,14 +957,7 @@ fn replay_mempool_wal_at(path: &Path, cap: usize) -> (Vec<TxV03>, Arc<MempoolWal
                     }
                 }
             }
-            let tmp = path.with_extension("wal.tmp");
-            std::fs::write(&tmp, body).map_err(|e| format!("tmp write: {e}"))?;
-            let f = std::fs::OpenOptions::new()
-                .write(true)
-                .open(&tmp)
-                .map_err(|e| format!("tmp reopen: {e}"))?;
-            f.sync_all().map_err(|e| format!("tmp fsync: {e}"))?;
-            std::fs::rename(&tmp, path).map_err(|e| format!("rename: {e}"))
+            wal_compact_atomic(path, body)
         })();
         match compact {
             Ok(()) => {}
@@ -2324,6 +2484,14 @@ fn commit_row(
             .iter()
             .any(|t| t.from == m.from && t.nonce == m.nonce)
     });
+    // 34z-16: runtime WAL threshold compaction (survey 34z-13 §3 option c) —
+    // a cheap metadata stat per commit; the rewrite only fires past the cap,
+    // HERE where the tombstones and the retain above have made the pool
+    // equal the WAL live set. The chain lock is held (accept_block and the
+    // reorg commit are the only commit_row callers, and both hold it) — the
+    // house lock rule is what admits a runtime compaction at all. Reorg
+    // commits ride the same choke point.
+    wal.runtime_compact_if_due(&c.mempool, WAL_COMPACT_CAP_BYTES, WAL_COMPACT_HYSTERESIS_BYTES);
     c.hashes.push(hash);
     // batch 34k M2: the by-hash index tracks the live commit (the only
     // non-replay row insertion site)
@@ -5136,6 +5304,10 @@ struct StatusInputs<'a> {
     state_root: Option<&'a [u8; 32]>,
     state_root_height: Option<u64>,
     mempool_len: usize,
+    /// 34z-16: mempool.wal size on disk (bytes) — observability for the
+    /// runtime compaction knob. Additive key, always present; null before
+    /// the WAL file exists. A metadata stat, never a consensus input.
+    mempool_wal_bytes: Option<u64>,
     peers: usize,
     uptime_secs: u64,
     gpu_skip: bool,
@@ -5219,6 +5391,10 @@ fn status_snapshot(i: &StatusInputs<'_>) -> serde_json::Value {
             "uptime_secs": i.uptime_secs,
             "peers": i.peers,
             "mempool": i.mempool_len,
+            // 34z-16: disk face of the mempool WAL (bytes) — the runtime
+            // compaction knob's observability key. Additive, always present,
+            // null before the file exists; never a consensus input.
+            "mempool_wal_bytes": i.mempool_wal_bytes,
             "gpu": { "test_skip_gpu": i.gpu_skip },
             "listeners": {
                 "rpc": i.rpc_addr,
@@ -5990,6 +6166,9 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                         // answer (rendered under the metrics lock here, so the
                         // projection itself stays pure).
                         let metrics_snapshot = lock_ok(&ctx.metrics).snapshot();
+                        // 34z-16: the WAL's disk face rides the status answer
+                        // too (metadata stat — no content read, no lock).
+                        let mempool_wal_bytes = ctx.wal.size_bytes();
                         status_snapshot(&StatusInputs {
                             mode: ctx.mode,
                             tip_height,
@@ -5997,6 +6176,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                             state_root: state_root.as_ref(),
                             state_root_height,
                             mempool_len,
+                            mempool_wal_bytes,
                             peers,
                             uptime_secs: started.elapsed().as_secs(),
                             gpu_skip: skip_gpu_env(),
@@ -8140,6 +8320,8 @@ mod e5_status_tests {
             state_root: None,
             state_root_height: None,
             mempool_len: 5,
+            // 34z-16: the WAL disk face — additive, always-present key
+            mempool_wal_bytes: Some(16_430),
             peers: 2,
             uptime_secs: 3601,
             gpu_skip: false,
@@ -8278,12 +8460,39 @@ mod e5_status_tests {
         assert_eq!(s["uptime_secs"], 3601);
         assert_eq!(s["peers"], 2);
         assert_eq!(s["mempool"], 5);
+        assert_eq!(s["mempool_wal_bytes"], 16_430, "34z-16 additive key");
         assert_eq!(s["gpu"]["test_skip_gpu"], false);
         assert_eq!(s["listeners"]["rpc"], "127.0.0.1:9211");
         assert_eq!(s["listeners"]["gossip"], "127.0.0.1:9212");
         assert_eq!(s["listeners"]["miner_rpc"], "127.0.0.1:9222");
         // the real one-line answer, for the ops doc / report sample
         println!("status sample: {v}");
+    }
+
+    #[test]
+    fn status_mempool_wal_bytes_additive_null_before_first_file() {
+        // 34z-16: the key is ALWAYS present (house style: keys always
+        // present, value null before the WAL file exists) and carries the
+        // byte size once the file does.
+        let mut i = synthetic(Mode::Ordering);
+        i.mempool_wal_bytes = None;
+        let v = status_snapshot(&i);
+        let s = v["status"].as_object().expect("status object present");
+        assert!(
+            s.contains_key("mempool_wal_bytes"),
+            "additive key always present"
+        );
+        assert!(
+            s["mempool_wal_bytes"].is_null(),
+            "null before the WAL file exists"
+        );
+        i.mempool_wal_bytes = Some(65_719_744);
+        let v2 = status_snapshot(&i);
+        assert_eq!(
+            v2.pointer("/status/mempool_wal_bytes")
+                .and_then(serde_json::Value::as_u64),
+            Some(65_719_744)
+        );
     }
 
     #[test]
@@ -8416,6 +8625,10 @@ mod e5_status_tests {
             // additive only, the pre-existing fourteen keep their names and
             // order (metrics_tests precedent: keys are added, none renamed)
             "vouch_participation",
+            // 34z-16: the mempool WAL's disk face joins the set — additive,
+            // null before the file exists (same always-present rule as the
+            // state_root pair)
+            "mempool_wal_bytes",
         ] {
             assert!(
                 st.contains_key(k),
@@ -8423,9 +8636,10 @@ mod e5_status_tests {
                 st.keys().collect::<Vec<_>>()
             );
         }
-        // 34j-C1c: the participation face joins the key set (15 keys) —
-        // additive, the pre-existing fourteen keep their names and order
-        assert_eq!(st.len(), 15, "exactly these keys, no churn");
+        // 34j-C1c/34z-16: the participation face and the WAL disk face join
+        // the key set (16 keys) — additive, the pre-existing keys keep
+        // their names and order
+        assert_eq!(st.len(), 16, "exactly these keys, no churn");
         // genesis boundary: None renders as null, never omitted
         assert_eq!(
             v.pointer("/status/state_root"),
@@ -9635,6 +9849,267 @@ mod mempool_wal_idempotency_tests {
             !path.with_extension("wal.tmp").exists(),
             "no compaction tmp residue allowed"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------------- 34z-16: runtime WAL threshold compaction ----------------
+    //
+    // The compactor reads only METADATA (size), never content, so every test
+    // here controls the size deterministically by padding the seeded file
+    // with junk bytes — the junk would loud-skip at replay but the compactor
+    // never parses; a successful compaction rewrites the file to the clean
+    // live adds, which is itself the observable.
+
+    /// Threshold boundary: a file AT the cap never compacts; one byte over
+    /// does — and the rewrite lands exactly the live adds.
+    #[test]
+    fn wal_runtime_compact_threshold_boundary() {
+        let dir = std::env::temp_dir().join(format!("vidi_wal_thresh_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("mempool.wal");
+        let _ = std::fs::remove_file(&path);
+        let (_ta, _id_a, face_a) = signed_send(0xD1, 1_000);
+        let (_tb, _id_b, face_b) = signed_send(0xD2, 2_000);
+        std::fs::write(
+            &path,
+            format!("{{\"add\":\"{face_a}\"}}\n{{\"add\":\"{face_b}\"}}\n"),
+        )
+        .expect("seed wal");
+        let (pool, wal) = replay_mempool_wal_at(&path, MEMPOOL_CAP);
+        assert_eq!(pool.len(), 2);
+        let body = std::fs::read_to_string(&path).unwrap();
+        let padded = format!("{body}{}", "#".repeat(500));
+        std::fs::write(&path, &padded).expect("pad wal");
+        let size = padded.len() as u64;
+
+        // == cap: no compaction, the file is untouched
+        assert!(!wal.runtime_compact_if_due(&pool, size, 1));
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            padded.as_bytes().to_vec(),
+            "a file at the cap must not compact"
+        );
+        // one byte over: the compaction runs and rewrites the live adds
+        assert!(wal.runtime_compact_if_due(&pool, size - 1, 1));
+        let lines = wal_lines(&path);
+        assert_eq!(lines.len(), 2, "compacted to the live adds: {lines:?}");
+        assert!(lines[0].contains(&face_a) && lines[1].contains(&face_b));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Failure rate-limiting: a failed attempt pushes the hysteresis floor,
+    /// so the retry waits for `hysteresis` bytes of further growth — one
+    /// loud line per window, never one per block. When the window is
+    /// crossed the attempt runs again and (blocker removed) succeeds.
+    #[test]
+    fn wal_runtime_compact_failure_rate_limited_then_recovers() {
+        let dir = std::env::temp_dir().join(format!("vidi_wal_fail_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("mempool.wal");
+        let _ = std::fs::remove_file(&path);
+        let (_ta, _id_a, face_a) = signed_send(0xE1, 1_000);
+        let (_tb, id_b, face_b) = signed_send(0xE2, 2_000);
+        std::fs::write(&path, format!("{{\"add\":\"{face_a}\"}}\n")).expect("seed wal");
+        let (pool, wal) = replay_mempool_wal_at(&path, MEMPOOL_CAP);
+        let body = std::fs::read_to_string(&path).unwrap();
+        let padded = format!("{body}{}", "#".repeat(500));
+        std::fs::write(&path, &padded).expect("pad wal");
+        let size = padded.len() as u64;
+
+        // block the compaction tmp with a directory: the tmp write fails
+        let tmp = path.with_extension("wal.tmp");
+        std::fs::create_dir(&tmp).expect("block the tmp path with a directory");
+        assert!(
+            !wal.runtime_compact_if_due(&pool, size - 1, 400),
+            "the attempt fails while the tmp path is a directory"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            padded.as_bytes().to_vec(),
+            "failure keeps the original bytes"
+        );
+
+        // same size: still rate-limited by the failure's floor push
+        assert!(!wal.runtime_compact_if_due(&pool, size - 1, 400));
+        assert_eq!(std::fs::read(&path).unwrap(), padded.as_bytes().to_vec());
+
+        // grow exactly past the window: the attempt re-runs (and fails again
+        // — the blocker is still there), advancing the floor once more
+        let grown = format!("{padded}{}", "#".repeat(400));
+        std::fs::write(&path, &grown).expect("grow wal");
+        assert!(!wal.runtime_compact_if_due(&pool, grown.len() as u64 - 1, 400));
+        assert_eq!(std::fs::read(&path).unwrap(), grown.as_bytes().to_vec());
+
+        // remove the blocker: no growth since, so still rate-limited — the
+        // second failure's floor is in force
+        std::fs::remove_dir(&tmp).expect("unblock the tmp path");
+        assert!(!wal.runtime_compact_if_due(&pool, grown.len() as u64 - 1, 400));
+        assert_eq!(std::fs::read(&path).unwrap(), grown.as_bytes().to_vec());
+
+        // grow past again: the attempt now SUCCEEDS — clean compacted file,
+        // and appends continue against it
+        let grown2 = format!("{grown}{}", "#".repeat(400));
+        std::fs::write(&path, &grown2).expect("grow wal again");
+        assert!(wal.runtime_compact_if_due(&pool, grown2.len() as u64 - 1, 400));
+        let lines = wal_lines(&path);
+        assert_eq!(lines.len(), 1, "compacted to the single live add: {lines:?}");
+        wal.append_add(&face_b, &id_b)
+            .expect("append after the recovered compaction");
+        assert_eq!(wal_lines(&path).len(), 2, "appends continue");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Divergence guard: a pool view that disagrees with the WAL live set is
+    /// never rewritten from — loud skip, floor advanced (same rate-limit
+    /// semantics as a failure), and a matching pool compacts cleanly once
+    /// the window is crossed.
+    #[test]
+    fn wal_runtime_compact_divergence_guard_skips_and_rate_limits() {
+        let dir = std::env::temp_dir().join(format!("vidi_wal_guard_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("mempool.wal");
+        let _ = std::fs::remove_file(&path);
+        let (ta, _id_a, face_a) = signed_send(0xE3, 1_000);
+        let (tb, _id_b, _face_b) = signed_send(0xE4, 2_000);
+        std::fs::write(&path, format!("{{\"add\":\"{face_a}\"}}\n")).expect("seed wal");
+        let (pool, wal) = replay_mempool_wal_at(&path, MEMPOOL_CAP);
+        assert_eq!(pool.len(), 1);
+        let body = std::fs::read_to_string(&path).unwrap();
+        let padded = format!("{body}{}", "#".repeat(600));
+        std::fs::write(&path, &padded).expect("pad wal");
+        let size = padded.len() as u64;
+
+        // divergent view (pool says B, the WAL holds A): guard skip
+        assert!(!wal.runtime_compact_if_due(std::slice::from_ref(&tb), size - 1, 400));
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            padded.as_bytes().to_vec(),
+            "guard skip keeps the file as-is"
+        );
+        // the corrected pool at the SAME size is still rate-limited — this
+        // is the pin: the guard skip advanced the floor (without that push
+        // the retry below would compact here)
+        assert!(!wal.runtime_compact_if_due(std::slice::from_ref(&ta), size - 1, 400));
+        assert_eq!(std::fs::read(&path).unwrap(), padded.as_bytes().to_vec());
+        // growth past the window with the matching pool compacts clean
+        let grown = format!("{padded}{}", "#".repeat(400));
+        std::fs::write(&path, &grown).expect("grow wal");
+        assert!(wal.runtime_compact_if_due(std::slice::from_ref(&ta), grown.len() as u64 - 1, 400));
+        let lines = wal_lines(&path);
+        assert_eq!(lines.len(), 1, "matched pool compacts to the live add: {lines:?}");
+        assert!(lines[0].contains(&face_a));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Handle reopen: after the rename replaced the file, an append must
+    /// land on the NEW file — the size grows by exactly the appended line.
+    /// A stale (pre-rename) handle would write into the orphaned old stream
+    /// and leave the new file's size unchanged, which this assert pins.
+    #[test]
+    fn wal_runtime_compact_reopens_handle_and_append_lands_on_new_file() {
+        let dir = std::env::temp_dir().join(format!("vidi_wal_reopen_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("mempool.wal");
+        let _ = std::fs::remove_file(&path);
+        let (_ta, _id_a, face_a) = signed_send(0xE5, 1_000);
+        let (_tb, _id_b, face_b) = signed_send(0xE6, 2_000);
+        std::fs::write(
+            &path,
+            format!("{{\"add\":\"{face_a}\"}}\n{{\"add\":\"{face_b}\"}}\n"),
+        )
+        .expect("seed wal");
+        let (pool, wal) = replay_mempool_wal_at(&path, MEMPOOL_CAP);
+        assert_eq!(pool.len(), 2);
+        let body = std::fs::read_to_string(&path).unwrap();
+        let padded = format!("{body}{}", "#".repeat(2000));
+        std::fs::write(&path, &padded).expect("pad wal");
+        let size = padded.len() as u64;
+
+        assert!(wal.runtime_compact_if_due(&pool, size - 1, 1));
+        let compacted_size = std::fs::metadata(&path).unwrap().len();
+        let (_tc, id_c, face_c) = signed_send(0xE7, 3_000);
+        wal.append_add(&face_c, &id_c)
+            .expect("append after compaction");
+        let add_line = format!("{{\"add\":\"{face_c}\"}}\n");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            compacted_size + add_line.len() as u64,
+            "the append must land on the NEW (compacted) file — a stale handle \
+             would have written into the orphaned pre-rename stream and left \
+             the new file's size unchanged"
+        );
+        let lines = wal_lines(&path);
+        assert_eq!(lines.len(), 3, "two compacted adds + the new add: {lines:?}");
+        assert!(lines[2].contains(&face_c), "the new add is the last line");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Boot sweep: a crash mid-compaction leaves `mempool.wal.tmp` behind —
+    /// the replay must be unaffected by the residue and the sweep must
+    /// remove it loudly (the final WAL is only ever renamed into place).
+    #[test]
+    fn wal_boot_sweeps_compaction_tmp_residue() {
+        let dir = std::env::temp_dir().join(format!("vidi_wal_sweep_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("mempool.wal");
+        let _ = std::fs::remove_file(&path);
+        let (_ta, _id_a, face_a) = signed_send(0xE8, 1_000);
+        std::fs::write(&path, format!("{{\"add\":\"{face_a}\"}}\n")).expect("seed wal");
+        std::fs::write(path.with_extension("wal.tmp"), b"crash residue")
+            .expect("leave compaction crash residue");
+
+        let (pool, _wal) = replay_mempool_wal_at(&path, MEMPOOL_CAP);
+        assert_eq!(pool.len(), 1, "replay is unaffected by the tmp residue");
+        assert!(
+            !path.with_extension("wal.tmp").exists(),
+            "the boot sweep removed the compaction tmp residue"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Same-lock serialization: the group tombstones land (fsynced) BEFORE
+    /// the compaction takes the WAL mutex, so the rewrite reflects the
+    /// post-group live set — the dels are rewritten away, never interleaved.
+    #[test]
+    fn wal_group_dels_then_runtime_compact_reflects_post_group_state() {
+        let dir = std::env::temp_dir().join(format!("vidi_wal_serial_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("mempool.wal");
+        let _ = std::fs::remove_file(&path);
+        let (ta, _id_a, face_a) = signed_send(0xE9, 1_000);
+        let (_tb, id_b, face_b) = signed_send(0xEA, 2_000);
+        let (_tc, id_c, face_c) = signed_send(0xEB, 3_000);
+        std::fs::write(
+            &path,
+            format!(
+                "{{\"add\":\"{face_a}\"}}\n{{\"add\":\"{face_b}\"}}\n{{\"add\":\"{face_c}\"}}\n"
+            ),
+        )
+        .expect("seed wal");
+        let (pool, wal) = replay_mempool_wal_at(&path, MEMPOOL_CAP);
+        assert_eq!(pool.len(), 3);
+        let body = std::fs::read_to_string(&path).unwrap();
+        let padded = format!("{body}{}", "#".repeat(500));
+        std::fs::write(&path, &padded).expect("pad wal");
+        let size = padded.len() as u64;
+
+        // group tombstone (one buffered write + one fsync), then the
+        // compaction against the post-consumption pool — the exact order the
+        // block-commit path runs under the chain lock
+        wal.append_dels(&[id_b.clone(), id_c.clone()])
+            .expect("group tombstone");
+        assert!(wal.runtime_compact_if_due(&[ta.clone()], size - 1, 1));
+        let lines = wal_lines(&path);
+        assert_eq!(lines.len(), 1, "only the surviving live add: {lines:?}");
+        assert!(lines[0].contains(&face_a));
+        // the rewritten file replays to exactly that pool
+        let (pool2, _wal2) = replay_mempool_wal_at(&path, MEMPOOL_CAP);
+        assert_eq!(pool2.len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
