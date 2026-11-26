@@ -2690,7 +2690,6 @@ fn replay_row(
     // pre-restart one (state_root checkpoints at height % 50).
     let view = ChainView {
         anchor: c.anchor(),
-        hashes: &c.hashes,
         rows: &c.rows,
         pubkeys: &c.state.pubkeys,
         sealed_ranges: &c.state.sealed_ranges,
@@ -3106,7 +3105,6 @@ fn accept_phase1_with(
     }
     let view = ChainView {
         anchor: c.anchor(),
-        hashes: &c.hashes,
         rows: &c.rows,
         pubkeys: &c.state.pubkeys,
         sealed_ranges: &c.state.sealed_ranges,
@@ -3448,14 +3446,23 @@ fn commit_row(
     // house lock rule is what admits a runtime compaction at all. Reorg
     // commits ride the same choke point.
     wal.runtime_compact_if_due(&c.mempool, WAL_COMPACT_CAP_BYTES, WAL_COMPACT_HYSTERESIS_BYTES);
-    // 34z-18: pruned retention upkeep at the checkpoint cadence — first the
+    // 34z-18/34z-26: pruned retention upkeep at the checkpoint cadence — the
     // rolling marker (§3.2: the snapshot at THIS height must be on disk
-    // before compaction may cross it), then the threshold compaction. Both
-    // loud non-fatal: a failed marker leaves the previous one in place (an
-    // older marker still outruns the cut — the compaction's cover check
-    // enforces that), a failed compaction leaves the ledger untouched.
-    // Neither may fail the commit: the block is already durable in the
-    // ledger, and retention is an ops concern, not a consensus one.
+    // before compaction may cross it) writes HERE, before the block's
+    // hash/row land; the threshold compaction itself runs AFTER those pushes
+    // (34z-26: the on-disk ledger already contains this checkpoint record at
+    // compaction time — the tmp-verification boot includes it, so the
+    // in-memory chain must include it too, or the reproduce check compares
+    // a chain one block behind and refuses every attempt, 24 OPEN②; push-
+    // first also puts the in-flight row INSIDE the compaction's offset
+    // remap, whose append-time offset goes stale the moment the rewrite
+    // shifts the tail). Both steps loud non-fatal: a failed marker leaves
+    // the previous one in place (an older marker still outruns the cut —
+    // the compaction's cover check enforces that), a failed compaction
+    // leaves the ledger untouched. Neither may fail the commit: the block
+    // is already durable in the ledger, and retention is an ops concern,
+    // not a consensus one.
+    let mut compact_due = false;
     if c.pruned && b.header.height % STATE_ROOT_EVERY == 0 {
         if let Err(e) = pruned_write_marker(c, data, b) {
             eprintln!(
@@ -3463,13 +3470,7 @@ fn commit_row(
                 b.header.height
             );
         }
-        pruned_compact_if_due(
-            c,
-            data,
-            PRUNED_COMPACT_MIN_BYTES,
-            PRUNED_COMPACT_MIN_FRACTION_NUM,
-            PRUNED_COMPACT_MIN_FRACTION_DEN,
-        );
+        compact_due = true;
     }
     c.hashes.push(hash);
     // batch 34k M2: the by-hash index tracks the live commit (the only
@@ -3485,6 +3486,18 @@ fn commit_row(
     });
     // 34z-10: the face rides into the tail cache at commit (block in hand)
     push_body_cache(c, b.header.height, face);
+    // 34z-26: the compaction runs after the pushes — see the checkpoint
+    // block above for the ordering rationale (24 OPEN② + the in-flight
+    // offset remap)
+    if compact_due {
+        pruned_compact_if_due(
+            c,
+            data,
+            PRUNED_COMPACT_MIN_BYTES,
+            PRUNED_COMPACT_MIN_FRACTION_NUM,
+            PRUNED_COMPACT_MIN_FRACTION_DEN,
+        );
+    }
     // 34u-2a: the tip advanced — drop vouch-buffer entries whose target fell
     // out of the TTL horizon (node-local cache upkeep, never a correctness
     // input; cheap at the cap of 1024). Live commit only: the replay path
@@ -4539,7 +4552,6 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
     // the ledger replay build)
     let view = ChainView {
         anchor: c.anchor(),
-        hashes: &c.hashes,
         rows: &c.rows,
         pubkeys: &c.state.pubkeys,
         sealed_ranges: &c.state.sealed_ranges,
@@ -14382,7 +14394,6 @@ mod pruned_node_tests {
             // single identity, probe make_seal shape: the blocks' miner AND
             // the seal's miner are both the address of the SAME keypair
             let miner = tnet_core::v03::addr_bytes_of_pk(&pk);
-            let miner = tnet_core::v03::addr_bytes_of_pk(&pk);
             let mut prev = genesis_anchor().expect("anchor");
             let mut ts = 1_700_300_000u64;
             let mut base = 0u64;
@@ -14515,5 +14526,242 @@ mod pruned_node_tests {
             "an over-claiming cross-horizon seal must still fail the boot: {payload}"
         );
         std::fs::remove_dir_all(&dir2).ok();
+    }
+
+    /// 34z-26 pin (24 OPEN②): a FRESH pruned chain driven through the real
+    /// commit path accrues the lagging counter past the REAL threshold
+    /// (max(4MiB, ledger/4) — the hardcoded checkpoint consts) and the
+    /// checkpoint-cadence compaction must SUCCEED: the ledger shrinks and
+    /// pruned_before advances past 1. The 24 live-fire reached the same
+    /// shape and hit two "tmp boot does not reproduce the live chain"
+    /// refusals instead (attempts fired, both failed the reproduce check).
+    /// 44 signed self-sends per block fund themselves from the miner's
+    /// released escrow (the probe's plain44 shape); seals every 16 heights
+    /// release that escrow on cadence.
+    #[test]
+    fn fresh_pruned_compaction_succeeds_at_threshold() {
+        let seed: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(53).wrapping_add(9));
+        let (sk, pk) = tnet_core::keys::keypair_from_seed(&seed);
+        let miner = tnet_core::v03::addr_bytes_of_pk(&pk);
+        let dir = pn_tmp_dir("fresh-compact");
+        let mut c = load_chain(&dir, Mode::Pruned); // fresh genesis, pruned
+        let wal = MempoolWal::new(dir.join("mempool.wal"));
+        let mut prev = genesis_anchor().expect("anchor");
+        let mut ts = 1_700_300_000u64;
+        let mut nonce = 0u64;
+        let mut blocks = Vec::new();
+        let mut hashes = Vec::new();
+        let mut faces = Vec::new();
+        let mut pending: Vec<(u64, [u8; 32])> = Vec::new();
+        let mut peak_ledger = 0u64;
+        let mut blocks_pushed = 0usize;
+        let mut first_tx_done = false;
+        // drive up to 230 blocks; the threshold crossing lands ~tip 190 with
+        // the 44-tx body shape (208KB ledger face per block, measured in the
+        // 24 trigger run) — well inside the window
+        for h in 1..=230u64 {
+            ts += 13;
+            // fresh walk per height (the drill_fee_face shape): the fee
+            // schedule base at h — NOT a cumulative walk across heights
+            let mut base = 0u64;
+            for k in 1..=h {
+                base = expected_base_fee(k, base, 0);
+            }
+            let mut seals = Vec::new();
+            let mut sealed = false;
+            if h % 16 == 0 && !pending.is_empty() {
+                let leaves: Vec<[u8; 32]> = pending
+                    .iter()
+                    .map(|(hh, hash)| tnet_core::v03::seal_leaf(*hh, hash))
+                    .collect();
+                let mut seal = tnet_core::v03::SealV03 {
+                    carries_pk: true,
+                    miner,
+                    first_height: pending.first().unwrap().0,
+                    last_height: pending.last().unwrap().0,
+                    count: pending.len() as u32,
+                    block_root: tnet_core::v03::merkle_root(&leaves),
+                    pk: Some(pk.to_vec()),
+                    sig: Vec::new(),
+                };
+                tnet_core::v03::sign_seal(&sk, &pk, &mut seal).expect("seal signs");
+                seals.push(seal);
+                sealed = true;
+            }
+            // plain44 body from h=17 (the h=16 seal releases the first
+            // escrow wave that funds the self-sends)
+            let mut txs = Vec::new();
+            if h >= 17 {
+                for _ in 0..44 {
+                    let mut t = TxV03 {
+                        kind: tnet_core::v03::TX_KIND_SEND,
+                        from: miner,
+                        nonce,
+                        fee: 0,
+                        to: miner,
+                        amount: 1,
+                        ops: vec![],
+                        gov: None,
+                        // the FIRST tx carries the inline pk (SPEC-3 first
+                        // spend registers the sender); the rest ride the
+                        // registry — 44 inline pks would blow the 320KB
+                        // block cap
+                        first_pk: if first_tx_done {
+                            None
+                        } else {
+                            Some(pk.clone())
+                        },
+                        sig: Vec::new(),
+                    };
+                    // fee = base_fee × weight iterated to the fixed point
+                    // (the fee_at 4-round idiom: the fee's own varint
+                    // growth feeds the weight — two rounds do NOT converge
+                    // near the 16,384 varint boundary)
+                    let mut fee = base;
+                    let mut msg = tnet_core::v03::tx_sign_msg(&t).expect("tx sign msg");
+                    for _ in 0..4 {
+                        t.sig =
+                            tnet_core::keys::sign_checked(&sk, &pk, &msg).expect("sign tx");
+                        let w = tnet_core::v03::tx_weight(&t).expect("weight");
+                        let charge = base.saturating_mul(w);
+                        if charge == fee {
+                            break;
+                        }
+                        fee = charge;
+                        t.fee = fee;
+                        msg = tnet_core::v03::tx_sign_msg(&t).expect("tx sign msg");
+                    }
+                    t.sig = tnet_core::keys::sign_checked(&sk, &pk, &msg).expect("sign tx");
+                    nonce += 1;
+                    first_tx_done = true;
+                    txs.push(t);
+                }
+            }
+            let burned: u64 = txs.iter().map(|t| t.fee).sum();
+            let mk = |sr: Option<[u8; 32]>, seals: Vec<SealV03>, txs: Vec<TxV03>| {
+                assemble_block(
+                    &AssembleParams {
+                        height: h,
+                        prev,
+                        ts,
+                        bits: tnet_core::START_BITS as u8,
+                        miner,
+                        state_root: sr,
+                        base_fee: base,
+                        fee_burned: burned,
+                    },
+                    &BodyV03 {
+                        txs,
+                        seals,
+                        vouches: vec![],
+                    },
+                )
+                .expect("assemble")
+            };
+            let mut blk = if h % STATE_ROOT_EVERY == 0 {
+                // two-pass probe with the REAL body: the state_root names
+                // the post-state of exactly these txs/seals
+                let mut scratch = fresh_replay_chain();
+                scratch.state = c.state.clone();
+                scratch.hashes = c.hashes.clone();
+                let probe = mk(None, seals.clone(), txs.clone());
+                let ph = block_hash_v03(&probe).expect("probe hash");
+                replay_row(&mut scratch, probe, ph, true, 0, &[]).expect("probe replay");
+                mk(
+                    Some(tnet_core::state_v03::state_root_v03(&scratch.state)),
+                    seals,
+                    txs,
+                )
+            } else {
+                mk(None, seals, txs)
+            };
+            blk.header.unit.seed =
+                pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
+            let hash = block_hash_v03(&blk).expect("hash");
+            let face = encode_block_v03(&blk).expect("face");
+            // seal releases must be VALIDATED and handed to the transition —
+            // empty releases would leave the coinbase escrow uncredited and
+            // the next block's fee debit would bounce
+            let view = ChainView {
+                anchor: c.anchor(),
+                rows: &c.rows,
+                pubkeys: &c.state.pubkeys,
+                sealed_ranges: &c.state.sealed_ranges,
+                escrow: &c.state.escrow,
+                horizon: c.snapshot_at.unwrap_or(0),
+            };
+            let (releases, offenders) =
+                validate_body_seals(&blk, &view).expect("body seals");
+            let mut proj = c.state.clone();
+            state_transition(&mut proj, &blk, &releases, &offenders).expect("transition");
+            commit_row(&mut c, &dir, &wal, &blk, proj, true).expect("commit");
+            blocks.push(blk);
+            hashes.push(hash);
+            faces.push(face);
+            prev = hash;
+            pending.push((h, hash));
+            if sealed {
+                pending.clear();
+            }
+            blocks_pushed += 1;
+            let lf_now = std::fs::metadata(ledger_path(&dir))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if lf_now > peak_ledger {
+                peak_ledger = lf_now;
+            }
+            if c.pruned_before > 1 {
+                break; // a compaction SUCCEEDED — the pin face is met
+            }
+        }
+        assert!(
+            c.pruned_before > 1,
+            "the fresh chain's compaction must SUCCEED (ledger shrink + \
+             pruned_before advance) — 24 OPEN② is the refusal of exactly \
+             this face; blocks_pushed={blocks_pushed} peak_ledger={peak_ledger}"
+        );
+        let (lf, _idx, _wf, _mf) = (
+            std::fs::metadata(ledger_path(&dir)).map(|m| m.len()).unwrap_or(0),
+            0u64,
+            0u64,
+            0u64,
+        );
+        assert!(
+            lf < peak_ledger,
+            "the ledger must have SHRUNK at the successful compaction \
+             (post={lf}B vs peak={peak_ledger}B)"
+        );
+        // offset correctness spot-check (the B-reorder structural bonus):
+        // post-compaction, a head-only height serves its header face from
+        // the REBUILT offsets (the in-flight row rode the remap) and an
+        // in-window height serves its full face — a stale offset would
+        // serve garbage or decode to the wrong height
+        let ph = c.pruned_before.saturating_sub(1).max(1);
+        let resp_p = block_face_response(&dir, &c, ph);
+        assert_eq!(
+            resp_p.pointer("/block/pruned").and_then(|v| v.as_bool()),
+            Some(true),
+            "head-only height must serve the honestly-labeled header face: {resp_p}"
+        );
+        let face_hex = resp_p
+            .pointer("/block/face")
+            .and_then(|v| v.as_str())
+            .expect("head-only face present");
+        let hdr = tnet_core::v03::decode_header_v03(&unhex(face_hex).expect("unhex"))
+            .expect("header face decodes at the rebuilt offset");
+        assert_eq!(hdr.height, ph, "the rebuilt offset serves the right header");
+        let inwin = c.tip_height().saturating_sub(5).max(1);
+        let resp_w = block_face_response(&dir, &c, inwin);
+        let wface = resp_w
+            .pointer("/block/face")
+            .and_then(|v| v.as_str())
+            .expect("in-window face present");
+        let wblk = tnet_core::v03::decode_block_v03(&unhex(wface).expect("unhex"))
+            .expect("full face decodes at the rebuilt offset");
+        assert_eq!(
+            wblk.header.height, inwin,
+            "the in-window face serves the right block"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
