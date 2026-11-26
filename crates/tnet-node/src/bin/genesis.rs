@@ -615,7 +615,9 @@ impl Chain {
 /// faithfulness: releases + double-seal slashes are recomputed identically).
 struct ChainView<'a> {
     anchor: [u8; 32],
-    hashes: &'a [[u8; 32]],
+    // 34z-26: the `hashes` mirror was removed — its only consumers (the
+    // seal-lookup closures) now read rows' own hashes with a derived base
+    // (24 OPEN①); rows are the self-describing single source.
     rows: &'a [Row],
     pubkeys: &'a BTreeMap<[u8; 33], Vec<u8>>,
     sealed_ranges: &'a BTreeMap<[u8; 33], Vec<SealedRange>>,
@@ -2846,56 +2848,35 @@ fn validate_body_seals(
     let mut releases = Vec::new();
     let mut offenders = Vec::new();
     for sl in &b.body.seals {
-        // GEN-3 + batch-9 horizon mapping: heights are never indexed blindly.
-        // A full chain (horizon 0) keeps the historical absolute indexing; a
-        // fast-sync replica's rows/hashes are TAIL-RELATIVE (hashes[0] is the
-        // snapshot checkpoint anchor hash, rows[i] is height horizon+1+i), so
-        // both closures map through the horizon and answer None for anything
-        // below it — the validator then reconciles those heights from the
-        // anchored escrow records instead of rows (see validate_seal).
+        // GEN-3 + batch-9 horizon mapping, 34z-26 revision: heights are never
+        // indexed blindly, and the row array's base is DERIVED from what the
+        // array actually starts at — never assumed. A D1 fast-sync install
+        // holds tail-relative rows (rows[0] = horizon+1); a marker-booted
+        // pruned chain holds FULL-height rows (rows[0] = the ledger base,
+        // typically 1). The 34z-24 lookups baked the replica shape in and
+        // misindexed every marker-boot lookup to None, so seals straddling
+        // the horizon lost their above-horizon recount and fail-closed
+        // rejected the boot (24 OPEN①). The lookups below derive the base
+        // per array and keep the height filter — a lookup miss is still a
+        // typed None (fail-closed), never a silent pass; the below-horizon
+        // side keeps reconciling from the anchored escrow records (see
+        // validate_seal).
         let hash_of = |hh: u64| -> Option<[u8; 32]> {
             if hh == 0 {
                 return Some(view.anchor);
             }
-            if view.horizon > 0 {
-                let idx = hh.checked_sub(view.horizon)? as usize;
-                let row_ok = view
-                    .rows
-                    .get(idx.checked_sub(1)?)
-                    .is_some_and(|r| r.header.height == hh);
-                if row_ok {
-                    view.hashes.get(idx).copied()
-                } else {
-                    None
-                }
-            } else {
-                let row_ok = view
-                    .rows
-                    .get(hh.checked_sub(1)? as usize)
-                    .is_some_and(|r| r.header.height == hh);
-                if row_ok {
-                    Some(view.hashes[(hh - 1) as usize])
-                } else {
-                    None
-                }
-            }
+            let row_base = view.rows.first().map(|r| r.header.height)?;
+            view.rows
+                .get(hh.checked_sub(row_base)? as usize)
+                .filter(|r| r.header.height == hh)
+                .map(|r| r.hash)
         };
         let mined_by = |hh: u64, m: &[u8; 33]| -> Option<[u8; 32]> {
-            let mined_here = if view.horizon > 0 {
-                let idx = hh.checked_sub(view.horizon)? as usize;
-                view.rows
-                    .get(idx.checked_sub(1)?)
-                    .is_some_and(|r| r.header.height == hh && r.header.miner == *m)
-            } else {
-                view.rows
-                    .get(hh.checked_sub(1)? as usize)
-                    .is_some_and(|r| r.header.height == hh && r.header.miner == *m)
-            };
-            if mined_here {
-                hash_of(hh)
-            } else {
-                None
-            }
+            let row_base = view.rows.first().map(|r| r.header.height)?;
+            view.rows
+                .get(hh.checked_sub(row_base)? as usize)
+                .filter(|r| r.header.height == hh && r.header.miner == *m)
+                .map(|r| r.hash)
         };
         let pk_of = |a: &[u8; 33]| -> Option<Vec<u8>> { view.pubkeys.get(a).cloned() };
         let sealed_of = |a: &[u8; 33]| {
@@ -14380,5 +14361,159 @@ mod pruned_node_tests {
             "the rebuilt counter == the boot walk over the kept records"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 34z-26 pin (the horizon-lookup pair, 24 OPEN①): a marker-booted
+    /// pruned chain whose boot tail carries a seal STRADDLING the marker
+    /// horizon. The rows above the horizon are HELD (marker boots keep
+    /// full-height rows), and the below-horizon heights are anchored escrow
+    /// facts — the reconciliation must count both. The 34z-24
+    /// horizon-relative lookups answered None for the above-horizon side
+    /// (rows misindexed by the tail-relative assumption) and fail-closed
+    /// rejected the boot; derived-base lookups reconcile. Reject side: a
+    /// seal claiming beyond the reconcilable band is still refused
+    /// (fail-closed preserved — a lookup miss never passes).
+    #[test]
+    fn marker_boot_cross_horizon_seal_reconciles() {
+        fn mint_xhorizon_chain(dir: &std::path::Path, overclaim: Option<u32>) {
+            let seed: [u8; 32] =
+                std::array::from_fn(|i| (i as u8).wrapping_mul(53).wrapping_add(9));
+            let (sk, pk) = tnet_core::keys::keypair_from_seed(&seed);
+            // single identity, probe make_seal shape: the blocks' miner AND
+            // the seal's miner are both the address of the SAME keypair
+            let miner = tnet_core::v03::addr_bytes_of_pk(&pk);
+            let miner = tnet_core::v03::addr_bytes_of_pk(&pk);
+            let mut prev = genesis_anchor().expect("anchor");
+            let mut ts = 1_700_300_000u64;
+            let mut base = 0u64;
+            let mut blocks = Vec::new();
+            let mut hashes = Vec::new();
+            let mut faces = Vec::new();
+            let mut pending: Vec<(u64, [u8; 32])> = Vec::new();
+            let mut c = fresh_replay_chain();
+            for h in 1..=68u64 {
+                ts += 13;
+                for k in 1..=h {
+                    base = expected_base_fee(k, base, 0);
+                }
+                let mut seals = Vec::new();
+                let mut sealed = false;
+                if h % 16 == 0 && !pending.is_empty() {
+                    let leaves: Vec<[u8; 32]> = pending
+                        .iter()
+                        .map(|(hh, hash)| tnet_core::v03::seal_leaf(*hh, hash))
+                        .collect();
+                    let mut seal = tnet_core::v03::SealV03 {
+                        carries_pk: true,
+                        miner,
+                        first_height: pending.first().unwrap().0,
+                        last_height: pending.last().unwrap().0,
+                        count: if h == 64 {
+                            overclaim.unwrap_or(pending.len() as u32)
+                        } else {
+                            pending.len() as u32
+                        },
+                        block_root: tnet_core::v03::merkle_root(&leaves),
+                        pk: Some(pk.to_vec()),
+                        sig: Vec::new(),
+                    };
+                    tnet_core::v03::sign_seal(&sk, &pk, &mut seal).expect("seal signs");
+                    seals.push(seal);
+                    sealed = true;
+                }
+                let mk = |sr: Option<[u8; 32]>, seals: Vec<SealV03>| {
+                    assemble_block(
+                        &AssembleParams {
+                            height: h,
+                            prev,
+                            ts,
+                            bits: tnet_core::START_BITS as u8,
+                            miner,
+                            state_root: sr,
+                            base_fee: base,
+                            fee_burned: 0,
+                        },
+                        &BodyV03 {
+                            txs: vec![],
+                            seals,
+                            vouches: vec![],
+                        },
+                    )
+                    .expect("assemble")
+                };
+                let mut blk = if h % STATE_ROOT_EVERY == 0 {
+                    let mut scratch = fresh_replay_chain();
+                    scratch.state = c.state.clone();
+                    scratch.hashes = c.hashes.clone();
+                    let probe = mk(None, Vec::new());
+                    let ph = block_hash_v03(&probe).expect("probe hash");
+                    replay_row(&mut scratch, probe, ph, true, 0, &[]).expect("probe replay");
+                    mk(Some(tnet_core::state_v03::state_root_v03(&scratch.state)), seals)
+                } else {
+                    mk(None, seals)
+                };
+                blk.header.unit.seed =
+                    pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
+                let hash = block_hash_v03(&blk).expect("hash");
+                let face = encode_block_v03(&blk).expect("face");
+                // the overclaim variant writes the tampered seal straight
+                // into the ledger bytes (bypassing the live replay, which
+                // correctly refuses it) so the BOOT faces it — the reject
+                // side of this pin is a boot-reconciliation face
+                if overclaim.is_none() || h < 64 {
+                    replay_row(&mut c, blk.clone(), hash, true, 0, &face)
+                        .unwrap_or_else(|e| panic!("replay h={h} overclaim={overclaim:?}: {e:?}"));
+                }
+                blocks.push(blk);
+                hashes.push(hash);
+                faces.push(face);
+                prev = hash;
+                // the probe's window cadence: on a seal block the window
+                // resets BEFORE the seal block itself joins the next window
+                // (dump shape: h=16 covers 1..15, h=32 covers 16..31, …)
+                if sealed {
+                    pending.clear();
+                }
+                pending.push((h, hash));
+            }
+            pn_write_ledger(dir, &hashes, &faces, 0);
+            let at50 = pn_replay_upto(&blocks, &faces, 50);
+            pruned_write_marker(&at50, dir, &blocks[49]).expect("marker");
+        }
+
+        // pass side: the h=64 seal covers 48..63 and straddles the marker
+        // horizon at 50 — 13 held rows above the horizon + 3 anchored
+        // escrow heights below reconcile exactly the claimed 16. Blocks
+        // 65..68 keep the failing seal record MID-tail (a final-record
+        // seal failure would take the quarantine face instead).
+        let dir = pn_tmp_dir("xhorizon");
+        mint_xhorizon_chain(&dir, None);
+        let c = load_chain(&dir, Mode::Pruned);
+        assert_eq!(
+            c.tip_height(),
+            68,
+            "the cross-horizon seal reconciles and the marker boot completes"
+        );
+        assert!(c.pruned);
+        std::fs::remove_dir_all(&dir).ok();
+
+        // reject side: claiming 30 heights is beyond the reconcilable band
+        // (16 verifiable + 10 unverifiable below the horizon = 26) yet
+        // within the shape bound — the horizon reconciliation itself must
+        // refuse (fail-closed preserved by the same fix)
+        let dir2 = pn_tmp_dir("xhorizon-overclaim");
+        mint_xhorizon_chain(&dir2, Some(30));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            load_chain(&dir2, Mode::Pruned)
+        }));
+        let payload = r
+            .err()
+            .and_then(|e| e.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        assert!(
+            payload.contains("seal count mismatch"),
+            "an over-claiming cross-horizon seal must still fail the boot: {payload}"
+        );
+        std::fs::remove_dir_all(&dir2).ok();
     }
 }
