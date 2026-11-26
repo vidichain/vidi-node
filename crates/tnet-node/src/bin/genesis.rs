@@ -2951,17 +2951,31 @@ fn accept_phase1_with(
     target_check: bool,
     vouch_active: bool,
 ) -> Result<(Vec<SealRelease>, Vec<[u8; 33]>), String> {
-    // D1: a snapshot fast-sync node holds no blocks at all (its state is the
-    // checkpoint state). It can serve state proofs, but it cannot validate a
-    // continuing block yet — that needs the header relay (D4) plus block
-    // catch-up, so acceptance refuses loudly instead of building on a
-    // prefix it does not hold.
+    // D1 + 34z-24: acceptance builds a continuing block onto the local tip,
+    // which needs (a) the tip state, (b) the tip hash for prev, and (c) the
+    // retarget epoch timestamps the bits check walks below. A tail-only
+    // fast-sync replica lacks (c) for pre-checkpoint epochs and still
+    // refuses loudly; a marker-booted PRUNED node holds every row plus the
+    // tip state, so all three inputs are exact and acceptance is honestly
+    // available on it. (The old blanket `snapshot_at` refusal — "until
+    // header-relay block catch-up lands" — predated the D4 catch-up bindings
+    // that already landed in the marker (anchor hash/ts/bits pinned at
+    // install) and refused nodes whose continuing-block inputs are in fact
+    // complete; the condition below is the honest one.)
     if let Some(snap_h) = c.snapshot_at {
-        return Err(format!(
-            "snapshot fast-sync state installed at h={snap_h}; block acceptance is \
-             disabled until header-relay block catch-up lands (the state already \
-             includes every block up to the snapshot height)"
-        ));
+        if let Some(boundary) = retarget_epoch_history_held(
+            c,
+            c.tip_height()
+                .max(c.snapshot_at.unwrap_or(0))
+                .saturating_add(1),
+        ) {
+            return Err(format!(
+                "snapshot fast-sync state installed at h={snap_h}; block \
+                 acceptance is disabled: retarget epoch history not held \
+                 (boundary h={boundary} has no held header ts) — a tail-only \
+                 replica cannot validate continuing blocks"
+            ));
+        }
     }
     if b.header.height != c.tip_height() + 1 {
         return Err(format!(
@@ -7699,7 +7713,8 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                             });
                             println!(
                                 "SNAPSHOT APPLY h={h} root={} — fast-sync state installed; \
-                                 block acceptance disabled until header-relay catch-up",
+                                 block acceptance stays disabled while the retarget \
+                                 epoch history is not held (tail-only replica)",
                                 root_out[..16].to_string()
                             );
                             Ok(serde_json::json!({"snapshot_apply": {
@@ -8481,7 +8496,8 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                             });
                             println!(
                                 "SNAPSHOT APPLY h={h} root={} — fast-sync state installed; \
-                                 block acceptance disabled until header-relay catch-up \
+                                 block acceptance stays disabled while the retarget \
+                                 epoch history is not held (tail-only replica) \
                                  (chunked transfer)",
                                 root_out[..16].to_string()
                             );
@@ -14247,6 +14263,51 @@ mod pruned_node_tests {
             bits_for_height_v03(201, |hh| ts_of(&archive, hh)),
             "pruned retarget schedule == archive, bit-exact"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Pin 6 (acceptance-gate face): the snapshot acceptance gate split — a
+    /// tail-only replica is
+    /// still refused with the honest condition text, while a marker-booted
+    /// pruned chain gets PAST the snapshot gate (any later validation
+    /// failure is a different face; the pin is that the gate itself is not
+    /// the refuser).
+    #[test]
+    fn snapshot_acceptance_gate_splits_pruned_from_replica() {
+        let dir = pn_tmp_dir("accept-split");
+        let (blocks, hashes, faces, archive) = pn_mint(201);
+        for cp in [50u64, 100, 150, 200] {
+            let at = pn_replay_upto(&blocks, &faces, cp);
+            pruned_write_marker(&at, &dir, &blocks[cp as usize - 1]).expect("marker");
+        }
+        pn_write_ledger(&dir, &hashes, &faces, 0);
+        let pruned = load_chain(&dir, Mode::Pruned);
+        // replica shape: rows only from the snapshot checkpoint+1
+        let mut replica = fresh_replay_chain();
+        replica.snapshot_at = Some(197);
+        replica.rows = archive.rows[197..].to_vec();
+        replica.hashes = archive.hashes[197..].to_vec();
+        let next = &blocks[200]; // the canonical block 201 from the mint
+        // the replica is refused BY THE GATE, with the honest text
+        let err = accept_phase1_with(&replica, next, false, false)
+            .expect_err("a tail-only replica is still refused");
+        assert!(
+            err.contains("snapshot fast-sync state installed"),
+            "the gate is the refuser: {err}"
+        );
+        assert!(
+            err.contains("retarget epoch history not held"),
+            "the honest condition, not the stale catch-up text: {err}"
+        );
+        // the pruned chain gets past the snapshot gate: whatever the outcome,
+        // the refusal (if any) is NOT the snapshot guard
+        match accept_phase1_with(&pruned, next, false, false) {
+            Ok(_) => {}
+            Err(e) => assert!(
+                !e.contains("snapshot fast-sync state installed"),
+                "the snapshot gate must not refuse a marker-booted pruned chain: {e}"
+            ),
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 
