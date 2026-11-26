@@ -460,10 +460,14 @@ struct Chain {
     /// every point any read path touches it.
     mempool_ids: HashSet<[u8; 32]>,
     /// D1: Some(h) once a state snapshot was installed at checkpoint h
-    /// (fast-sync). While the local tip is below h, block acceptance refuses
-    /// loudly: the blocks under the snapshot are not held locally, and
-    /// applying them onto the snapshot state would double-count their
-    /// effects. Block catch-up past the snapshot is header-relay work (D4).
+    /// (fast-sync) or a pruned boot joined through its marker. Since 34z-24
+    /// this flag no longer blanket-refuses continuing blocks: acceptance is
+    /// gated by the constructive discriminator instead (the retarget epoch
+    /// history must be held — see the accept_phase1_with gate), so a
+    /// marker-booted pruned node (every row on disk) accepts and mines,
+    /// while a tail-only replica (rows start at the snapshot checkpoint+1)
+    /// still refuses. Block catch-up past a replica's snapshot remains
+    /// header-relay work (D4).
     snapshot_at: Option<u64>,
     /// D4+D1 glue: the checkpoint header facts (height/hash/ts/bits) the
     /// tail catch-up binds to — supplied by the serving node's {"snapshot"}
@@ -516,15 +520,31 @@ struct Chain {
     /// it true.
     pruned: bool,
     /// 34z-18 (D-g4): the earliest FULL-record height — every block below it
-    /// is head-only on this node. 0 = nothing pruned yet. Surfaced as the
-    /// additive `status.pruned_before` key; never a consensus input.
+    /// is head-only on this node. `1` on a fresh history (nothing pruned
+    /// yet); `0` is the archive-only init value and unreachable after a
+    /// pruned boot. Surfaced as the additive `status.pruned_before` key;
+    /// never a consensus input.
     pruned_before: u64,
     /// 34z-18: running total of body bytes that compaction WOULD drop if it
     /// ran now (per-full-record saving = face len − header face len,
-    /// accumulated exactly at boot and at every commit; decremented exactly
-    /// during a compaction rewrite). The compaction threshold knob reads
-    /// this — zero content scans on the hot path.
+    /// accumulated at boot over the ledger walk and on the commit path by
+    /// the 34z-24 lagging counter — see `prunable_pending`; decremented
+    /// exactly during a compaction rewrite). The compaction threshold knob
+    /// reads this — zero content scans on the hot path.
     prunable_body_bytes: u64,
+    /// 34z-24: the lagging-commit accumulator. The body cache holds exactly
+    /// TAIL_WINDOW faces, so the record a commit pops sits AT the cut
+    /// (h == tip−128) and the boot-time predicate (`h < cut`) excludes it;
+    /// counting a pop immediately would diverge from the boot walk by one
+    /// record. Instead the popped record's (height, saving) is parked here
+    /// and folded into `prunable_body_bytes` on the NEXT commit, once the
+    /// moving cut has passed under it — an exact mirror of the boot
+    /// predicate's entry moment. The boot parks its OWN at-cut record here
+    /// the same way (case A, the seam park: excluded from the walk's
+    /// counter, held by nothing else, and otherwise an unpaid debit for the
+    /// first compaction); `Some` therefore means "the next commit will fold
+    /// this" on both paths, and only ever occurs on a pruned chain.
+    prunable_pending: Option<(u64, u64)>,
 }
 
 /// See [`Chain::snapshot_anchor`].
@@ -1094,6 +1114,7 @@ fn fresh_replay_chain() -> Chain {
         pruned: false,
         pruned_before: 0,
         prunable_body_bytes: 0,
+        prunable_pending: None,
         vouch_buffer: Default::default(),
         fee_prev_base: 0,
         fee_prev_weight: 0,
@@ -1805,6 +1826,17 @@ fn pruned_boot_build(
             header = blk.header;
             weight = body_weight(&blk.body.txs)?;
             head_only = false;
+            // 34z-24 (red-fix): the prefix walk lands rows directly, so
+            // without a cache fill a marker-joined boot would leave the
+            // tail cache empty and the lagging fold's "the cache holds
+            // exactly TAIL_WINDOW faces — the pop sits at the cut"
+            // contract would never hold on the marker-booted shape. Fill
+            // through the same door the commit path uses; c.pruned is
+            // still false here, so the park/book faces stay with the
+            // counters block below, and the in-function cap yields the
+            // same invariant the archive boot gets from replay_row: the
+            // cache holds the last TAIL_WINDOW full faces.
+            push_body_cache(&mut c, h, rec.face.clone());
         }
         if header.height != h {
             return Err(format!(
@@ -1934,6 +1966,20 @@ fn pruned_boot_build(
     c.pruned = true;
     c.pruned_before = earliest_full;
     c.prunable_body_bytes = prunable;
+    // 34z-24 (case A, the seam park): the predicate above excludes the
+    // at-cut record h == cut exactly like the commit path's pop does — and
+    // nothing else would ever count it (the cache starts ABOVE the cut, at
+    // cut+1..tip), so a later compaction walking h<cut would debit a saving
+    // the counter never held: `-= saved` would underflow. Park it here, the
+    // exact mirror of the live pop's park — the next commit's fold step
+    // books it once the cut has moved past. No full record sits at the cut
+    // (marker-join / all-head-only shapes) and the find comes up empty →
+    // None; `savings` already holds every full record's (h, saving) pair,
+    // so this is no second walk.
+    c.prunable_pending = savings
+        .iter()
+        .find(|(h, _)| *h == cut)
+        .map(|&(_, s)| (cut, s));
     Ok((c, offsets, quarantine))
 }
 
@@ -2112,6 +2158,7 @@ fn install_snapshot_marker(data: &Path) -> Chain {
         pruned: false,
         pruned_before: 0,
         prunable_body_bytes: 0,
+        prunable_pending: None,
         expected_committees: BTreeMap::new(),
         vouch_participation: BTreeMap::new(),
         hash_to_height: HashMap::new(),
@@ -2196,8 +2243,12 @@ fn pruned_write_marker(c: &Chain, data: &Path, b: &BlockV03) -> Result<(), Strin
 /// on-disk marker and must reproduce the live chain exactly — the converter
 /// pass-3 discipline, upgraded), then rename. Threshold: the running
 /// `prunable_body_bytes` counter vs max(min_bytes, frac_num/frac_den of the
-/// file) — zero content scans on the hot path; the counters were accumulated
-/// exactly at boot and at every commit. Every failure before the rename
+/// file) — zero content scans on the hot path; the counter is accumulated
+/// at boot over the ledger walk and on the commit path by the 34z-24
+/// lagging accumulator (each popped cache record parks its saving and the
+/// next commit folds it in once the cut has passed it — the exact mirror of
+/// the boot predicate's `h < cut` entry moment). Every failure before the
+/// rename
 /// leaves the original ledger byte-identical and is loud non-fatal (the next
 /// checkpoint re-evaluates); the only panics are structural-bug stops after
 /// the file booted clean this session (fail-closed, nothing half-written).
@@ -3864,9 +3915,52 @@ fn read_face_at_offset(data: &Path, offset: u64) -> Result<Vec<u8>, String> {
 /// Push a face into the bounded tail cache (34z-10) — commit and boot both
 /// land here; the window never grows with the chain.
 fn push_body_cache(c: &mut Chain, height: u64, face: Vec<u8>) {
+    // 34z-24 lagging accumulator, fold step: the record parked by the
+    // PREVIOUS commit now sits strictly below the moving cut (this call
+    // site runs after the row landed, so tip = the committing height and
+    // cut = tip − 128; the parked record's h = previous tip − 128 < cut).
+    // Fold it in exactly as the boot walk's `h < cut` predicate would have.
+    // Pruned-only: a replica's counter stays at its init value.
+    if c.pruned {
+        if let Some((ph, saving)) = c.prunable_pending.take() {
+            let cut = c.tip_height().saturating_sub(PRUNED_RETENTION_WINDOW);
+            if ph < cut {
+                c.prunable_body_bytes += saving;
+            } else {
+                // defensive: the cut has not passed it (possible only for a
+                // caller off the per-commit cadence) — keep it parked so no
+                // saving is ever lost or double-counted.
+                c.prunable_pending = Some((ph, saving));
+            }
+        }
+    }
     c.body_cache.push_back((height, face));
     while c.body_cache.len() as u64 > TAIL_WINDOW {
-        c.body_cache.pop_front();
+        let (ph, popped) = c
+            .body_cache
+            .pop_front()
+            .expect("cache holds TAIL_WINDOW+1 faces at the pop");
+        // 34z-24: do NOT count this record now — the cache holds exactly
+        // TAIL_WINDOW faces, so the popped record sits exactly AT the cut
+        // (h == tip − 128) and the boot predicate `h < cut` excludes it.
+        // Park its saving; the NEXT call's fold step counts it once the cut
+        // has moved past. (Transient on the boot path: load_chain_pruned
+        // overwrites the counter from its own ledger walk and clears the
+        // pending slot before returning — the lagging counter only accrues
+        // meaning on the live-commit path.)
+        if c.pruned {
+            let blk = tnet_core::v03::decode_block_v03(&popped).unwrap_or_else(|e| {
+                panic!(
+                    "prunable lagging-counter block decode h={ph}: {e} (the face was \
+                     committed by this very process — a decode failure is a structural \
+                     bug, fail-closed)"
+                )
+            });
+            let hf = tnet_core::v03::encode_header_v03(&blk.header)
+                .unwrap_or_else(|e| panic!("prunable lagging-counter header encode h={ph}: {e} (structural bug, fail-closed)"));
+            let saving = popped.len().saturating_sub(hf.len()) as u64;
+            c.prunable_pending = Some((ph, saving));
+        }
     }
 }
 
@@ -3908,6 +4002,28 @@ fn row_at<'a>(c: &'a Chain, h: u64) -> Option<&'a Row> {
     c.rows
         .get((h - 1) as usize)
         .filter(|r| r.header.height == h)
+}
+
+/// 34z-24: the constructive mining/acceptance discriminator shared by the
+/// template gate and the snapshot acceptance gate. The retarget closure
+/// (bits_for_height_v03) walks EVERY EPOCH2_BLOCKS boundary from genesis
+/// reading per-epoch timestamps; a node that cannot answer a boundary with a
+/// real held header ts would fabricate a schedule from the closure's
+/// `unwrap_or(0)` zeros. Returns the FIRST failing boundary, or None when
+/// the full epoch history is held — true for every archive node and every
+/// marker-booted pruned node (head-only prefix rows keep their header ts;
+/// compaction never drops a ts), false for a tail-only fast-sync replica
+/// whose rows start at the snapshot checkpoint+1.
+fn retarget_epoch_history_held(c: &Chain, upto: u64) -> Option<u64> {
+    let mut boundary = tnet_core::EPOCH2_BLOCKS;
+    while boundary < upto {
+        match row_at(c, boundary) {
+            Some(r) if r.header.ts > 0 => {}
+            _ => return Some(boundary),
+        }
+        boundary += tnet_core::EPOCH2_BLOCKS;
+    }
+    None
 }
 
 /// The {"block"} face response for a HELD height — the single body both the
@@ -4408,13 +4524,17 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
     let h = c.tip_height() + 1;
     let prev = c.tip_hash();
     let prev_ts = c.rows.last().map(|r| r.header.ts).unwrap_or(0);
-    // GEN-3: a fast-sync replica holds only the tail — the retarget closure
-    // below would read pre-checkpoint timestamps it does not have. Mining
-    // needs the full chain; refuse loudly instead of fabricating a schedule
-    // (or panicking on the absolute index).
-    if c.snapshot_at.is_some() {
-        return serde_json::json!({"err": "mining template unavailable on a fast-sync \
-            replica (pre-checkpoint history not held)"});
+    // GEN-3 + 34z-24: refuse only the shapes that would fabricate a retarget
+    // schedule (see retarget_epoch_history_held) — a tail-only fast-sync
+    // replica; archive and marker-booted pruned nodes hold every epoch ts
+    // and mine honestly.
+    if let Some(b) = retarget_epoch_history_held(&c, h) {
+        return serde_json::json!({"err": format!(
+            "mining template unavailable: retarget epoch history not held \
+             (boundary h={b} has no held header ts) — tail-only \
+             fast-sync replicas cannot mine; nodes holding the full row \
+             history (archive, pruned marker-join) can"
+        )});
     }
     // node-side retarget: the exact closure shape accept_phase1 enforces
     let bits = bits_for_height_v03(h, |hh| {
@@ -5850,6 +5970,10 @@ fn execute_reorg(
         pruned: rebuilt.pruned,
         pruned_before: rebuilt.pruned_before,
         prunable_body_bytes: rebuilt.prunable_body_bytes,
+        // 34z-24 (case A): the rebuild boots, and the boot parks the seam —
+        // copy it; a hard None would orphan the rebuilt chain's at-cut
+        // record the same way
+        prunable_pending: rebuilt.prunable_pending,
         vouch_buffer: Default::default(),
         fee_prev_base: rebuilt.fee_prev_base,
         fee_prev_weight: rebuilt.fee_prev_weight,
@@ -9420,6 +9544,7 @@ mod e5_status_tests {
             pruned: false,
             pruned_before: 0,
             prunable_body_bytes: 0,
+            prunable_pending: None,
             vouch_buffer: Default::default(),
             fee_prev_base: 0,
             fee_prev_weight: 0,
@@ -9447,6 +9572,7 @@ mod e5_status_tests {
             pruned: false,
             pruned_before: 0,
             prunable_body_bytes: 0,
+            prunable_pending: None,
             vouch_buffer: Default::default(),
             fee_prev_base: 1000,
             fee_prev_weight: 0,
@@ -9797,7 +9923,10 @@ mod e4_e5_wiring_tests {
         // commit_row)
         assert_eq!(
             classify_block_reject(
-                "snapshot fast-sync state installed at h=50; block acceptance is disabled"
+                "snapshot fast-sync state installed at h=50; block acceptance is \
+                 disabled: retarget epoch history not held (boundary h=30 has no \
+                 held header ts) — a tail-only replica cannot validate continuing \
+                 blocks"
             ),
             R::SnapshotGuard
         );
@@ -11572,6 +11701,7 @@ mod fee_schedule_tests {
             pruned: false,
             pruned_before: 0,
             prunable_body_bytes: 0,
+            prunable_pending: None,
             vouch_buffer: Default::default(),
             fee_prev_base: 1000,
             fee_prev_weight: 0,
@@ -11622,6 +11752,7 @@ mod mempool_fee_floor_tests {
             pruned: false,
             pruned_before: 0,
             prunable_body_bytes: 0,
+            prunable_pending: None,
             vouch_buffer: Default::default(),
             fee_prev_base: 0,
             fee_prev_weight: 0,
@@ -12017,6 +12148,7 @@ mod block_index_tests {
             pruned: false,
             pruned_before: 0,
             prunable_body_bytes: 0,
+            prunable_pending: None,
             vouch_buffer: Default::default(),
             fee_prev_base: 0,
             fee_prev_weight: 0,
@@ -12080,6 +12212,7 @@ mod vouch_gossip_tests {
             pruned: false,
             pruned_before: 0,
             prunable_body_bytes: 0,
+            prunable_pending: None,
             vouch_buffer: Default::default(),
             fee_prev_base: 0,
             fee_prev_weight: 0,
@@ -12244,6 +12377,7 @@ mod vouch_acceptance_tests {
             pruned: false,
             pruned_before: 0,
             prunable_body_bytes: 0,
+            prunable_pending: None,
             vouch_buffer: Default::default(),
             fee_prev_base: 0,
             fee_prev_weight: 0,
@@ -12538,6 +12672,7 @@ mod vouch_participation_tests {
             pruned: false,
             pruned_before: 0,
             prunable_body_bytes: 0,
+            prunable_pending: None,
             vouch_buffer: Default::default(),
             fee_prev_base: 0,
             fee_prev_weight: 0,
@@ -12825,6 +12960,7 @@ mod gov_tx_tests {
             pruned: false,
             pruned_before: 0,
             prunable_body_bytes: 0,
+            prunable_pending: None,
             vouch_buffer: Default::default(),
             fee_prev_base: 0,
             fee_prev_weight: 0,
@@ -13934,6 +14070,254 @@ mod pruned_node_tests {
         let c = load_chain(&dir, Mode::Pruned);
         assert!(c.pruned);
         assert_eq!(c.tip_height(), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---- 34z-24 pins: the lagging prunable counter + the gate splits ----
+
+    /// The boot walk's counter and the commit-side lagging accumulator must
+    /// agree bit-exactly: the record a commit pops sits AT the cut (the
+    /// cache holds exactly TAIL_WINDOW faces), the boot predicate `h < cut`
+    /// excludes it, so the pop is PARKED and the next commit folds it in
+    /// once the cut has moved past. The boot parks its own at-cut seam
+    /// record the same way (case A), so both paths converge to the
+    /// identical (counter, pending) state. Pin 2 (constructive equality) +
+    /// pin 8 (the at-cut boundary exclusion, live).
+    #[test]
+    fn pruned_lagging_counter_converges_to_the_boot_walk_bit_exactly() {
+        let dir = pn_tmp_dir("lagging");
+        let (blocks, hashes, faces, _archive) = pn_mint(210);
+        for cp in [50u64, 100, 150, 200] {
+            let at = pn_replay_upto(&blocks, &faces, cp);
+            pruned_write_marker(&at, &dir, &blocks[cp as usize - 1]).expect("marker");
+        }
+        pn_write_ledger(&dir, &hashes, &faces[..200], 0); // boot at tip 200
+        let mut c = load_chain(&dir, Mode::Pruned);
+        assert_eq!(c.tip_height(), 200);
+        let saving_of = |face: &[u8]| -> u64 {
+            let blk = tnet_core::v03::decode_block_v03(face).expect("decode");
+            let hf = tnet_core::v03::encode_header_v03(&blk.header).expect("encode");
+            face.len().saturating_sub(hf.len()) as u64
+        };
+        // the seam park (case A): boot excludes the at-cut record from the
+        // counter exactly like a pop does — and parks it the same way
+        assert_eq!(
+            c.prunable_pending,
+            Some((72, saving_of(&faces[71]))),
+            "boot parks the at-cut seam record"
+        );
+
+        // six live commits on top of the booted chain, through the real
+        // commit_row path: the fold's contract is "runs after the row
+        // landed" (tip = the committing height), honored by construction
+        // here exactly like the fresh-chain pin
+        let wal = MempoolWal::new(dir.join("mempool.wal"));
+        let mut prev = *c.hashes.last().expect("booted hash chain");
+        for k in 0..6u64 {
+            let mut b = blocks[(200 + k) as usize].clone();
+            b.header.prev = prev;
+            let mut proj = c.state.clone();
+            state_transition(&mut proj, &b, &[], &[]).expect("transition");
+            commit_row(&mut c, &dir, &wal, &b, proj, true).expect("commit");
+            prev = block_hash_v03(&b).expect("hash");
+        }
+        // constructive equality — now true path-independently: the counter
+        // equals what a hypothetical boot at tip 206 computes from the same
+        // faces, savings over every full record STRICTLY below the cut (the
+        // boot's own predicate h < cut); the at-cut record h=78 sits parked
+        // on BOTH paths, never counted
+        let cut206 = 206 - 128;
+        let boot_at_206: u64 = faces[..(cut206 as usize - 1)]
+            .iter()
+            .map(|f| saving_of(f))
+            .sum();
+        assert_eq!(
+            c.prunable_body_bytes, boot_at_206,
+            "commit-side lagging fold == boot walk bit-exact"
+        );
+        // the at-cut boundary exclusion, live: pushing h=206 popped record
+        // h=206−128=78, which is exactly the cut — parked, never counted
+        assert_eq!(
+            c.prunable_pending,
+            Some((78, saving_of(&faces[77]))),
+            "the at-cut pop is parked, not counted"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Pin 1 + 3 + 5 (the漏抓路径 — the shape the 34z-18 pin set never
+    /// covered): a FRESH pruned node boots with counter 0, and the
+    /// commit-side accumulator must grow it past a tuned-down threshold
+    /// WITHOUT any restart, at which point the checkpoint-cadence compaction
+    /// genuinely fires and the ledger shrinks. Also pins the end state (the
+    /// counter is decremented by exactly the saved bytes, pruned_before
+    /// advances, a marker-join boot reproduces the compacted chain).
+    #[test]
+    fn pruned_fresh_chain_compacts_without_restart_once_the_counter_accrues() {
+        let dir = pn_tmp_dir("lagging-e2e");
+        let (blocks, _hashes, faces, _archive) = pn_mint(200);
+        let mut c = load_chain(&dir, Mode::Pruned); // fresh genesis, pruned
+        assert_eq!(c.prunable_body_bytes, 0, "fresh boot counter is 0");
+        let saving_of = |face: &[u8]| -> u64 {
+            let blk = tnet_core::v03::decode_block_v03(face).expect("decode");
+            let hf = tnet_core::v03::encode_header_v03(&blk.header).expect("encode");
+            face.len().saturating_sub(hf.len()) as u64
+        };
+        let wal_path = dir.join("mempool.wal");
+        let wal = MempoolWal::new(wal_path);
+        // live commits: replay-broken blocks through the real commit_row
+        // (writes the ledger, runs the checkpoint hook)
+        let mut prev = genesis_anchor().expect("anchor");
+        for i in 0..140usize {
+            let blk = &blocks[i];
+            let mut b = blk.clone();
+            b.header.prev = prev;
+            let mut proj = c.state.clone();
+            state_transition(&mut proj, &b, &[], &[]).expect("transition");
+            commit_row(&mut c, &dir, &wal, &b, proj, true).expect("commit");
+            prev = block_hash_v03(&b).expect("hash");
+        }
+        assert_eq!(c.tip_height(), 140);
+        assert!(
+            c.prunable_body_bytes > 0,
+            "34z-24: the lagging counter accrued on live commits alone"
+        );
+        // the tuned-down threshold fires (product floor stays a knob param)
+        assert!(
+            pruned_compact_if_due(&mut c, &dir, 10, 1, u64::MAX),
+            "compaction fires on the accrued counter without a restart"
+        );
+        assert!(c.pruned_before > 1, "the retention boundary advanced");
+        // pin 3, exact: the in-memory decrement mirrors the rewrite walk —
+        // folded == saved at this boundary shape (both count the full records
+        // below the cut), so the counter lands on exactly 0
+        assert_eq!(
+            c.prunable_body_bytes, 0,
+            "compaction decremented the counter by exactly the saved bytes"
+        );
+        // and the parking slot survives the compaction untouched: the parked
+        // record sits INSIDE the window at fire time (it is the at-cut pop
+        // from the h=140 push) and folds when the cut passes it
+        assert_eq!(
+            c.prunable_pending,
+            Some((12, saving_of(&faces[11]))),
+            "the parked in-window saving is not compaction's business"
+        );
+        // the compacted chain re-boots clean through the marker join
+        let c2 = load_chain(&dir, Mode::Pruned);
+        assert_eq!(c2.tip_height(), 140);
+        assert_eq!(c2.prunable_body_bytes, 0, "post-compaction counter == 0");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Pin 6 (template-gate face): the constructive gate discriminator — a
+    /// full-row node
+    /// (archive or marker-booted pruned) holds every retarget epoch ts and
+    /// passes; a tail-only replica rows-start-at-checkpoint fails at the
+    /// FIRST boundary; and the pruned chain's retarget schedule is
+    /// bit-identical to the archive's at the same tip.
+    #[test]
+    fn retarget_history_discriminator_splits_pruned_from_replica() {
+        let dir = pn_tmp_dir("disc");
+        let (blocks, hashes, faces, archive) = pn_mint(200);
+        for cp in [50u64, 100, 150, 200] {
+            let at = pn_replay_upto(&blocks, &faces, cp);
+            pruned_write_marker(&at, &dir, &blocks[cp as usize - 1]).expect("marker");
+        }
+        pn_write_ledger(&dir, &hashes, &faces, 0);
+        let pruned = load_chain(&dir, Mode::Pruned);
+        // full-row shapes hold the whole epoch history
+        assert_eq!(retarget_epoch_history_held(&archive, 201), None);
+        assert_eq!(retarget_epoch_history_held(&pruned, 201), None);
+        // a tail-only replica (rows start at the snapshot checkpoint+1)
+        // fails at the first boundary the closure would read
+        let mut replica = fresh_replay_chain();
+        replica.snapshot_at = Some(197);
+        replica.rows = archive.rows[197..].to_vec();
+        replica.hashes = archive.hashes[197..].to_vec();
+        assert_eq!(
+            retarget_epoch_history_held(&replica, 201),
+            Some(tnet_core::EPOCH2_BLOCKS),
+            "the first epoch boundary is the first failure"
+        );
+        // and the schedule itself is identical on the full-row shapes
+        let ts_of = |c: &Chain, hh: u64| row_at(c, hh).map(|r| r.header.ts).unwrap_or(0);
+        assert_eq!(
+            bits_for_height_v03(201, |hh| ts_of(&pruned, hh)),
+            bits_for_height_v03(201, |hh| ts_of(&archive, hh)),
+            "pruned retarget schedule == archive, bit-exact"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Pin 4 (the reorg write face): even a zero-rollback plan that
+    /// reaffirms the current tip rebuilds the chain through the boot walk,
+    /// so the lagging state resets exactly like a boot — the counter becomes
+    /// the rebuilt walk over the kept records, a parked saving below the
+    /// fork point is dropped (never folded — a stale parked tuple pointing
+    /// at a record the truncate removed would drift the counter upward),
+    /// and the rebuilt boot parks its OWN at-cut seam record (case A): the
+    /// reset reproduces the boot state, parking slot included.
+    #[test]
+    fn pruned_reorg_rebuild_resets_the_lagging_state_like_a_boot() {
+        let dir = pn_tmp_dir("reorg-lagging");
+        let (blocks, hashes, faces, _archive) = pn_mint(201);
+        for cp in [50u64, 100, 150, 200] {
+            let at = pn_replay_upto(&blocks, &faces, cp);
+            pruned_write_marker(&at, &dir, &blocks[cp as usize - 1]).expect("marker");
+        }
+        pn_write_ledger(&dir, &hashes, &faces[..200], 0); // boot at tip 200
+        let mut c = load_chain(&dir, Mode::Pruned);
+        assert_eq!(c.tip_height(), 200);
+        let saving_of = |face: &[u8]| -> u64 {
+            let blk = tnet_core::v03::decode_block_v03(face).expect("decode");
+            let hf = tnet_core::v03::encode_header_v03(&blk.header).expect("encode");
+            face.len().saturating_sub(hf.len()) as u64
+        };
+        // park a saving first, so the reset is not vacuous: committing h=201
+        // pops record h=201−128=73, which sits AT the cut — parked, counted
+        // nowhere (real commit_row path: the fold's landed-row contract
+        // holds by construction)
+        let wal = MempoolWal::new(dir.join("mempool.wal"));
+        let mut b = blocks[200].clone();
+        b.header.prev = *c.hashes.last().expect("booted hash chain");
+        let mut proj = c.state.clone();
+        state_transition(&mut proj, &b, &[], &[]).expect("transition");
+        commit_row(&mut c, &dir, &wal, &b, proj, true).expect("commit");
+        assert_eq!(
+            c.prunable_pending,
+            Some((73, saving_of(&faces[72]))),
+            "precondition: a saving is parked before the reorg"
+        );
+        // a reorg plan that reaffirms the tip: fork at the last checkpoint
+        // (== the pruned floor), roll back nothing, apply nothing — the
+        // truncate/rebuild/literal path still runs end to end
+        let plan = tnet_core::fork_choice::ReorgPlan {
+            fork_height: 200, // == max(last checkpoint 200, ledger base 1)
+            rollback_count: 0,
+            apply: vec![],
+        };
+        execute_reorg(&mut c, &dir, &wal, Mode::Pruned, plan, vec![], false)
+            .expect("a zero-rollback reorg reaffirming the tip succeeds");
+        assert_eq!(c.tip_height(), 200, "the tip survives the rebuild");
+        // pin 4, exact: the rebuild IS a boot, and boot parks the seam
+        // (case A) — the pre-reorg parked (73, …) died with the rebuild and
+        // the rebuilt boot parked its own at-cut record h=72; the counter
+        // re-derived from the kept records, strictly below the cut
+        assert_eq!(
+            c.prunable_pending,
+            Some((72, saving_of(&faces[71]))),
+            "rebuild == boot, down to the parked seam record"
+        );
+        let cut200 = 200 - 128;
+        let boot_walk_at_200: u64 = faces[..(cut200 as usize - 1)]
+            .iter()
+            .map(|f| saving_of(f))
+            .sum();
+        assert_eq!(
+            c.prunable_body_bytes, boot_walk_at_200,
+            "the rebuilt counter == the boot walk over the kept records"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }
