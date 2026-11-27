@@ -1798,6 +1798,252 @@ mod tests {
         let _ = sk_m;
     }
 
+    /// 34z-21 Phase B pin ①: MULTI-PAYER block conservation on BOTH ledgers.
+    /// Phase A census (分析/34z21-多付款人位点普查-PhaseA-2026-11-27.md §1A3/§3):
+    /// settlement is per-tx (`apply_tx` debits `t.from`, burns the base
+    /// charge, credits the tip to the miner) with zero cross-payer state —
+    /// this pin freezes that shape against drift, with the miner AS ONE OF
+    /// THE PAYERS (the 34-batch tip-rebate interaction face named):
+    ///   per-payer ledger:  each payer's Δ == tips_total − (its fees + its sends)
+    ///                      (for the miner-payer: tips flow IN, fee/sends OUT)
+    ///   aggregate ledger:  Δfee_burned_total == Σ base charges
+    ///                      ΔΣbalances == −Δfee_burned_total
+    ///                      (sends cancel, tips cancel; only the burn leaves)
+    /// and cross-payer tx ORDER must not matter (per-from relative order
+    /// kept — nonce semantics), i.e. the block state is a function of the
+    /// SET of settled txs, not of the payer interleaving.
+    #[test]
+    fn multi_payer_block_conservation_both_ledgers() {
+        use crate::v03::{BatchOp, TX_KIND_BATCH, TX_KIND_SEND};
+        let base_fee = 7u64;
+        let (_sk_m, pk_m) = keys::keypair_from_seed(&[0x71u8; 32]);
+        let miner = addr_bytes_of_pk(&pk_m);
+        // three payers; B **IS THE MINER** (named interaction face) — the
+        // payer address IS the miner address, not a lookalike: first
+        // construction mistake was funding a fixed_addr twin, which quietly
+        // turned this into a five-address block and drained the tips to a
+        // fifth ledger nobody read.
+        let (a, b, c) = (fixed_addr(0xA1), miner, fixed_addr(0xC3));
+        let sink = fixed_addr(0xD4); // every send lands here (deltas stay clean)
+        let mut st = StateV03::default();
+        st.advance_block_v03(1, miner, &[], 0, &[]).unwrap();
+        for (addr, bal) in [(a, 2_000_000u64), (b, 2_000_000u64), (c, 2_000_000u64)] {
+            st.balances.insert(addr, bal);
+            st.pubkeys.insert(addr, vec![7u8; crate::keys::PK_LEN]);
+        }
+        let before = st.clone();
+        // margin-2 pricing: fee = charge + explicit tip (11 atoms each tx)
+        let mk = |from: [u8; 33],
+                  nonce: u64,
+                  amount: u64,
+                  kind: u8,
+                  ops: Vec<BatchOp>|
+         -> crate::v03::TxV03 {
+            let probe = crate::v03::TxV03 {
+                kind,
+                from,
+                nonce,
+                fee: 0,
+                to: if kind == TX_KIND_SEND { sink } else { [0u8; 33] },
+                amount: if kind == TX_KIND_SEND { amount } else { 0 },
+                ops,
+                gov: None,
+                first_pk: None,
+                sig: vec![1u8; crate::keys::SIG_LEN],
+            };
+            let w = crate::v03::tx_weight(&probe).unwrap();
+            crate::v03::TxV03 { fee: base_fee * w + 11, ..probe }
+        };
+        let txs = vec![
+            mk(a, 0, 1_000, TX_KIND_SEND, vec![]),
+            mk(b, 0, 2_000, TX_KIND_SEND, vec![]), // the MINER pays a fee too
+            mk(
+                c,
+                0,
+                0,
+                TX_KIND_BATCH,
+                (0..3)
+                    .map(|_| BatchOp::Send { to: sink, amount: 10 })
+                    .collect(),
+            ),
+            mk(a, 1, 500, TX_KIND_SEND, vec![]),
+            mk(
+                c,
+                1,
+                0,
+                TX_KIND_BATCH,
+                (0..2)
+                    .map(|_| BatchOp::Send { to: sink, amount: 7 })
+                    .collect(),
+            ),
+        ];
+        st.advance_block_v03(2, miner, &txs, base_fee, &[]).unwrap();
+
+        // the fee faces, recomputed independently of the state machine
+        let mut charges_sum = 0u64;
+        let mut tips_sum = 0u64;
+        for t in &txs {
+            let charge = base_fee * crate::v03::tx_weight(t).unwrap();
+            assert!(t.fee >= charge, "margin-2 pricing holds");
+            charges_sum += charge;
+            tips_sum += t.fee - charge;
+        }
+        let delta = |st: &StateV03, who: [u8; 33]| {
+            st.balances.get(&who).copied().unwrap_or(0) as i128
+                - before.balances.get(&who).copied().unwrap_or(0) as i128
+        };
+
+        // ---- per-payer ledger (each payer debited ONLY its own fee+sends) ----
+        let fee_of = |t: &crate::v03::TxV03| t.fee as i128;
+        let sends_of =
+            |t: &crate::v03::TxV03| if t.kind == TX_KIND_SEND { t.amount as i128 } else { 0 };
+        let ops_sum = |t: &crate::v03::TxV03| -> i128 {
+            t.ops.iter().map(|o| match o {
+                BatchOp::Send { amount, .. } => *amount as i128,
+                _ => 0,
+            }).sum()
+        };
+        let payer_delta = |who: [u8; 33]| -> i128 {
+            txs.iter()
+                .filter(|t| t.from == who)
+                .map(|t| -(fee_of(t) + sends_of(t) + ops_sum(t)))
+                .sum()
+        };
+        assert_eq!(delta(&st, a), payer_delta(a), "payer A debited exactly its own");
+        assert_eq!(delta(&st, c), payer_delta(c), "payer C debited exactly its own");
+        // the MINER-PAYER nets tips IN minus its own fee/sends OUT
+        assert_eq!(
+            delta(&st, b),
+            tips_sum as i128 + payer_delta(b),
+            "miner-as-payer: all tips credited, its own fee+sends debited"
+        );
+        // the sink received every send exactly
+        let sink_in: i128 = txs
+            .iter()
+            .map(|t| sends_of(t) + ops_sum(t))
+            .sum();
+        assert_eq!(delta(&st, sink), sink_in, "sinks see every atom sent");
+
+        // ---- aggregate ledger ----
+        assert_eq!(
+            st.fee_burned_total - before.fee_burned_total,
+            charges_sum,
+            "burn == Σ base charges (actual burn, not the stamped fee)"
+        );
+        let total_before: i128 = before.balances.values().map(|&v| v as i128).sum();
+        let total_after: i128 = st.balances.values().map(|&v| v as i128).sum();
+        assert_eq!(
+            total_after - total_before,
+            -(charges_sum as i128),
+            "ΔΣbalances == −Δburn (sends cancel, tips cancel)"
+        );
+        // the two ledgers AGREE atom-for-atom — every balance delta sums to
+        // exactly minus the burn (tips are already INSIDE payer_debits via
+        // the miner-payer, sends cancel against the sink):
+        let payer_debits: i128 = [a, b, c].iter().map(|&w| delta(&st, w)).sum();
+        assert_eq!(
+            payer_debits + delta(&st, sink),
+            -(charges_sum as i128),
+            "both ledgers reconcile to the same burn atom"
+        );
+        assert_eq!(st.escrow_conservation_v03(), Ok(()), "escrow identity intact");
+
+        // ---- cross-payer ORDER independence (per-from relative order kept:
+        // nonce semantics pin each payer's own sequence; only the payer
+        // INTERLEAVING is free) ----
+        let mut st2 = before.clone();
+        let reordered: Vec<crate::v03::TxV03> = vec![
+            txs[1].clone(), // B n0
+            txs[2].clone(), // C n0
+            txs[0].clone(), // A n0
+            txs[4].clone(), // C n1
+            txs[3].clone(), // A n1
+        ];
+        st2.advance_block_v03(2, miner, &reordered, base_fee, &[]).unwrap();
+        assert_eq!(st, st2, "block state depends on the tx SET, not payer interleaving");
+    }
+
+    /// 34z-21 Phase B pin ②: the fee-era rejection TEXTS are pinned verbatim
+    /// (Phase A §3 — named rejections must not drift under a refactor).
+    /// Three distinct families at three distinct sites:
+    ///   fee below the base charge      (apply_tx, state_v03.rs ~:680)
+    ///   balance below the FULL fee     (apply_tx, ~:711-714 — the BUG-2 face)
+    ///   balance below a send amount    (apply_single, ~:917)
+    #[test]
+    fn fee_rejection_text_shapes_are_pinned() {
+        use crate::v03::TX_KIND_SEND;
+        let base_fee = 7u64;
+        let (_sk, pk) = keys::keypair_from_seed(&[0x72u8; 32]);
+        let miner = addr_bytes_of_pk(&pk);
+        let payer = fixed_addr(0xA3);
+        let to = fixed_addr(0xB5);
+        let mut st = StateV03::default();
+        st.advance_block_v03(1, miner, &[], 0, &[]).unwrap();
+        st.balances.insert(payer, 1_000_000);
+        st.pubkeys.insert(payer, vec![7u8; crate::keys::PK_LEN]);
+        let mk = |fee: u64, amount: u64| crate::v03::TxV03 {
+            kind: TX_KIND_SEND,
+            from: payer,
+            nonce: 0,
+            fee,
+            to,
+            amount,
+            ops: vec![],
+            gov: None,
+            first_pk: None,
+            sig: vec![1u8; crate::keys::SIG_LEN],
+        };
+
+        // (1) fee below the base charge — the text must name BOTH numbers.
+        // The fee feeds its own varint in the body, so the weight is taken
+        // from the FINAL tx (fee=under), never from a probe with a
+        // different-length fee — one varint byte moves the weight.
+        let probe = mk(0, 0);
+        let w_probe = crate::v03::tx_weight(&probe).unwrap();
+        let under = base_fee * w_probe - 1;
+        let underpriced = mk(under, 10);
+        let w_real = crate::v03::tx_weight(&underpriced).unwrap();
+        let charge_real = base_fee * w_real;
+        assert!(under < charge_real, "underpriced by construction");
+        let e = st.apply_tx(2, &underpriced, base_fee, &miner).unwrap_err();
+        assert!(
+            e.contains("below base charge")
+                && e.contains(&under.to_string())
+                && e.contains(&charge_real.to_string()),
+            "underpriced tx names fee and charge: {e}"
+        );
+        // state untouched by the pricing rejection
+        assert_eq!(st.balances.get(&payer).copied(), Some(1_000_000));
+        assert_eq!(st.fee_burned_total, 0);
+
+        // (2) balance below the FULL fee (BUG-2 face) — the text must be the
+        // exact named family with both numbers, and NOTHING may move
+        let fee = 1_000_001u64; // balance is 1,000,000 — one atom short
+        let e = st.apply_tx(2, &mk(fee, 0), base_fee, &miner).unwrap_err();
+        assert!(
+            e.starts_with("insufficient balance for fee: ")
+                && e.contains("1000000 < 1000001"),
+            "fee insufficiency is the named BUG-2 family with numbers: {e}"
+        );
+        assert_eq!(st.balances.get(&payer).copied(), Some(1_000_000));
+        assert_eq!(st.fee_burned_total, 0, "no burn on fee insufficiency");
+        assert_eq!(st.nonces.get(&payer).copied(), None, "no nonce on fee insufficiency");
+
+        // (3) fee affordable, send amount not — the apply_single family, a
+        // DIFFERENT text from (2) (same "insufficient balance:" prefix by
+        // design, no "for fee"). BUG-2 semantics: the ops see the POST-fee
+        // balance (1,000,000 − 50,000 fee = 950,000 first), so the numbers
+        // in the text pin that ordering too.
+        let e = st.apply_tx(2, &mk(50_000, 2_000_000), base_fee, &miner).unwrap_err();
+        assert!(
+            e.starts_with("insufficient balance: 950000 < 2000000")
+                && !e.contains("for fee"),
+            "send insufficiency is the apply_single family on the post-fee balance: {e}"
+        );
+        assert_eq!(st.balances.get(&payer).copied(), Some(1_000_000));
+        assert_eq!(st.fee_burned_total, 0, "no burn: the ops failed after the fee check");
+    }
+
     /// In-block double-seal evidence: overlapping different-root releases from the
     /// same miner in ONE block -> confiscation + both dropped.
     #[test]

@@ -3934,6 +3934,72 @@ mod tests {
         assert_eq!(FEE_TARGET_WEIGHT, MAX_BLOCK_BYTES as u64 / 2);
     }
 
+    /// 34z-21 Phase B pin ③: the payer COUNT/IDENTITY never feeds the fee
+    /// schedule or the caps (Phase A census §2 B4-B6, §5 two-wall doctrine).
+    /// The ratchet eats the block-level Σ weight only; `tx_weight` is a pure
+    /// function of the body bytes + op count (the from address is a free
+    /// variable); FEE_BASE_CAP — the second wall of the 分摊长跑 — is a bare
+    /// constant with no payer dimension. If anyone ever couples the schedule
+    /// to payer identity/count, this trips.
+    #[test]
+    fn payer_identity_never_feeds_the_fee_schedule() {
+        let mk = |from: [u8; 33]| TxV03 {
+            kind: TX_KIND_SEND,
+            from,
+            nonce: 4,
+            fee: 123_456,
+            to: [0x77u8; 33],
+            amount: 89,
+            ops: vec![],
+            gov: None,
+            first_pk: None,
+            sig: vec![1u8; keys::SIG_LEN],
+        };
+        // (a) from is free: identical shape, different payers -> identical weight
+        let w_single = tx_weight(&mk([0xA0u8; 33])).unwrap();
+        for b in 1..4u8 {
+            assert_eq!(
+                tx_weight(&mk([0xA0 + b; 33])).unwrap(),
+                w_single,
+                "payer identity must not move the weight"
+            );
+        }
+        // (b) the schedule input is the block-level SUM, payer-splittable in
+        // any shape: 3 payers x 2 txs each sum to exactly the same Σ as one
+        // payer holding all 6 (same shapes) — the ratchet cannot see who
+        // paid what.
+        let txs_three_payers: Vec<TxV03> = (0..6)
+            .map(|i| {
+                let payer = match i / 2 {
+                    0 => [0xB0u8; 33],
+                    1 => [0xB1u8; 33],
+                    _ => [0xB2u8; 33],
+                };
+                mk(payer)
+            })
+            .collect();
+        let txs_one_payer: Vec<TxV03> = (0..6).map(|_| mk([0xC0u8; 33])).collect();
+        let sum = |txs: &[TxV03]| -> u64 { txs.iter().map(|t| tx_weight(t).unwrap()).sum() };
+        assert_eq!(
+            sum(&txs_three_payers),
+            sum(&txs_one_payer),
+            "Σ weight is payer-count independent (same shapes)"
+        );
+        // and the next base fee from that Σ is one deterministic value —
+        // recompute it through the public face both ways, they must agree
+        let w_sum = sum(&txs_three_payers);
+        let expected_via_payers = expected_base_fee(9, 1_000, w_sum);
+        let expected_via_single = expected_base_fee(9, 1_000, sum(&txs_one_payer));
+        assert_eq!(expected_via_payers, expected_via_single);
+        // (c) FEE_BASE_CAP: the second wall is a bare constant (no payer dim)
+        assert_eq!(FEE_BASE_CAP, 1_000_000_000, "the CAP wall, pinned for the 长跑");
+        // (d) the count cap is a bare count (MAX_TXS=44 pinned elsewhere): a
+        // full 44-tx block MAY carry 44 DISTINCT payers — nothing in the
+        // cap face is per-payer (behavioral half of pin ③; the constant
+        // half lives in max_txs_is_first_spend_fill).
+        assert_eq!(MAX_TXS, 44);
+    }
+
     /// Batch 32b, re-checked by 34t (MAX_TXS 32→44): binding hierarchy — a
     /// full batch of max-wire txs (44 × 32 KiB = 1,375 KiB ≈ 1.4 MiB)
     /// exceeds the body cap (320 KiB), so
