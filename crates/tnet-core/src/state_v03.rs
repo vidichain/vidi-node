@@ -2044,6 +2044,141 @@ mod tests {
         assert_eq!(st.fee_burned_total, 0, "no burn: the ops failed after the fee check");
     }
 
+    /// 34z-21 Phase B LIVE SOAK — #[ignore]: evidence, not CI. Run standalone:
+    ///   cargo test -p tnet-core --lib soak_split --release -- --ignored --nocapture
+    /// The split-burn answer to 34z-19's single-payer self-limit (~101 full
+    /// blocks, exhaustion at block 102). THREE payers with identical starting
+    /// balances, the MINER SEAT ROTATES A→B→C every block, each block carries
+    /// up to ten full 256-op batches (4/3/3 seat rotation), the REAL
+    /// base_fee schedule drives the ratchet, and every tx goes through the
+    /// REAL apply_tx face (fee debit, burn, tip to the rotating miner, ops —
+    /// everything that touches a balance; the coinbase correctly stays OUT
+    /// of balances in escrow, the same boundary the 34z-19 exhaustion count
+    /// was measured on). A payer whose balance can no longer cover the
+    /// CURRENT charge stops sending honestly (the 34z-19 probe instead kept
+    /// submitting into the template doom-evict face); the block weight then
+    /// falls and the ratchet slows — the two walls interact live. Report:
+    /// per-payer exhaustion height, the fully-loaded span, the sampled
+    /// base_fee path, total burn, and whether the FEE_BASE_CAP wall was
+    /// ever reached.
+    #[test]
+    #[ignore]
+    fn soak_split_burn_three_payers() {
+        use crate::v03::{expected_base_fee, BatchOp, FEE_BASE_CAP, TX_KIND_BATCH};
+        let mut st = StateV03::default();
+        let payers = [fixed_addr(0xA1), fixed_addr(0xB2), fixed_addr(0xC3)];
+        let sink = fixed_addr(0xD4);
+        for p in payers {
+            st.balances.insert(p, 100_000_000_000u64); // 1e11 each — the split is the point
+            st.pubkeys.insert(p, vec![7u8; crate::keys::PK_LEN]);
+        }
+        let ops: Vec<BatchOp> = (0..crate::v03::MAX_BATCH_OPS)
+            .map(|_| BatchOp::Send { to: sink, amount: 1 })
+            .collect();
+        let counts_by_seat = [[4usize, 3, 3], [3, 4, 3], [3, 3, 4]];
+        let mut nonce = [0u64; 3];
+        let mut exhausted = [None::<u64>; 3];
+        let mut prev_base = 0u64;
+        let mut w_prev = 0u64;
+        let mut full_blocks = 0u64;
+        let mut blocks_any = 0u64;
+        let mut max_base_seen = 0u64;
+        let mut base_path: Vec<(u64, u64)> = Vec::new();
+        let mut h = 1u64;
+        loop {
+            let base_fee = expected_base_fee(h, prev_base, w_prev);
+            max_base_seen = max_base_seen.max(base_fee);
+            if (h - 1) % 25 == 0 {
+                base_path.push((h, base_fee));
+            }
+            let seat = ((h - 1) % 3) as usize; // rotating miner
+            let miner = payers[seat];
+            let counts = counts_by_seat[seat];
+            let mut sent = 0usize;
+            let mut block_weight = 0u64;
+            for i in 0..3 {
+                let idx = ((seat + i) % 3) as usize;
+                if exhausted[idx].is_some() {
+                    continue;
+                }
+                for _ in 0..counts[idx] {
+                    // fee converges with its own varint: price at the FINAL
+                    // weight, never a probe weight (varint growth moves w)
+                    let mut est_fee = 0u64;
+                    let tx = loop {
+                        let probe = crate::v03::TxV03 {
+                            kind: TX_KIND_BATCH,
+                            from: payers[idx],
+                            nonce: nonce[idx],
+                            fee: est_fee,
+                            to: [0u8; 33],
+                            amount: 0,
+                            ops: ops.clone(),
+                            gov: None,
+                            first_pk: None,
+                            sig: vec![1u8; crate::keys::SIG_LEN],
+                        };
+                        let w = crate::v03::tx_weight(&probe).unwrap();
+                        let need = base_fee.saturating_mul(w);
+                        if est_fee == need {
+                            break probe;
+                        }
+                        est_fee = need;
+                    };
+                    let charge = base_fee * crate::v03::tx_weight(&tx).unwrap();
+                    if st.balances.get(&payers[idx]).copied().unwrap_or(0) < charge {
+                        exhausted[idx] = Some(h);
+                        break;
+                    }
+                    st.apply_tx(h, &tx, base_fee, &miner)
+                        .unwrap_or_else(|e| panic!("soak tx rejected at h={h}: {e}"));
+                    nonce[idx] += 1;
+                    sent += 1;
+                    block_weight += crate::v03::tx_weight(&tx).unwrap();
+                }
+            }
+            // the schedule's carry-in weight is THIS block's real body weight
+            // (what actually landed; an empty block carries 0 and the ratchet
+            // walks back down — the live two-wall interaction)
+            w_prev = block_weight;
+            if sent == 10 {
+                full_blocks += 1;
+            }
+            if sent > 0 {
+                blocks_any += 1;
+            }
+            prev_base = base_fee;
+            h += 1;
+            if exhausted.iter().all(|e| e.is_some()) || h > 100_000 {
+                break;
+            }
+        }
+        println!("SOAK h_end={} full_blocks={} blocks_any={}", h - 1, full_blocks, blocks_any);
+        for (i, p) in payers.iter().enumerate() {
+            println!(
+                "SOAK payer{} exhausted_at={:?} nonce={}",
+                i,
+                exhausted[i],
+                nonce[i]
+            );
+        }
+        println!("SOAK total_burn={} base_path={:?}", st.fee_burned_total, base_path);
+        println!(
+            "SOAK walls: max_base_seen={} FEE_BASE_CAP={} cap_reached={}",
+            max_base_seen,
+            FEE_BASE_CAP,
+            max_base_seen >= FEE_BASE_CAP
+        );
+        // the split MUST beat the single payer on the fully-loaded span:
+        // 34z-19 measured ~101 full blocks for one wallet; three wallets
+        // rotating the same load cannot do fewer under the same ratchet
+        // (each pays only ~1/3 of every block while earning its seat's tips).
+        assert!(
+            full_blocks > 101,
+            "split burn must out-last the 34z-19 single-payer span, got {full_blocks}"
+        );
+    }
+
     /// In-block double-seal evidence: overlapping different-root releases from the
     /// same miner in ONE block -> confiscation + both dropped.
     #[test]
