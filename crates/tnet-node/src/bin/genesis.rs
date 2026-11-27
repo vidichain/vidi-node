@@ -466,8 +466,13 @@ struct Chain {
     /// history must be held — see the accept_phase1_with gate), so a
     /// marker-booted pruned node (every row on disk) accepts and mines,
     /// while a tail-only replica (rows start at the snapshot checkpoint+1)
-    /// still refuses. Block catch-up past a replica's snapshot remains
-    /// header-relay work (D4).
+    /// still refuses. Since 34z-28 a CAUGHT-UP replica (the tail aligned
+    /// with the ordering's announced tip across CATCHUP_TIP_CONFIRMATIONS
+    /// TIP exchanges — see Chain::catchup) is promoted: the discriminator
+    /// applies the anchor-coverage semantics (boundaries at or below the
+    /// pinned snapshot anchor covered by the anchor binding, above it held
+    /// rows) and the schedule comes from the anchored splice. Block
+    /// catch-up past a replica's snapshot remains header-relay work (D4).
     snapshot_at: Option<u64>,
     /// D4+D1 glue: the checkpoint header facts (height/hash/ts/bits) the
     /// tail catch-up binds to — supplied by the serving node's {"snapshot"}
@@ -545,6 +550,40 @@ struct Chain {
     /// first compaction); `Some` therefore means "the next commit will fold
     /// this" on both paths, and only ever occurs on a pruned chain.
     prunable_pending: Option<(u64, u64)>,
+    /// 34z-28: fast-sync replica promotion state — pure in-memory node-local
+    /// observation, the same cache philosophy as the tables below: never
+    /// persisted, fresh at every boot (a restart clears the flag and the TIP
+    /// cadence re-judges within one confirmation window; until then the
+    /// constructive gates keep refusing honestly), reset by a reorg rebuild.
+    catchup: CatchupState,
+}
+
+/// 34z-28: the replica-side catch-up promotion tracker (see
+/// [`Chain::catchup`]). CATCHUP_TIP_CONFIRMATIONS = the consecutive
+/// same-tip TIP-exchange confirmations required before the anchor-coverage
+/// semantics engage — a named constant, never a scattered magic number.
+const CATCHUP_TIP_CONFIRMATIONS: u32 = 2;
+
+/// 34z-28 ②: the caught-up promotion state of a fast-sync replica. The
+/// completion contract: the held tail equals the ordering's announced tip
+/// (pagination converged), every checkpoint-root assertion on the way
+/// passed — that one is STRUCTURAL, catchup_apply exits the process on any
+/// failed assertion, so a held tail row implies it — and the same tip was
+/// confirmed across CATCHUP_TIP_CONFIRMATIONS consecutive TIP exchanges.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct CatchupState {
+    /// the ordering's tip height as last announced — the progress field of
+    /// the honest catch-up refusal text; None before the first TIP frame
+    peer_tip: Option<u64>,
+    /// the last announced (height, hash) — the consecutive-consistency key
+    last_tip: Option<(u64, [u8; 32])>,
+    /// consecutive TIP exchanges whose announcement matched the held tail
+    /// (reset by any mismatch or a moved tip)
+    tip_streak: u32,
+    /// promoted: the accept/template gates apply the anchor-coverage
+    /// semantics (boundaries at or below the pinned snapshot anchor are
+    /// covered; above it, held rows)
+    caught_up: bool,
 }
 
 /// See [`Chain::snapshot_anchor`].
@@ -1123,6 +1162,7 @@ fn fresh_replay_chain() -> Chain {
         expected_committees: BTreeMap::new(),
         vouch_participation: BTreeMap::new(),
         hash_to_height: HashMap::new(),
+        catchup: Default::default(),
     }
 }
 
@@ -2164,6 +2204,9 @@ fn install_snapshot_marker(data: &Path) -> Chain {
         expected_committees: BTreeMap::new(),
         vouch_participation: BTreeMap::new(),
         hash_to_height: HashMap::new(),
+        // 34z-28: a fresh snapshot install starts UNCAUGHT (the flag fires
+        // only after the tail converges and the TIP exchanges confirm it)
+        catchup: Default::default(),
     }
 }
 
@@ -2931,29 +2974,43 @@ fn accept_phase1_with(
     target_check: bool,
     vouch_active: bool,
 ) -> Result<(Vec<SealRelease>, Vec<[u8; 33]>), String> {
-    // D1 + 34z-24: acceptance builds a continuing block onto the local tip,
-    // which needs (a) the tip state, (b) the tip hash for prev, and (c) the
-    // retarget epoch timestamps the bits check walks below. A tail-only
-    // fast-sync replica lacks (c) for pre-checkpoint epochs and still
-    // refuses loudly; a marker-booted PRUNED node holds every row plus the
-    // tip state, so all three inputs are exact and acceptance is honestly
-    // available on it. (The old blanket `snapshot_at` refusal — "until
-    // header-relay block catch-up lands" — predated the D4 catch-up bindings
-    // that already landed in the marker (anchor hash/ts/bits pinned at
-    // install) and refused nodes whose continuing-block inputs are in fact
-    // complete; the condition below is the honest one.)
+    // D1 + 34z-24 + 34z-28: acceptance builds a continuing block onto the
+    // local tip, which needs (a) the tip state, (b) the tip hash for prev,
+    // and (c) the retarget epoch timestamps the bits check walks below. A
+    // tail-only fast-sync replica lacks (c) for pre-checkpoint epochs and
+    // still refuses loudly; a marker-booted PRUNED node holds every row plus
+    // the tip state, so all three inputs are exact and acceptance is
+    // honestly available on it. 34z-28 completes the replica side: a
+    // CAUGHT-UP replica (the promotion flag — tail aligned with the
+    // ordering's announced tip across CATCHUP_TIP_CONFIRMATIONS TIP
+    // exchanges) reads (c) through the anchor-coverage semantics —
+    // boundaries at or below the pinned snapshot anchor are covered by the
+    // anchor binding, boundaries above it by held rows — and its schedule
+    // comes from the anchored splice, bit-identical with the full walk
+    // whenever the carried bits are schedule-true. (The old blanket
+    // `snapshot_at` refusal — "until header-relay block catch-up lands" —
+    // predated the D4 catch-up bindings that already landed in the marker
+    // (anchor hash/ts/bits pinned at install); the discriminator below is
+    // the honest one, now parameterized by the coverage.)
+    let anchor_cover = if c.catchup.caught_up {
+        c.snapshot_anchor.as_ref().map(|a| a.height)
+    } else {
+        None
+    };
     if let Some(snap_h) = c.snapshot_at {
         if let Some(boundary) = retarget_epoch_history_held(
             c,
             c.tip_height()
                 .max(c.snapshot_at.unwrap_or(0))
                 .saturating_add(1),
+            anchor_cover,
         ) {
             return Err(format!(
                 "snapshot fast-sync state installed at h={snap_h}; block \
-                 acceptance is disabled: retarget epoch history not held \
+                 acceptance is disabled: {}: retarget epoch history not held \
                  (boundary h={boundary} has no held header ts) — a tail-only \
-                 replica cannot validate continuing blocks"
+                 replica cannot validate continuing blocks",
+                catchup_progress_field(c)
             ));
         }
     }
@@ -2969,12 +3026,26 @@ fn accept_phase1_with(
     }
     let prev_ts = c.rows.last().map(|r| r.header.ts).unwrap_or(0);
     validate_ts_v03(&b.header, prev_ts, now_s())?;
-    let exp_bits = bits_for_height_v03(b.header.height, |hh| {
-        // GEN-3: height-checked — a full chain answers every hh ≤ tip; a
-        // fast-sync replica answers only its held tail (it never validates
-        // against history it does not hold)
-        row_at(&c, hh).map(|r| r.header.ts).unwrap_or(0)
-    });
+    let exp_bits = if anchor_cover.is_some() {
+        // 34z-28: the caught-up replica's schedule is the anchored splice —
+        // the genesis walk would fabricate pre-anchor epochs from
+        // unwrap_or(0) zeros, exactly what the discriminator exists to
+        // prevent. A None here means a needed row is missing (the transient
+        // one-block face at a boundary-aligned anchor): refuse honestly,
+        // never fabricate.
+        anchored_bits(c, b.header.height).ok_or_else(|| {
+            "retarget schedule not computable from the held tail (anchored \
+             splice is missing held rows) — refusing, fail-closed"
+                .to_string()
+        })?
+    } else {
+        bits_for_height_v03(b.header.height, |hh| {
+            // GEN-3: height-checked — a full chain answers every hh ≤ tip; a
+            // fast-sync replica answers only its held tail (it never validates
+            // against history it does not hold)
+            row_at(&c, hh).map(|r| r.header.ts).unwrap_or(0)
+        })
+    };
     if b.header.bits as u32 != exp_bits {
         return Err(format!(
             "bits mismatch: got {} want {}",
@@ -4012,6 +4083,30 @@ fn row_at<'a>(c: &'a Chain, h: u64) -> Option<&'a Row> {
         .filter(|r| r.header.height == h)
 }
 
+/// 34z-28: the height-checked row lookup for the constructive gates'
+/// boundary walk — the 34z-26 derived-base pattern (the seal closures set
+/// it): the index derives from the rows' OWN first height, not the
+/// height-1 assumption [`row_at`] makes. A full chain's rows start at
+/// height 1, so the answers are bit-identical with row_at there; a caught-up
+/// replica's tail starts at the snapshot checkpoint+1 and its held heights
+/// genuinely answer (row_at's index would typed-miss every mid-tail height).
+/// The height filter keeps every miss typed — fail-closed: a wrong
+/// derivation can never answer a height the rows do not actually hold.
+/// [`row_at`] itself is untouched (34z-28 task order: the shared lookup
+/// stays as-is; only the promotion-side walk derives its base).
+fn tail_row_at<'a>(c: &'a Chain, h: u64) -> Option<&'a Row> {
+    if h == 0 {
+        return None;
+    }
+    if h == c.tip_height() {
+        return c.rows.last().filter(|r| r.header.height == h);
+    }
+    let base = c.rows.first().map(|r| r.header.height)?;
+    c.rows
+        .get(h.checked_sub(base)? as usize)
+        .filter(|r| r.header.height == h)
+}
+
 /// 34z-24: the constructive mining/acceptance discriminator shared by the
 /// template gate and the snapshot acceptance gate. The retarget closure
 /// (bits_for_height_v03) walks EVERY EPOCH2_BLOCKS boundary from genesis
@@ -4022,16 +4117,144 @@ fn row_at<'a>(c: &'a Chain, h: u64) -> Option<&'a Row> {
 /// marker-booted pruned node (head-only prefix rows keep their header ts;
 /// compaction never drops a ts), false for a tail-only fast-sync replica
 /// whose rows start at the snapshot checkpoint+1.
-fn retarget_epoch_history_held(c: &Chain, upto: u64) -> Option<u64> {
+///
+/// 34z-28: `anchor_cover` = Some(anchor height) engages the anchor-coverage
+/// semantics for a CAUGHT-UP replica (the promotion flag plus a pinned
+/// snapshot anchor): boundaries at or below the anchor are covered by the
+/// anchor binding — the schedule splice (see [`anchored_bits`]) replaces the
+/// genesis-to-anchor walk with the anchor's carried bits, the same trust the
+/// tail replay is anchored on (install passed the marker verification
+/// stack), symmetric with the marker-boot pruned shape ("below the anchor
+/// by the anchor, above it by the rows"). Boundaries above the anchor are
+/// still verified against held rows exactly as before; None keeps the
+/// historical fail-closed shape (no anchor / not caught up ⇒ no coverage).
+fn retarget_epoch_history_held(c: &Chain, upto: u64, anchor_cover: Option<u64>) -> Option<u64> {
     let mut boundary = tnet_core::EPOCH2_BLOCKS;
     while boundary < upto {
-        match row_at(c, boundary) {
-            Some(r) if r.header.ts > 0 => {}
-            _ => return Some(boundary),
+        let covered = matches!(anchor_cover, Some(ah) if boundary <= ah);
+        if !covered {
+            match tail_row_at(c, boundary) {
+                Some(r) if r.header.ts > 0 => {}
+                _ => return Some(boundary),
+            }
         }
         boundary += tnet_core::EPOCH2_BLOCKS;
     }
     None
+}
+
+/// 34z-28 ①: the caught-up replica's retarget schedule — the anchor splice.
+/// The standard [`bits_for_height_v03`] walk replays every epoch adjustment
+/// from genesis, reading boundary ts values a snapshot replica does not
+/// hold (its rows start at anchor+1): under the anchor-coverage semantics
+/// the genesis-to-anchor prefix is replaced by the anchor's own carried
+/// bits (pinned at install through the marker verification stack), and only
+/// the adjustments at or above the anchor are recomputed:
+///
+///   bits(h) = anchor.bits + Σ_{e₀ ≤ e < h, e ≡ 0 (mod EPOCH2)} adj(e)
+///
+/// with e₀ = the first retarget boundary ≥ anchor.height. adj(e) reads
+/// ts(e) − ts(e−EPOCH2) from held rows, except exactly one window: e₀'s,
+/// which by construction reaches below the anchor (e₀ − EPOCH2 < anchor
+/// height always). That adjustment is recovered from the carried bits of
+/// the first held row that reflects it — the adjustment at boundary e lands
+/// on every block after e, so adj(e₀) = row(e₀+1).bits − anchor.bits
+/// (uniform for a boundary-aligned and an unaligned anchor alike). Every
+/// recovered header passed the catch-up verification stack (checkpoint-root
+/// chain), so the splice adds no trust beyond what the tail already rests
+/// on. Whenever the carried bits are schedule-true (the consensus invariant
+/// on real chains) the splice is bit-identical with the full genesis walk —
+/// pinned, not assumed. Two honest None faces: a needed boundary row is
+/// missing entirely (not caught up / beyond the held tail), and the ONE
+/// live blind height per epoch crossing — at h = e₀+1 the recovery row IS
+/// the block being built, so the schedule for exactly that height is
+/// unknowable from anchor+tail data; the caller refuses honestly, never
+/// fabricates.
+fn anchored_bits(c: &Chain, h: u64) -> Option<u32> {
+    let anchor = c.snapshot_anchor.as_ref()?;
+    let mut bits = anchor.bits as i32;
+    let e0 = anchor.height.div_ceil(tnet_core::EPOCH2_BLOCKS) * tnet_core::EPOCH2_BLOCKS;
+    let mut e = e0;
+    while e < h {
+        let adj: i32 = if e == e0 {
+            // the one-epoch blind window: recover from the carried bits of
+            // the first held row that reflects this adjustment (e0+1; at
+            // h == e0+1 that row is the block itself — the honest None)
+            let carried = tail_row_at(c, e0 + 1)?.header.bits as i32;
+            carried - anchor.bits as i32
+        } else {
+            let t_hi = tail_row_at(c, e)?.header.ts;
+            let t_lo = if e == anchor.height + tnet_core::EPOCH2_BLOCKS {
+                anchor.ts
+            } else {
+                tail_row_at(c, e - tnet_core::EPOCH2_BLOCKS)?.header.ts
+            };
+            let el = t_hi.saturating_sub(t_lo);
+            if el < tnet_core::EPOCH2_IDEAL_S * 3 / 4 {
+                1
+            } else if el > tnet_core::EPOCH2_IDEAL_S * 3 / 2 {
+                -1
+            } else {
+                0
+            }
+        };
+        bits = (bits + adj).clamp(1, tnet_core::BITS_MAX as i32);
+        e += tnet_core::EPOCH2_BLOCKS;
+    }
+    Some(bits as u32)
+}
+
+/// 34z-28 ③: the catch-up progress field both honest refusal texts carry —
+/// held-tail height over the ordering's last announced tip. Observability
+/// only: the refusal BEHAVIOR is byte-for-byte the historical one, the text
+/// just says where the replica actually is.
+fn catchup_progress_field(c: &Chain) -> String {
+    let rows_last = c
+        .rows
+        .last()
+        .map(|r| r.header.height.to_string())
+        .unwrap_or_else(|| "none".to_string());
+    let peer_tip = c
+        .catchup
+        .peer_tip
+        .map(|t| t.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    format!("catch-up in progress (rows {rows_last}/{peer_tip})")
+}
+
+/// 34z-28: the coverage-aware retarget gate + schedule face of
+/// build_template, factored out so the pins drive the exact production gate
+/// without a GossipCtx. Coverage engages only for a caught-up replica with
+/// a pinned anchor; the schedule under coverage is the anchored splice, the
+/// full genesis walk otherwise — byte-identical behavior for every
+/// non-replica shape. The Err texts are consensus-relevant (the accept-gate
+/// twin is pinned through the metrics classification).
+fn template_retarget_gate(c: &Chain, h: u64) -> Result<u32, String> {
+    let anchor_cover = if c.catchup.caught_up {
+        c.snapshot_anchor.as_ref().map(|a| a.height)
+    } else {
+        None
+    };
+    if let Some(b) = retarget_epoch_history_held(c, h, anchor_cover) {
+        return Err(format!(
+            "mining template unavailable: {}: retarget epoch history not held \
+             (boundary h={b} has no held header ts) — tail-only \
+             fast-sync replicas cannot mine; nodes holding the full row \
+             history (archive, pruned marker-join) can",
+            catchup_progress_field(c)
+        ));
+    }
+    if anchor_cover.is_some() {
+        return anchored_bits(c, h).ok_or_else(|| {
+            "mining template unavailable: retarget schedule not computable from \
+             the held tail (anchored splice is missing held rows) — refusing, \
+             fail-closed"
+                .to_string()
+        });
+    }
+    Ok(bits_for_height_v03(h, |hh| {
+        row_at(c, hh).map(|r| r.header.ts).unwrap_or(0)
+    }))
 }
 
 /// The {"block"} face response for a HELD height — the single body both the
@@ -4532,22 +4755,15 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
     let h = c.tip_height() + 1;
     let prev = c.tip_hash();
     let prev_ts = c.rows.last().map(|r| r.header.ts).unwrap_or(0);
-    // GEN-3 + 34z-24: refuse only the shapes that would fabricate a retarget
-    // schedule (see retarget_epoch_history_held) — a tail-only fast-sync
-    // replica; archive and marker-booted pruned nodes hold every epoch ts
-    // and mine honestly.
-    if let Some(b) = retarget_epoch_history_held(&c, h) {
-        return serde_json::json!({"err": format!(
-            "mining template unavailable: retarget epoch history not held \
-             (boundary h={b} has no held header ts) — tail-only \
-             fast-sync replicas cannot mine; nodes holding the full row \
-             history (archive, pruned marker-join) can"
-        )});
-    }
-    // node-side retarget: the exact closure shape accept_phase1 enforces
-    let bits = bits_for_height_v03(h, |hh| {
-        row_at(&c, hh).map(|r| r.header.ts).unwrap_or(0)
-    });
+    // GEN-3 + 34z-24 + 34z-28: refuse only the shapes that would fabricate a
+    // retarget schedule — a tail-only fast-sync replica (honest refusal with
+    // the catch-up progress field); archive and marker-booted pruned nodes
+    // hold every epoch ts and mine honestly; a CAUGHT-UP replica mines on
+    // the anchored splice (see template_retarget_gate, the pinned gate face).
+    let bits = match template_retarget_gate(&c, h) {
+        Ok(b) => b,
+        Err(e) => return serde_json::json!({ "err": e }),
+    };
     // shared immutable view for seal validation (same shape accept_phase1 and
     // the ledger replay build)
     let view = ChainView {
@@ -5626,19 +5842,75 @@ fn catchup_apply(ctx: &GossipCtx, blocks: &[BlockV03]) {
 /// next height (or the announced tip's nearest checkpoint when that is further
 /// ahead — the replica may pin an older checkpoint than the tip's latest),
 /// via snapshot::sync_plan.
+/// 34z-28 ②: the replica-side TIP-driven promotion state machine — pure
+/// over the chain so the pins drive it without sockets (follower_on_tip is
+/// its only production caller). Completion contract: the held tail equals
+/// the ordering's announced tip (pagination converged) across
+/// CATCHUP_TIP_CONFIRMATIONS consecutive TIP exchanges; the checkpoint-root
+/// criterion is structural (catchup_apply exits the process on any failed
+/// assertion, so a held tail row implies every assertion on its path
+/// passed). Fork / authority-override shapes — the ordering at the tail's
+/// height with a different hash, or BELOW it — demote a promoted replica:
+/// its verification state is suspect until the tail re-aligns with the
+/// authority, and the gates close honestly until re-promotion. A taller
+/// announcement (normal live production) never demotes: the schedule and
+/// state inputs for the next block stay row-held while the replica pulls.
+/// Non-snapshot shapes return untouched (a full node's gates answer from
+/// its rows directly).
+fn catchup_on_tip(c: &mut Chain, p_h: u64, p_hash: [u8; 32]) {
+    let Some(anchor) = c.snapshot_anchor.as_ref().map(|a| a.height) else {
+        return;
+    };
+    c.catchup.peer_tip = Some(p_h);
+    let tail = c.rows.last().map(|r| (r.header.height, r.hash));
+    if let Some((th, thash)) = tail {
+        if p_h < th || (p_h == th && p_hash != thash) {
+            if c.catchup.caught_up {
+                eprintln!(
+                    "catch-up: demoted at tail {th} (ordering announced {p_h}) — \
+                     gates close until the tail re-aligns with the authority"
+                );
+            }
+            c.catchup.caught_up = false;
+        }
+    }
+    let matched = tail == Some((p_h, p_hash));
+    c.catchup.tip_streak = if matched {
+        if c.catchup.last_tip == Some((p_h, p_hash)) {
+            c.catchup.tip_streak.saturating_add(1)
+        } else {
+            1
+        }
+    } else {
+        0
+    };
+    c.catchup.last_tip = Some((p_h, p_hash));
+    if !c.catchup.caught_up && matched && c.catchup.tip_streak >= CATCHUP_TIP_CONFIRMATIONS {
+        c.catchup.caught_up = true;
+        println!(
+            "catch-up complete: replica caught up at tip {p_h} (anchor {anchor}, \
+             {} consecutive confirmed TIP exchanges) — accept/mining gates open \
+             under the anchor-coverage semantics",
+            c.catchup.tip_streak
+        );
+    }
+}
+
 fn follower_on_tip(ctx: &GossipCtx, p_h: u64, p_hash: [u8; 32]) {
-    let (my_h, my_hash, snap_h) = {
+    let snap_h = {
         let c = lock_ok(&ctx.chain);
-        (c.tip_height(), c.tip_hash(), c.snapshot_at)
+        c.snapshot_at
     };
     if let Some(sh) = snap_h {
         // The replica needs every block after the last one it actually holds
         // (its row count is not its block height — rows start at the
         // checkpoint). The ordering serves from there up to
         // min(tip, from + SYNC_WINDOW-1); pagination continues from the
-        // replica's new tip on the next TIP exchange.
+        // replica's new tip on the next TIP exchange. 34z-28: the promotion
+        // tracker rides every received TIP frame, under the same lock.
         let next = {
-            let c = lock_ok(&ctx.chain);
+            let mut c = lock_ok(&ctx.chain);
+            catchup_on_tip(&mut c, p_h, p_hash);
             match c.rows.last() {
                 Some(r) => r.header.height + 1,
                 None => sh + 1,
@@ -5649,6 +5921,10 @@ fn follower_on_tip(ctx: &GossipCtx, p_h: u64, p_hash: [u8; 32]) {
         }
         return;
     }
+    let (my_h, my_hash) = {
+        let c = lock_ok(&ctx.chain);
+        (c.tip_height(), c.tip_hash())
+    };
     if p_h > my_h {
         send_get(ctx, my_h + 1);
     } else if p_h == my_h && p_hash != my_hash {
@@ -5993,6 +6269,10 @@ fn execute_reorg(
         expected_committees: BTreeMap::new(),
         vouch_participation: BTreeMap::new(),
         hash_to_height: rebuilt.hash_to_height,
+        // 34z-28: the promotion flag resets with the rebuild — the fork
+        // resolution is exactly the authority-override face, and the TIP
+        // cadence re-judges the new branch within one confirmation window
+        catchup: Default::default(),
     };
     for b in &plan.apply {
         let (releases, offenders) = accept_phase1(c, b, target_check)
@@ -9560,6 +9840,7 @@ mod e5_status_tests {
             expected_committees: BTreeMap::new(),
             vouch_participation: BTreeMap::new(),
             hash_to_height: HashMap::new(),
+            catchup: Default::default(),
         };
         let (cur, next) = fee_intake_face(&empty);
         assert_eq!(cur, 0, "an empty chain's current base fee is the genesis 0");
@@ -9588,6 +9869,7 @@ mod e5_status_tests {
             expected_committees: BTreeMap::new(),
             vouch_participation: BTreeMap::new(),
             hash_to_height: HashMap::new(),
+            catchup: Default::default(),
         };
         let (_cur, next2) = fee_intake_face(&snap);
         assert_eq!(
@@ -11717,6 +11999,7 @@ mod fee_schedule_tests {
             expected_committees: BTreeMap::new(),
             vouch_participation: BTreeMap::new(),
             hash_to_height: HashMap::new(),
+            catchup: Default::default(),
         };
         // batch 34i M2b flip: the check is LIVE. The schedule's demand at
         // h=51 walks from the carry-in base (1000 underweight -> 875); the
@@ -11768,6 +12051,7 @@ mod mempool_fee_floor_tests {
             expected_committees: BTreeMap::new(),
             vouch_participation: BTreeMap::new(),
             hash_to_height: HashMap::new(),
+            catchup: Default::default(),
         }
     }
 
@@ -12164,6 +12448,7 @@ mod block_index_tests {
             expected_committees: BTreeMap::new(),
             vouch_participation: BTreeMap::new(),
             hash_to_height: HashMap::new(),
+            catchup: Default::default(),
         };
         let b1 = mk(1, anchor, base1);
         let h1 = block_hash_v03(&b1).expect("hash1");
@@ -12228,6 +12513,7 @@ mod vouch_gossip_tests {
             expected_committees: BTreeMap::new(),
             vouch_participation: BTreeMap::new(),
             hash_to_height: HashMap::new(),
+            catchup: Default::default(),
         }
     }
 
@@ -12393,6 +12679,7 @@ mod vouch_acceptance_tests {
             expected_committees: BTreeMap::new(),
             vouch_participation: BTreeMap::new(),
             hash_to_height: HashMap::new(),
+            catchup: Default::default(),
         }
     }
 
@@ -12688,6 +12975,7 @@ mod vouch_participation_tests {
             expected_committees: BTreeMap::new(),
             vouch_participation: BTreeMap::new(),
             hash_to_height: HashMap::new(),
+            catchup: Default::default(),
         };
         for (a, w) in locked {
             c.state.locked.insert(*a, *w);
@@ -12976,6 +13264,7 @@ mod gov_tx_tests {
             expected_committees: BTreeMap::new(),
             vouch_participation: BTreeMap::new(),
             hash_to_height: HashMap::new(),
+            catchup: Default::default(),
         }
     }
 
@@ -14236,8 +14525,8 @@ mod pruned_node_tests {
         pn_write_ledger(&dir, &hashes, &faces, 0);
         let pruned = load_chain(&dir, Mode::Pruned);
         // full-row shapes hold the whole epoch history
-        assert_eq!(retarget_epoch_history_held(&archive, 201), None);
-        assert_eq!(retarget_epoch_history_held(&pruned, 201), None);
+        assert_eq!(retarget_epoch_history_held(&archive, 201, None), None);
+        assert_eq!(retarget_epoch_history_held(&pruned, 201, None), None);
         // a tail-only replica (rows start at the snapshot checkpoint+1)
         // fails at the first boundary the closure would read
         let mut replica = fresh_replay_chain();
@@ -14245,7 +14534,7 @@ mod pruned_node_tests {
         replica.rows = archive.rows[197..].to_vec();
         replica.hashes = archive.hashes[197..].to_vec();
         assert_eq!(
-            retarget_epoch_history_held(&replica, 201),
+            retarget_epoch_history_held(&replica, 201, None),
             Some(tnet_core::EPOCH2_BLOCKS),
             "the first epoch boundary is the first failure"
         );
@@ -14302,6 +14591,242 @@ mod pruned_node_tests {
             ),
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 34z-28 pin 1 (the caught-up promotion, both directions): a tail-only
+    /// replica is refused by BOTH constructive gates with the catch-up
+    /// progress field; driving the production state machine (catchup_on_tip
+    /// — follower_on_tip's only callee) with two consecutive confirmed TIP
+    /// exchanges promotes it, and the same continuing block then PASSES the
+    /// accept gate while the template gate hands out the anchor-spliced
+    /// schedule; a fork announcement (the authority at the tail's height
+    /// with a different hash) demotes and both gates close again. K=2 is
+    /// pinned as semantics: ONE matching exchange is not enough.
+    #[test]
+    fn caught_up_promotion_opens_and_closes_the_constructive_gates() {
+        let (blocks, _hashes, _faces, archive) = pn_mint(204);
+        // replica shape: rows from the snapshot checkpoint+1; the anchor
+        // facts straight off the minted checkpoint header (a real header of
+        // the minted chain, no synthesized triple)
+        let mut replica = fresh_replay_chain();
+        replica.snapshot_at = Some(197);
+        let anchor_block = &blocks[196]; // height 197
+        replica.snapshot_anchor = Some(SnapshotAnchor {
+            height: 197,
+            hash: block_hash_v03(anchor_block).expect("anchor hash"),
+            ts: anchor_block.header.ts,
+            bits: anchor_block.header.bits,
+        });
+        replica.rows = archive.rows[197..203].to_vec(); // heights 198..=203
+        replica.hashes = archive.hashes[197..203].to_vec();
+        assert_eq!(replica.tip_height(), 203);
+        let next = &blocks[203]; // the canonical continuing block 204
+        let tail_hash = replica.rows.last().unwrap().hash;
+
+        // mid-catch-up: peer ahead of the tail — both gates refuse, and the
+        // honest text carries the progress field (tail/peer tip)
+        catchup_on_tip(&mut replica, 250, [7u8; 32]);
+        assert!(!replica.catchup.caught_up, "not caught up mid-pull");
+        let terr = template_retarget_gate(&replica, 204).expect_err("template refuses");
+        assert!(
+            terr.contains("catch-up in progress (rows 203/250)")
+                && terr.contains("retarget epoch history not held"),
+            "progress field + honest condition: {terr}"
+        );
+        let aerr = accept_phase1_with(&replica, next, false, false)
+            .expect_err("accept refuses mid-catch-up");
+        assert!(
+            aerr.contains("catch-up in progress (rows 203/250)")
+                && aerr.contains("retarget epoch history not held"),
+            "accept twin text: {aerr}"
+        );
+
+        // K=2 semantics: ONE confirmed exchange is not enough
+        catchup_on_tip(&mut replica, 203, tail_hash);
+        assert_eq!(replica.catchup.tip_streak, 1);
+        assert!(!replica.catchup.caught_up, "one exchange does not promote");
+        assert!(template_retarget_gate(&replica, 204).is_err());
+
+        // second consecutive confirmed exchange — the promotion fires and
+        // both constructive gates open: the canonical continuing block
+        // passes full acceptance phase 1 and the template hands out the
+        // anchor-spliced schedule (== the chain's carried bits)
+        catchup_on_tip(&mut replica, 203, tail_hash);
+        assert!(replica.catchup.caught_up, "two consecutive confirmations promote");
+        accept_phase1_with(&replica, next, false, false)
+            .unwrap_or_else(|e| panic!("a caught-up replica accepts the canonical block: {e}"));
+        let bits = template_retarget_gate(&replica, 204).expect("template opens");
+        assert_eq!(
+            bits,
+            tnet_core::START_BITS as u32,
+            "the splice returns the carried schedule (no boundary below the tail)"
+        );
+
+        // fork announcement: authority at the tail's height with a different
+        // hash — demotion closes the gates again (honest, until re-align)
+        catchup_on_tip(&mut replica, 203, [9u8; 32]);
+        assert!(!replica.catchup.caught_up, "a fork signal demotes");
+        assert!(accept_phase1_with(&replica, next, false, false).is_err());
+        assert!(template_retarget_gate(&replica, 204).is_err());
+
+        // and before any TIP frame the progress field reads "unknown"
+        let mut fresh = fresh_replay_chain();
+        fresh.snapshot_at = Some(197);
+        fresh.snapshot_anchor = replica.snapshot_anchor;
+        fresh.rows = archive.rows[197..203].to_vec();
+        fresh.hashes = archive.hashes[197..203].to_vec();
+        let ferr = template_retarget_gate(&fresh, 204).expect_err("uncaught replica");
+        assert!(
+            ferr.contains("catch-up in progress (rows 203/unknown)"),
+            "no announcement yet: {ferr}"
+        );
+    }
+
+    /// 34z-28 pin 2 (the anchor-coverage truth table + the anchored splice's
+    /// bit-exactness): coverage applies ONLY to the boundaries at or below
+    /// the anchor; a boundary inside (anchor, tip] is row-verified exactly
+    /// as before and refuses when the row is missing; beyond the held tail
+    /// refuses; no coverage (no anchor / not caught up) keeps the
+    /// historical fail-closed refusal. The splice — the schedule a caught-up
+    /// replica actually computes — is asserted bit-identical with the full
+    /// genesis walk at every height past the anchor, on a schedule-true mint
+    /// (carried bits == walk, the consensus invariant real chains maintain),
+    /// for a boundary-aligned and an unaligned anchor alike; a missing row
+    /// answers None, never a fabricated schedule.
+    #[test]
+    fn anchor_coverage_truth_table_and_splice_exactness() {
+        // schedule-true mint: each block carries the bits the genesis walk
+        // demands at its height (two-pass state roots at the checkpoints,
+        // pn_mint's shape)
+        let mut prev = genesis_anchor().expect("anchor");
+        let mut ts = 1_700_300_000u64;
+        let mut c = fresh_replay_chain();
+        let mut blocks = Vec::new();
+        for h in 1..=200u64 {
+            ts += 13;
+            let mut base = 0u64;
+            for k in 1..=h {
+                base = expected_base_fee(k, base, 0);
+            }
+            let bits = bits_for_height_v03(h, |hh| {
+                row_at(&c, hh).map(|r| r.header.ts).unwrap_or(0)
+            }) as u8;
+            let mk = |sr: Option<[u8; 32]>| {
+                assemble_block(
+                    &AssembleParams {
+                        height: h,
+                        prev,
+                        ts,
+                        bits,
+                        miner: pn_miner(),
+                        state_root: sr,
+                        base_fee: base,
+                        fee_burned: 0,
+                    },
+                    &BodyV03 {
+                        txs: vec![],
+                        seals: vec![],
+                        vouches: vec![],
+                    },
+                )
+                .expect("assemble")
+            };
+            let blk = if h % STATE_ROOT_EVERY == 0 {
+                let mut scratch = fresh_replay_chain();
+                scratch.state = c.state.clone();
+                scratch.hashes = c.hashes.clone();
+                let probe = mk(None);
+                let ph = block_hash_v03(&probe).expect("probe hash");
+                replay_row(&mut scratch, probe, ph, true, 0, &[]).expect("probe replay");
+                mk(Some(state_root_v03(&scratch.state)))
+            } else {
+                mk(None)
+            };
+            let bh = block_hash_v03(&blk).expect("hash");
+            replay_row(&mut c, blk.clone(), bh, true, 0, &[]).expect("replay");
+            prev = bh;
+            blocks.push(blk);
+        }
+        // the mint must exercise real schedule movement (guard against a
+        // degenerate flat schedule hollowing the exactness asserts)
+        let walk = |hh: u64| row_at(&c, hh).map(|r| r.header.ts).unwrap_or(0);
+        assert_ne!(
+            bits_for_height_v03(200, walk),
+            bits_for_height_v03(60, walk),
+            "the schedule actually moves on this chain"
+        );
+        let anchor_at = |dst: &mut Chain, h: u64| {
+            let b = &blocks[h as usize - 1];
+            dst.snapshot_anchor = Some(SnapshotAnchor {
+                height: h,
+                hash: block_hash_v03(b).expect("hash"),
+                ts: b.header.ts,
+                bits: b.header.bits,
+            });
+            dst.snapshot_at = Some(h);
+        };
+
+        // ---- truth table: unaligned anchor 160 (e0 = 180), rows 161..=200
+        let mut replica = fresh_replay_chain();
+        replica.rows = c.rows[160..].to_vec();
+        replica.hashes = c.hashes[160..].to_vec();
+        anchor_at(&mut replica, 160);
+        // boundaries ≤ 160 covered; 180 row-held → the tip passes
+        assert_eq!(retarget_epoch_history_held(&replica, 201, Some(160)), None);
+        // beyond the held tail: the first unheld boundary is the refusal
+        assert_eq!(retarget_epoch_history_held(&replica, 211, Some(160)), Some(210));
+        // a boundary inside (anchor, tip] is ROW-verified: a mid-tail cut
+        // (rows only from 181) refuses at exactly that boundary
+        let mut cut = fresh_replay_chain();
+        cut.rows = c.rows[180..].to_vec();
+        cut.hashes = c.hashes[180..].to_vec();
+        anchor_at(&mut cut, 160);
+        assert_eq!(retarget_epoch_history_held(&cut, 201, Some(160)), Some(180));
+        // no coverage (no anchor / not caught up) keeps the historical
+        // fail-closed refusal at the first boundary
+        assert_eq!(retarget_epoch_history_held(&replica, 201, None), Some(30));
+
+        // ---- splice exactness, unaligned anchor: the blind e0 adjustment
+        // rides row(181)'s carried bits — bit-identical with the full walk
+        for h in 161..=200u64 {
+            assert_eq!(
+                anchored_bits(&replica, h),
+                Some(bits_for_height_v03(h, walk)),
+                "splice == genesis walk at h={h} (unaligned anchor 160)"
+            );
+        }
+        // ---- splice exactness, boundary-aligned anchor 150 (e0 == anchor):
+        // the same uniform recovery (row(e0+1) = row(151)), and the first
+        // window above the anchor reads the pinned anchor ts
+        let mut aligned = fresh_replay_chain();
+        aligned.rows = c.rows[150..].to_vec();
+        aligned.hashes = c.hashes[150..].to_vec();
+        anchor_at(&mut aligned, 150);
+        for h in 151..=200u64 {
+            assert_eq!(
+                anchored_bits(&aligned, h),
+                Some(bits_for_height_v03(h, walk)),
+                "splice == genesis walk at h={h} (aligned anchor 150)"
+            );
+        }
+        // ---- None, never fabrication: rows missing below the needed
+        // boundary
+        let mut hole = fresh_replay_chain();
+        hole.rows = c.rows[181..].to_vec();
+        hole.hashes = c.hashes[181..].to_vec();
+        anchor_at(&mut hole, 150);
+        assert_eq!(anchored_bits(&hole, 200), None);
+        // ---- the tracker ignores a chain without a snapshot anchor
+        let mut plain = fresh_replay_chain();
+        plain.rows = c.rows[199..].to_vec();
+        plain.hashes = c.hashes[199..].to_vec();
+        let plain_tail = plain.rows.last().unwrap().hash;
+        catchup_on_tip(&mut plain, 200, plain_tail);
+        assert_eq!(
+            plain.catchup,
+            Default::default(),
+            "no anchor: nothing tracked, nothing promoted"
+        );
     }
 
     /// Pin 4 (the reorg write face): even a zero-rollback plan that
