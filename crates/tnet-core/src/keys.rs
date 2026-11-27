@@ -346,6 +346,273 @@ pub fn verify_v02(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     pk.verify(msg, &sig_arr, CTX_V02)
 }
 
+// ---------------- vr (verify-response) challenge signatures — batch 34z-35 ----------------
+//
+// ONE-implementation contract (dispatcher ruling, 34z-35 §1.1): the miner
+// SIGNS and the ordering VERIFIES through THESE functions — the preimage
+// builder is shared, never duplicated across the two binaries (a second
+// implementation would be a drift surface on the one byte string that
+// attributes a verify verdict to a key).
+
+/// Domain-separation string for verify-response signatures. Sits at the head
+/// of every preimage, so a signature made for one purpose can never verify
+/// under another (same discipline as `pow_seed_with_domain`'s DOM string).
+pub const DOM_VR_SIG_V1: &[u8] = b"vidi/test/v0/verify-sig/v1";
+
+/// The exact fields a verify verdict binds: the delegated REQUEST (seed,
+/// nonce, height, miner — a signature cannot be transplanted onto another
+/// block or another requesting node) and the FULL VERDICT (ok + toks +
+/// logits_digest + pow_digest + prompt_sha — a LYING vote, including a lying
+/// rejection, is attributable to its key, batch 34z-34 §4).
+pub struct VrSignFields<'a> {
+    pub seed: &'a [u8; 32],
+    pub nonce: u64,
+    pub height: u64,
+    pub miner: &'a [u8; 33],
+    pub ok: bool,
+    /// ok=true: EXACTLY 4 token ids. ok=false: this field is IGNORED and the
+    /// preimage carries four zero i64s (both sides through the same builder).
+    pub toks: &'a [i64],
+    /// ok=true: 64-hex sha256 of the logits; decoded to 32 raw bytes (decode
+    /// failure = construction error, fail-closed). ok=false: ignored, zeroed.
+    pub logits_digest_hex: &'a str,
+    /// ok=true: 64-hex pow digest. ok=false: ignored, zeroed.
+    pub pow_digest_hex: &'a str,
+    /// ok=true: 64-hex prompt sha. ok=false: ignored, zeroed.
+    pub prompt_sha_hex: &'a str,
+}
+
+fn vr_hex32(field: &str, name: &str) -> Result<[u8; 32], String> {
+    let b = crate::tx::hex_to_bytes(field)
+        .map_err(|e| format!("vr sig {name} hex: {e}"))?;
+    <[u8; 32]>::try_from(b).map_err(|_| format!("vr sig {name} not 32B"))
+}
+
+/// Build the signed byte string. ok=false pins toks/digests to ZEROES through
+/// the same code path on both sides — a rejection vote is fully bound by
+/// (request, ok) alone, by construction.
+pub fn vr_sig_preimage(f: &VrSignFields) -> Result<Vec<u8>, String> {
+    let mut b = Vec::with_capacity(DOM_VR_SIG_V1.len() + 32 + 8 + 8 + 33 + 1 + 32 + 96);
+    b.extend_from_slice(DOM_VR_SIG_V1);
+    b.extend_from_slice(f.seed);
+    b.extend_from_slice(&f.nonce.to_le_bytes());
+    b.extend_from_slice(&f.height.to_le_bytes());
+    b.extend_from_slice(f.miner);
+    b.push(u8::from(f.ok));
+    if f.ok {
+        if f.toks.len() != 4 {
+            return Err(format!(
+                "vr sig toks holds {} entries, exactly 4 required",
+                f.toks.len()
+            ));
+        }
+        for t in f.toks {
+            b.extend_from_slice(&t.to_le_bytes());
+        }
+        b.extend_from_slice(&vr_hex32(f.logits_digest_hex, "logits_digest")?);
+        b.extend_from_slice(&vr_hex32(f.pow_digest_hex, "pow_digest")?);
+        b.extend_from_slice(&vr_hex32(f.prompt_sha_hex, "prompt_sha")?);
+    } else {
+        b.extend_from_slice(&[0u8; 32]); // toks slot (4 x i64 LE, zeroed)
+        b.extend_from_slice(&[0u8; 32]); // logits_digest slot
+        b.extend_from_slice(&[0u8; 32]); // pow_digest slot
+        b.extend_from_slice(&[0u8; 32]); // prompt_sha slot
+    }
+    Ok(b)
+}
+
+/// Miner side: sign the verdict (deterministic ML-DSA-87 under CTX_V03).
+pub fn vr_sig_sign(sk: &[u8], f: &VrSignFields) -> Result<Vec<u8>, String> {
+    sign(sk, &vr_sig_preimage(f)?)
+}
+
+/// Ordering side: verify the verdict against the claimed public key. Pure
+/// boolean like [`verify`] — the caller supplies the pk it wants to hold
+/// accountable (after its own addr_of_pk(pk) == miner binding check).
+pub fn vr_sig_verify(pk: &[u8], f: &VrSignFields, sig: &[u8]) -> bool {
+    match vr_sig_preimage(f) {
+        Ok(msg) => verify(pk, &msg, sig),
+        Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod vr_sig_tests {
+    use super::*;
+
+    fn ok_fields<'a>(
+        seed: &'a [u8; 32],
+        nonce: u64,
+        height: u64,
+        miner: &'a [u8; 33],
+        toks: &'a [i64],
+        lg: &'a str,
+        pw: &'a str,
+        ps: &'a str,
+    ) -> VrSignFields<'a> {
+        VrSignFields {
+            seed,
+            nonce,
+            height,
+            miner,
+            ok: true,
+            toks,
+            logits_digest_hex: lg,
+            pow_digest_hex: pw,
+            prompt_sha_hex: ps,
+        }
+    }
+
+    /// 34z-35 pin §6-1 core: sign/verify roundtrip, then EVERY preimage field
+    /// tampered one at a time must break verification (the signature binds
+    /// the request AND the verdict, field by field).
+    #[test]
+    fn vr_sig_binds_request_and_verdict_field_by_field() {
+        let lg = "11".repeat(32);
+        let pw = "22".repeat(32);
+        let ps = "33".repeat(32);
+        let seed = [7u8; 32];
+        let miner = [9u8; 33];
+        let toks = [35i64, 544, 863, 1773];
+        let (sk, pk) = keypair_from_seed(&[3u8; 32]);
+        let f = ok_fields(&seed, 42, 7, &miner, &toks, &lg, &pw, &ps);
+        let sig = vr_sig_sign(&sk, &f).expect("sign");
+        assert!(vr_sig_verify(&pk, &f, &sig), "honest verdict verifies");
+
+        // request-side tampering (a signature transplanted onto another
+        // block or another miner must fail)
+        let seed2 = [8u8; 32];
+        assert!(!vr_sig_verify(
+            &pk,
+            &ok_fields(&seed2, 42, 7, &miner, &toks, &lg, &pw, &ps),
+            &sig
+        ));
+        assert!(!vr_sig_verify(
+            &pk,
+            &ok_fields(&seed, 43, 7, &miner, &toks, &lg, &pw, &ps),
+            &sig
+        ));
+        assert!(!vr_sig_verify(
+            &pk,
+            &ok_fields(&seed, 42, 8, &miner, &toks, &lg, &pw, &ps),
+            &sig
+        ));
+        let miner2 = [10u8; 33];
+        assert!(!vr_sig_verify(
+            &pk,
+            &ok_fields(&seed, 42, 7, &miner2, &toks, &lg, &pw, &ps),
+            &sig
+        ));
+
+        // verdict-side tampering (a lying verdict cannot ride a real key's
+        // signature)
+        let toks2 = [35i64, 544, 864, 1773];
+        assert!(!vr_sig_verify(
+            &pk,
+            &ok_fields(&seed, 42, 7, &miner, &toks2, &lg, &pw, &ps),
+            &sig
+        ));
+        let lg2 = "44".repeat(32);
+        let pw2 = "23".repeat(32);
+        let ps2 = "34".repeat(32);
+        let mut flipped = VrSignFields {
+            seed: &seed,
+            nonce: 42,
+            height: 7,
+            miner: &miner,
+            ok: true,
+            toks: &toks,
+            logits_digest_hex: &lg2,
+            pow_digest_hex: &pw,
+            prompt_sha_hex: &ps,
+        };
+        assert!(!vr_sig_verify(&pk, &flipped, &sig), "logits_digest flip");
+        flipped.logits_digest_hex = &lg;
+        flipped.pow_digest_hex = &pw2;
+        assert!(!vr_sig_verify(&pk, &flipped, &sig), "pow_digest flip");
+        flipped.pow_digest_hex = &pw;
+        flipped.prompt_sha_hex = &ps2;
+        assert!(!vr_sig_verify(&pk, &flipped, &sig), "prompt_sha flip");
+    }
+
+    /// ok=false votes are bound by (request, ok) alone — both sides see the
+    /// same zeroed verdict slot, and an ok=true preimage never verifies as
+    /// ok=false (the verdict flip IS the preimage flip).
+    #[test]
+    fn vr_sig_rejection_votes_are_bound_too() {
+        let seed = [7u8; 32];
+        let miner = [9u8; 33];
+        let (sk, pk) = keypair_from_seed(&[4u8; 32]);
+        let rej = VrSignFields {
+            seed: &seed,
+            nonce: 1,
+            height: 2,
+            miner: &miner,
+            ok: false,
+            toks: &[],
+            logits_digest_hex: "",
+            pow_digest_hex: "",
+            prompt_sha_hex: "",
+        };
+        let sig = vr_sig_sign(&sk, &rej).expect("sign rejection");
+        assert!(vr_sig_verify(&pk, &rej, &sig));
+        // same rejection for a different height must not verify
+        let rej2 = VrSignFields {
+            seed: &seed,
+            nonce: 1,
+            height: 3,
+            miner: &miner,
+            ok: false,
+            toks: &[],
+            logits_digest_hex: "",
+            pow_digest_hex: "",
+            prompt_sha_hex: "",
+        };
+        assert!(!vr_sig_verify(&pk, &rej2, &sig));
+        // ok=false with garbage hex fields constructs identically (fields ignored)
+        let rej3 = VrSignFields {
+            seed: &seed,
+            nonce: 1,
+            height: 2,
+            miner: &miner,
+            ok: false,
+            toks: &[1, 2, 3],
+            logits_digest_hex: "zz",
+            pow_digest_hex: "",
+            prompt_sha_hex: "not-hex",
+        };
+        assert_eq!(vr_sig_preimage(&rej).unwrap(), vr_sig_preimage(&rej3).unwrap());
+        // ok=true with a bad hex field is a CONSTRUCTION error (fail-closed),
+        // never a silently-zeroed signature
+        let bad = VrSignFields {
+            seed: &seed,
+            nonce: 1,
+            height: 2,
+            miner: &miner,
+            ok: true,
+            toks: &[1, 2, 3, 4],
+            logits_digest_hex: "zz",
+            pow_digest_hex: &"22".repeat(32),
+            prompt_sha_hex: &"33".repeat(32),
+        };
+        assert!(vr_sig_preimage(&bad).is_err());
+        assert!(vr_sig_sign(&sk, &bad).is_err());
+        // ok=true with a wrong toks count is a construction error too
+        let badcnt = VrSignFields {
+            seed: &seed,
+            nonce: 1,
+            height: 2,
+            miner: &miner,
+            ok: true,
+            toks: &[1, 2, 3],
+            logits_digest_hex: &"11".repeat(32),
+            pow_digest_hex: &"22".repeat(32),
+            prompt_sha_hex: &"33".repeat(32),
+        };
+        assert!(vr_sig_preimage(&badcnt).is_err());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
