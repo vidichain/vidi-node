@@ -517,6 +517,18 @@ struct Chain {
     /// here is dead while `vouches_active_at` is false (shipped height None).
     expected_committees: BTreeMap<u64, Vec<[u8; 33]>>,
     vouch_participation: BTreeMap<[u8; 33], Participation>,
+    /// 34z-37 (pack report): node-local record of the running-pack digest each
+    /// miner CLAIMS, keyed by address — pure observation, the same cache
+    /// philosophy as [`Chain::vouch_participation`]: not consensus state,
+    /// never enters StateV03/state_root, not rebuilt by ledger replay, fresh
+    /// at every boot and reset by a reorg rebuild. Rows enter ONLY through
+    /// attributable signed claims (the miner's ML-DSA-87 signature over
+    /// (addr, digest, height)) that rode verify responses this node itself
+    /// requested — coverage is therefore "miners this node asked to verify",
+    /// never the whole fleet, and the claim is self-reported (the node never
+    /// verified the miner actually RUNS the claimed pack). Bounded:
+    /// least-recently-seen evicts past [`PACK_REPORT_CAP`].
+    pack_reports: BTreeMap<[u8; 33], PackReport>,
     /// 34z-18: this node runs the pruned retention profile — bodies outside
     /// the tail window are dropped at checkpoint cadence, a rolling snapshot
     /// marker is maintained, and boot requires that marker (head-only
@@ -617,6 +629,32 @@ struct Participation {
 /// otherwise grow the map without limit). At cap, the least-recently-active
 /// rows evict (see [`Participation::last_height`]).
 const VOUCH_PARTICIPATION_CAP: usize = 4096;
+
+/// 34z-37 (pack report): one address's self-reported running-pack claim (see
+/// [`Chain::pack_reports`]). `first_seen_h` is the row's birth height (the
+/// first attributable claim from this address) and never moves; a CHANGED
+/// digest (the miner swapped packs) replaces the claim and only `last_seen_h`
+/// moves — staleness reads off `last_seen_h` at display, nothing more is
+/// stored (the 34j-C1c rule: derive at display, store the minimum).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PackReport {
+    /// the 64-hex wq digest of the pack the miner claims to run (the signed
+    /// claim, verbatim — the tensor-level fingerprint, NOT the models'
+    /// file-set manifest digest; the two layers are pinned distinct in
+    /// kernels-ref's pack_face_layers test)
+    digest: String,
+    /// height of the first attributable claim (row birth; never moves)
+    first_seen_h: u64,
+    /// height of the latest attributable claim (the freshness key)
+    last_seen_h: u64,
+}
+
+/// 34z-37: the pack-report table's address cap — the same bound philosophy
+/// as [`VOUCH_PARTICIPATION_CAP`] (entries are only ever created by
+/// attributable verify responses, but a churning fleet could otherwise grow
+/// the map without limit). At cap, the least-recently-seen rows evict (ties
+/// fall to BTreeMap address order — deterministic either way).
+const PACK_REPORT_CAP: usize = 4096;
 
 impl Chain {
     /// Tip height read off the last held block's own header — NOT the row
@@ -1161,6 +1199,7 @@ fn fresh_replay_chain() -> Chain {
         fee_prev_weight: 0,
         expected_committees: BTreeMap::new(),
         vouch_participation: BTreeMap::new(),
+        pack_reports: BTreeMap::new(),
         hash_to_height: HashMap::new(),
         catchup: Default::default(),
     }
@@ -2203,6 +2242,7 @@ fn install_snapshot_marker(data: &Path) -> Chain {
         prunable_pending: None,
         expected_committees: BTreeMap::new(),
         vouch_participation: BTreeMap::new(),
+        pack_reports: BTreeMap::new(),
         hash_to_height: HashMap::new(),
         // 34z-28: a fresh snapshot install starts UNCAUGHT (the flag fires
         // only after the tail converges and the TIP exchanges confirm it)
@@ -3612,14 +3652,25 @@ fn accept_block(
     };
     state_transition(&mut proj, b, &releases, &offenders)?;
     let gpu_flag = if !skip_gpu && mode.is_ordering_family() {
-        gpu_recompute(
+        let mut pack_obs: Vec<PackObservation> = Vec::new();
+        let gpu = gpu_recompute(
             b,
             miner_rpc,
             hit_verify_rpc,
             verify_pool,
             verify_map,
             verify_committee,
-        )?;
+            &mut pack_obs,
+        );
+        // 34z-37: attributable pack claims fold under the lock BEFORE the
+        // verdict lands — a recorded claim survives a final GPU reject (the
+        // claim is about the pack, not the verdict). The stamp height is the
+        // candidate's own height, the exact value the verify request carried.
+        if !pack_obs.is_empty() {
+            let mut c = lock_ok(chain);
+            fold_pack_reports(&mut c, pack_obs, b.header.height);
+        }
+        gpu?;
         true
     } else {
         false
@@ -3667,6 +3718,12 @@ fn skip_gpu_env() -> bool {
 ///   Any SIGNED reject vote is a final, attributable rejection. Two PASS
 ///   votes that disagree (impossible under bit-exact recompute) are the
 ///   divergence sentinel — a loud final reject.
+/// - **Pack claim** (34z-37, additive): a response may carry a signed
+///   `vr.pack` claim (the miner's running-pack fingerprint). Attributable
+///   claims are lifted into the caller's observation sink and folded into
+///   [`Chain::pack_reports`] — extraction is read-only and NEVER alters the
+///   verdict path: an absent or unverifiable claim is a silent skip (the
+///   observation face is not the enforcement face).
 fn gpu_recompute(
     b: &BlockV03,
     miner_rpc: &str,
@@ -3674,6 +3731,7 @@ fn gpu_recompute(
     verify_pool: &[String],
     verify_map: &std::collections::HashMap<[u8; 33], VerifyMapEntry>,
     verify_committee: usize,
+    pack_sink: &mut Vec<PackObservation>,
 ) -> Result<(), String> {
     let req = serde_json::json!({
         "verify": {
@@ -3709,6 +3767,11 @@ fn gpu_recompute(
             match rpc_call_verify(ep, &req) {
                 Ok(r) => {
                     check_vr_signature(&r, b, expected_pk_for(ep, verify_map))?;
+                    // 34z-37: attribution passed — lift the pack claim if the
+                    // response carries one (the claim is about the pack, not
+                    // the verdict; recorded after the verdict's attribution
+                    // gate per the same trust boundary)
+                    record_pack_claim(pack_sink, &r, b, ep, verify_map);
                     resp = Some(r);
                     break;
                 }
@@ -3773,10 +3836,17 @@ fn gpu_recompute(
                 Ok(resp) => match classify_vote(&resp, b, expected_pk_for(&ep, verify_map))? {
                     Vote::Pass(v) => {
                         println!("verify delegate: {ep} SIGNED PASS vote ({}/{})", votes.len() + 1, verify_committee);
+                        // 34z-37: attribution passed inside classify_vote —
+                        // lift the pack claim too (verdict-independent fact)
+                        record_pack_claim(pack_sink, &resp, b, &ep, verify_map);
                         votes.push(v);
                     }
                     Vote::Reject(err) => {
-                        // a SIGNED rejection is final AND attributable
+                        // a SIGNED rejection is final AND attributable — the
+                        // pack claim rides it as well: the claim is about the
+                        // pack, not about the verdict, and it was recorded
+                        // BEFORE the final reject propagates
+                        record_pack_claim(pack_sink, &resp, b, &ep, verify_map);
                         println!("verify delegate: {ep} SIGNED reject vote — final: {err}");
                         return Err(err);
                     }
@@ -4002,6 +4072,118 @@ fn expected_pk_for<'a>(
         .values()
         .find(|e| e.endpoint == ep)
         .map(|e| e.pk.as_slice())
+}
+
+/// 34z-37 (pack report): one attributable running-pack claim lifted off a
+/// verify response (channel A: the additive `vr.pack` key). The height is
+/// NOT carried here — every claim in one recompute rides the same request,
+/// and the fold stamps it from `b.header.height`, the exact value the
+/// request body built in [`gpu_recompute`] carried (single source; the
+/// miner signed that same value on its side).
+struct PackObservation {
+    addr: [u8; 33],
+    digest_hex: String,
+}
+
+/// 34z-37: extract and verify a signed pack report from a verify response.
+/// The claim must verify under ML-DSA-87 against the SAME attribution the
+/// verdict used — the endpoint's registered pk when it is in the verify
+/// map, else the legacy self-bind (the response's own `vr.pk` must derive
+/// the hit miner's address; the same two-form rule [`check_vr_signature`]
+/// applies). The height is the request's own height, so a report signed for
+/// any other height fails here — an old report cannot replay as fresh.
+/// Absent key = a pre-34z-37 miner (or an unattributable response): None,
+/// no error, zero accept-path effect of any kind — the pack face is pure
+/// observation, never enforcement (a claim that fails verification is worth
+/// exactly nothing and is dropped silently).
+fn pack_observation_of(
+    resp: &serde_json::Value,
+    b: &BlockV03,
+    ep: &str,
+    verify_map: &std::collections::HashMap<[u8; 33], VerifyMapEntry>,
+) -> Option<PackObservation> {
+    let digest_hex = resp["vr"]["pack"]["digest"].as_str()?;
+    let sig_hex = resp["vr"]["pack"]["sig"].as_str()?;
+    let (pk, addr) = match verify_map.iter().find(|(_, e)| e.endpoint == ep) {
+        Some((a, e)) => (e.pk.clone(), *a),
+        None => {
+            let pk_hex = resp["vr"]["pk"].as_str()?;
+            let pk = tnet_core::tx::hex_to_bytes(pk_hex).ok()?;
+            let addr = tnet_core::v03::addr_bytes_of_pk(&pk);
+            if addr != b.header.miner {
+                return None;
+            }
+            (pk, addr)
+        }
+    };
+    let sig = tnet_core::tx::hex_to_bytes(sig_hex).ok()?;
+    let f = tnet_core::keys::PackReportFields {
+        addr: &addr,
+        digest_hex,
+        height: b.header.height,
+    };
+    if !tnet_core::keys::pack_report_verify(&pk, &f, &sig) {
+        return None;
+    }
+    Some(PackObservation {
+        addr,
+        digest_hex: digest_hex.to_string(),
+    })
+}
+
+/// 34z-37: extract → record → one honest log line. Called ONLY at sites
+/// that already passed attribution (legacy: after [`check_vr_signature`];
+/// committee: the signed Pass/Reject arms of [`classify_vote`] — an unsigned
+/// response records nothing, per the same vote-rights rule). A claim that
+/// cannot be attributed is dropped silently: the observation face is not
+/// the enforcement face.
+fn record_pack_claim(
+    sink: &mut Vec<PackObservation>,
+    resp: &serde_json::Value,
+    b: &BlockV03,
+    ep: &str,
+    verify_map: &std::collections::HashMap<[u8; 33], VerifyMapEntry>,
+) {
+    if let Some(o) = pack_observation_of(resp, b, ep, verify_map) {
+        println!(
+            "verify delegate: {ep} pack claim recorded ({}…)",
+            &o.digest_hex[..16]
+        );
+        sink.push(o);
+    }
+}
+
+/// 34z-37: fold attributable pack claims into the L1 table (caller holds the
+/// chain lock). The row reads "the pack this address currently claims to
+/// run": a changed digest replaces the claim; `last_seen_h` moves to this
+/// fold's height in both cases; the row's birth height never moves. Bounded
+/// by [`PACK_REPORT_CAP`] with the vouch_participation eviction shape
+/// (least-recently-seen first, address order breaking ties).
+fn fold_pack_reports(c: &mut Chain, obs: Vec<PackObservation>, h: u64) {
+    for o in obs {
+        let e = c.pack_reports.entry(o.addr).or_insert_with(|| PackReport {
+            digest: String::new(),
+            first_seen_h: h,
+            last_seen_h: h,
+        });
+        if e.digest != o.digest_hex {
+            e.digest = o.digest_hex.clone();
+        }
+        e.last_seen_h = h;
+    }
+    while c.pack_reports.len() > PACK_REPORT_CAP {
+        let victim = c
+            .pack_reports
+            .iter()
+            .min_by_key(|(_, r)| r.last_seen_h)
+            .map(|(a, _)| *a);
+        match victim {
+            Some(a) => {
+                c.pack_reports.remove(&a);
+            }
+            None => break,
+        }
+    }
 }
 
 /// V2-3 endpoint chain (pure, unit-tested): hit-carried primary, the
@@ -6611,6 +6793,7 @@ fn execute_reorg(
         // re-accumulates from its own commits (advisory signal, not state)
         expected_committees: BTreeMap::new(),
         vouch_participation: BTreeMap::new(),
+        pack_reports: BTreeMap::new(),
         hash_to_height: rebuilt.hash_to_height,
         // 34z-28: the promotion flag resets with the rebuild — the fork
         // resolution is exactly the authority-override face, and the TIP
@@ -7053,6 +7236,26 @@ struct ParticipationStatusRow {
     missed: u64,
 }
 
+/// 34z-37: one {"status"} row of the node-local pack-report table (see
+/// [`Chain::pack_reports`]). Same shape philosophy as
+/// [`ParticipationStatusRow`]: gathered under the chain lock in address byte
+/// order, nothing derived or embellished — the row IS the signed claim, and
+/// the segment's note says what that is worth.
+struct PackReportStatusRow {
+    addr: String,
+    digest: String,
+    first_seen_h: u64,
+    last_seen_h: u64,
+}
+
+/// 34z-37: the honest label that rides every {"status"} pack_reports segment
+/// — the claim is signed (attributable to a key) but SELF-REPORTED: the node
+/// never verified that the miner actually runs the claimed pack, and the
+/// coverage is the miners this node asked to verify. Wording per the 34z-37
+/// 刀② design doc §2/§5 (self-reported vs anchored are kept apart; the words
+/// never mix).
+const PACK_REPORTS_NOTE: &str = "self-reported and unverified: each digest is the miner's own signed claim about the pack it runs, not a node-verified fact; coverage = miners this node asked to verify; never a consensus input";
+
 /// Everything the {"status"} snapshot needs, gathered by the thin RPC shell
 /// so the projection itself stays a pure function: unit-testable without
 /// sockets, locks, a live chain or a clock.
@@ -7092,6 +7295,10 @@ struct StatusInputs<'a> {
     /// 34j-C1c: the node-local vouch participation rows, gathered under the
     /// chain lock. Additive: empty until vouches activate.
     vouch_participation: Vec<ParticipationStatusRow>,
+    /// 34z-37: the node-local pack-report rows, gathered under the chain
+    /// lock. Additive: empty until a miner carries a signed pack claim on a
+    /// verify response this node requested.
+    pack_reports: Vec<PackReportStatusRow>,
     /// 34z-18 (D-g4, additive key): the earliest FULL-record height — every
     /// block below it is head-only on this node. 0 = nothing pruned yet.
     /// Identity/observability only, never a consensus input.
@@ -7193,6 +7400,26 @@ fn status_snapshot(i: &StatusInputs<'_>) -> serde_json::Value {
                     })
                 })
                 .collect::<Vec<serde_json::Value>>(),
+            // 34z-37: node-local pack reports — additive segment, rows in
+            // address byte order, each row the miner's SIGNED claim about
+            // the pack it runs. Self-reported and unverified by
+            // construction; the note says so on every response (the
+            // self-reported/anchored words never mix).
+            "pack_reports": {
+                "note": PACK_REPORTS_NOTE,
+                "rows": i
+                    .pack_reports
+                    .iter()
+                    .map(|r| {
+                        serde_json::json!({
+                            "addr": r.addr,
+                            "digest": r.digest,
+                            "first_seen_h": r.first_seen_h,
+                            "last_seen_h": r.last_seen_h,
+                        })
+                    })
+                    .collect::<Vec<serde_json::Value>>(),
+            },
         }
     })
 }
@@ -7897,7 +8124,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                         // its fans stay empty). `uptime_secs`: process-
                         // local Instant taken once in main — no wall
                         // clock, no persisted state.
-                        let (tip_height, tip_hash, mempool_len, slashing, state_root, state_root_height, base_fee, base_fee_next, vouch_participation, pruned_before) = {
+                        let (tip_height, tip_hash, mempool_len, slashing, state_root, state_root_height, base_fee, base_fee_next, vouch_participation, pack_reports, pruned_before) = {
                             let c = lock_ok(&ctx.chain);
                             // 31b-a: retained headers only — no recompute
                             let (state_root, state_root_height) =
@@ -7916,6 +8143,19 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                                     missed: p.expected.saturating_sub(p.vouched),
                                 })
                                 .collect();
+                            // 34z-37: the pack-report rows gather under the
+                            // same lock, address byte order, the signed
+                            // claim verbatim
+                            let pack_reports: Vec<PackReportStatusRow> = c
+                                .pack_reports
+                                .iter()
+                                .map(|(a, r)| PackReportStatusRow {
+                                    addr: hexs(a),
+                                    digest: r.digest.clone(),
+                                    first_seen_h: r.first_seen_h,
+                                    last_seen_h: r.last_seen_h,
+                                })
+                                .collect();
                             (
                                 c.tip_height(),
                                 c.tip_hash(),
@@ -7926,6 +8166,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                                 base_fee,
                                 base_fee_next,
                                 vouch_participation,
+                                pack_reports,
                                 c.pruned_before,
                             )
                         };
@@ -7961,6 +8202,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                             base_fee,
                             base_fee_next,
                             vouch_participation,
+                            pack_reports,
                             pruned_before,
                         })
                     }
@@ -10239,6 +10481,8 @@ mod e5_status_tests {
             base_fee_next: 0,
             // 34j-C1c: the participation face is additive — empty by default
             vouch_participation: vec![],
+            // 34z-37: the pack-report face is additive — empty by default
+            pack_reports: vec![],
         }
     }
 
@@ -10294,6 +10538,7 @@ mod e5_status_tests {
             fee_prev_weight: 0,
             expected_committees: BTreeMap::new(),
             vouch_participation: BTreeMap::new(),
+        pack_reports: BTreeMap::new(),
             hash_to_height: HashMap::new(),
             catchup: Default::default(),
         };
@@ -10323,6 +10568,7 @@ mod e5_status_tests {
             fee_prev_weight: 0,
             expected_committees: BTreeMap::new(),
             vouch_participation: BTreeMap::new(),
+        pack_reports: BTreeMap::new(),
             hash_to_height: HashMap::new(),
             catchup: Default::default(),
         };
@@ -10550,6 +10796,10 @@ mod e5_status_tests {
             // additive, always present (identity key, never a consensus
             // input)
             "pruned_before",
+            // 34z-37: the node-local pack-report segment joins the set —
+            // additive, always present ({note, rows}), self-reported and
+            // labeled as such on every response
+            "pack_reports",
         ] {
             assert!(
                 st.contains_key(k),
@@ -10557,10 +10807,11 @@ mod e5_status_tests {
                 st.keys().collect::<Vec<_>>()
             );
         }
-        // 34j-C1c/34z-16/34z-18: the participation face, the WAL disk face
-        // and the pruned boundary join the key set (17 keys) — additive,
-        // the pre-existing keys keep their names and order
-        assert_eq!(st.len(), 17, "exactly these keys, no churn");
+        // 34j-C1c/34z-16/34z-18/34z-37: the participation face, the WAL disk
+        // face, the pruned boundary and the pack-report segment join the key
+        // set (18 keys) — additive, the pre-existing keys keep their names
+        // and order
+        assert_eq!(st.len(), 18, "exactly these keys, no churn");
         // 34z-18: the boundary renders verbatim from the input
         assert_eq!(
             v.pointer("/status/pruned_before")
@@ -12460,6 +12711,7 @@ mod fee_schedule_tests {
             fee_prev_weight: 0,
             expected_committees: BTreeMap::new(),
             vouch_participation: BTreeMap::new(),
+        pack_reports: BTreeMap::new(),
             hash_to_height: HashMap::new(),
             catchup: Default::default(),
         };
@@ -12512,6 +12764,7 @@ mod mempool_fee_floor_tests {
             fee_prev_weight: 0,
             expected_committees: BTreeMap::new(),
             vouch_participation: BTreeMap::new(),
+        pack_reports: BTreeMap::new(),
             hash_to_height: HashMap::new(),
             catchup: Default::default(),
         }
@@ -12909,6 +13162,7 @@ mod block_index_tests {
             fee_prev_weight: 0,
             expected_committees: BTreeMap::new(),
             vouch_participation: BTreeMap::new(),
+        pack_reports: BTreeMap::new(),
             hash_to_height: HashMap::new(),
             catchup: Default::default(),
         };
@@ -12974,6 +13228,7 @@ mod vouch_gossip_tests {
             fee_prev_weight: 0,
             expected_committees: BTreeMap::new(),
             vouch_participation: BTreeMap::new(),
+        pack_reports: BTreeMap::new(),
             hash_to_height: HashMap::new(),
             catchup: Default::default(),
         }
@@ -13142,6 +13397,7 @@ mod vouch_acceptance_tests {
             fee_prev_weight: 0,
             expected_committees: BTreeMap::new(),
             vouch_participation: BTreeMap::new(),
+        pack_reports: BTreeMap::new(),
             hash_to_height: HashMap::new(),
             catchup: Default::default(),
         }
@@ -13438,6 +13694,7 @@ mod vouch_participation_tests {
             fee_prev_weight: 0,
             expected_committees: BTreeMap::new(),
             vouch_participation: BTreeMap::new(),
+        pack_reports: BTreeMap::new(),
             hash_to_height: HashMap::new(),
             catchup: Default::default(),
         };
@@ -13727,6 +13984,7 @@ mod gov_tx_tests {
             fee_prev_weight: 0,
             expected_committees: BTreeMap::new(),
             vouch_participation: BTreeMap::new(),
+        pack_reports: BTreeMap::new(),
             hash_to_height: HashMap::new(),
             catchup: Default::default(),
         }
@@ -15757,6 +16015,350 @@ mod pruned_node_tests {
 
 
 // ---------------- 34z-35 verify committee + vr signature pins ----------------
+
+/// 34z-37 (pack report): the node-side observation face, mirrored on the
+/// vouch_participation tests (structure) and the verify_committee_sig_tests
+/// (response shapes). The helpers here are mod-private copies — the sig
+/// tests' builders are mod-private by the same precedent.
+#[cfg(test)]
+mod pack_report_tests {
+    use super::*;
+    use tnet_core::keys;
+    use tnet_core::v03::{addr_bytes_of_pk, assemble_block};
+    use tnet_core::START_BITS;
+
+    fn digest_hex() -> String {
+        "ab".repeat(32)
+    }
+
+    /// A wide-tag address so the cap test can mint hundreds of distinct
+    /// rows (bytes 1-2 carry the tag; mirrors the vouch tests' tag_addr).
+    fn tag_addr(tag: usize) -> [u8; 33] {
+        let mut a = [0u8; 33];
+        a[0] = 0x01;
+        a[1] = (tag >> 8) as u8;
+        a[2] = tag as u8;
+        a
+    }
+
+    fn plain_chain() -> Chain {
+        Chain {
+            rows: vec![],
+            hashes: vec![],
+            body_cache: Default::default(),
+            state: StateV03::default(),
+            mempool: vec![],
+            mempool_ids: HashSet::new(),
+            snapshot_at: None,
+            snapshot_anchor: None,
+            pruned: false,
+            pruned_before: 0,
+            prunable_body_bytes: 0,
+            prunable_pending: None,
+            vouch_buffer: Default::default(),
+            fee_prev_base: 0,
+            fee_prev_weight: 0,
+            expected_committees: BTreeMap::new(),
+            vouch_participation: BTreeMap::new(),
+            pack_reports: BTreeMap::new(),
+            hash_to_height: HashMap::new(),
+            catchup: Default::default(),
+        }
+    }
+
+    /// A test block whose miner IS the test key's address (the self-bind
+    /// rule needs the pk->addr identity to hold end to end; local minimal
+    /// assembly, same as the sig tests).
+    fn miner_block(miner_addr: [u8; 33]) -> BlockV03 {
+        let mut blk = assemble_block(
+            &AssembleParams {
+                height: 1,
+                prev: genesis_anchor().expect("genesis anchor"),
+                ts: now_s(),
+                bits: START_BITS as u8,
+                miner: miner_addr,
+                state_root: None,
+                base_fee: 0,
+                fee_burned: 0,
+            },
+            &BodyV03 { txs: vec![], seals: vec![], vouches: vec![] },
+        )
+        .expect("assemble block");
+        blk.header.miner = miner_addr;
+        blk.header.unit.toks = vec![7, 100, 200, 151_935];
+        blk.header.unit.logits_digest = [0x11u8; 32];
+        blk.header.unit.prompt_sha = [0x22u8; 32];
+        blk.header.unit.pow_digest = [0x33u8; 32];
+        blk.header.unit.nonce = 12345;
+        blk.header.unit.seed = pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
+        blk
+    }
+
+    /// Append a signed pack claim to a response (the miner-side wire shape:
+    /// {"vr": {..., "pack": {"digest", "height", "sig"}}}).
+    fn with_pack_claim(
+        resp: &mut serde_json::Value,
+        sk: &[u8],
+        pk: &[u8],
+        digest_hex: &str,
+        height: u64,
+    ) {
+        let addr = addr_bytes_of_pk(pk);
+        let f = keys::PackReportFields { addr: &addr, digest_hex, height };
+        let sig = keys::pack_report_sign(sk, &f).expect("pack report sign");
+        resp["vr"]["pack"] = serde_json::json!({
+            "digest": digest_hex,
+            "height": height,
+            "sig": hexs(&sig),
+        });
+    }
+
+    fn ep_map(
+        addr: &[u8; 33],
+        pk: &[u8],
+        endpoint: &str,
+    ) -> std::collections::HashMap<[u8; 33], VerifyMapEntry> {
+        let mut m = std::collections::HashMap::new();
+        m.insert(
+            *addr,
+            VerifyMapEntry {
+                pk: pk.to_vec(),
+                endpoint: endpoint.to_string(),
+            },
+        );
+        m
+    }
+
+    /// Missing key = a pre-34z-37 miner: None on both attribution forms,
+    /// zero errors, zero rows.
+    #[test]
+    fn missing_pack_key_is_graceful() {
+        let (sk, pk) = keys::keypair_from_seed(&[0xE1u8; 32]);
+        let addr = addr_bytes_of_pk(&pk);
+        let blk = miner_block(addr);
+        let mut resp = serde_json::json!({ "vr": { "ok": true, "pk": hexs(&pk), "sig": "00" } });
+        // registered form
+        let map = ep_map(&addr, &pk, "ep-a");
+        assert!(pack_observation_of(&resp, &blk, "ep-a", &map).is_none());
+        // self-bind form (empty map)
+        assert!(pack_observation_of(&resp, &blk, "ep-a", &std::collections::HashMap::new()).is_none());
+        // and the fold of nothing is nothing
+        let mut c = plain_chain();
+        fold_pack_reports(&mut c, vec![], 5);
+        assert!(c.pack_reports.is_empty(), "no claim, no row");
+    }
+
+    /// The self-bind form: an unregistered endpoint's claim must be signed
+    /// by the hit miner's own key; a tampered digest, a tampered signature,
+    /// or a claim signed for another height all drop silently.
+    #[test]
+    fn self_bind_verifies_and_tamper_drops() {
+        let (sk, pk) = keys::keypair_from_seed(&[0xE2u8; 32]);
+        let addr = addr_bytes_of_pk(&pk);
+        let blk = miner_block(addr);
+        let empty = std::collections::HashMap::new();
+        let mut resp = serde_json::json!({ "vr": { "ok": true, "pk": hexs(&pk), "sig": "00" } });
+        with_pack_claim(&mut resp, &sk, &pk, &digest_hex(), blk.header.height);
+        let o = pack_observation_of(&resp, &blk, "ep-a", &empty).expect("honest claim");
+        assert_eq!(o.addr, addr);
+        assert_eq!(o.digest_hex, digest_hex());
+
+        // tampered digest: the signature no longer covers the claim
+        resp["vr"]["pack"]["digest"] = serde_json::json!("cd".repeat(32));
+        assert!(pack_observation_of(&resp, &blk, "ep-a", &empty).is_none());
+        // restored digest, but signed for another height (replay face)
+        resp["vr"]["pack"]["digest"] = serde_json::json!(digest_hex());
+        let mut resp2 = resp.clone();
+        resp2["vr"]["pack"]["sig"] = serde_json::json!(hexs(&[0u8; 24]));
+        assert!(pack_observation_of(&resp2, &blk, "ep-a", &empty).is_none());
+        let mut resp3 = serde_json::json!({ "vr": { "ok": true, "pk": hexs(&pk), "sig": "00" } });
+        with_pack_claim(&mut resp3, &sk, &pk, &digest_hex(), blk.header.height + 1);
+        assert!(
+            pack_observation_of(&resp3, &blk, "ep-a", &empty).is_none(),
+            "a claim signed for another height cannot replay as fresh"
+        );
+    }
+
+    /// The registered form: attribution rides the MAP's pk, not the wire —
+    /// a claim signed by the registered key verifies even when vr.pk is
+    /// absent, and a claim signed by an unregistered key drops.
+    #[test]
+    fn registered_pk_attributes_the_claim() {
+        let (sk, pk) = keys::keypair_from_seed(&[0xE3u8; 32]);
+        let addr = addr_bytes_of_pk(&pk);
+        let blk = miner_block(addr);
+        let map = ep_map(&addr, &pk, "ep-a");
+        let mut resp = serde_json::json!({ "vr": { "ok": true } }); // no vr.pk at all
+        with_pack_claim(&mut resp, &sk, &pk, &digest_hex(), blk.header.height);
+        let o = pack_observation_of(&resp, &blk, "ep-a", &map).expect("map attribution");
+        assert_eq!(o.addr, addr);
+
+        // a claim signed by a DIFFERENT key cannot ride this endpoint
+        let (sk2, pk2) = keys::keypair_from_seed(&[0xE4u8; 32]);
+        let mut resp2 = serde_json::json!({ "vr": { "ok": true, "pk": hexs(&pk2), "sig": "00" } });
+        with_pack_claim(&mut resp2, &sk2, &pk2, &digest_hex(), blk.header.height);
+        assert!(
+            pack_observation_of(&resp2, &blk, "ep-a", &map).is_none(),
+            "an unregistered key's claim is not attributable"
+        );
+    }
+
+    /// Pass-shaped (ok=true) and Reject-shaped (ok=false) responses both
+    /// carry verifiable claims — the unit face of "both branches record"
+    /// (the call sites lift the claim in the signed Pass and signed Reject
+    /// arms and after the legacy attribution check, never on Unsigned).
+    #[test]
+    fn pass_and_reject_shapes_both_carry_claims() {
+        let (sk, pk) = keys::keypair_from_seed(&[0xE5u8; 32]);
+        let addr = addr_bytes_of_pk(&pk);
+        let blk = miner_block(addr);
+        let empty = std::collections::HashMap::new();
+        for ok in [true, false] {
+            let mut resp = serde_json::json!({
+                "vr": { "ok": ok, "err": serde_json::Value::Null, "pk": hexs(&pk), "sig": "00" }
+            });
+            with_pack_claim(&mut resp, &sk, &pk, &digest_hex(), blk.header.height);
+            let o = pack_observation_of(&resp, &blk, "ep-a", &empty)
+                .unwrap_or_else(|| panic!("ok={ok} response carries the claim"));
+            assert_eq!(o.addr, addr);
+        }
+    }
+
+    /// Row semantics: first_seen_h is the row's birth height and never
+    /// moves; a same-claim report moves last_seen_h; a CHANGED digest
+    /// replaces the claim and still only moves last_seen_h.
+    #[test]
+    fn fold_first_seen_never_moves() {
+        let mut c = plain_chain();
+        let a = tag_addr(1);
+        fold_pack_reports(&mut c, vec![PackObservation { addr: a, digest_hex: digest_hex() }], 5);
+        assert_eq!(c.pack_reports[&a].first_seen_h, 5);
+        assert_eq!(c.pack_reports[&a].last_seen_h, 5);
+        fold_pack_reports(&mut c, vec![PackObservation { addr: a, digest_hex: digest_hex() }], 9);
+        assert_eq!(c.pack_reports[&a].first_seen_h, 5, "birth height never moves");
+        assert_eq!(c.pack_reports[&a].last_seen_h, 9);
+        let swapped = "cd".repeat(32);
+        fold_pack_reports(
+            &mut c,
+            vec![PackObservation { addr: a, digest_hex: swapped.clone() }],
+            12,
+        );
+        assert_eq!(c.pack_reports[&a].digest, swapped, "changed claim replaces the digest");
+        assert_eq!(c.pack_reports[&a].first_seen_h, 5, "birth height still never moves");
+        assert_eq!(c.pack_reports[&a].last_seen_h, 12);
+        // a second address stays an independent row
+        let b = tag_addr(2);
+        fold_pack_reports(
+            &mut c,
+            vec![PackObservation { addr: b, digest_hex: digest_hex() }],
+            13,
+        );
+        assert_eq!(c.pack_reports.len(), 2);
+        assert_eq!(c.pack_reports[&b].first_seen_h, 13);
+    }
+
+    /// The cap: least-recently-seen evicts first; among equal last_seen_h
+    /// the address-order-first row goes (deterministic either way).
+    #[test]
+    fn cap_evicts_least_recently_seen() {
+        let mut c = plain_chain();
+        // CAP-2 rows with distinct, fresher stamps (10 .. 10+CAP-3)
+        for i in 0..(PACK_REPORT_CAP - 2) {
+            let a = tag_addr(i);
+            c.pack_reports.insert(
+                a,
+                PackReport {
+                    digest: digest_hex(),
+                    first_seen_h: 10 + i as u64,
+                    last_seen_h: 10 + i as u64,
+                },
+            );
+        }
+        // three rows tied at the OLDEST stamp, one seat over the cap — the
+        // single eviction must land in the tie and resolve it by address
+        // order
+        let tied = [tag_addr(50_000), tag_addr(50_001), tag_addr(50_002)];
+        for a in tied.iter() {
+            c.pack_reports.insert(
+                *a,
+                PackReport {
+                    digest: digest_hex(),
+                    first_seen_h: 5,
+                    last_seen_h: 5,
+                },
+            );
+        }
+        assert_eq!(c.pack_reports.len(), PACK_REPORT_CAP + 1);
+        fold_pack_reports(&mut c, vec![], 9_003);
+        assert_eq!(c.pack_reports.len(), PACK_REPORT_CAP, "the table sits at the cap");
+        // the tie fell to the address-order-first of the tied three
+        assert!(!c.pack_reports.contains_key(&tied[0]), "address-order-first evicts");
+        assert!(c.pack_reports.contains_key(&tied[1]));
+        assert!(c.pack_reports.contains_key(&tied[2]));
+        // untouched rows keep their stamps (exactly one eviction at +1)
+        assert!(c.pack_reports.contains_key(&tag_addr(0)));
+        assert!(c.pack_reports.contains_key(&tag_addr(PACK_REPORT_CAP - 3)));
+    }
+
+    /// The {"status"} segment: rows verbatim in address byte order, the
+    /// honest note on every response, empty-by-default additive shape.
+    #[test]
+    fn status_carries_the_pack_report_rows() {
+        let tip_hash: &'static [u8; 32] = &[0xab_u8; 32];
+        let mk = |pack_reports: Vec<PackReportStatusRow>| StatusInputs {
+            mode: Mode::Ordering,
+            tip_height: 7,
+            tip_hash,
+            state_root: None,
+            state_root_height: None,
+            mempool_len: 5,
+            mempool_wal_bytes: Some(16_430),
+            pruned_before: 7,
+            peers: 2,
+            uptime_secs: 3601,
+            gpu_skip: false,
+            rpc_addr: "127.0.0.1:9211",
+            gossip_addr: Some("127.0.0.1:9212"),
+            miner_rpc: "127.0.0.1:9222",
+            metrics: serde_json::json!({"blocks": {"accept_total": 0}}),
+            slashing_events: 0,
+            slashed_atoms_total: 0,
+            base_fee: 0,
+            base_fee_next: 0,
+            vouch_participation: vec![],
+            pack_reports,
+        };
+        // empty by default: the segment exists, the note rides it
+        let v = status_snapshot(&mk(vec![]));
+        let seg = v["status"]["pack_reports"].as_object().expect("segment present");
+        assert_eq!(seg["note"], serde_json::json!(PACK_REPORTS_NOTE), "the honest label rides the segment");
+        assert_eq!(seg["rows"], serde_json::json!([]), "no claim, no rows");
+        // populated: rows verbatim, address byte order
+        let rows = vec![
+            PackReportStatusRow {
+                addr: "aa02".to_string(),
+                digest: digest_hex(),
+                first_seen_h: 5,
+                last_seen_h: 9,
+            },
+            PackReportStatusRow {
+                addr: "aa03".to_string(),
+                digest: "cd".repeat(32),
+                first_seen_h: 6,
+                last_seen_h: 11,
+            },
+        ];
+        let v = status_snapshot(&mk(rows));
+        let got = v["status"]["pack_reports"]["rows"].as_array().expect("rows present");
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0]["addr"], serde_json::json!("aa02"));
+        assert_eq!(got[0]["digest"], serde_json::json!(digest_hex()));
+        assert_eq!(got[0]["first_seen_h"], serde_json::json!(5));
+        assert_eq!(got[0]["last_seen_h"], serde_json::json!(9));
+        assert_eq!(got[1]["addr"], serde_json::json!("aa03"));
+        assert_eq!(got[1]["last_seen_h"], serde_json::json!(11));
+    }
+}
 
 #[cfg(test)]
 mod verify_committee_sig_tests {
