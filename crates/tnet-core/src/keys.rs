@@ -137,7 +137,19 @@ pub fn keypair_from_seed(seed: &[u8; 32]) -> (Vec<u8>, Vec<u8>) {
 }
 
 pub fn bytes_save(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::write(path, bytes)
+    std::fs::write(path, bytes)?;
+    // 34z-40 rider: secret-key bytes land owner-only FROM BIRTH (Unix). This
+    // is the shared write path for every key file (miner key, wallet keys);
+    // fixing at the write point closes the whole class — the 34z-35 window
+    // hit a 664 miner key that had been generated with a permissive umask and
+    // only exploded at the FIRST RESTART (the load-time gate ran for the
+    // first time on a file born weeks earlier).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
 }
 
 pub fn sk_load(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
@@ -619,6 +631,44 @@ mod tests {
 
     fn seed(i: u8) -> [u8; 32] {
         std::array::from_fn(|k| (k as u64 * 7 + i as u64) as u8)
+    }
+
+    /// 34z-40 rider: bytes_save writes keys owner-only from birth (0600 on
+    /// Unix) — the class closure at the shared write path. (The gate runs on
+    /// Windows; this pin executes on the Linux fleet at deploy verification.)
+    #[test]
+    #[cfg(unix)]
+    fn bytes_save_lands_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("vidi-keys-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("key.bin");
+        bytes_save(&p, &[7u8; 16]).unwrap();
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode();
+        assert_eq!(
+            mode & 0o777,
+            0o600,
+            "key bytes must land 0600, got {:o}",
+            mode & 0o777
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 34z-40 rider: the load-time gate refuses a group-readable key and
+    /// accepts a 0600 one (Unix face; Windows face = the icacls ACL check).
+    #[test]
+    #[cfg(unix)]
+    fn sk_permissions_ok_enforces_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("vidi-keys-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("key.bin");
+        std::fs::write(&p, vec![0u8; 32]).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(sk_permissions_ok(&p).is_err(), "0644 key must be refused");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(sk_permissions_ok(&p).is_ok(), "0600 key must pass");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// M1 gate: deterministic keygen, exact -87 sizes, sign/verify roundtrip,

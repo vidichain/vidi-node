@@ -3598,7 +3598,7 @@ fn accept_block(
     hit_verify_rpc: Option<&str>,
     verify_pool: &[String],
     mode: Mode,
-    verify_map: &std::collections::HashMap<[u8; 33], String>,
+    verify_map: &std::collections::HashMap<[u8; 33], VerifyMapEntry>,
     verify_committee: usize,
 ) -> Result<[u8; 32], String> {
     let skip_gpu = skip_gpu_env();
@@ -3672,7 +3672,7 @@ fn gpu_recompute(
     miner_rpc: &str,
     hit_verify_rpc: Option<&str>,
     verify_pool: &[String],
-    verify_map: &std::collections::HashMap<[u8; 33], String>,
+    verify_map: &std::collections::HashMap<[u8; 33], VerifyMapEntry>,
     verify_committee: usize,
 ) -> Result<(), String> {
     let req = serde_json::json!({
@@ -3708,7 +3708,7 @@ fn gpu_recompute(
             println!("verify delegate: {role} {ep} h={}", b.header.height);
             match rpc_call_verify(ep, &req) {
                 Ok(r) => {
-                    check_vr_signature(&r, b)?;
+                    check_vr_signature(&r, b, expected_pk_for(ep, verify_map))?;
                     resp = Some(r);
                     break;
                 }
@@ -3770,7 +3770,7 @@ fn gpu_recompute(
                     last_err = e;
                     println!("verify delegate: {ep} transport failure ({last_err})");
                 }
-                Ok(resp) => match classify_vote(&resp, b)? {
+                Ok(resp) => match classify_vote(&resp, b, expected_pk_for(&ep, verify_map))? {
                     Vote::Pass(v) => {
                         println!("verify delegate: {ep} SIGNED PASS vote ({}/{})", votes.len() + 1, verify_committee);
                         votes.push(v);
@@ -3832,13 +3832,22 @@ enum Vote {
     Unsigned,
 }
 
-/// The attribution layer (34z-35 修法③): absent `sig` = Ok (wire-compat
-/// window); present `sig` must verify against a pk that binds to the hit's
-/// miner address, over the full verdict (a lying vote is attributable to its
-/// key). The shared-preimage field set is built HERE — ok=true requires the
-/// four verdict fields to decode (fail-closed); ok=false is bound by the
-/// request + ok alone (zeroed slots on both sides through the SAME builder).
-fn check_vr_signature(resp: &serde_json::Value, b: &BlockV03) -> Result<(), String> {
+/// The attribution layer (34z-35 修法③, rebinding 34z-40 案A): absent `sig` =
+/// Ok (wire-compat window); present `sig` must verify against the expected
+/// key — `Some(reg)`: byte-equal to the endpoint's REGISTERED pk (cross-miner
+/// verification; the 34z-35 pk==hit-miner rule made committee-N structurally
+/// unreachable across miners and mis-bound votes killed whole hits), `None`:
+/// the legacy self-bind to the hit's miner address (= the old behavior,
+/// byte-for-byte, unregistered/fallback form). Either way the signature is
+/// over the full verdict (a lying vote is attributable to its key). The
+/// shared-preimage field set is built HERE — ok=true requires the four
+/// verdict fields to decode (fail-closed); ok=false is bound by the request +
+/// ok alone (zeroed slots on both sides through the SAME builder).
+fn check_vr_signature(
+    resp: &serde_json::Value,
+    b: &BlockV03,
+    expected_pk: Option<&[u8]>,
+) -> Result<(), String> {
     let Some(sig_hex) = resp["vr"]["sig"].as_str() else {
         return Ok(());
     };
@@ -3847,11 +3856,23 @@ fn check_vr_signature(resp: &serde_json::Value, b: &BlockV03) -> Result<(), Stri
     };
     let pk = tnet_core::tx::hex_to_bytes(pk_hex)
         .map_err(|e| format!("vr signature pk hex: {e}"))?;
-    let addr = tnet_core::v03::addr_bytes_of_pk(&pk);
-    if addr != b.header.miner {
-        return Err(
-            "vr signature pk does not match the hit miner (binding failure)".into(),
-        );
+    match expected_pk {
+        Some(reg) => {
+            if pk.as_slice() != reg {
+                return Err(
+                    "vr signature pk does not match the registered key for this endpoint (attribution failure)"
+                        .into(),
+                );
+            }
+        }
+        None => {
+            let addr = tnet_core::v03::addr_bytes_of_pk(&pk);
+            if addr != b.header.miner {
+                return Err(
+                    "vr signature pk does not match the hit miner (binding failure)".into(),
+                );
+            }
+        }
     }
     let sig = tnet_core::tx::hex_to_bytes(sig_hex)
         .map_err(|e| format!("vr signature hex: {e}"))?;
@@ -3911,10 +3932,11 @@ fn check_vr_signature(resp: &serde_json::Value, b: &BlockV03) -> Result<(), Stri
 fn classify_vote(
     resp: &serde_json::Value,
     b: &BlockV03,
+    expected_pk: Option<&[u8]>,
 ) -> Result<Vote, String> {
     let signed = resp["vr"]["sig"].as_str().is_some();
     if signed {
-        check_vr_signature(resp, b)?;
+        check_vr_signature(resp, b, expected_pk)?;
     } else {
         return Ok(Vote::Unsigned);
     }
@@ -3958,6 +3980,30 @@ fn compare_verdict_against_header(
     Ok(())
 }
 
+/// 34z-40 (案A): one --verify-map registration. `pk` is the ONLY key that
+/// may sign for `endpoint`; the map's addr key is self-checked against the
+/// pk at parse time (`addr_of_pk(pk) == addr`, else exit 2), so a
+/// mis-registered key cannot even boot.
+#[derive(Clone)]
+struct VerifyMapEntry {
+    pk: Vec<u8>,
+    endpoint: String,
+}
+
+/// 34z-40 (案A): the key a response from `ep` must carry — the registered pk
+/// when the endpoint is in the verify map, None (= legacy self-bind) when it
+/// is not. Linear scan: the map is bounded by CLI validation to a handful of
+/// entries; an index would outlive its justification.
+fn expected_pk_for<'a>(
+    ep: &str,
+    verify_map: &'a std::collections::HashMap<[u8; 33], VerifyMapEntry>,
+) -> Option<&'a [u8]> {
+    verify_map
+        .values()
+        .find(|e| e.endpoint == ep)
+        .map(|e| e.pk.as_slice())
+}
+
 /// V2-3 endpoint chain (pure, unit-tested): hit-carried primary, the
 /// configured fallback, then the pool extras — deduped in first-occurrence
 /// order (an endpoint that is both primary and fallback gets tried once).
@@ -3987,11 +4033,11 @@ fn verify_endpoints(
 fn verify_endpoints_for(
     hit_verify_rpc: Option<&str>,
     hit_miner: &[u8; 33],
-    verify_map: &std::collections::HashMap<[u8; 33], String>,
+    verify_map: &std::collections::HashMap<[u8; 33], VerifyMapEntry>,
     miner_rpc: &str,
     pool: &[String],
 ) -> Vec<String> {
-    let mapped = verify_map.get(hit_miner).cloned();
+    let mapped = verify_map.get(hit_miner).map(|e| e.endpoint.clone());
     let mut out: Vec<String> = Vec::new();
     if let Some(p) = hit_verify_rpc {
         out.push(p.to_string());
@@ -4044,13 +4090,13 @@ fn build_verify_allow_hosts(
     miner_rpc: &str,
     verify_pool: &[String],
     extra: &[String],
-    verify_map: &std::collections::HashMap<[u8; 33], String>,
+    verify_map: &std::collections::HashMap<[u8; 33], VerifyMapEntry>,
 ) -> Vec<String> {
     let mut allow: Vec<String> = Vec::new();
     let seed_iter = std::iter::once(miner_rpc)
         .chain(verify_pool.iter().map(String::as_str))
         .chain(extra.iter().map(String::as_str))
-        .chain(verify_map.values().map(String::as_str));
+        .chain(verify_map.values().map(|e| e.endpoint.as_str()));
     for ep in seed_iter {
         let host = host_of_endpoint(ep);
         if !host.is_empty() && !allow.iter().any(|a| a == host) {
@@ -4149,13 +4195,17 @@ struct GossipCtx {
     /// with one loud line — never a rejection of the hit itself. Restart-only
     /// changes (no hot reload).
     verify_allow_hosts: Vec<String>,
-    /// 34z-35 (修法②): miner address -> verify endpoint, from
-    /// --verify-map "addr_hex=host:port,…". The hit's OWN miner gets its
-    /// configured endpoint spliced right after the self-nomination primary,
-    /// so in a tunneled topology the SUBMITTING miner recomputes its own
-    /// block (the 34z-34 §4 "A recomputes B's block" mis-attribution goes to
-    /// zero). Empty map = byte-identical legacy chain order.
-    verify_map: std::collections::HashMap<[u8; 33], String>,
+    /// 34z-35 (修法②), 34z-40 (案A): miner address -> registered verify
+    /// endpoint + THE ONLY key that may sign for it. The hit's OWN miner gets
+    /// its configured endpoint spliced right after the self-nomination
+    /// primary, so in a tunneled topology the SUBMITTING miner recomputes its
+    /// own block (the 34z-34 §4 "A recomputes B's block" mis-attribution goes
+    /// to zero). 案A binding: a registered endpoint signs with its registered
+    /// key (cross-miner votes are legal — the 34z-35 pk==hit-miner rule made
+    /// committee-N structurally unreachable); unregistered endpoints fall
+    /// back to the legacy self-bind. Empty map = byte-identical legacy chain
+    /// order AND legacy binding.
+    verify_map: std::collections::HashMap<[u8; 33], VerifyMapEntry>,
     /// 34z-35 (修法①): verify committee size N (--verify-committee). 1 = the
     /// legacy serial delegation, byte-identical behavior (dispatcher ruling
     /// R1: the production default stays 1 — quorum stalls take the chain
@@ -9304,7 +9354,7 @@ fn main() {
     let mut verify_allow_extra: Vec<String> = Vec::new();
     // 34z-35: --verify-map "addr_hex=host:port,…" (修法②) and
     // --verify-committee N (修法①; default 1 = legacy serial behavior).
-    let mut verify_map: std::collections::HashMap<[u8; 33], String> = Default::default();
+    let mut verify_map: std::collections::HashMap<[u8; 33], VerifyMapEntry> = Default::default();
     let mut verify_committee: usize = 1;
     let mut peers: Vec<String> = vec![];
     let mut mode: Option<Mode> = None;
@@ -9347,7 +9397,11 @@ fn main() {
                     .filter(|s| !s.is_empty())
                     .collect();
             }
-            // 34z-35 修法②: per-miner verify endpoint override. Parse shape
+            // 34z-35 修法②, 34z-40 (案A): per-miner registered verify
+            // endpoint + ITS KEY: `addr_hex=pk_hex=host:port,…`. The pk
+            // segment is REQUIRED (no silent two-segment compat — a
+            // registration without its key would re-open the 34z-35 mis-bind
+            // deadlock under a config that looks registered). Parse shape
             // mirrors --verify-pool; a BAD entry is a boot-time typed exit 2
             // (same fail-closed class as TN_EXPECT_NETWORK) — a routing table
             // that half-loaded would silently misroute recompute work.
@@ -9358,11 +9412,14 @@ fn main() {
                     if item.is_empty() {
                         continue;
                     }
-                    let (addr_hex, ep) = match item.split_once('=') {
-                        Some(kv) => kv,
-                        None => {
+                    let mut seg = item.splitn(3, '=');
+                    let addr_hex = seg.next().unwrap_or_default();
+                    let pk_hex = seg.next().unwrap_or_default();
+                    let ep = match seg.next() {
+                        Some(e) if !e.is_empty() => e,
+                        _ => {
                             eprintln!(
-                                "FATAL: --verify-map entry {item:?} is not addr=endpoint"
+                                "FATAL: --verify-map entry {item:?} is not addr=pk=host:port"
                             );
                             std::process::exit(2);
                         }
@@ -9383,13 +9440,44 @@ fn main() {
                             std::process::exit(2);
                         }
                     };
+                    let pk = match tnet_core::tx::hex_to_bytes(pk_hex.trim()) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            eprintln!("FATAL: --verify-map pk segment: {e}");
+                            std::process::exit(2);
+                        }
+                    };
+                    if pk.len() != tnet_core::keys::PK_LEN {
+                        eprintln!(
+                            "FATAL: --verify-map pk segment is {} bytes, want ML-DSA-87 {}",
+                            pk.len(),
+                            tnet_core::keys::PK_LEN
+                        );
+                        std::process::exit(2);
+                    }
+                    // self-consistency (34z-40, dispatcher-approved): the
+                    // registered key must BE the key of the registered miner
+                    // — a mismatched pair dies here, the earliest possible
+                    // point, instead of failing every vote at runtime.
+                    if tnet_core::v03::addr_bytes_of_pk(&pk) != addr {
+                        eprintln!(
+                            "FATAL: --verify-map entry {item:?}: registered pk does not derive the registered addr"
+                        );
+                        std::process::exit(2);
+                    }
                     if ep.trim().is_empty() || !ep.contains(':') {
                         eprintln!(
                             "FATAL: --verify-map endpoint {ep:?} is not host:port"
                         );
                         std::process::exit(2);
                     }
-                    verify_map.insert(addr, ep.trim().to_string());
+                    verify_map.insert(
+                        addr,
+                        VerifyMapEntry {
+                            pk,
+                            endpoint: ep.trim().to_string(),
+                        },
+                    );
                 }
             }
             // 34z-35 修法①: committee size. 1 = legacy serial delegation.
@@ -15775,7 +15863,7 @@ mod verify_committee_sig_tests {
         let addr = addr_bytes_of_pk(&pk);
         let blk = miner_block(addr);
         let resp = signed_response(&sk, &pk, &blk, true, None);
-        assert!(matches!(classify_vote(&resp, &blk).expect("classify"), Vote::Pass(_)));
+        assert!(matches!(classify_vote(&resp, &blk, None).expect("classify"), Vote::Pass(_)));
     }
 
     /// The verdict fields are inside the preimage: a tampered toks array with
@@ -15786,7 +15874,7 @@ mod verify_committee_sig_tests {
         let addr = addr_bytes_of_pk(&pk);
         let blk = miner_block(addr);
         let resp = signed_response(&sk, &pk, &blk, true, Some(vec![1, 2, 3, 4]));
-        let err = classify_vote(&resp, &blk).expect_err("tampered signature must fail");
+        let err = classify_vote(&resp, &blk, None).expect_err("tampered signature must fail");
         assert!(
             err.contains("vr signature invalid"),
             "typed attribution reject, got: {err}"
@@ -15804,7 +15892,7 @@ mod verify_committee_sig_tests {
         let blk = miner_block(addr_b);
         // signed by A but the response carries A's pk against B's miner block
         let resp = signed_response(&sk_a, &pk_a, &blk, true, None);
-        let err = classify_vote(&resp, &blk).expect_err("binding must fail");
+        let err = classify_vote(&resp, &blk, None).expect_err("binding must fail");
         assert!(
             err.contains("does not match the hit miner"),
             "typed binding reject, got: {err}"
@@ -15812,7 +15900,7 @@ mod verify_committee_sig_tests {
         // and the honest signer verifies
         let resp_b = signed_response(&sk_b, &pk_b, &blk, true, None);
         assert!(matches!(
-            classify_vote(&resp_b, &blk).expect("classify"),
+            classify_vote(&resp_b, &blk, None).expect("classify"),
             Vote::Pass(_)
         ));
     }
@@ -15833,7 +15921,7 @@ mod verify_committee_sig_tests {
                    "toks": null, "logits_digest": null, "pow_digest": null, "prompt_sha": null}
         });
         assert!(matches!(
-            classify_vote(&unsigned_reject, &blk).expect("classify"),
+            classify_vote(&unsigned_reject, &blk, None).expect("classify"),
             Vote::Unsigned
         ));
     }
@@ -15852,7 +15940,7 @@ mod verify_committee_sig_tests {
                    "prompt_sha": hexs(&blk.header.unit.prompt_sha)}
         });
         assert!(matches!(
-            classify_vote(&unsigned_pass, &blk).expect("classify"),
+            classify_vote(&unsigned_pass, &blk, None).expect("classify"),
             Vote::Unsigned
         ));
     }
@@ -15866,7 +15954,7 @@ mod verify_committee_sig_tests {
         let addr = addr_bytes_of_pk(&pk);
         let blk = miner_block(addr);
         let resp = signed_response(&sk, &pk, &blk, false, None);
-        match classify_vote(&resp, &blk).expect("classify") {
+        match classify_vote(&resp, &blk, None).expect("classify") {
             Vote::Reject(err) => {
                 assert!(err.contains("GPU verify rejected"));
                 assert!(err.contains("signed, attributable"));
@@ -15882,7 +15970,7 @@ mod verify_committee_sig_tests {
         let mut map = std::collections::HashMap::new();
         let mut miner = [0u8; 33];
         miner[0] = 0x01;
-        map.insert(miner, "127.0.0.1:9221".to_string());
+        map.insert(miner, map_entry(&[0xAAu8; 16], "127.0.0.1:9221"));
         // primary present: self-nomination, then the mapped endpoint, then
         // the configured fallback, then the pool (deduped)
         assert_eq!(
@@ -15934,7 +16022,7 @@ mod verify_committee_sig_tests {
         let mut map = std::collections::HashMap::new();
         let mut miner = [0x03u8; 33];
         miner[0] = 0x01;
-        map.insert(miner, "10.1.1.1:9221".to_string());
+        map.insert(miner, map_entry(&[0xBBu8; 16], "10.1.1.1:9221"));
         let allow = build_verify_allow_hosts(
             "127.0.0.1:9222",
             &[],
@@ -15945,5 +16033,75 @@ mod verify_committee_sig_tests {
             allow.contains(&"10.1.1.1".to_string()),
             "map host must seed the allowlist: {allow:?}"
         );
+    }
+
+    /// 34z-40 (案A) test helper: routing tests use placeholder key bytes
+    /// (only the signature pins need real ML-DSA keys).
+    fn map_entry(pk: &[u8], ep: &str) -> VerifyMapEntry {
+        VerifyMapEntry {
+            pk: pk.to_vec(),
+            endpoint: ep.to_string(),
+        }
+    }
+
+    /// 案A core face: a REGISTERED endpoint signs with its OWN key for
+    /// another miner's hit — cross-miner verification is legal again (the
+    /// 34z-35 pk==hit-miner rule is what deadlocked committee-2 in the
+    /// maintenance window: every cross vote was a typed mis-bind kill).
+    #[test]
+    fn registered_peer_vote_passes() {
+        let (sk_a, pk_a) = keys::keypair_from_seed(&[0xB1u8; 32]);
+        let (sk_b, pk_b) = keys::keypair_from_seed(&[0xB2u8; 32]);
+        let addr_a = addr_bytes_of_pk(&pk_a);
+        let blk = miner_block(addr_a);
+        let resp = signed_response(&sk_b, &pk_b, &blk, true, None);
+        assert!(matches!(
+            classify_vote(&resp, &blk, Some(pk_b.as_slice())).expect("classify"),
+            Vote::Pass(_)
+        ));
+    }
+
+    /// A registered endpoint whose response carries a key DIFFERENT from its
+    /// registration is a typed final reject — ops misconfiguration exposes
+    /// immediately, never downgrades; the byte-equal form passes (the
+    /// registration IS the trust root).
+    #[test]
+    fn registered_key_mismatch_rejects() {
+        let (sk_a, pk_a) = keys::keypair_from_seed(&[0xB3u8; 32]);
+        let (sk_b, pk_b) = keys::keypair_from_seed(&[0xB4u8; 32]);
+        let (sk_c, pk_c) = keys::keypair_from_seed(&[0xB5u8; 32]);
+        let addr_a = addr_bytes_of_pk(&pk_a);
+        let blk = miner_block(addr_a);
+        let resp = signed_response(&sk_c, &pk_c, &blk, true, None);
+        let err = classify_vote(&resp, &blk, Some(pk_b.as_slice()))
+            .expect_err("registered-key mismatch must fail");
+        assert!(
+            err.contains("does not match the registered key"),
+            "typed registered-key reject, got: {err}"
+        );
+        let resp_b = signed_response(&sk_b, &pk_b, &blk, true, None);
+        assert!(matches!(
+            classify_vote(&resp_b, &blk, Some(pk_b.as_slice())).expect("classify"),
+            Vote::Pass(_)
+        ));
+    }
+
+    /// The honest self-vote passes BOTH forms: registered-with-own-pk and
+    /// unregistered (the legacy self-bind fallback = old behavior, the
+    /// 旧票⊂新票 invariant of the 案A rebinding).
+    #[test]
+    fn self_vote_passes_registered_and_unregistered() {
+        let (sk_a, pk_a) = keys::keypair_from_seed(&[0xB6u8; 32]);
+        let addr_a = addr_bytes_of_pk(&pk_a);
+        let blk = miner_block(addr_a);
+        let resp = signed_response(&sk_a, &pk_a, &blk, true, None);
+        assert!(matches!(
+            classify_vote(&resp, &blk, Some(pk_a.as_slice())).expect("classify"),
+            Vote::Pass(_)
+        ));
+        assert!(matches!(
+            classify_vote(&resp, &blk, None).expect("classify"),
+            Vote::Pass(_)
+        ));
     }
 }
