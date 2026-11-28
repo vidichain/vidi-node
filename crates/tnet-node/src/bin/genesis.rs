@@ -5111,6 +5111,79 @@ fn admit_tx_locked(c: &mut Chain, wal: &MempoolWal, face: &[u8]) -> Result<Optio
     if c.mempool.len() >= MEMPOOL_CAP {
         return Err(format!("mempool at cap ({MEMPOOL_CAP}); tx rejected"));
     }
+    // 34z-52 (刀-B): apply-ability preflight at the door. Until this batch a
+    // tx that could never apply was admitted with `ok`, then silently evicted
+    // by the template's doomed-arm — from the submitter's view it simply
+    // vanished (the 34z-50 G4 session hit this class three times). Two cheap
+    // STATIC checks move the observed classes to a loud submit-time reject;
+    // the template dooming stays as the belt (with its reason now logged,
+    // 刀-A) for everything a static check cannot model.
+    //
+    //  (a) nonce reconciliation. The chain's next nonce for the sender is the
+    //      floor: a lower nonce can never apply (stale), and a (from, nonce)
+    //      twin already pooled can never BOTH apply (the twin mines first;
+    //      the chain then refuses the second with the same nonce). GAPS are
+    //      deliberately admitted (nonce > chain next + pooled): a sender may
+    //      legitimately pipeline nonces, and if the gap never fills the tail
+    //      still dooms at template time — now with the 刀-A reason line.
+    //  (b) balance coverage. dumpable spend + fee must fit the CURRENT
+    //      balance: SEND/LOCK pay `amount`, UNLOCK pays fee only (its amount
+    //      comes out of the locked map), BATCH pays the op total. GOV kinds
+    //      skip the check (the inactive gate above already refuses every GOV
+    //      kind today; per-kind deposit rules belong to the governance
+    //      activation batch). HONEST BOUNDARY (dispatch 34z-52 ruling): this
+    //      is a per-tx check against the state balance — a sender with
+    //      several pooled txs can still commit the SAME balance across them
+    //      (no cumulative pool-spend model), and the tail of such a burst
+    //      may still doom at template time (落刀-A 日志可见).
+    let chain_next = c.state.nonces.get(&t.from).copied().unwrap_or(0);
+    if t.nonce < chain_next {
+        return Err(format!(
+            "nonce stale: tx={} is below the chain's next nonce {chain_next} for this sender",
+            t.nonce
+        ));
+    }
+    if c.mempool
+        .iter()
+        .any(|m| m.from == t.from && m.nonce == t.nonce)
+    {
+        return Err(format!(
+            "nonce {} already pooled for this sender; the pooled tx with the same nonce will be mined first (one tx per nonce)",
+            t.nonce
+        ));
+    }
+    if matches!(
+        t.kind,
+        tnet_core::v03::TX_KIND_SEND
+            | tnet_core::v03::TX_KIND_LOCK
+            | tnet_core::v03::TX_KIND_UNLOCK
+            | tnet_core::v03::TX_KIND_BATCH
+    ) {
+        let spend: u64 = match t.kind {
+            tnet_core::v03::TX_KIND_UNLOCK => 0,
+            tnet_core::v03::TX_KIND_BATCH => {
+                let mut s = 0u64;
+                for op in &t.ops {
+                    let a = match op {
+                        tnet_core::v03::BatchOp::Send { amount, .. } => *amount,
+                        tnet_core::v03::BatchOp::Lock { amount } => *amount,
+                        tnet_core::v03::BatchOp::Unlock { .. } => 0,
+                    };
+                    s = s.checked_add(a).ok_or("batch amount overflow")?;
+                }
+                s
+            }
+            _ => t.amount,
+        };
+        let need = spend.checked_add(t.fee).ok_or("amount + fee overflow")?;
+        let bal = c.state.balances.get(&t.from).copied().unwrap_or(0);
+        if bal < need {
+            return Err(format!(
+                "insufficient balance at admission: {bal} < {need} (amount {spend} + fee {})",
+                t.fee
+            ));
+        }
+    }
     // S2 WAL: fsync the add BEFORE the pool mutation. Crash between fsync and
     // push leaves the tx on disk only — the startup replay restores it. The
     // face is re-encoded from the decoded tx so the WAL always stores the
@@ -5387,8 +5460,16 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
                             proj = Some(p);
                             face = Some((bf, fb));
                         }
-                        Err(_) => {
+                        Err(e) => {
                             keep.pop();
+                            // 34z-52 (刀-A): a doomed tx's transition reason was
+                            // previously swallowed whole (`Err(_)`) — the tx
+                            // vanished from the pool with no trace on the NODE
+                            // side either. Keep the eviction (the belt below),
+                            // but say why, so the silent-loss class at least has
+                            // an operator-visible rope (the submission-side
+                            // loud face lands in admit_tx_locked, 刀-B).
+                            println!("template: doomed h={h}: {e}");
                             if let Ok(id) = tx_id_v03(&prefix[j]) {
                                 doomed.push(id);
                             }
@@ -12871,6 +12952,15 @@ mod mempool_fee_floor_tests {
         admit_tx_locked(c, &wal, face)
     }
 
+    /// 34z-52: the admission preflight checks balance coverage, so the
+    /// fee-floor tests that expect an ADMIT must fund the sender first —
+    /// their subject stays the floor gate, the balance gate just needs to
+    /// not shadow it. Generous amount: these txs spend 1_000–2_000 atoms.
+    fn fund_from_face(c: &mut Chain, face: &[u8]) {
+        let t = decode_tx_v03(face).expect("decode funded face");
+        c.state.balances.entry(t.from).or_insert(10_000_000_000);
+    }
+
     /// The empty-chain floor IS the h=1 schedule face: FEE_BASE_INITIAL x
     /// weight, named in the typed error with fee, the client-usable MINIMUM
     /// (the varint-absorbed fixed point — 34k-fix F1) and next height.
@@ -12934,6 +13024,7 @@ mod mempool_fee_floor_tests {
         assert!(min > 0, "the quoted minimum must be non-zero: {err}");
         // re-sign the SAME shape with the quoted fee: admitted
         let (_t1, id1, face1) = signed_send_with_fee(0x61, 1_000, min);
+        fund_from_face(&mut c, &face1);
         assert_eq!(
             admit(&mut c, &face1, &dir).expect("the quoted minimum admits"),
             Some(id1),
@@ -12951,6 +13042,7 @@ mod mempool_fee_floor_tests {
         // varint growth is absorbed, same as the SDK's fee_from_status)
         let exact1 = fee_at(tnet_core::v03::FEE_BASE_INITIAL, 0x21, 1_000);
         let (_t1e, id1e, face1e) = signed_send_with_fee(0x21, 1_000, exact1);
+        fund_from_face(&mut c, &face1e);
         assert_eq!(
             admit(&mut c, &face1e, &dir).expect("equal-to-floor admits"),
             Some(id1e),
@@ -12958,6 +13050,7 @@ mod mempool_fee_floor_tests {
         );
         let exact2 = fee_at(tnet_core::v03::FEE_BASE_INITIAL, 0x22, 2_000);
         let (_t2a, id2a, face2a) = signed_send_with_fee(0x22, 2_000, exact2 + 7);
+        fund_from_face(&mut c, &face2a);
         assert_eq!(
             admit(&mut c, &face2a, &dir).expect("above-floor admits"),
             Some(id2a),
@@ -12991,6 +13084,7 @@ mod mempool_fee_floor_tests {
             "the risen floor's minimum must be quoted: {err}"
         );
         let (_tb2, idb, face_eq) = signed_send_with_fee(0x33, 1_000, exact);
+        fund_from_face(&mut c, &face_eq);
         assert_eq!(
             admit(&mut c, &face_eq, &dir).expect("exact risen-floor fee admits"),
             Some(idb)
@@ -13010,6 +13104,7 @@ mod mempool_fee_floor_tests {
         let fee0 = fee_at(tnet_core::v03::FEE_BASE_INITIAL, 0x41, 1_000);
         let (t, id, face0) = signed_send_with_fee(0x41, 1_000, fee0);
         let mut c = chain_empty();
+        fund_from_face(&mut c, &face0);
         admit(&mut c, &face0, &dir).expect("admits at the h=1 floor");
         assert!(wal_path.exists(), "an admitted tx is WAL-fsynced");
         // the floor rises past the tx's fee (a base-8000 block landed)
@@ -13075,6 +13170,7 @@ mod mempool_fee_floor_tests {
             "both rejections quote the same usable minimum:\n{err_lo}\n{err_hi}"
         );
         let (_t_f, id_f, face_f) = signed_send_with_fee(0x72, 1_000, min);
+        fund_from_face(&mut c, &face_f);
         assert_eq!(
             admit(&mut c, &face_f, &dir).expect("the quoted minimum admits across the step"),
             Some(id_f),
@@ -13100,6 +13196,98 @@ mod mempool_fee_floor_tests {
         let (got1, _tx1) = replay_check_add(&hexs(&f1), MEMPOOL_CAP, &[])
             .expect("nonzero-fee add restores");
         assert_eq!(got1, id1);
+    }
+
+    // ---- 34z-52: admission preflight (silent-loss defect cluster) ----
+    // The three anchors from the 34z-50 G4 session (an over-balance send and
+    // a pooled nonce twin both admitted with `ok`, then silently doomed at
+    // template time) now fail LOUDLY at the door; the template dooming stays
+    // as the belt with its reason logged (刀-A).
+
+    /// Anchor class 1: a send that cannot cover amount + fee is refused at
+    /// submission with the numbers named — not admitted-then-doomed.
+    #[test]
+    fn under_balanced_send_is_refused_loudly_at_admission() {
+        let dir = floor_dir("underbal");
+        let mut c = chain_empty();
+        let exact = fee_at(tnet_core::v03::FEE_BASE_INITIAL, 0x51, 1_000);
+        let (_t, _id, face) = signed_send_with_fee(0x51, 1_000, exact);
+        // balance 0: the floor passes, the coverage gate refuses
+        let err = admit(&mut c, &face, &dir).unwrap_err();
+        assert!(
+            err.contains("insufficient balance at admission"),
+            "typed marker missing: {err}"
+        );
+        assert!(err.contains("amount 1000 + fee"), "spend named: {err}");
+        assert_eq!(c.mempool.len(), 0, "a refused tx must not pool");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Anchor class 2: a nonce the chain has already consumed can never
+    /// apply — refused at the door instead of the template doom.
+    #[test]
+    fn stale_nonce_is_refused_at_admission() {
+        let dir = floor_dir("stale");
+        let mut c = chain_empty();
+        let exact = fee_at(tnet_core::v03::FEE_BASE_INITIAL, 0x52, 1_000);
+        let (t, _id, face) = signed_send_with_fee(0x52, 1_000, exact);
+        fund_from_face(&mut c, &face);
+        // the chain has moved past this tx's nonce (0)
+        c.state.nonces.insert(t.from, 5);
+        let err = admit(&mut c, &face, &dir).unwrap_err();
+        assert!(err.contains("nonce stale"), "typed marker missing: {err}");
+        assert!(err.contains("next nonce 5"), "chain face named: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Anchor class 3 (the real-session h=27 `pinned prefix 1` shape): a
+    /// (from, nonce) twin already pooled can never BOTH apply — the second
+    /// submission is refused loudly, the first mined copy wins.
+    #[test]
+    fn pooled_nonce_twin_is_refused_at_admission() {
+        let dir = floor_dir("twin");
+        let mut c = chain_empty();
+        let exact = fee_at(tnet_core::v03::FEE_BASE_INITIAL, 0x53, 1_000);
+        let (_t1, id1, face1) = signed_send_with_fee(0x53, 1_000, exact);
+        fund_from_face(&mut c, &face1);
+        assert_eq!(
+            admit(&mut c, &face1, &dir).expect("funded first send admits"),
+            Some(id1)
+        );
+        // a DIFFERENT body from the same sender at the same nonce (a fresh
+        // signature over another amount — not a duplicate tx id)
+        let (_t2, _id2, face2) = signed_send_with_fee(0x53, 1_500, exact);
+        let err = admit(&mut c, &face2, &dir).unwrap_err();
+        assert!(
+            err.contains("already pooled"),
+            "typed marker missing: {err}"
+        );
+        assert_eq!(c.mempool.len(), 1, "the pooled twin is untouched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Honest boundary pin (dispatch 34z-52 ruling): GAP nonces are
+    /// deliberately ADMITTED — a sender may pipeline ahead of the chain —
+    /// and if the gap never fills, the template dooms the tail WITH the
+    /// 刀-A reason line. This test pins the admission half of that
+    /// documented residual class.
+    #[test]
+    fn gap_nonce_is_admitted_by_design() {
+        let dir = floor_dir("gap");
+        let mut c = chain_empty();
+        let exact = fee_at(tnet_core::v03::FEE_BASE_INITIAL, 0x54, 1_000);
+        let (mut t, _id, _face) = signed_send_with_fee(0x54, 1_000, exact);
+        t.nonce = 7; // far ahead of the chain's 0: a gap
+        let (sk, pk) = keys::keypair_from_seed(&[0x54u8; 32]);
+        let msg = tx_sign_msg(&t).expect("preimage");
+        t.sig = keys::sign_checked(&sk, &pk, &msg).expect("sign");
+        let face = encode_tx_v03(&t).expect("encode");
+        fund_from_face(&mut c, &face);
+        assert!(
+            admit(&mut c, &face, &dir).is_ok(),
+            "gap nonces stay admissible (pipelining); the tail dooms loudly if the gap never fills"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
