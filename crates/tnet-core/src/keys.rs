@@ -448,6 +448,145 @@ pub fn vr_sig_verify(pk: &[u8], f: &VrSignFields, sig: &[u8]) -> bool {
     }
 }
 
+/// Domain separator for the signed pack report (batch 34z-37): a miner's
+/// "running pack" claim. Deliberately independent from the verify-verdict
+/// preimage ([`DOM_VR_SIG_V1`]) — that preimage is frozen by the 34z-35
+/// ruling, and a pack report is a different fact that gets its own signed
+/// string.
+pub const DOM_PACK_REPORT_V1: &[u8] = b"vidi/test/v0.3/pack-report/v1";
+
+/// The fields a pack report binds: the reporting miner's address, the
+/// full 64-hex wq digest of the pack it claims to run, and the height the
+/// claim was made at (the verify request's height — an old report cannot be
+/// replayed as fresh).
+pub struct PackReportFields<'a> {
+    pub addr: &'a [u8; 33],
+    pub digest_hex: &'a str,
+    pub height: u64,
+}
+
+fn pack_hex32(field: &str, name: &str) -> Result<[u8; 32], String> {
+    let b = crate::tx::hex_to_bytes(field)
+        .map_err(|e| format!("pack report {name} hex: {e}"))?;
+    <[u8; 32]>::try_from(b).map_err(|_| format!("pack report {name} not 32B"))
+}
+
+/// Fixed-slot preimage: DOM | addr(33) | height LE(8) | digest(32 raw).
+pub fn pack_report_preimage(f: &PackReportFields) -> Result<Vec<u8>, String> {
+    let d = pack_hex32(f.digest_hex, "digest")?;
+    let mut b = Vec::with_capacity(DOM_PACK_REPORT_V1.len() + 33 + 8 + 32);
+    b.extend_from_slice(DOM_PACK_REPORT_V1);
+    b.extend_from_slice(f.addr);
+    b.extend_from_slice(&f.height.to_le_bytes());
+    b.extend_from_slice(&d);
+    Ok(b)
+}
+
+/// Miner side: sign the report with its key (same ctx as every other signature).
+pub fn pack_report_sign(sk: &[u8], f: &PackReportFields) -> Result<Vec<u8>, String> {
+    sign(sk, &pack_report_preimage(f)?)
+}
+
+/// Ordering side: verify against the pk it holds the miner accountable for.
+/// Pure boolean like [`verify`]; a malformed digest is a refusal, not a panic.
+pub fn pack_report_verify(pk: &[u8], f: &PackReportFields, sig: &[u8]) -> bool {
+    match pack_report_preimage(f) {
+        Ok(msg) => verify(pk, &msg, sig),
+        Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod pack_report_tests {
+    use super::*;
+
+    fn digest_hex() -> String {
+        "ab".repeat(32)
+    }
+
+    /// Sign/verify roundtrip, then every bound field tampered one at a time
+    /// must break verification.
+    #[test]
+    fn pack_report_binds_addr_digest_and_height() {
+        let (sk, pk) = keypair_from_seed(&[0x21u8; 32]);
+        let addr = crate::v03::addr_bytes_of_pk(&pk);
+        let d = digest_hex();
+        let f = PackReportFields {
+            addr: &addr,
+            digest_hex: &d,
+            height: 47,
+        };
+        let sig = pack_report_sign(&sk, &f).expect("sign");
+        assert!(pack_report_verify(&pk, &f, &sig), "honest report verifies");
+
+        let addr2 = crate::v03::addr_bytes_of_pk(&keypair_from_seed(&[0x22u8; 32]).1);
+        assert!(
+            !pack_report_verify(
+                &pk,
+                &PackReportFields { addr: &addr2, digest_hex: &d, height: 47 },
+                &sig
+            ),
+            "another address must not carry this report"
+        );
+        let d2 = "cd".repeat(32);
+        assert!(
+            !pack_report_verify(
+                &pk,
+                &PackReportFields { addr: &addr, digest_hex: &d2, height: 47 },
+                &sig
+            ),
+            "another digest must not carry this report"
+        );
+        assert!(
+            !pack_report_verify(
+                &pk,
+                &PackReportFields { addr: &addr, digest_hex: &d, height: 48 },
+                &sig
+            ),
+            "another height must not carry this report"
+        );
+    }
+
+    /// A malformed digest is a refusal (no panic), and the error names it.
+    #[test]
+    fn pack_report_rejects_a_malformed_digest() {
+        let addr = [1u8; 33];
+        for bad in ["", "zz", &"ab".repeat(31), &"ab".repeat(33)] {
+            let f = PackReportFields { addr: &addr, digest_hex: bad, height: 1 };
+            assert!(pack_report_preimage(&f).is_err(), "malformed digest accepted: {bad:?}");
+            assert!(!pack_report_verify(&[2u8; 2592], &f, &[0u8; 4627]));
+        }
+    }
+
+    /// Domain separation: a verify-verdict signature does not verify as a pack
+    /// report, even with the same key and all-zero-ish inputs — the two signed
+    /// strings are distinct facts.
+    #[test]
+    fn pack_report_domain_is_separate_from_vr_sig() {
+        let (sk, pk) = keypair_from_seed(&[0x23u8; 32]);
+        let addr = crate::v03::addr_bytes_of_pk(&pk);
+        let f = PackReportFields { addr: &addr, digest_hex: &"00".repeat(32), height: 0 };
+        let pre = pack_report_preimage(&f).expect("preimage");
+        assert!(pre.starts_with(DOM_PACK_REPORT_V1));
+        assert!(!pre.starts_with(DOM_VR_SIG_V1));
+        // A signature over the pack preimage must not verify under vr_sig's
+        // builder for the same-shaped fields (different domain bytes).
+        let sig = pack_report_sign(&sk, &f).expect("sign");
+        let vr = VrSignFields {
+            seed: &[0u8; 32],
+            nonce: 0,
+            height: 0,
+            miner: &addr,
+            ok: false,
+            toks: &[],
+            logits_digest_hex: "",
+            pow_digest_hex: "",
+            prompt_sha_hex: "",
+        };
+        assert!(!vr_sig_verify(&pk, &vr, &sig), "cross-domain signature must fail");
+    }
+}
+
 #[cfg(test)]
 mod vr_sig_tests {
     use super::*;
