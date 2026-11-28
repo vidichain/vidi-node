@@ -300,9 +300,11 @@ fn to_hex(bytes: &[u8]) -> String {
 /// transition, never by admission. Class by `i % 4`:
 ///   0/1 — garbage ML-DSA witness (inline 2592B pk + 4627B sig): the heavy
 ///         class; every transition probe pays real ML-DSA-87 verifies for it;
-///   2   — same-nonce cluster: one FIXED from + nonce 0 shared by the whole
-///         class (distinct to/amount keep the bodies — and tx_ids — distinct,
-///         so admission dedupe never eats them);
+///   2   — one-sender cluster: one FIXED from with an INCREMENTING nonce per
+///         frame (34z-52: admission now refuses a (from, nonce) twin already
+///         pooled — one tx per nonce — so the cluster spreads over nonces;
+///         distinct to/amount keep the bodies — and tx_ids — distinct, so
+///         admission never eats them);
 ///   3   — unregistered sender without an inline pk (the cheap doom: the
 ///         transition dies in pk resolution, before any signature work).
 fn junk_tx(rng: &mut Lcg, i: usize) -> TxV03 {
@@ -319,7 +321,9 @@ fn junk_tx(rng: &mut Lcg, i: usize) -> TxV03 {
     TxV03 {
         kind: TX_KIND_SEND,
         from,
-        nonce: 0,
+        // 34z-52: a pooled (from, nonce) twin is refused at admission — the
+        // one-sender class must spread over nonces to keep every frame live
+        nonce: if class == 2 { (i / 4) as u64 } else { 0 },
         fee: JUNK_FEE,
         to,
         amount: rng.next() % 1_000_000,

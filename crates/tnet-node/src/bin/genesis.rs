@@ -5126,16 +5126,26 @@ fn admit_tx_locked(c: &mut Chain, wal: &MempoolWal, face: &[u8]) -> Result<Optio
     //      deliberately admitted (nonce > chain next + pooled): a sender may
     //      legitimately pipeline nonces, and if the gap never fills the tail
     //      still dooms at template time — now with the 刀-A reason line.
-    //  (b) balance coverage. dumpable spend + fee must fit the CURRENT
-    //      balance: SEND/LOCK pay `amount`, UNLOCK pays fee only (its amount
-    //      comes out of the locked map), BATCH pays the op total. GOV kinds
-    //      skip the check (the inactive gate above already refuses every GOV
-    //      kind today; per-kind deposit rules belong to the governance
-    //      activation batch). HONEST BOUNDARY (dispatch 34z-52 ruling): this
-    //      is a per-tx check against the state balance — a sender with
-    //      several pooled txs can still commit the SAME balance across them
-    //      (no cumulative pool-spend model), and the tail of such a burst
-    //      may still doom at template time (落刀-A 日志可见).
+    //  (b) AMOUNT coverage. The spendable amount must fit the CURRENT
+    //      balance: SEND/LOCK pay `amount`, UNLOCK pays 0 (its amount comes
+    //      out of the locked map), BATCH pays the op total. GOV kinds skip
+    //      the check (the inactive gate above already refuses every GOV kind
+    //      today; per-kind deposit rules belong to the governance activation
+    //      batch).
+    //      Scope: REGISTERED senders only. An unregistered address has no
+    //      on-chain history to judge — its first spend registers its pk
+    //      through the witness at apply, and the established admission
+    //      contract keeps the pool a relay for fresh keys (the s2/mempool
+    //      drills pool fee-bearing zero-balance txs by design). The FEE is
+    //      deliberately NOT part of the inequality either: the charge lands
+    //      at acceptance, and a later release may fund it. Admission cannot
+    //      prove future solvency; those residual classes stay in the dooming
+    //      belt (刀-A reason line) instead of a wrong door.
+    //      HONEST BOUNDARY (dispatch 34z-52 ruling, narrowed per the first
+    //      full gate): this is a per-tx check against the state balance — a
+    //      sender with several pooled txs can still commit the SAME balance
+    //      across them (no cumulative pool-spend model), and the tail of
+    //      such a burst may still doom at template time (刀-A 日志可见).
     let chain_next = c.state.nonces.get(&t.from).copied().unwrap_or(0);
     if t.nonce < chain_next {
         return Err(format!(
@@ -5175,11 +5185,10 @@ fn admit_tx_locked(c: &mut Chain, wal: &MempoolWal, face: &[u8]) -> Result<Optio
             }
             _ => t.amount,
         };
-        let need = spend.checked_add(t.fee).ok_or("amount + fee overflow")?;
         let bal = c.state.balances.get(&t.from).copied().unwrap_or(0);
-        if bal < need {
+        if spend > bal && c.state.pubkeys.contains_key(&t.from) {
             return Err(format!(
-                "insufficient balance at admission: {bal} < {need} (amount {spend} + fee {})",
+                "insufficient balance at admission: balance {bal} < amount {spend} (the fee {} is charged at acceptance and is not part of this door check)",
                 t.fee
             ));
         }
@@ -10066,7 +10075,7 @@ mod s2_wal_tests {
     fn make_signed_lock0(seed: [u8; 32], nonce: u64) -> (TxV03, String, String) {
         let (sk, pk) = keys::keypair_from_seed(&seed);
         let mut t = TxV03 {
-            kind: TX_KIND_LOCK,
+            kind: tnet_core::v03::TX_KIND_LOCK,
             from: addr_bytes_of_pk(&pk),
             nonce,
             fee: 0,
@@ -10394,7 +10403,7 @@ mod s2_wal_tests {
         let s_addr = addr_bytes_of_pk(&s_pk);
         let tx0 = {
             let mut t = TxV03 {
-                kind: TX_KIND_LOCK,
+                kind: tnet_core::v03::TX_KIND_LOCK,
                 from: s_addr,
                 nonce: 0,
                 fee: 0,
@@ -13204,22 +13213,67 @@ mod mempool_fee_floor_tests {
     // template time) now fail LOUDLY at the door; the template dooming stays
     // as the belt with its reason logged (刀-A).
 
-    /// Anchor class 1: a send that cannot cover amount + fee is refused at
-    /// submission with the numbers named — not admitted-then-doomed.
+    /// Anchor class 1: a REGISTERED send that cannot cover its amount is
+    /// refused at submission with the numbers named — not admitted-then-doomed.
+    /// (Unregistered fresh keys stay relayable by contract; see the
+    /// fee-only lock pin.)
     #[test]
     fn under_balanced_send_is_refused_loudly_at_admission() {
         let dir = floor_dir("underbal");
         let mut c = chain_empty();
         let exact = fee_at(tnet_core::v03::FEE_BASE_INITIAL, 0x51, 1_000);
-        let (_t, _id, face) = signed_send_with_fee(0x51, 1_000, exact);
+        let (t51, _id, face) = signed_send_with_fee(0x51, 1_000, exact);
+        // the gate is scoped to REGISTERED senders: give this address an
+        // on-chain identity (pk registered) but no funds
+        c.state.pubkeys.insert(t51.from, t51.first_pk.clone().unwrap());
         // balance 0: the floor passes, the coverage gate refuses
         let err = admit(&mut c, &face, &dir).unwrap_err();
         assert!(
             err.contains("insufficient balance at admission"),
             "typed marker missing: {err}"
         );
-        assert!(err.contains("amount 1000 + fee"), "spend named: {err}");
+        assert!(err.contains("amount 1000"), "spend named: {err}");
+        assert!(
+            err.contains("charged at acceptance"),
+            "the fee-exclusion boundary is stated: {err}"
+        );
         assert_eq!(c.mempool.len(), 0, "a refused tx must not pool");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 34z-52 contract pin: a zero-amount LOCK with a real fee and zero
+    /// balance — the s2/mempool drills' `make_signed_lock0` shape — is a
+    /// SANCTIONED pool entry (the charge lands at acceptance; a later release
+    /// may fund it). The amount-scoped coverage gate must NOT refuse it; a
+    /// future tightening that re-adds the fee to this inequality breaks this
+    /// pin first.
+    #[test]
+    fn fee_only_lock_with_zero_balance_is_admitted() {
+        let dir = floor_dir("lockprobe");
+        let mut c = chain_empty();
+        let (sk, pk) = keys::keypair_from_seed(&[0x55u8; 32]);
+        let mut t = TxV03 {
+            kind: tnet_core::v03::TX_KIND_LOCK,
+            from: addr_bytes_of_pk(&pk),
+            nonce: 0,
+            fee: 0,
+            to: [0u8; 33],
+            amount: 0,
+            ops: vec![],
+            gov: None,
+            first_pk: Some(pk.clone()),
+            sig: Vec::new(),
+        };
+        t.fee = fee_at(tnet_core::v03::FEE_BASE_INITIAL, 0x55, 0);
+        let msg = tx_sign_msg(&t).expect("preimage");
+        t.sig = keys::sign_checked(&sk, &pk, &msg).expect("sign");
+        let face = encode_tx_v03(&t).expect("encode");
+        let r = admit(&mut c, &face, &dir);
+        eprintln!("probe result: {r:?}");
+        assert!(
+            r.is_ok(),
+            "fee-bearing zero-amount LOCK with zero balance must stay admissible (sanctioned pool entry)"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
