@@ -4105,7 +4105,7 @@ mod tests {
         assert_eq!(tx_root_v03(&ids), crate::stake::tx_root(&ids));
     }
 
-    /// v0.3 difficulty schedule: v2 epochs from genesis, +/-1, clamp [1,16].
+    /// v0.3 difficulty schedule: v2 epochs from genesis, +/-1, clamp [1, BITS_MAX].
     #[test]
     fn bits_v03_schedule() {
         let ideal = |h: u64| h * 60; // exactly the ideal epoch length: no adjustment

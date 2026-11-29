@@ -39,7 +39,7 @@ pub const MAGIC_V03: &str = "VIDI-TESTNET-v0.3";
 pub const VERSION: u64 = 2;
 pub const START_BITS: u32 = 4;
 pub const BITS_MIN: u32 = 2;
-pub const BITS_MAX: u32 = 16;
+pub const BITS_MAX: u32 = 24;
 pub const EPOCH_BLOCKS: u64 = 10;
 pub const TARGET_BLOCK_S: u64 = 60;
 pub const REWARD_ATOMS: u64 = 500_000_000_000; // 500 tVIDI (1 tVIDI = 10^9 atoms)
@@ -213,7 +213,7 @@ pub fn coinbase_split(total: u64, height: u64) -> (u64, u64) {
 }
 
 /// D4-lite retarget (charter §1): every 10 blocks, an all-integer three-way ±4-bit
-/// adjustment against the measured block span versus 600s, clamped to [2,16].
+/// adjustment against the measured block span versus 600s, clamped to [2, BITS_MAX].
 /// `ts_of` = on-chain lookup of historical block timestamps (no block exists at
 /// genesis; epoch 1 starts from 0). Returns **the bits to use at block height h**
 /// (applied one by one at epoch completion boundaries e*10 < h).
@@ -226,7 +226,7 @@ pub fn coinbase_split(total: u64, height: u64) -> (u64, u64) {
 /// 20/20 blocks at 33.0-34.0s). The simulation sim_retarget_v2.py (internal engineering
 /// archive), across three scenarios (221 solo / 221+5070 / 4090), settled on:
 /// bit-granularity target + 30-block window + ±1 bit + thresholds [0.75, 1.5]x ideal
-/// (1800s) + clamp [1,16] — all converge to a 40-66s median, no floor, no sawtooth;
+/// (1800s) + clamp [1, BITS_MAX] — all converge to a 40-66s median, no floor, no sawtooth;
 /// the same simulation reproduces every measured v1 pathology (self-check).
 /// Bit-granularity semantics: see [`validate::check_target_v2`]; prims::check_target is
 /// frozen untouched (G2 KAT).
@@ -254,7 +254,7 @@ pub fn bits_for_height<F: Fn(u64) -> u64>(h: u64, ts_of: F) -> u32 {
         bits = (bits + adj).clamp(BITS_MIN as i32, BITS_MAX as i32);
         e += EPOCH_BLOCKS;
     }
-    // v2 segment: 30-block epochs anchored at RETARGET2_HEIGHT, ±1 bit, clamp [1,16]
+    // v2 segment: 30-block epochs anchored at RETARGET2_HEIGHT, ±1 bit, clamp [1, BITS_MAX]
     if h > RETARGET2_HEIGHT {
         let mut e2 = RETARGET2_HEIGHT + EPOCH2_BLOCKS;
         while h > e2 {
@@ -678,5 +678,18 @@ mod tests {
         );
         assert_eq!(super::bits_for_height(1090, ts), 5);
         assert_eq!(super::bits_for_height(1091, ts), 4, "epoch3 el=3000 -> -1");
+    }
+
+    /// Difficulty bounds: the v1 segment clamps at BITS_MAX (user-authorized
+    /// 16 -> 24, 2026-11-29); a fast epoch adds 4 bits, so six epochs from
+    /// START_BITS=4 must land exactly on the ceiling.
+    #[test]
+    fn bits_clamp_upper_is_bits_max() {
+        let fast = |h: u64| h; // every 10-block epoch spans 10s -> +4 bits
+        assert_eq!(super::bits_for_height(60, fast), super::BITS_MAX);
+        assert_eq!(super::bits_for_height(70, fast), super::BITS_MAX);
+        // and the lower bound is unchanged
+        let slow = |h: u64| h * 10_000;
+        assert_eq!(super::bits_for_height(20, slow), super::BITS_MIN);
     }
 }
