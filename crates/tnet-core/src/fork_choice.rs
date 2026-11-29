@@ -400,6 +400,7 @@ mod tests {
         let a = fixed_addr(0x0A);
         let b = fixed_addr(0x0B);
         let tx = |from: [u8; 33], nonce: u64| crate::v03::TxV03 {
+            htlc: None,
             kind: crate::v03::TX_KIND_SEND,
             from,
             nonce,

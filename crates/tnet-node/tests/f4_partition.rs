@@ -340,6 +340,7 @@ fn signed_send(seed_byte: u8, nonce: u64) -> (TxV03, String, String) {
     seed[..8].copy_from_slice(&[seed_byte; 8]);
     let (sk, pk) = keys::keypair_from_seed(&seed);
     let mut t = TxV03 {
+        htlc: None,
         kind: TX_KIND_SEND,
         from: addr_bytes_of_pk(&pk),
         nonce,

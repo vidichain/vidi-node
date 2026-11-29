@@ -417,6 +417,7 @@ const LONG_FORMS: &[&[u8]] = &[
 
 fn lock_tx(with_pk: bool) -> v03::TxV03 {
     v03::TxV03 {
+        htlc: None,
         kind: v03::TX_KIND_LOCK,
         from: addr(0x11),
         nonce: 3,
@@ -436,6 +437,7 @@ fn lock_tx(with_pk: bool) -> v03::TxV03 {
 
 fn send_tx() -> v03::TxV03 {
     v03::TxV03 {
+        htlc: None,
         kind: v03::TX_KIND_SEND,
         from: addr(0x12),
         nonce: 4,
@@ -451,6 +453,7 @@ fn send_tx() -> v03::TxV03 {
 
 fn batch_tx() -> v03::TxV03 {
     v03::TxV03 {
+        htlc: None,
         kind: v03::TX_KIND_BATCH,
         from: addr(0x13),
         nonce: 5,

@@ -80,6 +80,7 @@ fn plain_addr(tag: u8) -> [u8; 33] {
 /// carries (first spend with inline pk from a fresh address).
 fn zero_send(from: [u8; 33], nonce: u64, to: [u8; 33], first_pk: Option<Vec<u8>>) -> TxV03 {
     TxV03 {
+        htlc: None,
         kind: TX_KIND_SEND,
         from,
         nonce,
@@ -238,6 +239,7 @@ fn policy_p1_reject_zero_amount_sends() {
     st.balances.insert(payer, 100);
     let dry = plain_addr(0x76);
     let btx = TxV03 {
+        htlc: None,
         kind: TX_KIND_BATCH,
         from: payer,
         nonce: 0,

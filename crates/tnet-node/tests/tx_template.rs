@@ -224,6 +224,7 @@ fn hex32(s: &str) -> [u8; 32] {
 
 fn signed_send(sk: &[u8], pk: &[u8]) -> TxV03 {
     let mut t = TxV03 {
+        htlc: None,
         kind: TX_KIND_SEND,
         from: addr_bytes_of_pk(pk),
         nonce: 0,

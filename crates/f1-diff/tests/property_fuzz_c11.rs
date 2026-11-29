@@ -399,6 +399,7 @@ fn gen_tx(rng: &mut Lcg, run: &Run) -> (TxV03, String) {
         };
         (
             TxV03 {
+                htlc: None,
                 kind: TX_KIND_SEND,
                 from: id.addr,
                 nonce,
@@ -426,6 +427,7 @@ fn gen_tx(rng: &mut Lcg, run: &Run) -> (TxV03, String) {
         };
         (
             TxV03 {
+                htlc: None,
                 kind: TX_KIND_LOCK,
                 from: id.addr,
                 nonce,
@@ -453,6 +455,7 @@ fn gen_tx(rng: &mut Lcg, run: &Run) -> (TxV03, String) {
         };
         (
             TxV03 {
+                htlc: None,
                 kind: TX_KIND_UNLOCK,
                 from: id.addr,
                 nonce,
@@ -522,6 +525,7 @@ fn gen_tx(rng: &mut Lcg, run: &Run) -> (TxV03, String) {
         }
         (
             TxV03 {
+                htlc: None,
                 kind: TX_KIND_BATCH,
                 from: id.addr,
                 nonce,

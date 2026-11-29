@@ -87,6 +87,7 @@ fn send_tx_fee(
     first_pk: Option<Vec<u8>>,
 ) -> TxV03 {
     TxV03 {
+        htlc: None,
         kind: TX_KIND_SEND,
         from,
         nonce,
@@ -102,6 +103,7 @@ fn send_tx_fee(
 
 fn lock_tx(from: [u8; 33], nonce: u64, amount: u64, first_pk: Option<Vec<u8>>) -> TxV03 {
     TxV03 {
+        htlc: None,
         kind: TX_KIND_LOCK,
         from,
         nonce,
@@ -117,6 +119,7 @@ fn lock_tx(from: [u8; 33], nonce: u64, amount: u64, first_pk: Option<Vec<u8>>) -
 
 fn unlock_tx(from: [u8; 33], nonce: u64, amount: u64, first_pk: Option<Vec<u8>>) -> TxV03 {
     TxV03 {
+        htlc: None,
         kind: TX_KIND_UNLOCK,
         from,
         nonce,
@@ -132,6 +135,7 @@ fn unlock_tx(from: [u8; 33], nonce: u64, amount: u64, first_pk: Option<Vec<u8>>)
 
 fn batch_tx(from: [u8; 33], nonce: u64, first_pk: Option<Vec<u8>>, ops: Vec<BatchOp>) -> TxV03 {
     TxV03 {
+        htlc: None,
         kind: TX_KIND_BATCH,
         from,
         nonce,

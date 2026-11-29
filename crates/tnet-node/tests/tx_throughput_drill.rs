@@ -292,6 +292,7 @@ fn mix_seed(tag: u8, idx: u64) -> [u8; 32] {
 fn make_send(tag: u8, idx: u64, nonce: u64, first: bool, to: [u8; 33]) -> (TxV03, Vec<u8>) {
     let (sk, pk) = keys::keypair_from_seed(&mix_seed(tag, idx));
     let mut t = TxV03 {
+        htlc: None,
         kind: TX_KIND_SEND,
         from: addr_bytes_of_pk(&pk),
         nonce,
@@ -580,6 +581,7 @@ fn n32_end_to_end() {
             // leave every measured tx spend-from-an-unfunded-address.
             let (_sk, pk) = keys::keypair_from_seed(&mix_seed(31, si as u64 + 1));
             let mut t = TxV03 {
+                htlc: None,
                 kind: TX_KIND_SEND,
                 from: m_addr,
                 nonce: m_nonce,

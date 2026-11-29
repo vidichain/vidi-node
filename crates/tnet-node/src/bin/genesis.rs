@@ -5121,6 +5121,19 @@ fn admit_tx_locked(c: &mut Chain, wal: &MempoolWal, face: &[u8]) -> Result<Optio
     {
         return Err("gov txs are fail-closed to zero until governance activates".into());
     }
+    // 34z-HTLC §4: htlc txs are refused at the DOOR while below the activation
+    // height — ahead of the fee gate and the pool (same intake face and the
+    // same doctrine as the gov gate above: a doomed face can never pool as
+    // weight). HTLC_ACTIVATION_HEIGHT=None keeps every height inactive.
+    if matches!(
+        t.kind,
+        tnet_core::v03::TX_KIND_HTLC_CREATE
+            | tnet_core::v03::TX_KIND_HTLC_CLAIM
+            | tnet_core::v03::TX_KIND_HTLC_REFUND
+    ) && !tnet_core::v03::htlc_active_at(fee_next_height(c))
+    {
+        return Err("htlc txs are fail-closed to zero until the activation height".into());
+    }
     // genesis fail-closed: fees are inactive (FEES_ACTIVE=false); the Forks
     // table relaxes this gate when they activate — mirror assemble_block and
     // accept_phase1, which would reject such a tx at mining time anyway.
@@ -5230,9 +5243,15 @@ fn admit_tx_locked(c: &mut Chain, wal: &MempoolWal, face: &[u8]) -> Result<Optio
             | tnet_core::v03::TX_KIND_LOCK
             | tnet_core::v03::TX_KIND_UNLOCK
             | tnet_core::v03::TX_KIND_BATCH
+            | tnet_core::v03::TX_KIND_HTLC_CREATE
     ) {
         let spend: u64 = match t.kind {
             tnet_core::v03::TX_KIND_UNLOCK => 0,
+            // HTLC CREATE locks the tx amount from the sender's balance.
+            // CLAIM/REFUND move ENTRY funds, not tx funds — they stay out of
+            // this gate entirely (their door faces are the activation gate
+            // above and the template's dooming belt).
+            tnet_core::v03::TX_KIND_HTLC_CREATE => t.amount,
             tnet_core::v03::TX_KIND_BATCH => {
                 let mut s = 0u64;
                 for op in &t.ops {
@@ -10149,6 +10168,7 @@ mod s2_wal_tests {
     fn make_signed_lock0(seed: [u8; 32], nonce: u64) -> (TxV03, String, String) {
         let (sk, pk) = keys::keypair_from_seed(&seed);
         let mut t = TxV03 {
+            htlc: None,
             kind: tnet_core::v03::TX_KIND_LOCK,
             from: addr_bytes_of_pk(&pk),
             nonce,
@@ -10477,6 +10497,7 @@ mod s2_wal_tests {
         let s_addr = addr_bytes_of_pk(&s_pk);
         let tx0 = {
             let mut t = TxV03 {
+                htlc: None,
                 kind: tnet_core::v03::TX_KIND_LOCK,
                 from: s_addr,
                 nonce: 0,
@@ -12082,6 +12103,7 @@ mod mempool_wal_idempotency_tests {
         let mut to = [seed_byte; 33];
         to[0] = 0x01; // address version byte (fail-closed shape check)
         let mut t = TxV03 {
+            htlc: None,
             kind: TX_KIND_SEND,
             from: addr_bytes_of_pk(&pk),
             nonce: 0,
@@ -12565,6 +12587,7 @@ mod mempool_wal_group_tests {
         let mut to = [seed_byte; 33];
         to[0] = 0x01; // address version byte (fail-closed shape check)
         let mut t = TxV03 {
+            htlc: None,
             kind: TX_KIND_SEND,
             from: addr_bytes_of_pk(&pk),
             nonce: 0,
@@ -12984,6 +13007,7 @@ mod mempool_fee_floor_tests {
         let mut to = [seed_byte; 33];
         to[0] = 0x01; // address version byte (fail-closed shape check)
         let mut t = TxV03 {
+            htlc: None,
             kind: TX_KIND_SEND,
             from: addr_bytes_of_pk(&pk),
             nonce: 0,
@@ -13327,6 +13351,7 @@ mod mempool_fee_floor_tests {
         let mut c = chain_empty();
         let (sk, pk) = keys::keypair_from_seed(&[0x55u8; 32]);
         let mut t = TxV03 {
+            htlc: None,
             kind: tnet_core::v03::TX_KIND_LOCK,
             from: addr_bytes_of_pk(&pk),
             nonce: 0,
@@ -14388,6 +14413,7 @@ mod gov_tx_tests {
     fn signed_gov_tx(seed_byte: u8, gov: tnet_core::v03::GovOp) -> TxV03 {
         let (sk, pk) = keys::keypair_from_seed(&[seed_byte; 32]);
         let mut t = TxV03 {
+            htlc: None,
             kind: match &gov {
                 tnet_core::v03::GovOp::Propose { .. } => TX_KIND_GOV_PROPOSE,
                 tnet_core::v03::GovOp::Vote { .. } => TX_KIND_GOV_VOTE,
@@ -14472,6 +14498,60 @@ mod gov_tx_tests {
             "gov txs are fail-closed to zero until governance activates"
         );
         assert!(c.mempool.is_empty(), "the refused gov tx must not pool");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A properly SIGNED htlc create (fee 0, nonce 0, first-carrying pk):
+    /// the signature phase must PASS so the door gate fires deterministically
+    /// ahead of every later judgment — the htlc twin of [`signed_gov_tx`].
+    fn signed_htlc_create(seed_byte: u8) -> TxV03 {
+        let (sk, pk) = keys::keypair_from_seed(&[seed_byte; 32]);
+        let mut to = [0u8; 33];
+        to[0] = 0x01;
+        to[1] = 0xBB;
+        let mut t = TxV03 {
+            kind: tnet_core::v03::TX_KIND_HTLC_CREATE,
+            from: tnet_core::v03::addr_bytes_of_pk(&pk),
+            nonce: 0,
+            fee: 0,
+            to,
+            amount: 1_000,
+            ops: vec![],
+            gov: None,
+            htlc: Some(tnet_core::v03::HtlcFields {
+                hash: {
+                    use sha2::{Digest, Sha256};
+                    Sha256::digest([0x53u8; 32]).into()
+                },
+                secret: [0u8; 32],
+                timeout: 1_000,
+            }),
+            first_pk: Some(pk.clone()),
+            sig: Vec::new(),
+        };
+        let msg = tnet_core::v03::tx_sign_msg(&t).expect("htlc tx sign msg");
+        t.sig = keys::sign_checked(&sk, &pk, &msg).expect("sign htlc tx");
+        t
+    }
+
+    /// 34z-HTLC §4: the admission door refuses htlc txs while below the
+    /// activation height — ahead of the fee gate and the pool (the same
+    /// 34k M1 junk-in-pool argument as the gov twin above); the mempool
+    /// stays empty.
+    #[test]
+    fn htlc_tx_admission_refused_while_inactive() {
+        let mut c = chain_empty();
+        let dir = std::env::temp_dir().join(format!("vidi_htlc_adm_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let t = signed_htlc_create(0xE7);
+        let face = encode_tx_v03(&t).expect("encode htlc tx");
+        let wal = MempoolWal::new(dir.join("mempool.wal"));
+        let err = admit_tx_locked(&mut c, &wal, &face).unwrap_err();
+        assert_eq!(
+            err,
+            "htlc txs are fail-closed to zero until the activation height"
+        );
+        assert!(c.mempool.is_empty(), "the refused htlc tx must not pool");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -16157,6 +16237,7 @@ mod pruned_node_tests {
             if h >= 17 {
                 for _ in 0..44 {
                     let mut t = TxV03 {
+                        htlc: None,
                         kind: tnet_core::v03::TX_KIND_SEND,
                         from: miner,
                         nonce,

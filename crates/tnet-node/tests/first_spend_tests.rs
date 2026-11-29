@@ -64,6 +64,7 @@ fn plain_addr(tag: u8) -> [u8; 33] {
 /// encode-side witness writer does, and it is not in this path).
 fn signed_send(k: &TestKey, nonce: u64, to: [u8; 33], amount: u64, first_pk: Option<Vec<u8>>) -> TxV03 {
     let mut t = TxV03 {
+        htlc: None,
         kind: TX_KIND_SEND,
         from: k.addr,
         nonce,
@@ -191,6 +192,7 @@ fn mismatched_first_pk_registers_nothing() {
     let impostor = key_from_seed(0xB2);
 
     let mut t = TxV03 {
+        htlc: None,
         kind: TX_KIND_SEND,
         from: impostor.addr,
         nonce: 0,

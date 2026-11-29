@@ -300,6 +300,7 @@ fn tx_pool_rpc_submit_gossip_relay_and_dedupe() {
     let from = addr_bytes_of_pk(&pk);
 
     let mut tx1 = TxV03 {
+        htlc: None,
         kind: TX_KIND_SEND,
         from,
         nonce: 0,
@@ -314,6 +315,7 @@ fn tx_pool_rpc_submit_gossip_relay_and_dedupe() {
     tx1.fee = common::fee_for(tnet_core::v03::FEE_BASE_INITIAL, &tx1);
     signed_tx(&sk, &pk, &mut tx1);
     let mut tx2 = TxV03 {
+        htlc: None,
         kind: TX_KIND_LOCK,
         from,
         nonce: 1,
@@ -518,6 +520,7 @@ fn duplicate_submit_sequence_never_mutates_the_pool() {
     let from = addr_bytes_of_pk(&pk);
     let mk = |nonce: u64, amount: u64, tag: u8| -> (String, String) {
         let mut t = TxV03 {
+            htlc: None,
             kind: TX_KIND_SEND,
             from,
             nonce,

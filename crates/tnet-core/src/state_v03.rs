@@ -34,8 +34,10 @@ use crate::gov::{
 use crate::stake::MATURITY;
 use crate::v03::{
     coinbase_for, merkle_root, tx_id_v03, tx_weight, BatchOp, GovOp, SealRelease, SealedRange,
-    DOMAIN_STATE_LEAF, ESCROW_WINDOW, TX_KIND_BATCH, TX_KIND_GOV_CHALLENGE,
-    TX_KIND_GOV_PROPOSE, TX_KIND_GOV_VOTE, TX_KIND_LOCK, TX_KIND_SEND, TX_KIND_UNLOCK,
+    DOMAIN_STATE_LEAF, ESCROW_WINDOW, HTLC_MAX_TIMEOUT, HTLC_MIN_TIMEOUT_MARGIN,
+    MAX_HTLC_ACTIVE, TX_KIND_BATCH, TX_KIND_GOV_CHALLENGE, TX_KIND_GOV_PROPOSE,
+    TX_KIND_GOV_VOTE, TX_KIND_HTLC_CLAIM, TX_KIND_HTLC_CREATE, TX_KIND_HTLC_REFUND,
+    TX_KIND_LOCK, TX_KIND_SEND, TX_KIND_UNLOCK, htlc_active_at,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -90,6 +92,25 @@ pub enum StateLeafComp {
     /// vouch-equivocation challenge (34j-C1b). The key IS the idempotency
     /// key: one crime, one slash, forever.
     SlashedVouch = 16,
+    /// one leaf per live HTLC: key = H (the create's 32B hash), value = the
+    /// locked amount (34z-HTLC). Appended last so the pre-HTLC leaf sequence
+    /// is a strict prefix of the new one (same convention as 12-16).
+    Htlc = 17,
+}
+
+/// One live HTLC (34z-HTLC §1.1). Keyed by H in `StateV03.htlc`; H is
+/// live-unique, which IS the duplicate-create refusal. `from` is the only
+/// refund party, `to` the only claim party. The state leaf commits
+/// (H -> amount) only — from/to/timeout/created_h are replay-derived from
+/// the committed create tx (same minimal-commit discipline as escrow, whose
+/// leaf carries addr||credited_height -> amount).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HtlcEntry {
+    pub from: [u8; 33],
+    pub to: [u8; 33],
+    pub amount: u64,
+    pub timeout: u64,
+    pub created_h: u64,
 }
 
 /// Full v0.3 consensus state.
@@ -107,6 +128,15 @@ pub struct StateV03 {
     pub escrow: BTreeMap<[u8; 33], Vec<(u64, u64)>>,
     pub escrow_claimed: u64,
     pub escrow_burned: u64,
+    /// live HTLCs keyed by H (34z-HTLC). Empty until the activation height —
+    /// creates are refused before it — so every pre-HTLC state_root is
+    /// bit-identical (zero new leaves).
+    pub htlc: BTreeMap<[u8; 32], HtlcEntry>,
+    /// HTLC conservation counters (htlc_conservation_v03):
+    /// created == claimed + refunded + outstanding (live map sum).
+    pub htlc_created: u64,
+    pub htlc_claimed: u64,
+    pub htlc_refunded: u64,
     pub coinbase_miner_total: u64,
     pub coinbase_stake_total: u64,
     /// pk registry (first-spend registration)
@@ -305,6 +335,12 @@ fn collect_state_leaves(st: &StateV03, legacy: bool) -> Vec<[u8; 32]> {
         key.extend_from_slice(&height.to_le_bytes());
         leaves.push(state_leaf(StateLeafComp::SlashedVouch, &key, *amount));
     }
+    // 34z-HTLC: appended AFTER every pre-existing component so the pre-HTLC
+    // leaf sequence is a strict prefix. An empty htlc map mints zero leaves
+    // — every pre-HTLC state_root fixture is bit-identical (pinned by test).
+    for (hh, e) in &st.htlc {
+        leaves.push(state_leaf(StateLeafComp::Htlc, hh, e.amount));
+    }
     leaves
 }
 
@@ -325,6 +361,25 @@ impl StateV03 {
             return Err(format!(
                 "escrow conservation broken: claimed={} outstanding={} burned={} credited={}",
                 self.escrow_claimed, outstanding, self.escrow_burned, self.coinbase_miner_total
+            ));
+        }
+        Ok(())
+    }
+
+    /// HTLC conservation (34z-HTLC §1.2), full incl. outstanding — same
+    /// discipline as [`Self::escrow_conservation_v03`]: created == claimed +
+    /// refunded + the live map's locked sum. Locked-in == locked-out, no
+    /// slack anywhere.
+    pub fn htlc_conservation_v03(&self) -> Result<(), String> {
+        let outstanding: u64 = self.htlc.values().map(|e| e.amount).sum();
+        let lhs = self
+            .htlc_claimed
+            .saturating_add(outstanding)
+            .saturating_add(self.htlc_refunded);
+        if lhs != self.htlc_created {
+            return Err(format!(
+                "htlc conservation broken: claimed={} refunded={} outstanding={} created={}",
+                self.htlc_claimed, self.htlc_refunded, outstanding, self.htlc_created
             ));
         }
         Ok(())
@@ -519,6 +574,33 @@ impl StateV03 {
             .escrow_burned
             .checked_add(burned_now)
             .ok_or_else(|| "escrow_burned counter overflow".to_string())?;
+        // 2b) HTLC timeout refund sweep (lazy; h >= timeout): expired entries
+        // return their full amount to the CREATOR. Deterministic — BTreeMap
+        // order. No activation gate needed: before the activation height the
+        // map is structurally empty (creates are refused), so this is a
+        // no-op there.
+        let mut htlc_refunded_now: u64 = 0;
+        let expired: Vec<[u8; 32]> = self
+            .htlc
+            .iter()
+            .filter(|(_, e)| h >= e.timeout)
+            .map(|(k, _)| *k)
+            .collect();
+        for hh in expired {
+            if let Some(e) = self.htlc.remove(&hh) {
+                let cur = self.balances.entry(e.from).or_insert(0);
+                *cur = cur
+                    .checked_add(e.amount)
+                    .ok_or_else(|| "balance overflow (htlc refund sweep)".to_string())?;
+                htlc_refunded_now = htlc_refunded_now
+                    .checked_add(e.amount)
+                    .ok_or_else(|| "htlc_refunded counter overflow".to_string())?;
+            }
+        }
+        self.htlc_refunded = self
+            .htlc_refunded
+            .checked_add(htlc_refunded_now)
+            .ok_or_else(|| "htlc_refunded counter overflow".to_string())?;
         // 3) releases + sealed-range recording
         for r in &releases {
             let mut released: u64 = 0;
@@ -646,7 +728,7 @@ impl StateV03 {
         // 34j-B1 gate + 34j-B3 lifecycle, both reading the shipped (None)
         // activation constant. The `_with` variant is the 34v-style TEST
         // SEAM: judgment-for-judgment identical while the constant is None.
-        self.apply_tx_with_gov_verdict(h, t, base_fee, miner, gov_active_at(h))
+        self.apply_tx_with_verdicts(h, t, base_fee, miner, gov_active_at(h), htlc_active_at(h))
     }
 
     /// [`Self::apply_tx`] with the governance-activation verdict INJECTED
@@ -661,6 +743,23 @@ impl StateV03 {
         base_fee: u64,
         miner: &[u8; 33],
         gov_active: bool,
+    ) -> Result<(), String> {
+        self.apply_tx_with_verdicts(h, t, base_fee, miner, gov_active, htlc_active_at(h))
+    }
+
+    /// [`Self::apply_tx_with_gov_verdict`] with BOTH activation verdicts
+    /// INJECTED — the htlc twin of the 34v seam: the positive HTLC path never
+    /// executes against the shipped (`None`) constant, and launch day must
+    /// not be its first run. `htlc_active = false` refuses with the exact
+    /// production text (same discipline as the gov seam — not a relaxation).
+    fn apply_tx_with_verdicts(
+        &mut self,
+        h: u64,
+        t: &crate::v03::TxV03,
+        base_fee: u64,
+        miner: &[u8; 33],
+        gov_active: bool,
+        htlc_active: bool,
     ) -> Result<(), String> {
         // 34j-B1: governance txs are refused BEFORE any other judgment while
         // governance is inactive, so the refusal text is deterministic no
@@ -894,6 +993,126 @@ impl StateV03 {
             }
             p.voters.insert(t.from, *yes);
         }
+        TX_KIND_HTLC_CREATE | TX_KIND_HTLC_CLAIM | TX_KIND_HTLC_REFUND => {
+            // §4 activation gate (apply face), BEFORE any other judgment:
+            // the deterministic refusal text fires no matter what else the tx
+            // carries (same doctrine as the gov gate at the top of this fn).
+            if !htlc_active {
+                return Err(
+                    "htlc txs are fail-closed to zero until the activation height".into(),
+                );
+            }
+            let Some(f) = &t.htlc else {
+                return Err("htlc payload mismatch".into());
+            };
+            if t.kind == TX_KIND_HTLC_CREATE {
+                // §1.2 CREATE: lock t.amount from the sender. The fee is
+                // already debited above, so this balance check sees the
+                // post-fee balance — amount+fee sufficiency is ONE
+                // inequality (same face as the ops' own checks).
+                if t.amount == 0 {
+                    return Err("htlc create amount must be positive".into());
+                }
+                if t.to == zero_addr() {
+                    return Err("htlc create missing recipient".into());
+                }
+                if f.hash == [0u8; 32] {
+                    return Err("htlc create hash must be nonzero".into());
+                }
+                if proj.htlc.contains_key(&f.hash) {
+                    return Err("duplicate live htlc for this hash".into());
+                }
+                let lo = h
+                    .checked_add(HTLC_MIN_TIMEOUT_MARGIN)
+                    .ok_or_else(|| "htlc timeout window overflow".to_string())?;
+                let hi = h
+                    .checked_add(HTLC_MAX_TIMEOUT)
+                    .ok_or_else(|| "htlc timeout window overflow".to_string())?;
+                if f.timeout <= lo || f.timeout > hi {
+                    return Err(format!("htlc timeout {} outside ({lo}, {hi}]", f.timeout));
+                }
+                if proj.htlc.len() >= MAX_HTLC_ACTIVE {
+                    return Err(format!(
+                        "live htlc table full ({MAX_HTLC_ACTIVE} entries); create refused"
+                    ));
+                }
+                let bal = proj.balances.get(&t.from).copied().unwrap_or(0);
+                if bal < t.amount {
+                    return Err(format!("insufficient balance: {bal} < {}", t.amount));
+                }
+                *proj.balances.entry(t.from).or_insert(0) -= t.amount;
+                proj.htlc.insert(
+                    f.hash,
+                    HtlcEntry {
+                        from: t.from,
+                        to: t.to,
+                        amount: t.amount,
+                        timeout: f.timeout,
+                        created_h: h,
+                    },
+                );
+                proj.htlc_created = proj
+                    .htlc_created
+                    .checked_add(t.amount)
+                    .ok_or_else(|| "htlc_created counter overflow".to_string())?;
+            } else {
+                // CLAIM/REFUND: lazy common fields are an ambiguity face —
+                // re-checked here even though decode/encode refuse them
+                // (ruling 6, defense in depth on the apply face too).
+                if t.to != zero_addr() || t.amount != 0 || !t.ops.is_empty() {
+                    return Err("tx kind must not carry recipient/ops/amount".into());
+                }
+                let Some(e) = proj.htlc.get(&f.hash) else {
+                    return Err("unknown or settled htlc hash".into());
+                };
+                let (entry_from, entry_to, amount, timeout) =
+                    (e.from, e.to, e.amount, e.timeout);
+                if t.kind == TX_KIND_HTLC_CLAIM {
+                    // claim window: strictly BEFORE the timeout height; the
+                    // signer must be the entry's recipient; the secret must
+                    // hash to H. The entry is removed on success — claim
+                    // after claim, refund after claim, double claim all die
+                    // on the removed key (single-live semantics).
+                    if t.from != entry_to {
+                        return Err("htlc claim signer is not the entry recipient".into());
+                    }
+                    if sha(&f.secret) != f.hash {
+                        return Err("htlc secret does not hash to H".into());
+                    }
+                    if h >= timeout {
+                        return Err("htlc claim after timeout (refund window)".into());
+                    }
+                    proj.htlc.remove(&f.hash);
+                    let cur = proj.balances.entry(entry_to).or_insert(0);
+                    *cur = cur
+                        .checked_add(amount)
+                        .ok_or_else(|| "balance overflow (htlc claim)".to_string())?;
+                    proj.htlc_claimed = proj
+                        .htlc_claimed
+                        .checked_add(amount)
+                        .ok_or_else(|| "htlc_claimed counter overflow".to_string())?;
+                } else {
+                    // refund window: AT/AFTER the timeout height (mutually
+                    // exclusive with claim: claim is h < timeout, refund is
+                    // h >= timeout); the signer must be the creator.
+                    if t.from != entry_from {
+                        return Err("htlc refund signer is not the entry creator".into());
+                    }
+                    if h < timeout {
+                        return Err("htlc refund before timeout (claim window)".into());
+                    }
+                    proj.htlc.remove(&f.hash);
+                    let cur = proj.balances.entry(entry_from).or_insert(0);
+                    *cur = cur
+                        .checked_add(amount)
+                        .ok_or_else(|| "balance overflow (htlc refund)".to_string())?;
+                    proj.htlc_refunded = proj
+                        .htlc_refunded
+                        .checked_add(amount)
+                        .ok_or_else(|| "htlc_refunded counter overflow".to_string())?;
+                }
+            }
+        }
         k => return Err(format!("tx kind {k} undefined (fail-closed)")),
         }
         proj.nonces.insert(t.from, t.nonce + 1);
@@ -1036,6 +1255,7 @@ mod tests {
         let from = addr_bytes_of_pk(&pk);
         let mut st = StateV03::default();
         let mk_unlock = |nonce: u64, amount: u64| crate::v03::TxV03 {
+            htlc: None,
             kind: crate::v03::TX_KIND_UNLOCK,
             from,
             nonce,
@@ -1058,6 +1278,7 @@ mod tests {
         // fund, lock, then over-unlock past the locked amount
         st.balances.insert(from, 1000);
         let lock = crate::v03::TxV03 {
+            htlc: None,
             kind: crate::v03::TX_KIND_LOCK,
             from,
             nonce: 0,
@@ -1094,6 +1315,7 @@ mod tests {
         st.balances.insert(sender, 1_000_000);
         let base_fee = 50u64;
         let mut tx = crate::v03::TxV03 {
+            htlc: None,
             kind: crate::v03::TX_KIND_SEND,
             from: sender,
             nonce: 0,
@@ -1126,6 +1348,7 @@ mod tests {
         );
         // an unaffordable fee+amount fails closed without touching anything
         let tx2 = crate::v03::TxV03 {
+            htlc: None,
             kind: crate::v03::TX_KIND_SEND,
             from: sender,
             nonce: 1,
@@ -1166,6 +1389,7 @@ mod tests {
         st.balances.insert(sender, 1_000_000);
         let base_fee = 50u64;
         let tx = crate::v03::TxV03 {
+            htlc: None,
             kind: crate::v03::TX_KIND_SEND,
             from: sender,
             nonce: 0,
@@ -1210,6 +1434,7 @@ mod tests {
         let from = addr_bytes_of_pk(&pk);
         let mut st = StateV03::default();
         let send = crate::v03::TxV03 {
+            htlc: None,
             kind: crate::v03::TX_KIND_SEND,
             from,
             nonce: 0,
@@ -1230,6 +1455,7 @@ mod tests {
         let (_sk2, pk2) = keys::keypair_from_seed(&[0x22u8; 32]);
         let from2 = addr_bytes_of_pk(&pk2);
         let lock = crate::v03::TxV03 {
+            htlc: None,
             kind: crate::v03::TX_KIND_LOCK,
             from: from2,
             nonce: 0,
@@ -1246,6 +1472,7 @@ mod tests {
         assert_eq!(st.locked.get(&from2).copied().unwrap_or(0), 0);
         // a NON-zero amount without balance still fails closed (clean Err)
         let send3 = crate::v03::TxV03 {
+            htlc: None,
             kind: crate::v03::TX_KIND_SEND,
             from: from2,
             nonce: 1,
@@ -1401,6 +1628,7 @@ mod tests {
         st.balances.insert(alice, 10_000); // funded by (say) a seal release; not yet registered
 
         let tx = |pk_field: Option<Vec<u8>>, nonce: u64, amount: u64| crate::v03::TxV03 {
+            htlc: None,
             kind: crate::v03::TX_KIND_SEND,
             from: alice,
             nonce,
@@ -1470,6 +1698,7 @@ mod tests {
         st.pubkeys.insert(alice, pk.clone()); // already registered
 
         let batch = |ops: Vec<crate::v03::BatchOp>, nonce: u64| crate::v03::TxV03 {
+            htlc: None,
             kind: crate::v03::TX_KIND_BATCH,
             from: alice,
             nonce,
@@ -1674,6 +1903,7 @@ mod tests {
                   ops: Vec<crate::v03::BatchOp>,
                   to: [u8; 33],
                   kind: u8| crate::v03::TxV03 {
+            htlc: None,
             kind,
             from: alice,
             nonce,
@@ -1840,6 +2070,7 @@ mod tests {
                   ops: Vec<BatchOp>|
          -> crate::v03::TxV03 {
             let probe = crate::v03::TxV03 {
+                htlc: None,
                 kind,
                 from,
                 nonce,
@@ -1982,6 +2213,7 @@ mod tests {
         st.balances.insert(payer, 1_000_000);
         st.pubkeys.insert(payer, vec![7u8; crate::keys::PK_LEN]);
         let mk = |fee: u64, amount: u64| crate::v03::TxV03 {
+            htlc: None,
             kind: TX_KIND_SEND,
             from: payer,
             nonce: 0,
@@ -2130,6 +2362,7 @@ mod tests {
                     let mut est_fee = 0u64;
                     let tx = loop {
                         let probe = crate::v03::TxV03 {
+                            htlc: None,
                             kind: TX_KIND_BATCH,
                             from: payer,
                             nonce: nonce[idx],
@@ -2609,6 +2842,7 @@ mod tests {
         st.balances.insert(sender, 1_000_000);
         let base_fee = 1_000u64;
         let good = crate::v03::TxV03 {
+            htlc: None,
             kind: crate::v03::TX_KIND_SEND,
             from: sender,
             nonce: 0,
@@ -2623,6 +2857,7 @@ mod tests {
         // the failing tx: correct nonce (1), but the amount+fee is far
         // beyond what the sender can cover
         let bad = crate::v03::TxV03 {
+            htlc: None,
             kind: crate::v03::TX_KIND_SEND,
             from: sender,
             nonce: 1,
@@ -2664,6 +2899,7 @@ mod tests {
         let mut tips_total: u128 = 0;
         for n in 0..3u64 {
             let tx = crate::v03::TxV03 {
+                htlc: None,
                 kind: crate::v03::TX_KIND_SEND,
                 from: sender,
                 nonce: n,
@@ -2722,6 +2958,7 @@ mod gov_state_tests {
 
     fn lock_tx(from: [u8; 33], nonce: u64, amount: u64) -> crate::v03::TxV03 {
         crate::v03::TxV03 {
+            htlc: None,
             kind: TX_KIND_LOCK,
             from,
             nonce,
@@ -2737,6 +2974,7 @@ mod gov_state_tests {
 
     fn unlock_tx(from: [u8; 33], nonce: u64, amount: u64) -> crate::v03::TxV03 {
         crate::v03::TxV03 {
+            htlc: None,
             kind: TX_KIND_UNLOCK,
             from,
             nonce,
@@ -2968,6 +3206,7 @@ mod gov_lifecycle_tests {
 
     fn gov_propose(from: [u8; 33], nonce: u64, param_id: u8, new_value: u16) -> crate::v03::TxV03 {
         crate::v03::TxV03 {
+            htlc: None,
             kind: TX_KIND_GOV_PROPOSE,
             from,
             nonce,
@@ -2983,6 +3222,7 @@ mod gov_lifecycle_tests {
 
     fn gov_vote(from: [u8; 33], nonce: u64, proposal_id: [u8; 32], yes: bool) -> crate::v03::TxV03 {
         crate::v03::TxV03 {
+            htlc: None,
             kind: TX_KIND_GOV_VOTE,
             from,
             nonce,
@@ -2998,6 +3238,7 @@ mod gov_lifecycle_tests {
 
     fn lock_at(st: &mut StateV03, who: &[u8; 33], nonce: u64, amount: u64, h: u64) {
         let t = crate::v03::TxV03 {
+            htlc: None,
             kind: TX_KIND_LOCK,
             from: *who,
             nonce,
@@ -3015,6 +3256,7 @@ mod gov_lifecycle_tests {
 
     fn unlock_at(st: &mut StateV03, who: &[u8; 33], nonce: u64, amount: u64, h: u64) {
         let t = crate::v03::TxV03 {
+            htlc: None,
             kind: TX_KIND_UNLOCK,
             from: *who,
             nonce,
@@ -3540,6 +3782,7 @@ mod gov_lifecycle_tests {
         };
         crate::v03::sign_vouch(&sk, &pk, &mut vb).expect("sign b");
         let t = crate::v03::TxV03 {
+            htlc: None,
             kind: TX_KIND_GOV_CHALLENGE,
             from: challenger,
             nonce,
@@ -3843,6 +4086,7 @@ mod gov_lifecycle_tests {
 
     fn unsigned_lock(from: [u8; 33], nonce: u64, amount: u64) -> crate::v03::TxV03 {
         crate::v03::TxV03 {
+            htlc: None,
             kind: TX_KIND_LOCK,
             from,
             nonce,
@@ -3858,6 +4102,7 @@ mod gov_lifecycle_tests {
 
     fn unsigned_unlock(from: [u8; 33], nonce: u64, amount: u64) -> crate::v03::TxV03 {
         crate::v03::TxV03 {
+            htlc: None,
             kind: TX_KIND_UNLOCK,
             from,
             nonce,
@@ -4177,5 +4422,348 @@ mod gov_lifecycle_tests {
         st.apply_tx_with_gov_verdict(102, &other, 0, &fixed_addr(0x10), true)
             .expect("a different parameter opens");
         assert_eq!(st.proposals.len(), 2);
+    }
+}
+
+/// Batch 34z-HTLC: the apply face of kinds 7/8/9, exercised through the 34v
+/// seam (`apply_tx_with_verdicts` with htlc_active=true); the shipped-
+/// constant gate is pinned separately. Apply performs no signature checks
+/// (the caller verifies), so builders here carry registry entries and zero
+/// fees (base_fee=0 -> base_charge=0 -> tip=0: money assertions stay exact).
+#[cfg(test)]
+mod htlc_apply_tests {
+    use super::*;
+    use crate::v03::{
+        HTLC_ACTIVATION_HEIGHT, HTLC_MAX_TIMEOUT, HTLC_MIN_TIMEOUT_MARGIN, HtlcFields,
+        MAX_HTLC_ACTIVE, TxV03,
+    };
+
+    fn addr(tag: u8) -> [u8; 33] {
+        let mut a = [0u8; 33];
+        a[0] = 0x01;
+        a[1] = tag;
+        a
+    }
+
+    fn h32(tag: u8) -> [u8; 32] {
+        [tag; 32]
+    }
+
+    /// Funded + registered actors 1..=8; addr(9) stands in as the miner.
+    fn htlc_state() -> StateV03 {
+        let mut st = StateV03::default();
+        for tag in 1..=8 {
+            let a = addr(tag);
+            st.balances.insert(a, 1_000_000);
+            st.pubkeys.insert(a, vec![0xAB; 32]);
+        }
+        st
+    }
+
+    fn tx_build(kind: u8, from: [u8; 33], nonce: u64, to: [u8; 33], amount: u64, f: HtlcFields) -> TxV03 {
+        TxV03 {
+            kind,
+            from,
+            nonce,
+            fee: 0,
+            to,
+            amount,
+            ops: vec![],
+            gov: None,
+            htlc: Some(f),
+            first_pk: None,
+            sig: vec![0u8; crate::keys::SIG_LEN],
+        }
+    }
+
+    /// CREATE: hash = sha256(secret) with secret = [stop; 32] — the apply
+    /// face checks sha256(secret) == H, so the builders derive H properly.
+    fn create(from: [u8; 33], nonce: u64, to: [u8; 33], amount: u64, timeout: u64, stop: u8) -> TxV03 {
+        let secret = h32(stop);
+        tx_build(
+            TX_KIND_HTLC_CREATE,
+            from,
+            nonce,
+            to,
+            amount,
+            HtlcFields {
+                hash: sha(&secret),
+                secret,
+                timeout,
+            },
+        )
+    }
+
+    fn claim(from: [u8; 33], nonce: u64, stop: u8) -> TxV03 {
+        let secret = h32(stop);
+        tx_build(
+            TX_KIND_HTLC_CLAIM,
+            from,
+            nonce,
+            [0; 33],
+            0,
+            HtlcFields {
+                hash: sha(&secret),
+                secret,
+                timeout: 0,
+            },
+        )
+    }
+
+    fn refund(from: [u8; 33], nonce: u64, stop: u8) -> TxV03 {
+        let secret = h32(stop);
+        tx_build(
+            TX_KIND_HTLC_REFUND,
+            from,
+            nonce,
+            [0; 33],
+            0,
+            HtlcFields {
+                hash: sha(&secret),
+                secret,
+                timeout: 0,
+            },
+        )
+    }
+
+    fn apply_ok(st: &mut StateV03, h: u64, t: &TxV03) {
+        st.apply_tx_with_verdicts(h, t, 0, &addr(9), false, true)
+            .unwrap_or_else(|e| panic!("apply must accept kind {}: {e}", t.kind));
+    }
+
+    /// A failed apply must refuse AND leave the state untouched (atomicity).
+    fn apply_err(st: &StateV03, h: u64, t: &TxV03) -> String {
+        let mut probe = st.clone();
+        let r = probe.apply_tx_with_verdicts(h, t, 0, &addr(9), false, true);
+        assert!(r.is_err(), "apply must refuse kind {}", t.kind);
+        assert_eq!(probe, *st, "a failed apply must leave the state untouched");
+        r.unwrap_err()
+    }
+
+    #[test]
+    fn create_claim_full_path_and_conservation() {
+        let mut st = htlc_state();
+        let (a, b) = (addr(1), addr(2));
+        let hh = sha(&h32(0x53));
+        let t = create(a, 0, b, 5_000, 200, 0x53);
+        apply_ok(&mut st, 10, &t);
+        assert_eq!(st.balances[&a], 1_000_000 - 5_000, "create locks the amount");
+        assert_eq!(st.htlc.len(), 1);
+        assert_eq!(st.htlc[&hh].to, b);
+        assert_eq!(st.htlc[&hh].timeout, 200);
+        assert_eq!(st.htlc[&hh].created_h, 10);
+        assert_eq!(st.htlc_created, 5_000);
+        assert_eq!(st.nonces[&a], 1);
+
+        let c = claim(b, 0, 0x53);
+        apply_ok(&mut st, 11, &c);
+        assert!(st.htlc.is_empty(), "claim removes the entry");
+        assert_eq!(st.balances[&b], 1_000_000 + 5_000, "claim pays the full locked amount");
+        assert_eq!(st.htlc_claimed, 5_000);
+        assert_eq!(st.nonces[&b], 1);
+        st.htlc_conservation_v03().unwrap();
+        st.escrow_conservation_v03().unwrap();
+    }
+
+    #[test]
+    fn refund_after_timeout_and_lazy_sweep() {
+        let mut st = htlc_state();
+        let (a, b) = (addr(1), addr(2));
+        apply_ok(&mut st, 10, &create(a, 0, b, 700, 50, 0xB1));
+        // refund STRICTLY before the timeout refuses
+        let err = apply_err(&st, 49, &refund(a, 1, 0xB1));
+        assert!(err.contains("refund before timeout"));
+        // refund AT the timeout height succeeds (h >= timeout)
+        apply_ok(&mut st, 50, &refund(a, 1, 0xB1));
+        assert!(st.htlc.is_empty());
+        assert_eq!(st.balances[&a], 1_000_000, "refund restores the full amount");
+        assert_eq!(st.htlc_refunded, 700);
+        st.htlc_conservation_v03().unwrap();
+
+        // lazy sweep: an expired entry refunds WITHOUT any refund tx
+        // (timeout 70 >= h+MARGIN = 65 at h=55; expiry sweeps at h=71)
+        apply_ok(&mut st, 55, &create(a, 2, b, 300, 70, 0xB2));
+        assert_eq!(st.balances[&a], 1_000_000 - 300);
+        st.advance_block_v03(71, addr(9), &[], 0, &[]).unwrap();
+        assert!(st.htlc.is_empty(), "expired entries sweep at h >= timeout");
+        assert_eq!(st.balances[&a], 1_000_000);
+        assert_eq!(st.htlc_refunded, 1_000);
+        st.htlc_conservation_v03().unwrap();
+    }
+
+    #[test]
+    fn claim_refund_boundary_is_mutually_exclusive() {
+        // timeout T=100: claim ok at h<T; claim refused at h>=T; refund
+        // refused at h<T; refund ok at h>=T (the four +-1 points).
+        let mut st = htlc_state();
+        let (a, b) = (addr(1), addr(2));
+        apply_ok(&mut st, 10, &create(a, 0, b, 400, 100, 0xC1));
+
+        let err = apply_err(&st, 100, &claim(b, 0, 0xC1));
+        assert!(err.contains("claim after timeout"));
+        let err = apply_err(&st, 99, &refund(a, 1, 0xC1));
+        assert!(err.contains("refund before timeout"));
+        // claim strictly before the timeout: h = T-1 accepts
+        apply_ok(&mut st, 99, &claim(b, 0, 0xC1));
+        assert!(st.htlc.is_empty());
+        // (refund at exactly T is covered by refund_after_timeout_and_lazy_sweep)
+    }
+
+    #[test]
+    fn party_and_secret_guards_fail_closed() {
+        let mut st = htlc_state();
+        let (a, b, other) = (addr(1), addr(2), addr(3));
+        apply_ok(&mut st, 10, &create(a, 0, b, 500, 200, 0xD1));
+        let err = apply_err(&st, 11, &claim(other, 0, 0xD1));
+        assert!(err.contains("not the entry recipient"));
+        let err = apply_err(&st, 11, &refund(b, 0, 0xD1));
+        assert!(err.contains("not the entry creator"));
+        // wrong secret against the PUBLIC H (the claimant knows H and
+        // presents a secret that does not hash to it); a claim citing an
+        // unknown H dies earlier, on the lookup ("unknown or settled")
+        let wrong_secret = tx_build(
+            TX_KIND_HTLC_CLAIM,
+            b,
+            0,
+            [0; 33],
+            0,
+            HtlcFields {
+                hash: sha(&h32(0xD1)),
+                secret: h32(0xD2),
+                timeout: 0,
+            },
+        );
+        let err = apply_err(&st, 11, &wrong_secret);
+        assert!(err.contains("does not hash to H"));
+        let zero_secret = tx_build(
+            TX_KIND_HTLC_CLAIM,
+            b,
+            0,
+            [0; 33],
+            0,
+            HtlcFields {
+                hash: sha(&h32(0xD1)),
+                secret: [0; 32],
+                timeout: 0,
+            },
+        );
+        let err = apply_err(&st, 11, &zero_secret);
+        assert!(err.contains("does not hash to H"), "the zero secret is not a wildcard");
+        // the good claim lands; everything else dies on the removed entry
+        apply_ok(&mut st, 11, &claim(b, 0, 0xD1));
+        let err = apply_err(&st, 12, &claim(b, 1, 0xD1));
+        assert!(err.contains("unknown or settled"));
+        let err = apply_err(&st, 12, &refund(a, 1, 0xD1));
+        assert!(err.contains("unknown or settled"));
+        // failed applies consumed no nonces (atomicity)
+        assert_eq!(st.nonces[&a], 1);
+        assert_eq!(st.nonces[&b], 1);
+    }
+
+    #[test]
+    fn create_static_guards_fail_closed() {
+        let st = htlc_state();
+        let (a, b) = (addr(1), addr(2));
+        let err = apply_err(&st, 10, &create(a, 0, b, 0, 200, 0xE1));
+        assert!(err.contains("amount must be positive"));
+        let err = apply_err(&st, 10, &create(a, 0, [0; 33], 5, 200, 0xE1));
+        assert!(err.contains("missing recipient"));
+        // literal H = 0 refused (built inline: the derived-hash builder can
+        // never produce a zero H from sha256)
+        let zero_h = tx_build(
+            TX_KIND_HTLC_CREATE,
+            a,
+            0,
+            b,
+            5,
+            HtlcFields {
+                hash: [0; 32],
+                secret: [0; 32],
+                timeout: 200,
+            },
+        );
+        let err = apply_err(&st, 10, &zero_h);
+        assert!(err.contains("hash must be nonzero"), "H=0 is refused");
+        // timeout window at h=10: exclusive lo=h+MARGIN, inclusive hi=h+MAX
+        let err = apply_err(&st, 10, &create(a, 0, b, 5, HTLC_MIN_TIMEOUT_MARGIN + 10, 0xE1));
+        assert!(err.contains("outside"));
+        let err = apply_err(&st, 10, &create(a, 0, b, 5, 10 + HTLC_MAX_TIMEOUT + 1, 0xE1));
+        assert!(err.contains("outside"));
+        // the two in-window boundary points accept
+        let mut c = st.clone();
+        apply_ok(&mut c, 10, &create(a, 0, b, 5, HTLC_MIN_TIMEOUT_MARGIN + 10 + 1, 0xE2));
+        apply_ok(&mut c, 10, &create(a, 1, b, 5, 10 + HTLC_MAX_TIMEOUT, 0xE3));
+        // duplicate live H
+        let err = apply_err(&c, 11, &create(a, 2, b, 5, 200, 0xE2));
+        assert!(err.contains("duplicate live htlc"));
+        // insufficient balance (the post-fee balance; fee here is 0)
+        let err = apply_err(&st, 10, &create(a, 0, b, 1_000_001, 200, 0xE5));
+        assert!(err.contains("insufficient balance"));
+    }
+
+    #[test]
+    fn live_table_cap_refuses_create_1024() {
+        let mut st = htlc_state();
+        let (a, b) = (addr(1), addr(2));
+        for i in 0..MAX_HTLC_ACTIVE {
+            let mut hb = [0u8; 32];
+            hb[..8].copy_from_slice(&((i as u64) + 1).to_le_bytes());
+            let t = tx_build(
+                TX_KIND_HTLC_CREATE,
+                a,
+                i as u64,
+                b,
+                1,
+                HtlcFields {
+                    hash: hb,
+                    secret: [0; 32],
+                    timeout: 510,
+                },
+            );
+            apply_ok(&mut st, 10, &t);
+        }
+        assert_eq!(st.htlc.len(), MAX_HTLC_ACTIVE);
+        let err = apply_err(&st, 10, &create(a, MAX_HTLC_ACTIVE as u64, b, 1, 500, 0xF1));
+        assert!(err.contains("table full"));
+        st.htlc_conservation_v03().unwrap();
+    }
+
+    #[test]
+    fn activation_gate_apply_face_is_fail_closed_none() {
+        assert_eq!(
+            HTLC_ACTIVATION_HEIGHT, None,
+            "the shipped constant stays fail-closed until the Forks table sets it"
+        );
+        let st = htlc_state();
+        let t = create(addr(1), 0, addr(2), 5, 200, 0xA9);
+        // production entry (shipped constant): refused at EVERY height
+        let mut probe = st.clone();
+        let r = probe.apply_tx(10, &t, 0, &addr(9));
+        assert_eq!(
+            r.unwrap_err(),
+            "htlc txs are fail-closed to zero until the activation height"
+        );
+        assert_eq!(probe, st);
+        // injected verdict false: the exact same deterministic text
+        let mut probe = st.clone();
+        let r = probe.apply_tx_with_verdicts(10, &t, 0, &addr(9), false, false);
+        assert_eq!(
+            r.unwrap_err(),
+            "htlc txs are fail-closed to zero until the activation height"
+        );
+        assert_eq!(probe, st);
+    }
+
+    #[test]
+    fn htlc_leaf_moves_root_and_empty_map_is_identity() {
+        let mut st = htlc_state();
+        let base_root = state_root_v03(&st);
+        // the empty htlc map contributes zero leaves (pre-HTLC root identity)
+        let mut probe = st.clone();
+        probe.htlc.clear();
+        assert_eq!(state_root_v03(&probe), base_root);
+        // one entry moves the root
+        apply_ok(&mut st, 10, &create(addr(1), 0, addr(2), 5, 200, 0x77));
+        assert_ne!(state_root_v03(&st), base_root);
     }
 }

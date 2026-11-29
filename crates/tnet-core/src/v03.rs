@@ -252,6 +252,40 @@ pub const TX_KIND_GOV_VOTE: u8 = 5;
 /// challenge carries no expiry.
 pub const TX_KIND_GOV_CHALLENGE: u8 = 6;
 
+/// HTLC primitives (34z-64 §1, batch 34z-HTLC). Absolute-height timeouts: our
+/// height math IS the clock, no new time base. Activation is gated by
+/// `htlc_activation_h` (gov-set); admission and apply both check it.
+pub const TX_KIND_HTLC_CREATE: u8 = 7;
+/// Claim arm: reveals `secret` with sha256(secret) == hash.
+pub const TX_KIND_HTLC_CLAIM: u8 = 8;
+/// Refund arm: valid at/after the timeout height (exclusive with claim).
+pub const TX_KIND_HTLC_REFUND: u8 = 9;
+
+/// 34z-HTLC §4 activation (GOV/VOUCH activation-constant doctrine): `None`
+/// keeps every height fail-closed until the Forks table sets the upgrade
+/// height; `Some(a)` activates from `a` on. Admission AND apply both check.
+pub const HTLC_ACTIVATION_HEIGHT: Option<u64> = None;
+
+/// [`HTLC_ACTIVATION_HEIGHT`] verdict for a height.
+pub fn htlc_active_at(height: u64) -> bool {
+    match HTLC_ACTIVATION_HEIGHT {
+        None => false,
+        Some(a) => height >= a,
+    }
+}
+
+/// 34z-HTLC §1.3 DOS caps (rulings 1-3, 2026-11-29).
+/// Timeout floor margin: a create's timeout must exceed h + MARGIN
+/// (= 10 minutes at the 60 s block target).
+pub const HTLC_MIN_TIMEOUT_MARGIN: u64 = 10;
+/// Timeout ceiling: 43,200 heights = 30 days at the 60 s block target
+/// (TARGET_BLOCK_S). The first draft's "≈10 days @20 s" was a 3x arithmetic
+/// error, retired — 30 days is the only public figure.
+pub const HTLC_MAX_TIMEOUT: u64 = 43_200;
+/// Live-table capacity cap (escrow-face precedent): creates past the cap are
+/// loudly refused; the ~100KB state-ceiling note stands.
+pub const MAX_HTLC_ACTIVE: usize = 1_024;
+
 pub const ADDR_LEN: usize = 33;
 
 fn b2s(e: BinError) -> String {
@@ -323,6 +357,23 @@ pub enum GovOp {
     },
 }
 
+/// HTLC wire fields (67 §4 reconciled form: one optional struct field on
+/// [`TxV03`]; kinds 0-6 always carry `htlc: None` and their byte faces stay
+/// unchanged). Naming rule: the reveal is `secret`, never `preimage` — the
+/// tx signature's canonical preimage is an unrelated tx_id concept.
+/// Only the arm-relevant fields are encoded per kind (wire §2); the rest ride
+/// as zero in memory:
+/// - CREATE(7): `hash` + `timeout` on the wire (to/amount reuse the send
+///   segment; refund goes to `from`, never written).
+/// - CLAIM(8): `hash` + `secret`.
+/// - REFUND(9): `hash` only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HtlcFields {
+    pub hash: [u8; 32],   // H = SHA256(secret); carried by all three kinds
+    pub secret: [u8; 32], // meaningful on CLAIM only (sha256(secret)==H at apply)
+    pub timeout: u64,     // absolute timeout height (CREATE only)
+}
+
 /// v0.3 transaction. `first_pk`/`sig` are WITNESS fields: tx_id = sha256(body) and
 /// the signature covers chain_id||DOMAIN_TX||body only. `fee` is fail-closed to 0
 /// until the Forks table activates fees.
@@ -336,6 +387,7 @@ pub struct TxV03 {
     pub amount: u64,               // lock/unlock/send
     pub ops: Vec<BatchOp>,         // batch only (1..=256)
     pub gov: Option<GovOp>,        // gov kinds only (34j-B1); None elsewhere
+    pub htlc: Option<HtlcFields>,  // htlc kinds only (7/8/9); None elsewhere
     pub first_pk: Option<Vec<u8>>, // witness: first-spend pk for the Step 2 registry
     pub sig: Vec<u8>,              // witness: ML-DSA-87 over chain_id||DOMAIN_TX||body
 }
@@ -544,6 +596,17 @@ pub fn tx_body_bytes(t: &TxV03) -> Result<Vec<u8>, String> {
     {
         return Err("gov payload mismatch".into());
     }
+    // HTLC mirror of the same rule (67 §4 / 34z-HTLC §2), fail-closed both
+    // directions: only kinds 7/8/9 may carry htlc fields, and kinds 7/8/9
+    // must carry them.
+    if t.htlc.is_some()
+        && !matches!(
+            t.kind,
+            TX_KIND_HTLC_CREATE | TX_KIND_HTLC_CLAIM | TX_KIND_HTLC_REFUND
+        )
+    {
+        return Err("htlc payload mismatch".into());
+    }
     match t.kind {
         TX_KIND_LOCK | TX_KIND_UNLOCK => {
             if t.to != [0u8; 33] || !t.ops.is_empty() {
@@ -653,6 +716,59 @@ pub fn tx_body_bytes(t: &TxV03) -> Result<Vec<u8>, String> {
                 _ => return Err("gov payload mismatch".into()),
             }
         }
+        TX_KIND_HTLC_CREATE => {
+            // payload = send segment (out_count=1 + to 33B + amount varint,
+            // reused verbatim) + hash(32) + timeout varint. The claim
+            // recipient lives in `to`, the locked amount in `amount`; refund
+            // goes to `from` and is never written. amount >= 1 and the
+            // timeout window are apply-face checks (state-dependent).
+            if !t.ops.is_empty() {
+                return Err("htlc create must not carry ops".into());
+            }
+            if t.to == [0u8; 33] {
+                return Err("htlc create missing recipient".into());
+            }
+            let f = match t.htlc.as_ref() {
+                Some(f) => f,
+                None => return Err("htlc payload mismatch".into()),
+            };
+            w.varint(1); // out_count
+            w.bytes(&t.to);
+            w.varint(t.amount);
+            w.bytes(&f.hash);
+            w.varint(f.timeout);
+        }
+        TX_KIND_HTLC_CLAIM => {
+            // payload = hash(32) + secret(32). The payout comes from the
+            // state entry, NOT the tx common fields — lazy to/amount on a
+            // claim is an ambiguity face and is refused (ruling 6).
+            if t.to != [0u8; 33] || t.amount != 0 || !t.ops.is_empty() {
+                return Err(format!(
+                    "tx kind {} must not carry recipient/ops/amount",
+                    t.kind
+                ));
+            }
+            let f = match t.htlc.as_ref() {
+                Some(f) => f,
+                None => return Err("htlc payload mismatch".into()),
+            };
+            w.bytes(&f.hash);
+            w.bytes(&f.secret);
+        }
+        TX_KIND_HTLC_REFUND => {
+            // payload = hash(32) only; same lazy-field ruling as CLAIM.
+            if t.to != [0u8; 33] || t.amount != 0 || !t.ops.is_empty() {
+                return Err(format!(
+                    "tx kind {} must not carry recipient/ops/amount",
+                    t.kind
+                ));
+            }
+            let f = match t.htlc.as_ref() {
+                Some(f) => f,
+                None => return Err("htlc payload mismatch".into()),
+            };
+            w.bytes(&f.hash);
+        }
         k => {
             return Err(format!(
                 "tx kind {k} is not defined on the v0.3 face (fail-closed)"
@@ -686,6 +802,9 @@ pub fn tx_weight(t: &TxV03) -> Result<u64, String> {
         | TX_KIND_GOV_PROPOSE
         | TX_KIND_GOV_VOTE
         | TX_KIND_GOV_CHALLENGE => 1,
+        // HTLC carries no ops: weight = body_len (34z-HTLC §2) — the hash/
+        // secret/timeout payload bytes are already priced inside body_len.
+        TX_KIND_HTLC_CREATE | TX_KIND_HTLC_CLAIM | TX_KIND_HTLC_REFUND => 0,
         TX_KIND_BATCH => t.ops.len() as u64,
         k => return Err(format!("tx kind {k} undefined")),
     };
@@ -782,6 +901,7 @@ fn decode_tx(r: &mut Reader) -> Result<TxV03, String> {
         amount: 0,
         ops: vec![],
         gov: None,
+        htlc: None,
         first_pk: None,
         sig: Vec::new(),
     };
@@ -894,6 +1014,70 @@ fn decode_tx(r: &mut Reader) -> Result<TxV03, String> {
                 vouch_a,
                 header_b,
                 vouch_b,
+            });
+        }
+        TX_KIND_HTLC_CREATE => {
+            // wire = send segment (out_count=1, to, amount) + hash + timeout;
+            // mirrors the encoder arm byte for byte. Static shape checks live
+            // on the encode face; amount >= 1 / recipient nonzero / timeout
+            // window are apply-face checks (state- and height-dependent).
+            let out_count = br.varint("tx out_count").map_err(b2s)?;
+            if out_count != 1 {
+                return Err(format!("htlc create out_count must be 1, got {out_count}"));
+            }
+            t.to = br
+                .take(33, "tx to")
+                .map_err(b2s)?
+                .try_into()
+                .map_err(|_| "tx to not 33B".to_string())?;
+            if t.to[0] != 0x01 {
+                return Err("tx to address ver byte != 0x01 (fail-closed)".into());
+            }
+            t.amount = br.varint("tx amount").map_err(b2s)?;
+            let hash: [u8; 32] = br
+                .take(32, "htlc hash")
+                .map_err(b2s)?
+                .try_into()
+                .map_err(|_| "htlc hash not 32B".to_string())?;
+            let timeout = br.varint("htlc timeout").map_err(b2s)?;
+            t.htlc = Some(HtlcFields {
+                hash,
+                secret: [0u8; 32],
+                timeout,
+            });
+        }
+        TX_KIND_HTLC_CLAIM => {
+            // wire = hash(32) + secret(32); short reads and trailing bytes
+            // fail closed below. to/amount are structurally zero on this arm
+            // (no wire bytes express them) — the lazy-field ruling (6) is
+            // enforced on the encode face and re-checked at apply.
+            let hash: [u8; 32] = br
+                .take(32, "htlc hash")
+                .map_err(b2s)?
+                .try_into()
+                .map_err(|_| "htlc hash not 32B".to_string())?;
+            let secret: [u8; 32] = br
+                .take(32, "htlc secret")
+                .map_err(b2s)?
+                .try_into()
+                .map_err(|_| "htlc secret not 32B".to_string())?;
+            t.htlc = Some(HtlcFields {
+                hash,
+                secret,
+                timeout: 0,
+            });
+        }
+        TX_KIND_HTLC_REFUND => {
+            // wire = hash(32) only.
+            let hash: [u8; 32] = br
+                .take(32, "htlc hash")
+                .map_err(b2s)?
+                .try_into()
+                .map_err(|_| "htlc hash not 32B".to_string())?;
+            t.htlc = Some(HtlcFields {
+                hash,
+                secret: [0u8; 32],
+                timeout: 0,
             });
         }
         k => {
@@ -2274,6 +2458,7 @@ mod tests {
         let mut txs = Vec::new();
         for i in 0..8u64 {
             txs.push(TxV03 {
+                htlc: None,
                 kind: TX_KIND_SEND,
                 from: full.header.miner,
                 nonce: 100 + i,
@@ -2292,6 +2477,7 @@ mod tests {
         }
         for i in 0..8u64 {
             txs.push(TxV03 {
+                htlc: None,
                 kind: TX_KIND_BATCH,
                 from: full.header.miner,
                 nonce: 200 + i,
@@ -2400,6 +2586,7 @@ mod tests {
         // duplicate tx_id rejected at assembly
         let mut dup = sample_block();
         let t0 = TxV03 {
+            htlc: None,
             kind: TX_KIND_LOCK,
             from: dup.header.miner,
             nonce: 0,
@@ -2663,6 +2850,7 @@ mod tests {
     #[test]
     fn tx_id_preimage_and_weight() {
         let t = TxV03 {
+            htlc: None,
             kind: TX_KIND_BATCH,
             from: fixed_addr(0x10),
             nonce: 7,
@@ -2693,6 +2881,7 @@ mod tests {
             body.len() as u64 + FEE_WEIGHT_PER_OP * 3
         );
         let s = TxV03 {
+            htlc: None,
             kind: TX_KIND_SEND,
             from: fixed_addr(0x10),
             nonce: 8,
@@ -2712,6 +2901,7 @@ mod tests {
     #[test]
     fn tx_standalone_roundtrip() {
         let batch = TxV03 {
+            htlc: None,
             kind: TX_KIND_BATCH,
             from: fixed_addr(0x10),
             nonce: 7,
@@ -2729,6 +2919,7 @@ mod tests {
             sig: vec![0xaau8; keys::SIG_LEN],
         };
         let lock = TxV03 {
+            htlc: None,
             kind: TX_KIND_LOCK,
             from: fixed_addr(0x11),
             nonce: u64::MAX,
@@ -2741,6 +2932,7 @@ mod tests {
             sig: vec![0xbbu8; keys::SIG_LEN],
         };
         let send = TxV03 {
+            htlc: None,
             kind: TX_KIND_SEND,
             from: fixed_addr(0x12),
             nonce: 1,
@@ -2777,6 +2969,7 @@ mod tests {
     #[test]
     fn tx_standalone_rejects_trailing() {
         let t = TxV03 {
+            htlc: None,
             kind: TX_KIND_LOCK,
             from: fixed_addr(0x10),
             nonce: 3,
@@ -2806,6 +2999,7 @@ mod tests {
     #[test]
     fn tx_standalone_rejects_truncation() {
         let t = TxV03 {
+            htlc: None,
             kind: TX_KIND_BATCH,
             from: fixed_addr(0x10),
             nonce: 5,
@@ -3801,6 +3995,7 @@ mod tests {
     fn genesis_fail_closed_and_ts_rule() {
         let mut body = sample_body();
         body.txs.push(TxV03 {
+            htlc: None,
             kind: TX_KIND_SEND,
             from: fixed_addr(0x10),
             nonce: 1,
@@ -3944,6 +4139,7 @@ mod tests {
     #[test]
     fn payer_identity_never_feeds_the_fee_schedule() {
         let mk = |from: [u8; 33]| TxV03 {
+            htlc: None,
             kind: TX_KIND_SEND,
             from,
             nonce: 4,
@@ -4027,6 +4223,7 @@ mod tests {
     #[test]
     fn tx_wire_cap_covers_the_recomputed_worst_case_batch() {
         let worst = TxV03 {
+            htlc: None,
             kind: TX_KIND_BATCH,
             from: [0x11u8; 33],
             nonce: u64::MAX,
@@ -4667,6 +4864,7 @@ mod fee_adjustment_tests {
     fn fee_burned_claim_check_accepts_honest_and_refuses_liars() {
         let (_sk, pk) = keys::keypair_from_seed(&[0x41u8; 32]);
         let tx = TxV03 {
+            htlc: None,
             kind: TX_KIND_SEND,
             from: addr_bytes_of_pk(&pk),
             nonce: 0,
@@ -4707,6 +4905,7 @@ mod fee_adjustment_tests {
     fn min_fee_at_fixed_point_and_varint_step() {
         let (_sk, pk) = keys::keypair_from_seed(&[0x42u8; 32]);
         let tx = TxV03 {
+            htlc: None,
             kind: TX_KIND_SEND,
             from: addr_bytes_of_pk(&pk),
             nonce: 0,
@@ -4721,6 +4920,7 @@ mod fee_adjustment_tests {
         // self-consistency: the quoted minimum pays its own weight exactly
         let min = min_fee_at(1_000, &tx).unwrap();
         let w_min = tx_weight(&TxV03 {
+            htlc: None,
             fee: min,
             ..tx.clone()
         })
@@ -4798,6 +4998,7 @@ mod gov_tx_codec_tests {
         let mut to = [0xBBu8; 33];
         to[0] = 0x01;
         let mut t = TxV03 {
+            htlc: None,
             kind,
             from,
             nonce: 7,
@@ -4825,6 +5026,7 @@ mod gov_tx_codec_tests {
 
     fn gov_propose_tx(param_id: u8, new_value: u16) -> TxV03 {
         TxV03 {
+            htlc: None,
             kind: TX_KIND_GOV_PROPOSE,
             from: fixed_addr(0x60),
             nonce: 7,
@@ -4840,6 +5042,7 @@ mod gov_tx_codec_tests {
 
     fn gov_vote_tx(proposal_id: [u8; 32], yes: bool) -> TxV03 {
         TxV03 {
+            htlc: None,
             kind: TX_KIND_GOV_VOTE,
             from: fixed_addr(0x61),
             nonce: 7,
@@ -5097,6 +5300,7 @@ mod gov_tx_codec_tests {
     fn gov_challenge_tx() -> TxV03 {
         let (ha, va, hb, vb) = signed_challenge_pair();
         TxV03 {
+            htlc: None,
             kind: TX_KIND_GOV_CHALLENGE,
             from: fixed_addr(0x60),
             nonce: 7,
@@ -5218,5 +5422,249 @@ mod gov_tx_codec_tests {
             err.contains("trailing bytes"),
             "typed trailing refusal: {err}"
         );
+    }
+}
+
+/// Batch 34z-HTLC: the wire face of kinds 7/8/9 — exact-byte KATs (hand-
+/// assembled expectations: body = kind varint + from 33B + nonce varint +
+/// fee varint + payload per §2), round-trips, both-direction payload guards,
+/// the lazy-field ruling-6 refusals, truncation/trailing fail-closed, and
+/// the weight = body_len rule.
+#[cfg(test)]
+mod htlc_wire_tests {
+    use super::*;
+
+    fn addr(tag: u8) -> [u8; 33] {
+        let mut a = [0u8; 33];
+        a[0] = 0x01;
+        a[1] = tag;
+        a
+    }
+
+    fn h32(tag: u8) -> [u8; 32] {
+        [tag; 32]
+    }
+
+    /// CREATE: from=addr(1), to=addr(2), nonce 1, fee 5, amount 1000,
+    /// hash=h32(0xA1), timeout=1000.
+    fn create_tx() -> TxV03 {
+        TxV03 {
+            kind: TX_KIND_HTLC_CREATE,
+            from: addr(1),
+            nonce: 1,
+            fee: 5,
+            to: addr(2),
+            amount: 1000,
+            ops: vec![],
+            gov: None,
+            htlc: Some(HtlcFields {
+                hash: h32(0xA1),
+                secret: [0; 32],
+                timeout: 1000,
+            }),
+            first_pk: None,
+            sig: vec![0u8; keys::SIG_LEN],
+        }
+    }
+
+    /// CLAIM: from=addr(2) (the entry recipient), hash=h32(0xA1),
+    /// secret=h32(0x53), zero lazy fields.
+    fn claim_tx() -> TxV03 {
+        TxV03 {
+            kind: TX_KIND_HTLC_CLAIM,
+            from: addr(2),
+            nonce: 1,
+            fee: 5,
+            to: [0; 33],
+            amount: 0,
+            ops: vec![],
+            gov: None,
+            htlc: Some(HtlcFields {
+                hash: h32(0xA1),
+                secret: h32(0x53),
+                timeout: 0,
+            }),
+            first_pk: None,
+            sig: vec![0u8; keys::SIG_LEN],
+        }
+    }
+
+    /// REFUND: from=addr(1) (the creator), hash only.
+    fn refund_tx() -> TxV03 {
+        TxV03 {
+            kind: TX_KIND_HTLC_REFUND,
+            from: addr(1),
+            nonce: 1,
+            fee: 5,
+            to: [0; 33],
+            amount: 0,
+            ops: vec![],
+            gov: None,
+            htlc: Some(HtlcFields {
+                hash: h32(0xA1),
+                secret: [0; 32],
+                timeout: 0,
+            }),
+            first_pk: None,
+            sig: vec![0u8; keys::SIG_LEN],
+        }
+    }
+
+    /// Hand-assembled body prefix shared by every kind: kind varint + from
+    /// 33B + nonce varint + fee varint (values kept small enough for the
+    /// assertion to document the shape, with varints via the shared helper).
+    fn body_prefix(kind: u8, from: &[u8; 33], nonce: u64, fee: u64) -> Vec<u8> {
+        let mut b = vec![kind];
+        b.extend_from_slice(from);
+        b.extend_from_slice(&varint_bytes(nonce));
+        b.extend_from_slice(&varint_bytes(fee));
+        b
+    }
+
+    /// Wrap canonical body bytes into the standalone wire face (body_len +
+    /// body + witness: pk_flag 0x00 + SIG_LEN zero sig), the same assembly
+    /// encode_tx_v03 produces for these builders.
+    fn wire_of(body: &[u8]) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.varint(body.len() as u64);
+        w.bytes(body);
+        let mut ww = vec![0x00u8];
+        ww.extend_from_slice(&vec![0u8; keys::SIG_LEN]);
+        w.varint(ww.len() as u64);
+        w.bytes(&ww);
+        w.out
+    }
+
+    #[test]
+    fn htlc_create_wire_is_send_segment_plus_hash_and_timeout() {
+        let t = create_tx();
+        let mut want = body_prefix(7, &t.from, 1, 5);
+        want.extend_from_slice(&varint_bytes(1)); // out_count — send segment reused verbatim
+        want.extend_from_slice(&t.to);
+        want.extend_from_slice(&varint_bytes(t.amount));
+        want.extend_from_slice(&h32(0xA1)); // hash
+        want.extend_from_slice(&varint_bytes(1000)); // timeout
+        assert_eq!(tx_body_bytes(&t).unwrap(), want);
+    }
+
+    #[test]
+    fn htlc_claim_and_refund_wire_exact_payloads() {
+        let c = claim_tx();
+        let mut want = body_prefix(8, &c.from, 1, 5);
+        want.extend_from_slice(&h32(0xA1));
+        want.extend_from_slice(&h32(0x53)); // secret
+        assert_eq!(tx_body_bytes(&c).unwrap(), want);
+
+        let r = refund_tx();
+        let mut want = body_prefix(9, &r.from, 1, 5);
+        want.extend_from_slice(&h32(0xA1)); // hash only
+        assert_eq!(tx_body_bytes(&r).unwrap(), want);
+    }
+
+    #[test]
+    fn htlc_three_kinds_roundtrip_and_tx_id_is_body_hash() {
+        for t in [create_tx(), claim_tx(), refund_tx()] {
+            let wire = encode_tx_v03(&t).unwrap();
+            let back = decode_tx_v03(&wire).unwrap();
+            assert_eq!(back, t);
+            assert_eq!(tx_id_v03(&t).unwrap(), tx_id_v03(&back).unwrap());
+        }
+    }
+
+    #[test]
+    fn htlc_truncated_payloads_fail_closed() {
+        let bodies = [
+            tx_body_bytes(&create_tx()).unwrap(),
+            tx_body_bytes(&claim_tx()).unwrap(),
+            tx_body_bytes(&refund_tx()).unwrap(),
+        ];
+        for b in bodies {
+            for cut in 1..=8usize {
+                let truncated = &b[..b.len() - cut];
+                assert!(
+                    decode_tx_v03(&wire_of(truncated)).is_err(),
+                    "truncated by {cut} bytes must refuse"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn htlc_trailing_byte_after_payload_fails_closed() {
+        let mut b = tx_body_bytes(&refund_tx()).unwrap();
+        b.push(0xFF);
+        assert!(decode_tx_v03(&wire_of(&b)).is_err());
+    }
+
+    #[test]
+    fn htlc_create_encode_refuses_ops_and_missing_recipient() {
+        let mut t = create_tx();
+        t.ops = vec![BatchOp::Lock { amount: 1 }];
+        assert!(tx_body_bytes(&t).is_err());
+        let mut t = create_tx();
+        t.to = [0; 33];
+        assert!(tx_body_bytes(&t).is_err());
+    }
+
+    #[test]
+    fn htlc_claim_refund_encode_refuse_lazy_common_fields() {
+        // ruling 6: to/amount/ops are dead faces on CLAIM/REFUND
+        for kind in [TX_KIND_HTLC_CLAIM, TX_KIND_HTLC_REFUND] {
+            let fresh = || {
+                if kind == TX_KIND_HTLC_CLAIM {
+                    claim_tx()
+                } else {
+                    refund_tx()
+                }
+            };
+            let mut t = fresh();
+            t.to = addr(9);
+            assert!(tx_body_bytes(&t).is_err(), "kind {kind}: nonzero to must refuse");
+            let mut t = fresh();
+            t.amount = 7;
+            assert!(tx_body_bytes(&t).is_err(), "kind {kind}: nonzero amount must refuse");
+            let mut t = fresh();
+            t.ops = vec![BatchOp::Lock { amount: 1 }];
+            assert!(tx_body_bytes(&t).is_err(), "kind {kind}: ops must refuse");
+        }
+    }
+
+    #[test]
+    fn htlc_payload_coherence_is_fail_closed_both_directions() {
+        // 7/8/9 must carry htlc fields
+        for kind in [TX_KIND_HTLC_CREATE, TX_KIND_HTLC_CLAIM, TX_KIND_HTLC_REFUND] {
+            let mut t = create_tx();
+            t.kind = kind;
+            if kind != TX_KIND_HTLC_CREATE {
+                t.to = [0; 33];
+                t.amount = 0;
+            }
+            t.htlc = None;
+            assert!(tx_body_bytes(&t).is_err(), "kind {kind} without payload must refuse");
+        }
+        // 0-6 must NOT carry htlc fields (mirror guard)
+        let mut t = create_tx();
+        t.kind = TX_KIND_SEND;
+        assert!(tx_body_bytes(&t).is_err());
+        let mut t = create_tx();
+        t.kind = TX_KIND_LOCK;
+        t.to = [0; 33];
+        assert!(tx_body_bytes(&t).is_err());
+    }
+
+    #[test]
+    fn htlc_weight_is_body_len_no_op_surcharge() {
+        for t in [create_tx(), claim_tx(), refund_tx()] {
+            let body_len = tx_body_bytes(&t).unwrap().len() as u64;
+            assert_eq!(tx_weight(&t).unwrap(), body_len);
+        }
+    }
+
+    #[test]
+    fn htlc_decode_refuses_kind_10_fail_closed() {
+        // 10+ stays on the pre-existing unknown-kind fail-closed path
+        let mut b = tx_body_bytes(&refund_tx()).unwrap();
+        b[0] = 10;
+        assert!(decode_tx_v03(&wire_of(&b)).is_err());
     }
 }

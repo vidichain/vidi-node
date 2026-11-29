@@ -357,6 +357,7 @@ fn signed_send(
     landing_h: u64,
 ) -> TxV03 {
     let mut t = TxV03 {
+        htlc: None,
         kind: TX_KIND_SEND,
         from: addr_bytes_of_pk(pk),
         nonce,

@@ -59,6 +59,7 @@ fn dummy_sig(mut t: TxV03) -> TxV03 {
 fn send(from: &Kp, to: [u8; 33], amount: u64, nonce: u64, first: bool) -> TxV03 {
     signed(
         TxV03 {
+            htlc: None,
             kind: TX_KIND_SEND,
             from: from.addr,
             nonce,
@@ -84,6 +85,7 @@ fn send_fee(from: &Kp, to: [u8; 33], amount: u64, nonce: u64, first: bool, fee: 
 fn lock(acct: &Kp, amount: u64, nonce: u64, first: bool) -> TxV03 {
     signed(
         TxV03 {
+            htlc: None,
             kind: TX_KIND_LOCK,
             from: acct.addr,
             nonce,
@@ -102,6 +104,7 @@ fn lock(acct: &Kp, amount: u64, nonce: u64, first: bool) -> TxV03 {
 fn unlock(acct: &Kp, amount: u64, nonce: u64, first: bool) -> TxV03 {
     signed(
         TxV03 {
+            htlc: None,
             kind: TX_KIND_UNLOCK,
             from: acct.addr,
             nonce,
@@ -120,6 +123,7 @@ fn unlock(acct: &Kp, amount: u64, nonce: u64, first: bool) -> TxV03 {
 fn batch(from: &Kp, ops: Vec<BatchOp>, nonce: u64) -> TxV03 {
     signed(
         TxV03 {
+            htlc: None,
             kind: TX_KIND_BATCH,
             from: from.addr,
             nonce,
@@ -396,6 +400,7 @@ fn mixed_sequence_projection_parity() {
         BlockSpec {
             label: "B27 zero-recipient send (bad body)",
             txs: vec![dummy_sig(TxV03 {
+                htlc: None,
                 kind: TX_KIND_SEND,
                 from: alice.addr,
                 nonce: 10,
@@ -419,6 +424,7 @@ fn mixed_sequence_projection_parity() {
         BlockSpec {
             label: "B29 unlock with recipient (bad body)",
             txs: vec![dummy_sig(TxV03 {
+                htlc: None,
                 kind: TX_KIND_UNLOCK,
                 from: alice.addr,
                 nonce: 11,
@@ -453,6 +459,7 @@ fn mixed_sequence_projection_parity() {
 fn send_first_pk_of(from: &Kp, to: [u8; 33], amount: u64, nonce: u64, pk_owner: &Kp) -> TxV03 {
     signed(
         TxV03 {
+            htlc: None,
             kind: TX_KIND_SEND,
             from: from.addr,
             nonce,

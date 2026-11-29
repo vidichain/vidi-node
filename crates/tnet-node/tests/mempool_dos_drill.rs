@@ -319,6 +319,7 @@ fn junk_tx(rng: &mut Lcg, i: usize) -> TxV03 {
     };
     let to = junk_addr(rng);
     TxV03 {
+        htlc: None,
         kind: TX_KIND_SEND,
         from,
         // 34z-52: a pooled (from, nonce) twin is refused at admission — the

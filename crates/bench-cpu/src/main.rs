@@ -279,6 +279,7 @@ fn build_bv_fixture() -> BvFixture {
     let txs: Vec<TxV03> = (0..4u64)
         .map(|j| {
             let mut t = TxV03 {
+                htlc: None,
                 kind: TX_KIND_SEND,
                 from: sender,
                 nonce: j,
@@ -527,6 +528,7 @@ fn build_sync_fixture(n: u64) -> SyncFixture {
     for h in 1..=n {
         let txs: Vec<TxV03> = (0..4u64)
             .map(|j| TxV03 {
+                htlc: None,
                 kind: TX_KIND_SEND,
                 from: sender,
                 nonce: (h - 1) * 4 + j,
@@ -761,6 +763,7 @@ fn sc_sig_verify_32() -> Stats {
             *b = i.wrapping_add(1);
         }
         let mut t = TxV03 {
+            htlc: None,
             kind: TX_KIND_SEND,
             from,
             nonce: 0,

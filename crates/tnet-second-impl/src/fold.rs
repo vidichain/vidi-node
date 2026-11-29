@@ -91,7 +91,13 @@
 //! unaffected); seal releases / sealed ranges / C3 first-seal registration;
 //! double-seal confiscation and slashing; vouches; dynamic fees
 //! (`FEES_ACTIVE = false`); signature verification (both sides treat txs as
-//! pre-verified — that is the node layer's job).
+//! pre-verified — that is the node layer's job); HTLC faces (kinds 7/8/9,
+//! batch 34z-HTLC) — the shipped `HTLC_ACTIVATION_HEIGHT = None` keeps every
+//! htlc tx refused at the reference's apply AND admission faces, so no
+//! scenario can legally carry one and the fallthrough refusal here matches
+//! the inactive reference; the activation commit (Forks table) must extend
+//! this fold in the SAME batch before any activated scenario exists (same
+//! lifecycle as the gov kinds, also refused here by the fallthrough).
 
 // Copyright 2026 The VIDI Project Authors
 // SPDX-License-Identifier: Apache-2.0
@@ -467,6 +473,7 @@ mod tests {
         st.fund(alice, 1_000);
         // first spend (lock) with inline pk at h=2; alice becomes the sole staker
         let lock_tx = TxV03 {
+            htlc: None,
             kind: TX_KIND_LOCK,
             from: alice,
             nonce: 0,
@@ -481,6 +488,7 @@ mod tests {
         fold_block(&mut st, 2, miner, &[lock_tx], 0).unwrap();
         assert_eq!(st.accounts.get(&alice).unwrap().locked, 400);
         let unlock_tx = TxV03 {
+            htlc: None,
             kind: TX_KIND_UNLOCK,
             from: alice,
             nonce: 1,
@@ -521,6 +529,7 @@ mod tests {
         let miner = kp(0xd2).2;
         let mut st = FoldState::default();
         let tx = TxV03 {
+            htlc: None,
             kind: TX_KIND_SEND,
             from: dave,
             nonce: 0,
@@ -540,6 +549,7 @@ mod tests {
         // nonzero from a no-balance address fails closed
         let (_sk2, pk2, eve) = kp(0xd3);
         let tx = TxV03 {
+            htlc: None,
             kind: TX_KIND_SEND,
             from: eve,
             nonce: 0,
@@ -572,6 +582,7 @@ mod tests {
         // fund both, then register via first-spend inline-pk locks in one block;
         // the block-tail staking step already pays shares for this lock set
         let mk_lock = |who: [u8; 33], tag: u8, amount: u64, nonce: u64| TxV03 {
+            htlc: None,
             kind: TX_KIND_LOCK,
             from: who,
             nonce,
@@ -641,6 +652,7 @@ mod tests {
         let mut st = FoldState::default();
         st.fund(alice, 1_000);
         let mk = |fee: u64, nonce: u64| TxV03 {
+            htlc: None,
             kind: TX_KIND_SEND,
             from: alice,
             nonce,
