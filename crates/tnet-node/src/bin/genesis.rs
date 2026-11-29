@@ -9756,6 +9756,8 @@ fn main() {
     let mut selftest = false;
     // G11: build provenance. The release pipeline injects VIDI_BUILD_ID at
     // compile time (git short hash); a plain local build reports "unknown".
+    // The startup line keeps the historical "vidid-genesis v0.3 mode=" prefix
+    // byte-for-byte (tests wait on it); new fields go at the tail only.
     let build_id = option_env!("VIDI_BUILD_ID").unwrap_or("unknown");
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if matches!(raw_args.first().map(|s| s.as_str()), Some("--version") | Some("-V")) {
@@ -9984,13 +9986,13 @@ fn main() {
     {
         let c = lock_ok(&chain);
         println!(
-            "vidid-genesis v0.3 build={} mode={} tip={} peers={:?} test_skip_gpu={} anchor={}",
-            build_id,
+            "vidid-genesis v0.3 mode={} tip={} peers={:?} test_skip_gpu={} anchor={} build={}",
             mode.label(),
             c.tip_height(),
             peers,
             skip_gpu,
             hexs(&c.anchor())[..16].to_string(),
+            build_id,
         );
     }
     // V2-3b: the self-nomination allowlist is a pure function of the boot
