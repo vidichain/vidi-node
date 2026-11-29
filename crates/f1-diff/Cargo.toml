@@ -8,6 +8,7 @@ name = "f1-diff"
 version = "0.1.0"
 edition = "2021"
 publish = false
+license = "Apache-2.0"
 # F1 differential test harness: an independent second implementation of the
 # v0.3 ledger semantics (ShadowLedger) reconciled account-by-account against
 # tnet-core's StateV03 on scenario-level state transitions.

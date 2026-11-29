@@ -106,7 +106,16 @@ impl StakeState {
                     if bal < tx.amount {
                         return Err(format!("insufficient balance: {} < {}", bal, tx.amount));
                     }
-                    *self.balances.get_mut(&addr).unwrap() -= tx.amount;
+                    // freeze-exception: failure-mode fix (2026-11-29). A
+                    // zero-amount tx from an address with no balance entry
+                    // used to panic here; it can never be in an accepted
+                    // history (the process died), so Err keeps the
+                    // acceptance set unchanged.
+                    let bal = self
+                        .balances
+                        .get_mut(&addr)
+                        .ok_or_else(|| format!("balance entry missing for {addr}"))?;
+                    *bal -= tx.amount;
                     *self.locked.entry(addr.clone()).or_insert(0) += tx.amount;
                 }
                 crate::tx::TxKind::Unlock => {
@@ -114,7 +123,11 @@ impl StakeState {
                     if lk < tx.amount {
                         return Err(format!("insufficient locked: {} < {}", lk, tx.amount));
                     }
-                    *self.locked.get_mut(&addr).unwrap() -= tx.amount;
+                    let lk = self
+                        .locked
+                        .get_mut(&addr)
+                        .ok_or_else(|| format!("locked entry missing for {addr}"))?;
+                    *lk -= tx.amount;
                     self.unlocking.push((addr.clone(), tx.amount, h + MATURITY));
                 }
                 crate::tx::TxKind::Send => {
@@ -129,7 +142,11 @@ impl StakeState {
                     if bal < tx.amount {
                         return Err(format!("insufficient balance: {} < {}", bal, tx.amount));
                     }
-                    *self.balances.get_mut(&addr).unwrap() -= tx.amount;
+                    let bal = self
+                        .balances
+                        .get_mut(&addr)
+                        .ok_or_else(|| format!("balance entry missing for {addr}"))?;
+                    *bal -= tx.amount;
                     *self.balances.entry(tx.to.clone()).or_insert(0) += tx.amount;
                 }
             }
@@ -164,7 +181,17 @@ impl StakeState {
 pub fn tx_root(ids: &[String]) -> String {
     let mut h = Sha256::new();
     for id in ids {
-        h.update(hex_to_bytes(id).unwrap());
+        // freeze-exception: failure-mode fix (2026-11-29). A malformed tx id
+        // used to panic the replayer here; it can never match a committed
+        // tx_root, so a deterministic marker keeps the rejection path an
+        // ordinary comparison instead of a crash. Acceptance set unchanged.
+        match hex_to_bytes(id) {
+            Ok(b) => h.update(b),
+            Err(_) => {
+                h.update(b"vidi/v0.2/tx_root/invalid-id");
+                h.update(id.as_bytes());
+            }
+        }
     }
     hex(&h.finalize())
 }
@@ -406,5 +433,42 @@ mod tests {
         let _ = id;
         assert_eq!(left, right);
         assert_ne!(left, tx_root(&[]));
+    }
+
+    /// freeze-exception regression (2026-11-29): a zero-amount lock/unlock/
+    /// send from an address with no balance entry used to panic; it must now
+    /// be a clean Err (acceptance set unchanged — the panic path never
+    /// accepted anything).
+    #[test]
+    fn zero_amount_missing_entry_is_err_not_panic() {
+        let seed: [u8; 32] = [21u8; 32];
+        let (sk, pk) = keys::keypair_from_seed(&seed);
+        let a = keys::addr_of_pk(&pk);
+        // the block's miner is a DIFFERENT address, so `a` keeps no balance
+        // entry at all (the coinbase credit creates the miner's entry, not a's)
+        let seed_b: [u8; 32] = [22u8; 32];
+        let (_sk_b, pk_b) = keys::keypair_from_seed(&seed_b);
+        let b = keys::addr_of_pk(&pk_b);
+        let mut st = StakeState::default();
+        for kind in [TxKind::Lock, TxKind::Unlock, TxKind::Send] {
+            let t = if kind == TxKind::Send {
+                mk_send(&seed, &pk, &sk, &a, 0, 0)
+            } else {
+                mk(kind, &seed, &pk, &sk, 0, 0)
+            };
+            let e = st.advance(1, &b, 0, 0, &[t]).err();
+            assert!(e.is_some(), "zero-amount {kind:?} on a missing entry must Err");
+        }
+    }
+
+    /// freeze-exception regression: a malformed tx id must not panic the
+    /// replayer, and the result is deterministic (it can never match a
+    /// committed tx_root, so the block is rejected by comparison).
+    #[test]
+    fn malformed_tx_id_does_not_panic() {
+        let a = tx_root(&["not-hex".to_string()]);
+        let b = tx_root(&["not-hex".to_string()]);
+        assert_eq!(a, b);
+        assert_ne!(a, tx_root(&[]));
     }
 }

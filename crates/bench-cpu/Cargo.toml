@@ -8,6 +8,7 @@ name = "bench-cpu"
 version = "0.1.0"
 edition = "2021"
 publish = false
+license = "Apache-2.0"
 # F6 CPU performance benchmark harness (budget gate P-8, spec §9.5). Measures
 # the node's CPU acceptance path (block verify, state_root, ML-DSA-87 verify,
 # 1000-block replay) against the pre-registered budgets with a std-only timer
