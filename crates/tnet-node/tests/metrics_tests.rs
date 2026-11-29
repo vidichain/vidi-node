@@ -427,6 +427,11 @@ fn mixed_sequence_ends_at_exact_numbers() {
         "verify_delegation": {
             "nominee_dropped_total": 2,
             "nominee_malformed_total": 1
+        },
+        "verify_receipt": {
+            "received_total": 0,
+            "missing_total": 0,
+            "last_digest": null
         }
     });
     assert_eq!(m.snapshot(), expected, "report must match exactly");

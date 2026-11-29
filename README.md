@@ -17,6 +17,20 @@ verification cone), per-request panic isolation, poisoned-lock recovery,
 binary build fingerprints, and a bit-granular difficulty retarget (v2,
 height-gated).
 
+## Verification trust model
+
+A block's inference is re-computed by a GPU verifier endpoint; the accepting
+node compares the endpoint's signed result against the block's committed tokens
+and logits digest. The accepting node itself does not re-run the model. Safety
+therefore rests on at least one queried endpoint honestly recomputing; with
+`committee>=2`, an acceptance requires N distinct endpoints' signed PASS votes.
+Endpoint signatures bind *who* answered, not that the answer was recomputed — a
+malicious endpoint that echoes the block's committed values would pass a node
+that trusts it. Operators who run their own verifier get self-verification; the
+current deploy-time default is a single endpoint. This is the honest ceiling of
+delegated verification: answers are attributable and the work is independently
+re-runnable — it is not trustless.
+
 ## Layout
 
 | path | contents |

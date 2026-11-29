@@ -496,6 +496,93 @@ pub fn pack_report_verify(pk: &[u8], f: &PackReportFields, sig: &[u8]) -> bool {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 34z-61 (K8): verifier recompute receipt.
+//
+// A verifier endpoint signs, for each full recompute, a receipt that carries the
+// whole re-execution input so the receipt is itself a challenge artifact: a
+// third party can take `seed`+`miner`+`height`, re-run, and check `toks`/
+// `logits`/`pow`. This makes a delegated verdict ATTRIBUTABLE and
+// independently re-runnable — it does NOT make the accepting node trustless
+// (a lying endpoint can sign a false receipt; the value is that the lie is
+// signed and recheckable).
+//
+// Deliberately INDEPENDENT from the frozen verdict preimage
+// ([`DOM_VR_SIG_V1`], frozen by the 34z-35 ruling) and from the pack report
+// ([`DOM_PACK_REPORT_V1`]): a receipt is a different fact and gets its own
+// signed string.
+// ---------------------------------------------------------------------------
+
+/// 34z-61: recompute-receipt domain.
+pub const DOM_VERIFY_RECEIPT_V1: &[u8] = b"vidi/test/v0.3/verify-receipt/v1";
+
+/// The fields a recompute receipt binds. Fixed slots, len-prefixed nowhere —
+/// the byte string is the preimage.
+pub struct VerifyReceiptFields<'a> {
+    /// The verifier endpoint's 33-byte address (derived from its pk).
+    pub endpoint_addr: &'a [u8; 33],
+    /// The block height the recompute was for.
+    pub height: u64,
+    /// The PoW seed the recompute started from.
+    pub seed: &'a [u8; 32],
+    /// The hit miner's 33-byte address (whose block was verified).
+    pub miner: &'a [u8; 33],
+    /// The four output tokens (exactly four).
+    pub toks: &'a [i64],
+    /// The logits digest, 64 lowercase hex.
+    pub logits_digest_hex: &'a str,
+    /// The pow digest, 64 lowercase hex.
+    pub pow_digest_hex: &'a str,
+    /// The verdict (true = recompute matched the header).
+    pub ok: bool,
+}
+
+fn vr_receipt_hex32(field: &str, name: &str) -> Result<[u8; 32], String> {
+    let b = crate::tx::hex_to_bytes(field)
+        .map_err(|e| format!("verify receipt {name} hex: {e}"))?;
+    <[u8; 32]>::try_from(b).map_err(|_| format!("verify receipt {name} not 32B"))
+}
+
+/// Fixed-slot preimage:
+/// `DOM ‖ endpoint_addr(33) ‖ height LE(8) ‖ seed(32) ‖ miner(33) ‖ toks(4×i64 LE=32) ‖ logits(32) ‖ pow(32) ‖ ok(1)`.
+pub fn verify_receipt_preimage(f: &VerifyReceiptFields) -> Result<Vec<u8>, String> {
+    if f.toks.len() != 4 {
+        return Err(format!(
+            "verify receipt toks length {} != 4",
+            f.toks.len()
+        ));
+    }
+    let ld = vr_receipt_hex32(f.logits_digest_hex, "logits_digest")?;
+    let pd = vr_receipt_hex32(f.pow_digest_hex, "pow_digest")?;
+    let mut b = Vec::with_capacity(DOM_VERIFY_RECEIPT_V1.len() + 33 + 8 + 32 + 33 + 32 + 32 + 32 + 1);
+    b.extend_from_slice(DOM_VERIFY_RECEIPT_V1);
+    b.extend_from_slice(f.endpoint_addr);
+    b.extend_from_slice(&f.height.to_le_bytes());
+    b.extend_from_slice(f.seed);
+    b.extend_from_slice(f.miner);
+    for t in f.toks {
+        b.extend_from_slice(&t.to_le_bytes());
+    }
+    b.extend_from_slice(&ld);
+    b.extend_from_slice(&pd);
+    b.push(if f.ok { 1 } else { 0 });
+    Ok(b)
+}
+
+/// Verifier side: sign the recompute receipt (same ctx as every other signature).
+pub fn verify_receipt_sign(sk: &[u8], f: &VerifyReceiptFields) -> Result<Vec<u8>, String> {
+    sign(sk, &verify_receipt_preimage(f)?)
+}
+
+/// Ordering side: verify against the pk the endpoint is accountable for. Pure
+/// boolean like [`verify`]; a malformed field is a refusal, not a panic.
+pub fn verify_receipt_verify(pk: &[u8], f: &VerifyReceiptFields, sig: &[u8]) -> bool {
+    match verify_receipt_preimage(f) {
+        Ok(msg) => verify(pk, &msg, sig),
+        Err(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod pack_report_tests {
     use super::*;
@@ -1033,5 +1120,91 @@ mod tests {
         assert_eq!(addr_of_pk(&pk), addr);
         let (_sk2, pk2) = keypair_from_seed(&seed(2));
         assert_ne!(addr_of_pk(&pk2), addr);
+    }
+}
+
+#[cfg(test)]
+mod verify_receipt_tests {
+    use super::*;
+
+    fn seed(b: u8) -> [u8; 32] {
+        std::array::from_fn(|i| (i as u8).wrapping_add(b))
+    }
+
+    #[test]
+    fn verify_receipt_sign_verify_roundtrip() {
+        let (sk, pk) = keypair_from_seed(&seed(1));
+        let seedb = seed(7);
+        let miner = [9u8; 33];
+        let ep = crate::v03::addr_bytes_of_pk(&pk);
+        // Build with owned hex strings (lifetime-safe).
+        let ldh = "ab".repeat(32);
+        let pdh = "cd".repeat(32);
+        let f = VerifyReceiptFields {
+            endpoint_addr: &ep,
+            height: 42,
+            seed: &seedb,
+            miner: &miner,
+            toks: &[1, -2, 3, -4],
+            logits_digest_hex: &ldh,
+            pow_digest_hex: &pdh,
+            ok: true,
+        };
+        let sig = verify_receipt_sign(&sk, &f).unwrap();
+        assert!(verify_receipt_verify(&pk, &f, &sig));
+        // A different endpoint key does not verify.
+        let (_sk2, pk2) = keypair_from_seed(&seed(2));
+        assert!(!verify_receipt_verify(&pk2, &f, &sig));
+    }
+
+    #[test]
+    fn verify_receipt_tamper_and_wrong_toks_fail() {
+        let (sk, pk) = keypair_from_seed(&seed(3));
+        let seedb = seed(8);
+        let miner = [5u8; 33];
+        let ep = crate::v03::addr_bytes_of_pk(&pk);
+        let ldh = "11".repeat(32);
+        let pdh = "22".repeat(32);
+        let mut f = VerifyReceiptFields {
+            endpoint_addr: &ep,
+            height: 10,
+            seed: &seedb,
+            miner: &miner,
+            toks: &[1, 2, 3, 4],
+            logits_digest_hex: &ldh,
+            pow_digest_hex: &pdh,
+            ok: true,
+        };
+        let sig = verify_receipt_sign(&sk, &f).unwrap();
+        assert!(verify_receipt_verify(&pk, &f, &sig));
+        // Changing the output tokens invalidates the receipt.
+        f.toks = &[1, 2, 3, 5];
+        assert!(!verify_receipt_verify(&pk, &f, &sig));
+        // The token count is part of the contract: not four = refusal.
+        f.toks = &[1, 2, 3];
+        assert!(verify_receipt_preimage(&f).is_err());
+    }
+
+    #[test]
+    fn verify_receipt_domain_is_separate() {
+        let seedb = seed(4);
+        let miner = [0u8; 33];
+        let ep = [0u8; 33];
+        let ldh = "00".repeat(32);
+        let pdh = "00".repeat(32);
+        let f = VerifyReceiptFields {
+            endpoint_addr: &ep,
+            height: 1,
+            seed: &seedb,
+            miner: &miner,
+            toks: &[0, 0, 0, 0],
+            logits_digest_hex: &ldh,
+            pow_digest_hex: &pdh,
+            ok: true,
+        };
+        let p = verify_receipt_preimage(&f).unwrap();
+        assert!(p.starts_with(DOM_VERIFY_RECEIPT_V1));
+        assert!(!p.starts_with(DOM_VR_SIG_V1));
+        assert!(!p.starts_with(DOM_PACK_REPORT_V1));
     }
 }

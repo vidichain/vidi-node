@@ -3640,6 +3640,7 @@ fn accept_block(
     mode: Mode,
     verify_map: &std::collections::HashMap<[u8; 33], VerifyMapEntry>,
     verify_committee: usize,
+    metrics: &Arc<Mutex<metrics::NodeMetrics>>,
 ) -> Result<[u8; 32], String> {
     let skip_gpu = skip_gpu_env();
     let (mut proj, releases, offenders) = {
@@ -3661,6 +3662,7 @@ fn accept_block(
             verify_map,
             verify_committee,
             &mut pack_obs,
+            metrics,
         );
         // 34z-37: attributable pack claims fold under the lock BEFORE the
         // verdict lands — a recorded claim survives a final GPU reject (the
@@ -3732,6 +3734,7 @@ fn gpu_recompute(
     verify_map: &std::collections::HashMap<[u8; 33], VerifyMapEntry>,
     verify_committee: usize,
     pack_sink: &mut Vec<PackObservation>,
+    metrics: &Arc<Mutex<metrics::NodeMetrics>>,
 ) -> Result<(), String> {
     let req = serde_json::json!({
         "verify": {
@@ -3767,6 +3770,7 @@ fn gpu_recompute(
             match rpc_call_verify(ep, &req) {
                 Ok(r) => {
                     check_vr_signature(&r, b, expected_pk_for(ep, verify_map))?;
+                    record_receipt_metric(metrics, &r);
                     // 34z-37: attribution passed — lift the pack claim if the
                     // response carries one (the claim is about the pack, not
                     // the verdict; recorded after the verdict's attribution
@@ -3839,6 +3843,8 @@ fn gpu_recompute(
                         // 34z-37: attribution passed inside classify_vote —
                         // lift the pack claim too (verdict-independent fact)
                         record_pack_claim(pack_sink, &resp, b, &ep, verify_map);
+                        // 34z-61 (K8): receipt coverage (attributed recompute)
+                        record_receipt_metric(metrics, &resp);
                         votes.push(v);
                     }
                     Vote::Reject(err) => {
@@ -3987,7 +3993,63 @@ fn check_vr_signature(
             "vr signature invalid: the verdict is not attributable to the claimed key".into(),
         );
     }
+    // 34z-61 (K8): a signed recompute receipt, if carried, must verify under the
+    // SAME attributed key. Absent = a pre-K8 endpoint (graceful, wire-compat).
+    check_vr_receipt(resp, b, &pk)?;
     Ok(())
+}
+
+/// 34z-61 (K8): verify a recompute receipt carried on `vr.receipt`, if any.
+/// The receipt binds (endpoint_addr, height, seed, miner, toks, logits, pow, ok)
+/// reconstructed from the header — the receipt is a challenge artifact: its
+/// fields let a third party re-run the recompute. Absent receipt = Ok (legacy
+/// endpoint; graceful degradation, never an accept error).
+fn check_vr_receipt(
+    resp: &serde_json::Value,
+    b: &BlockV03,
+    pk: &[u8],
+) -> Result<(), String> {
+    let Some(rcpt_hex) = resp["vr"]["receipt"].as_str() else {
+        return Ok(());
+    };
+    let sig = tnet_core::tx::hex_to_bytes(rcpt_hex)
+        .map_err(|e| format!("vr receipt hex: {e}"))?;
+    let endpoint_addr = tnet_core::v03::addr_bytes_of_pk(pk);
+    let mut seed = [0u8; 32];
+    seed.copy_from_slice(&b.header.unit.seed);
+    let mut miner = [0u8; 33];
+    miner.copy_from_slice(&b.header.miner);
+    let ld = hexs(&b.header.unit.logits_digest);
+    let pd = hexs(&b.header.unit.pow_digest);
+    let f = tnet_core::keys::VerifyReceiptFields {
+        endpoint_addr: &endpoint_addr,
+        height: b.header.height,
+        seed: &seed,
+        miner: &miner,
+        toks: &b.header.unit.toks,
+        logits_digest_hex: &ld,
+        pow_digest_hex: &pd,
+        ok: true,
+    };
+    if !tnet_core::keys::verify_receipt_verify(pk, &f, &sig) {
+        return Err(
+            "vr receipt invalid: the recompute receipt does not verify under the endpoint key".into(),
+        );
+    }
+    Ok(())
+}
+
+/// 34z-61 (K8): record receipt coverage into the node metrics (status face).
+/// `received` carries the receipt's attested logits digest as the "last receipt"
+/// marker; `missing` is the legacy-endpoint path. Never affects acceptance.
+fn record_receipt_metric(metrics: &Arc<Mutex<metrics::NodeMetrics>>, resp: &serde_json::Value) {
+    let mut m = lock_ok(metrics);
+    match resp["vr"]["receipt"].as_str() {
+        Some(_) => m.verify_receipt_received(
+            resp["vr"]["logits_digest"].as_str().unwrap_or("").to_string(),
+        ),
+        None => m.verify_receipt_missing(),
+    }
 }
 
 /// Classify one committee response. The `sig` presence decides the vote
@@ -6101,6 +6163,7 @@ fn accept_and_measure(
         ctx.mode,
         &ctx.verify_map,
         ctx.verify_committee,
+        &ctx.metrics,
     );
     {
         let mut m = lock_ok(&ctx.metrics);

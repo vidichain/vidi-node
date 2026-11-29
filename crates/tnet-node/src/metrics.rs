@@ -323,6 +323,16 @@ pub struct NodeMetrics {
     /// re-delivery counts too — idempotent, so the count tracks frames, not
     /// entries; `buffered` in the RPC answer tracks entries).
     vouch_rx_buffered_total: u64,
+    /// 34z-61 (K8): delegated recomputes that arrived WITH a signed receipt
+    /// (additive observation; a pre-K8 endpoint omits the receipt and counts as
+    /// missing, never as an error).
+    verify_receipt_received_total: u64,
+    /// 34z-61 (K8): delegated recomputes that arrived WITHOUT a receipt
+    /// (legacy endpoints; graceful, wire-compat — never an accept error).
+    verify_receipt_missing_total: u64,
+    /// 34z-61 (K8): sha256(sig)[:16] of the most recent received receipt, for
+    /// the status face. None until the first receipt.
+    verify_receipt_last_digest: Option<String>,
     verify: VerifyHistogram,
     peer_count: u64,
     live_connections: u64,
@@ -355,6 +365,9 @@ impl NodeMetrics {
             vouch_rx_inactive_total: 0,
             vouch_rx_dropped_total: 0,
             vouch_rx_buffered_total: 0,
+            verify_receipt_received_total: 0,
+            verify_receipt_missing_total: 0,
+            verify_receipt_last_digest: None,
             verify: VerifyHistogram::new(),
             peer_count: 0,
             live_connections: 0,
@@ -424,6 +437,21 @@ impl NodeMetrics {
     /// every counter here via `bump`.
     pub fn vouch_rx_buffered(&mut self) {
         bump(&mut self.vouch_rx_buffered_total);
+    }
+
+    /// 34z-61 (K8): one delegated recompute that carried a signed receipt.
+    /// `attested_digest` is the receipt's bound logits digest (64 hex) — the
+    /// recompute output the receipt attests; kept as the status "last receipt"
+    /// marker. Saturates like every counter here via `bump`.
+    pub fn verify_receipt_received(&mut self, attested_digest: String) {
+        bump(&mut self.verify_receipt_received_total);
+        self.verify_receipt_last_digest = Some(attested_digest);
+    }
+
+    /// 34z-61 (K8): one delegated recompute that carried NO receipt (a legacy
+    /// endpoint; graceful, never an accept error). Saturates via `bump`.
+    pub fn verify_receipt_missing(&mut self) {
+        bump(&mut self.verify_receipt_missing_total);
     }
 
     // -- counters: reads ----------------------------------------------------
@@ -608,6 +636,13 @@ impl NodeMetrics {
                 "nominee_dropped_total": self.verify_nominee_dropped_total,
                 "nominee_malformed_total": self.verify_nominee_malformed_total,
             },
+            // 34z-61 (K8): recompute-receipt coverage. Additive, always present
+            // (zero/None rendered, never omitted). Pure observation.
+            "verify_receipt": {
+                "received_total": self.verify_receipt_received_total,
+                "missing_total": self.verify_receipt_missing_total,
+                "last_digest": self.verify_receipt_last_digest,
+            },
         })
     }
 
@@ -624,6 +659,9 @@ impl NodeMetrics {
         self.tx_rejects = [u64::MAX; TxRejectReason::COUNT];
         self.verify_nominee_dropped_total = u64::MAX;
         self.verify_nominee_malformed_total = u64::MAX;
+        self.verify_receipt_received_total = u64::MAX;
+        self.verify_receipt_missing_total = u64::MAX;
+        self.verify_receipt_last_digest = Some("ff".repeat(32));
         self.verify = VerifyHistogram {
             counts: [u64::MAX; VERIFY_BUCKETS],
         };
