@@ -61,6 +61,17 @@ mod limits;
 // registration — pure, shared with the integration tests via this wiring.
 #[path = "../first_spend.rs"]
 mod first_spend;
+/// Fleet test helpers (the batch14 binding fleet). Declared at the crate
+/// root FILE so the #[path] resolves against a real on-disk directory: a
+/// `#[path]` inside an INLINE module resolves against rustc's synthetic
+/// `src/bin/<mod>/` directory, which does not exist on disk — Linux rustc
+/// walks the literal OS path and fails on the first missing component
+/// (Windows rustc tolerates THAT case, but the root-level path must still
+/// be a real climb: src/bin/ → ../../ = crates/tnet-node/. Found by the
+/// first 221 fleet build, 2026-11-30).
+#[cfg(test)]
+#[path = "../../tests/common/mod.rs"]
+mod fleet;
 
 /// E7: submit-verb rate limiter, per peer IP (120/min — a spam backstop,
 /// generous against honest use).
@@ -11610,10 +11621,9 @@ mod n1_unit_binding_tests {
 /// under the fleet contract; FleetLock arbitrates across cargo invocations.
 #[cfg(test)]
 mod batch14_binding_fleet_tests {
-    // NOTE: a #[path] inside an inline module resolves against the inline
-    // module's synthetic directory (src/bin/<mod>/), hence the extra ../
-    #[path = "../../../tests/common/mod.rs"]
-    mod fleet;
+    // fleet lives at the crate root (see the declaration there): an inline
+    // module's synthetic directory breaks #[path] on Linux rustc.
+    use super::fleet;
 
     use super::{
         assemble_block, encode_block_v03, genesis_anchor, hexs, now_s,
