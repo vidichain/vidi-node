@@ -14,15 +14,18 @@
 use proptest::prelude::*;
 use tnet_core::v03::{
     bits_for_height_v03, coinbase_for, merkle_proof, merkle_root, merkle_verify, reward_at,
-    REWARD_DECAY, REWARD_RAMP, REWARD_TAIL,
+    REWARD_DECAY, REWARD_R0, REWARD_RAMP, REWARD_TAIL,
 };
 use tnet_core::{BITS_MAX, START_BITS};
 
 proptest! {
     #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })]
 
-    /// Emission: the ramp never exceeds R0, the tail is a floor for every
-    /// height, and after the ramp the schedule is monotone non-increasing.
+    /// Emission: the ramp rides its exact design line (linear 0->R0) and
+    /// never exceeds R0; the decay is monotone non-increasing with the tail
+    /// as its floor. The tail is the decay-era floor, not a ramp bound: the
+    /// ramp legitimately starts below it and crosses the tail level at
+    /// h = 4,320 (the EM-1 KAT pins reward_at(1) = 11_574_074 < REWARD_TAIL).
     /// The domain starts at 1, reward_at's own contract: height 0 (genesis)
     /// has no coinbase and reward_at is "consulted for h >= 1" (v03.rs) —
     /// reward_at(0) is the designed zero, not a tail violation. h = 0 would
@@ -30,11 +33,12 @@ proptest! {
     #[test]
     fn emission_shape(h in 1u64..(REWARD_DECAY * 2)) {
         let r = reward_at(h);
-        prop_assert!(r >= REWARD_TAIL, "reward below tail at {}: {}", h, r);
         let r0 = reward_at(REWARD_RAMP - 1);
         if h < REWARD_RAMP {
+            prop_assert_eq!(r, REWARD_R0 * h / REWARD_RAMP, "ramp off the design line at {}", h);
             prop_assert!(r <= r0);
         } else {
+            prop_assert!(r >= REWARD_TAIL, "reward below tail at {}: {}", h, r);
             prop_assert!(r <= reward_at(REWARD_RAMP));
             if h > REWARD_RAMP {
                 prop_assert!(reward_at(h) <= reward_at(h - 1), "decay not monotone at {}", h);
