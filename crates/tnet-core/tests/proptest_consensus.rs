@@ -23,8 +23,12 @@ proptest! {
 
     /// Emission: the ramp never exceeds R0, the tail is a floor for every
     /// height, and after the ramp the schedule is monotone non-increasing.
+    /// The domain starts at 1, reward_at's own contract: height 0 (genesis)
+    /// has no coinbase and reward_at is "consulted for h >= 1" (v03.rs) —
+    /// reward_at(0) is the designed zero, not a tail violation. h = 0 would
+    /// also underflow the h - 1 in the monotone branch below.
     #[test]
-    fn emission_shape(h in 0u64..(REWARD_DECAY * 2)) {
+    fn emission_shape(h in 1u64..(REWARD_DECAY * 2)) {
         let r = reward_at(h);
         prop_assert!(r >= REWARD_TAIL, "reward below tail at {}: {}", h, r);
         let r0 = reward_at(REWARD_RAMP - 1);
