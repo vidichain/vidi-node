@@ -9754,7 +9754,15 @@ fn main() {
     let mut peers: Vec<String> = vec![];
     let mut mode: Option<Mode> = None;
     let mut selftest = false;
-    let mut args = std::env::args().skip(1);
+    // G11: build provenance. The release pipeline injects VIDI_BUILD_ID at
+    // compile time (git short hash); a plain local build reports "unknown".
+    let build_id = option_env!("VIDI_BUILD_ID").unwrap_or("unknown");
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(raw_args.first().map(|s| s.as_str()), Some("--version") | Some("-V")) {
+        println!("vidid-genesis {} build={}", env!("CARGO_PKG_VERSION"), build_id);
+        return;
+    }
+    let mut args = raw_args.into_iter();
     while let Some(a) = args.next() {
         match a.as_str() {
             "--data" => data = PathBuf::from(args.next().unwrap()),
@@ -9976,7 +9984,8 @@ fn main() {
     {
         let c = lock_ok(&chain);
         println!(
-            "vidid-genesis v0.3 mode={} tip={} peers={:?} test_skip_gpu={} anchor={}",
+            "vidid-genesis v0.3 build={} mode={} tip={} peers={:?} test_skip_gpu={} anchor={}",
+            build_id,
             mode.label(),
             c.tip_height(),
             peers,
