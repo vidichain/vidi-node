@@ -866,7 +866,7 @@ mod tests {
     #[cfg(unix)]
     fn bytes_save_lands_owner_only() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("vidi-keys-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("vidi-keys-save-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("key.bin");
         bytes_save(&p, &[7u8; 16]).unwrap();
@@ -886,7 +886,7 @@ mod tests {
     #[cfg(unix)]
     fn sk_permissions_ok_enforces_mode() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("vidi-keys-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("vidi-keys-perm-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("key.bin");
         std::fs::write(&p, vec![0u8; 32]).unwrap();
