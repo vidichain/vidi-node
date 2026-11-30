@@ -724,6 +724,18 @@ fn vdel_t4_both_unreachable_rejects() {
         Some(false),
         "vdel t4: both-unreachable must reject (fail-closed): {hitr}"
     );
+    // 34zV2 (V4): transport exhaustion is the PENDING face — a distinct
+    // operator text (no attributable verdict; the block is left unjudged),
+    // with the honest-stall reason preserved inside.
+    let err = hitr["hitr"]["err"].as_str().unwrap_or("");
+    assert!(
+        err.contains("GPU verify unavailable (no attributable verdict"),
+        "vdel t4: transport exhaustion must surface the PENDING face: {err:?}"
+    );
+    assert!(
+        err.contains("failed on every endpoint"),
+        "vdel t4: the honest-stall reason must survive: {err:?}"
+    );
     rig.node = None;
     std::fs::remove_dir_all(&rig.dir).ok();
 }

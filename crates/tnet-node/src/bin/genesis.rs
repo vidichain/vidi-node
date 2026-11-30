@@ -3760,7 +3760,15 @@ fn accept_block(
             let mut c = lock_ok(chain);
             fold_pack_reports(&mut c, pack_obs, b.header.height);
         }
-        gpu?;
+        gpu.map_err(|o| match o {
+            // 34zV2 (V4): FinalReject carries the pinned attributable text
+            // verbatim; Pending is the honest stall — a DISTINCT operator
+            // face, same fail-closed hit verdict (the block is not judged).
+            VerifyOutcome::FinalReject(r) => r,
+            VerifyOutcome::Pending(r) => format!(
+                "GPU verify unavailable (no attributable verdict — block left unjudged): {r}"
+            ),
+        })?;
         true
     } else {
         false
@@ -3820,6 +3828,22 @@ fn skip_gpu_env() -> bool {
 ///   [`Chain::pack_reports`] — extraction is read-only and NEVER alters the
 ///   verdict path: an absent or unverifiable claim is a silent skip (the
 ///   observation face is not the enforcement face).
+/// 34zV2 (V4): the typed gpu_recompute outcome — this boundary is never
+/// string-matched downstream.
+/// - [`VerifyOutcome::FinalReject`] carries the pinned legacy text of an
+///   ATTRIBUTABLE rejection (a signed reject vote, an attribution failure,
+///   committee divergence, or the legacy semantic comparison): the block is
+///   dead and the reason is on the record.
+/// - [`VerifyOutcome::Pending`] carries the honest-stall texts (transport
+///   exhaustion, quorum short, liveness degraded): NO attributable verdict
+///   arrived, so the block is left unjudged — retry-vs-reject policy stays
+///   the caller's, and the text stays distinct on the operator face.
+#[derive(Debug)]
+enum VerifyOutcome {
+    FinalReject(String),
+    Pending(String),
+}
+
 fn gpu_recompute(
     b: &BlockV03,
     miner_rpc: &str,
@@ -3829,7 +3853,7 @@ fn gpu_recompute(
     verify_committee: usize,
     pack_sink: &mut Vec<PackObservation>,
     metrics: &Arc<Mutex<metrics::NodeMetrics>>,
-) -> Result<(), String> {
+) -> Result<(), VerifyOutcome> {
     let req = serde_json::json!({
         "verify": {
             "seed": hexs(&b.header.unit.seed),
@@ -3863,7 +3887,8 @@ fn gpu_recompute(
             println!("verify delegate: {role} {ep} h={}", b.header.height);
             match rpc_call_verify(ep, &req) {
                 Ok(r) => {
-                    check_vr_signature(&r, b, expected_pk_for(ep, verify_map))?;
+                    check_vr_signature(&r, b, expected_pk_for(ep, verify_map))
+                        .map_err(VerifyOutcome::FinalReject)?;
                     record_receipt_metric(metrics, &r);
                     // 34z-37: attribution passed — lift the pack claim if the
                     // response carries one (the claim is about the pack, not
@@ -3889,13 +3914,13 @@ fn gpu_recompute(
         let resp = match resp {
             Some(r) => r,
             None => {
-                return Err(format!(
+                return Err(VerifyOutcome::Pending(format!(
                     "GPU verify delegation failed on every endpoint; last: {last_err}",
                     last_err = last_err
-                ))
+                )))
             }
         };
-        return compare_verdict_against_header(&resp, b);
+        return compare_verdict_against_header(&resp, b).map_err(VerifyOutcome::FinalReject);
     }
 
     // Committee path (N >= 2): signed PASS votes from DISTINCT SIGNING KEYS
@@ -3950,7 +3975,9 @@ fn gpu_recompute(
                     if configured.contains(&ep) {
                         configured_answered.push(ep.clone());
                     }
-                    match classify_vote(&resp, b, expected_pk_for(&ep, verify_map))? {
+                    match classify_vote(&resp, b, expected_pk_for(&ep, verify_map))
+                        .map_err(VerifyOutcome::FinalReject)?
+                    {
                         Vote::Pass(v) => {
                             // 34zV1 (V1): count DISTINCT SIGNING KEYS. A second
                             // endpoint answering with an already-counted key is
@@ -3983,7 +4010,7 @@ fn gpu_recompute(
                             // BEFORE the final reject propagates
                             record_pack_claim(pack_sink, &resp, b, &ep, verify_map);
                             println!("verify delegate: {ep} SIGNED reject vote — final: {err}");
-                            return Err(err);
+                            return Err(VerifyOutcome::FinalReject(err));
                         }
                         Vote::Unsigned => {
                             println!(
@@ -4012,20 +4039,20 @@ fn gpu_recompute(
             );
             let mut m = lock_ok(metrics);
             m.verify_liveness_degraded();
-            return Err(format!(
+            return Err(VerifyOutcome::Pending(format!(
                 "verify liveness degraded: all {} configured verifier endpoints unreachable; quorum {}/{}",
                 configured.len(),
                 votes.len(),
                 verify_committee
-            ));
+            )));
         }
-        return Err(format!(
+        return Err(VerifyOutcome::Pending(format!(
             "verify committee incomplete: {}/{} quorum ({} distinct signing key(s)); last: {}",
             votes.len(),
             verify_committee,
             vote_pks.len(),
             last_err
-        ));
+        )));
     }
     // vote 0 was already compared against the header inside classify_vote's
     // caller below; here: cross-vote consistency (the divergence sentinel)
@@ -4036,9 +4063,9 @@ fn gpu_recompute(
                 println!(
                     "VERIFY COMMITTEE DIVERGENCE: vote {k} disagrees on {field} (bit-exact recompute makes this impossible — recomputation surface is compromised)"
                 );
-                return Err(format!(
+                return Err(VerifyOutcome::FinalReject(format!(
                     "verify committee divergence on {field} between votes 0 and {k}"
-                ));
+                )));
             }
         }
     }
