@@ -74,7 +74,7 @@ use tnet_core::v03::{
     MAX_VOUCHES,
     TS_FUTURE_SKEW_S, vouches_active_at,
 };
-use tnet_core::validate::check_target_v2;
+use tnet_core::validate::{check_target_v2, pow_digest_of, prompt_sha_of};
 use tnet_core::{BITS_MAX, EPOCH2_BLOCKS, EPOCH2_IDEAL_S};
 #[cfg(test)]
 use tnet_core::START_BITS;
@@ -609,6 +609,40 @@ pub fn validate_window(
                 bits: h.bits as u32,
             });
         }
+        // 9b. 34zV2 (V2): catch-up formula bindings — prompt_sha recomputes
+        // from the seed and pow_digest matches the (toks, logits_digest)
+        // formula, the same two faces live acceptance enforces (the N-1
+        // bindings). A catch-up window can no longer carry units that fail
+        // them. Under the same `Checks::target_check` switch as the rest of
+        // the PoW surface (production enforces, the synthetic-traffic skip
+        // skips, uniformly), and AFTER the cheap zero/target gates so the
+        // degenerate faces keep their own verdicts.
+        if checks.target_check {
+            let want_psha = match prompt_sha_of(&hash_str(&h.unit.seed)) {
+                Ok(v) => v,
+                Err(reason) => {
+                    return reject(RelayError::Malformed {
+                        at_height: at,
+                        reason,
+                    })
+                }
+            };
+            if want_psha != hash_str(&h.unit.prompt_sha) {
+                return reject(RelayError::Malformed {
+                    at_height: at,
+                    reason: "unit.prompt_sha does not recompute from the seed".into(),
+                });
+            }
+            if pow_digest_of(&h.unit.toks, &hash_str(&h.unit.logits_digest))
+                != hash_str(&h.unit.pow_digest)
+            {
+                return reject(RelayError::Malformed {
+                    at_height: at,
+                    reason: "unit.pow_digest does not match the (toks, logits_digest) formula"
+                        .into(),
+                });
+            }
+        }
         // advance
         prev_hash = match header_hash(h) {
             Ok(x) => x,
@@ -858,8 +892,11 @@ mod tests {
     /// One-header window anchored at the `anchor(0, START_BITS)` helper that
     /// clears every layer ahead of the PoW surface (well-formedness, anchor
     /// binding, carried schedule, ts rule, state-root rule, fee surface, seed
-    /// binding). `pow_digest` is the knob under test.
-    fn pow_layer_header(pow_digest: [u8; 32]) -> HeaderV03 {
+    /// binding, and the 34zV2 formula faces). The unit is FORMULA-CONSISTENT
+    /// (prompt_sha recomputes, pow_digest = the (toks, logits) formula mined
+    /// to START_BITS) so the only knob left under test is the pow surface
+    /// itself.
+    fn pow_layer_header() -> HeaderV03 {
         let mut h = HeaderV03 {
             height: 1,
             prev: [0x55; 32],
@@ -877,18 +914,42 @@ mod tests {
             base_fee: 0,
             fee_burned: 0,
         };
-        h.unit.pow_digest = pow_digest;
         h.unit.seed = pow_seed_v03(&h, h.unit.nonce).expect("seed recomputes");
+        h.unit.prompt_sha = unhex32(
+            &prompt_sha_of(&hash_str(&h.unit.seed)).expect("prompt recompute"),
+        );
+        let logits_hex = hash_str(&h.unit.logits_digest);
+        let mut mined = None;
+        for n in 0..100_000i64 {
+            let toks = vec![n, 0, 0, 0];
+            let digest_hex = pow_digest_of(&toks, &logits_hex);
+            if check_target_v2(&digest_hex, START_BITS as usize) {
+                mined = Some((toks, digest_hex));
+                break;
+            }
+        }
+        let (toks, digest_hex) = mined.expect("target reachable within the mining cap");
+        h.unit.toks = toks;
+        h.unit.pow_digest = unhex32(&digest_hex);
         h
+    }
+
+    fn unhex32(s: &str) -> [u8; 32] {
+        tnet_core::tx::hex_to_bytes(s)
+            .expect("32B hex")
+            .try_into()
+            .expect("32 bytes")
     }
 
     #[test]
     fn all_zero_pow_digest_fails_cheap_gate() {
-        // The all-zero digest clears the seed binding (the envelope never
-        // covers the unit) and would meet ANY target (every nibble is zero),
-        // so only the cheap gate stops it at this layer.
+        // A formula-consistent unit whose digest is then overwritten with the
+        // all-zero face: the envelope never covers the unit, and the zero
+        // digest would meet ANY target — so only the cheap gate stops it at
+        // this layer (it fires BEFORE the 34zV2 formula faces).
         let anchor = anchor(0, START_BITS as u8);
-        let headers = vec![pow_layer_header([0; 32])];
+        let mut headers = vec![pow_layer_header()];
+        headers[0].unit.pow_digest = [0; 32];
         let verdict = validate_window(&anchor, &headers, 1_001_000, &Checks::default());
         match verdict {
             RelayVerdict::Reject {
@@ -900,13 +961,11 @@ mod tests {
 
     #[test]
     fn non_zero_pow_digest_meeting_target_still_validates() {
-        // Adjacent positive case: the same fixture with one non-zero trailing
-        // byte (248 leading zero bits, far inside BITS_MAX) passes the cheap
-        // gate and the target math, validating to the header's own hash.
+        // The formula-consistent fixture itself: the mined digest passes the
+        // cheap gate and the target math, and the 34zV2 formula faces hold,
+        // validating to the header's own hash.
         let anchor = anchor(0, START_BITS as u8);
-        let mut digest = [0u8; 32];
-        digest[31] = 1;
-        let headers = vec![pow_layer_header(digest)];
+        let headers = vec![pow_layer_header()];
         let verdict = validate_window(&anchor, &headers, 1_001_000, &Checks::default());
         match verdict {
             RelayVerdict::Valid {

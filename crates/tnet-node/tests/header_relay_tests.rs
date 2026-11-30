@@ -31,7 +31,7 @@ use header_relay::{
     WindowPolicy,
 };
 use sha2::{Digest, Sha256};
-use tnet_core::validate::{check_target_v2, pow_digest_of};
+use tnet_core::validate::{check_target_v2, pow_digest_of, prompt_sha_of};
 use tnet_core::v03::{
     assemble_block, bits_for_height_v03, decode_block_v03, encode_block_v03, hash_str,
     pow_seed_v03, AssembleParams, BlockV03, BodyV03, HeaderV03, STATE_ROOT_EVERY,
@@ -151,6 +151,12 @@ fn extend_chain(
         }
         blk.header.unit.seed = pow_seed_v03(&blk.header, blk.header.unit.nonce)
             .expect("pow seed recomputes");
+        // 34zV2 (V2): the catch-up window now also enforces the prompt face —
+        // fixtures must be production-legal units (prompt recomputes from the
+        // final seed).
+        blk.header.unit.prompt_sha = unhex32(
+            &prompt_sha_of(&hash_str(&blk.header.unit.seed)).expect("prompt recompute"),
+        );
         chain.push(blk);
     }
 }
@@ -746,4 +752,44 @@ fn malformed_unit_shape_rejects_and_requires_fallback() {
     let err = expect_reject(&verdict);
     assert!(matches!(err, RelayError::Malformed { at_height: 3, .. }));
     assert!(fallback_required(err));
+}
+
+/// 34zV2 (V2): the catch-up window enforces the N-1 formula bindings —
+/// prompt_sha recomputes from the seed and pow_digest matches the
+/// (toks, logits_digest) formula. An honest with_pow chain passes; a unit
+/// with a transplanted prompt_sha, or a pow_digest that still meets the
+/// target but is not the formula's output, is a typed reject.
+#[test]
+fn catchup_formula_bindings_reject_tampered_units() {
+    let chain = chain_of(6, 60, None, true);
+    let anchor = anchor_at(&chain, 0);
+    let headers = post_genesis_headers(&chain);
+    let checks = Checks { target_check: true };
+    expect_valid(&validate_window(&anchor, &headers, NOW_S, &checks));
+
+    let mut tampered = headers.clone();
+    tampered[2].unit.prompt_sha = sha32(b"not the prompt");
+    let verdict = validate_window(&anchor, &tampered, NOW_S, &checks);
+    let err = expect_reject(&verdict);
+    match err {
+        RelayError::Malformed { at_height, reason } => {
+            assert_eq!(*at_height, 3);
+            assert!(reason.contains("prompt_sha"), "reason: {reason}");
+        }
+        other => panic!("expected Malformed, got {other:?}"),
+    }
+
+    // flip the LAST bit: the target face still passes (leading zeros
+    // unchanged) but the formula face no longer reproduces the digest
+    let mut tampered2 = headers.clone();
+    tampered2[2].unit.pow_digest[31] ^= 0x01;
+    let verdict2 = validate_window(&anchor, &tampered2, NOW_S, &checks);
+    let err2 = expect_reject(&verdict2);
+    match err2 {
+        RelayError::Malformed { reason, .. } => {
+            assert!(reason.contains("pow_digest"), "reason: {reason}");
+        }
+        other => panic!("expected Malformed, got {other:?}"),
+    }
+    assert!(fallback_required(err2));
 }

@@ -1460,6 +1460,7 @@ fn load_chain(data: &Path, mode: Mode) -> Chain {
             }
         }
     }
+    replay_binding_audit_note_boot();
     let quarantine = torn_tail.or(quarantined);
     if let Some((qoff, reason)) = quarantine {
         let corrupt = path.with_extension("vldg.corrupt");
@@ -2044,6 +2045,7 @@ fn pruned_boot_build(
             }
         }
     }
+    replay_binding_audit_note_boot();
     if earliest_full == 0 && tail_start < records.len() {
         earliest_full = base + tail_start as u64;
     }
@@ -2778,6 +2780,8 @@ fn replay_row(
     if !prev_ok {
         return Err("prev mismatch".into());
     }
+    // 34zV2 (V2): report-only binding audit — see `audit_unit_bindings_report`.
+    audit_unit_bindings_report(&block, hash);
     // Replay faithfulness: seal verdicts (releases + double-seal offenders)
     // are recomputed against the replayed prefix, exactly like live
     // acceptance, so the post-restart state is bit-identical to the
@@ -3284,6 +3288,79 @@ fn verify_unit_bindings(
         return Err("unit.pow_digest does not match the (toks, logits_digest) formula".into());
     }
     Ok(())
+}
+
+// ---------------- 34zV2 (V2): replay binding audit (REPORT-ONLY) ----------------
+
+static REPLAY_AUDIT_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REPLAY_AUDIT_VIOLATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The cheap unit self-consistency faces as a REPORT (no enforcement): the
+/// pow-seed envelope recompute, the target-bits face, and
+/// [`verify_unit_bindings`] (toks shape/vocab, prompt_sha recompute,
+/// pow_digest formula). Empty = the block satisfies every binding the live
+/// acceptance face enforces.
+fn unit_binding_violations(b: &BlockV03) -> Vec<String> {
+    let mut reasons = Vec::new();
+    match tnet_core::v03::pow_seed_v03(&b.header, b.header.unit.nonce) {
+        Ok(seed) if seed == b.header.unit.seed => {}
+        Ok(_) => reasons.push("unit.seed does not recompute via pow_seed_v03".to_string()),
+        Err(e) => reasons.push(format!("unit.seed recompute failed: {e}")),
+    }
+    if !tnet_core::validate::check_target_v2(
+        &hexs(&b.header.unit.pow_digest),
+        b.header.bits as usize,
+    ) {
+        reasons.push(format!(
+            "unit.pow_digest misses the bits={} target",
+            b.header.bits
+        ));
+    }
+    if let Err(e) = verify_unit_bindings(&b.header.unit) {
+        reasons.push(e);
+    }
+    reasons
+}
+
+/// Report-only audit riding every `replay_row` (boot replay, catch-up
+/// replay, conversion): the same cheap bindings live acceptance enforces,
+/// re-asked against the replayed prefix WITHOUT enforcement. Every violation
+/// prints a loud line and bumps the counters; the boot summary names the
+/// totals. Flipping to enforcement is a separate ruled step once a full
+/// honest ledger has audited clean (34zV2 V2 plan).
+fn audit_unit_bindings_report(b: &BlockV03, hash: [u8; 32]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let reasons = unit_binding_violations(b);
+    REPLAY_AUDIT_ROWS.fetch_add(1, Relaxed);
+    if !reasons.is_empty() {
+        REPLAY_AUDIT_VIOLATIONS.fetch_add(reasons.len() as u64, Relaxed);
+        println!(
+            "REPLAY BINDING AUDIT h={} {} : {}",
+            b.header.height,
+            &hexs(&hash)[..8],
+            reasons.join("; ")
+        );
+    }
+}
+
+/// Boot-end summary line for the report-only audit (each boot path calls it
+/// once its replay loop finishes; the totals are cumulative for the process).
+fn replay_binding_audit_note_boot() {
+    use std::sync::atomic::Ordering::Relaxed;
+    println!(
+        "replay binding audit: {} row(s) audited, {} violation(s) (report-only; 34zV2 V2)",
+        REPLAY_AUDIT_ROWS.load(Relaxed),
+        REPLAY_AUDIT_VIOLATIONS.load(Relaxed)
+    );
+}
+
+/// Test/ops face for the report-only counters.
+fn replay_binding_audit_counts() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        REPLAY_AUDIT_ROWS.load(Relaxed),
+        REPLAY_AUDIT_VIOLATIONS.load(Relaxed),
+    )
 }
 
 /// The previous block's body weight — Σ tx_weight, checked (batch 34i M2a:
@@ -11451,10 +11528,10 @@ mod v2_verify_chain_tests {
 mod n1_unit_binding_tests {
     use super::{
         assemble_block, encode_block_v03, genesis_anchor, now_s, template_placeholder_miner,
-        verify_unit_bindings,
+        unit_binding_violations, verify_unit_bindings,
     };
     use tnet_core::validate::{pow_digest_of, prompt_sha_of};
-    use tnet_core::v03::{AssembleParams, BodyV03, UnitV03};
+    use tnet_core::v03::{pow_seed_v03, AssembleParams, BlockV03, BodyV03, UnitV03};
     use tnet_core::{START_BITS, VOCAB};
 
     /// An honest, fully-derived unit: seed bound, prompt_sha recomputed,
@@ -11495,6 +11572,91 @@ mod n1_unit_binding_tests {
     #[test]
     fn honest_unit_passes_all_three_bindings() {
         assert_eq!(verify_unit_bindings(&honest_unit()), Ok(()));
+    }
+
+    /// 34zV2 (V2): the report-only replay audit flags exactly the broken
+    /// bindings — a production-legal unit audits clean; a transplanted
+    /// prompt_sha, a stale envelope seed, and a below-target digest surface.
+    fn mined_honest_unit() -> UnitV03 {
+        let mut u = honest_unit();
+        // mine toks[2] until the digest meets START_BITS: the seed/prompt
+        // faces do not depend on toks, so the swap keeps every other binding
+        for t in 0..10_000i64 {
+            u.toks[2] = t;
+            let pd = pow_digest_of(&u.toks, &crate::hexs(&u.logits_digest));
+            if tnet_core::validate::check_target_v2(&pd, START_BITS as usize) {
+                let mut a = [0u8; 32];
+                for i in 0..32 {
+                    a[i] = u8::from_str_radix(&pd[i * 2..i * 2 + 2], 16).unwrap();
+                }
+                u.pow_digest = a;
+                return u;
+            }
+        }
+        panic!("target unreachable within the mining cap");
+    }
+
+    fn audit_block_with_unit(u: UnitV03) -> BlockV03 {
+        let mut blk = assemble_block(
+            &AssembleParams {
+                height: 1,
+                prev: genesis_anchor().expect("genesis anchor"),
+                ts: now_s(),
+                bits: START_BITS as u8,
+                miner: template_placeholder_miner(),
+                state_root: None,
+                base_fee: 0,
+                fee_burned: 0,
+            },
+            &BodyV03 {
+                txs: vec![],
+                seals: vec![],
+                vouches: vec![],
+            },
+        )
+        .expect("assemble");
+        blk.header.unit = u;
+        blk.header.unit.seed = pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
+        // prompt depends ONLY on the seed: recompute for the swapped envelope
+        let p = prompt_sha_of(&crate::hexs(&blk.header.unit.seed)).expect("prompt");
+        for i in 0..32 {
+            blk.header.unit.prompt_sha[i] = u8::from_str_radix(&p[i * 2..i * 2 + 2], 16).unwrap();
+        }
+        blk
+    }
+
+    #[test]
+    fn replay_binding_audit_flags_only_broken_units() {
+        let blk = audit_block_with_unit(mined_honest_unit());
+        assert!(
+            unit_binding_violations(&blk).is_empty(),
+            "production-legal unit audits clean: {:?}",
+            unit_binding_violations(&blk)
+        );
+        let mut bad = blk.clone();
+        bad.header.unit.prompt_sha = [0x5A; 32];
+        assert!(
+            unit_binding_violations(&bad)
+                .iter()
+                .any(|r| r.contains("prompt_sha")),
+            "tampered prompt_sha must be flagged"
+        );
+        let mut stale = blk.clone();
+        stale.header.unit.nonce += 1;
+        assert!(
+            unit_binding_violations(&stale)
+                .iter()
+                .any(|r| r.contains("pow_seed_v03")),
+            "stale envelope seed must be flagged"
+        );
+        let mut low = blk.clone();
+        low.header.unit.pow_digest = [0xff; 32];
+        assert!(
+            unit_binding_violations(&low)
+                .iter()
+                .any(|r| r.contains("target")),
+            "below-target digest must be flagged"
+        );
     }
 
     #[test]
@@ -13712,6 +13874,46 @@ mod vouch_gossip_tests {
             hash_to_height: HashMap::new(),
             catchup: Default::default(),
         }
+    }
+
+    /// 34zV2 (V2): run the report-only binding audit over a REAL ledger.
+    /// Skipped unless `TN_REAL_LEDGER` names a `genesis_ledger.vldg`; an
+    /// honest production chain must audit with ZERO violations (the flip to
+    /// enforcement is ruled only after this passes on the live ledger).
+    #[test]
+    fn replay_binding_audit_real_ledger_is_clean() {
+        let path = match std::env::var("TN_REAL_LEDGER") {
+            Ok(p) if !p.is_empty() => p,
+            _ => return,
+        };
+        let raw = std::fs::read(&path).expect("read real ledger");
+        assert!(raw.starts_with(&tnet_core::ledger_vldg::LEDGER_MAGIC));
+        let mut c = chain_empty();
+        let mut off = 0usize;
+        let mut n = 0usize;
+        let (rows_before, viol_before) = replay_binding_audit_counts();
+        while off < raw.len() {
+            let (rec, used) = tnet_core::ledger_vldg::decode_record(&raw[off..])
+                .unwrap_or_else(|e| panic!("record {n}: {e}"));
+            off += used;
+            replay_ledger_record(&mut c, &rec, off as u64)
+                .unwrap_or_else(|e| panic!("record {n} replay: {e}"));
+            n += 1;
+        }
+        let (rows_after, viol_after) = replay_binding_audit_counts();
+        assert_eq!(
+            rows_after - rows_before,
+            n as u64,
+            "every record audited"
+        );
+        assert_eq!(
+            viol_after - viol_before,
+            0,
+            "an honest production ledger must audit clean"
+        );
+        println!(
+            "TN_REAL_LEDGER audit: {n} row(s), 0 binding violations (report-only)"
+        );
     }
 
     /// 34u-2b-i: the receive core's judgments with the activation verdict
@@ -17308,4 +17510,5 @@ mod verify_committee_sig_tests {
             Vote::Pass(_)
         ));
     }
+
 }
