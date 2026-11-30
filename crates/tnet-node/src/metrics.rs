@@ -330,6 +330,10 @@ pub struct NodeMetrics {
     /// 34z-61 (K8): delegated recomputes that arrived WITHOUT a receipt
     /// (legacy endpoints; graceful, wire-compat — never an accept error).
     verify_receipt_missing_total: u64,
+    /// 34zV1 (V1③): committee runs where EVERY configured verifier endpoint
+    /// was unreachable while the quorum was short — the loud degraded mode.
+    /// A non-zero reading means no independent vote could arrive.
+    verify_liveness_degraded_total: u64,
     /// 34z-61 (K8): sha256(sig)[:16] of the most recent received receipt, for
     /// the status face. None until the first receipt.
     verify_receipt_last_digest: Option<String>,
@@ -367,6 +371,7 @@ impl NodeMetrics {
             vouch_rx_buffered_total: 0,
             verify_receipt_received_total: 0,
             verify_receipt_missing_total: 0,
+            verify_liveness_degraded_total: 0,
             verify_receipt_last_digest: None,
             verify: VerifyHistogram::new(),
             peer_count: 0,
@@ -452,6 +457,17 @@ impl NodeMetrics {
     /// endpoint; graceful, never an accept error). Saturates via `bump`.
     pub fn verify_receipt_missing(&mut self) {
         bump(&mut self.verify_receipt_missing_total);
+    }
+
+    /// 34zV1 (V1③): a committee run ended quorum-short with every configured
+    /// verifier endpoint unreachable — the loud degraded mode is now on the
+    /// status face, not only in the log.
+    pub fn verify_liveness_degraded(&mut self) {
+        bump(&mut self.verify_liveness_degraded_total);
+    }
+
+    pub fn verify_liveness_degraded_total(&self) -> u64 {
+        self.verify_liveness_degraded_total
     }
 
     // -- counters: reads ----------------------------------------------------
@@ -571,7 +587,8 @@ impl NodeMetrics {
     ///   "verify_latency_ms": { "bounds_ms", "buckets", "overflow", "total" },
     ///   "gauges":  { "peer_count", "live_connections", "mempool_size",
     ///                "mempool_watermark" },
-    ///   "verify_delegation": { "nominee_dropped_total", "nominee_malformed_total" }
+    ///   "verify_delegation": { "nominee_dropped_total", "nominee_malformed_total",
+    ///                          "liveness_degraded_total" }
     /// }
     /// ```
     ///
@@ -580,7 +597,8 @@ impl NodeMetrics {
     /// zero rendered, never omitted — so consumers can diff reports without
     /// key-set churn. The segment exists at top level so future delegation
     /// counters extend it in place without reshaping the report (batch 27
-    /// added `nominee_malformed_total` beside the drop counter).
+    /// added `nominee_malformed_total` beside the drop counter; 34zV1 added
+    /// `liveness_degraded_total` — the all-configured-verifiers-down flag).
     pub fn snapshot(&self) -> Value {
         let mut block_rejects = Map::new();
         for r in BlockRejectReason::ALL {
@@ -635,6 +653,8 @@ impl NodeMetrics {
             "verify_delegation": {
                 "nominee_dropped_total": self.verify_nominee_dropped_total,
                 "nominee_malformed_total": self.verify_nominee_malformed_total,
+                // 34zV1 (V1③): loud degraded mode — all configured verifiers dead.
+                "liveness_degraded_total": self.verify_liveness_degraded_total,
             },
             // 34z-61 (K8): recompute-receipt coverage. Additive, always present
             // (zero/None rendered, never omitted). Pure observation.
@@ -661,6 +681,7 @@ impl NodeMetrics {
         self.verify_nominee_malformed_total = u64::MAX;
         self.verify_receipt_received_total = u64::MAX;
         self.verify_receipt_missing_total = u64::MAX;
+        self.verify_liveness_degraded_total = u64::MAX;
         self.verify_receipt_last_digest = Some("ff".repeat(32));
         self.verify = VerifyHistogram {
             counts: [u64::MAX; VERIFY_BUCKETS],

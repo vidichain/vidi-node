@@ -3723,11 +3723,17 @@ fn skip_gpu_env() -> bool {
 ///   cannot be attributed is never trusted. An UNSIGNED response is accepted
 ///   at committee=1 (wire-compat window: pre-34z-35 miners) and carries NO
 ///   VOTE at committee>=2.
-/// - **Committee** (34z-35 修法①, dispatcher ruling R1): committee=1 is the
-///   legacy serial delegation, byte-identical behavior (the production
-///   default). committee=N>=2 collects N signed PASS votes from DISTINCT
-///   endpoints (transport failures fall back along the chain to fill the
-///   quorum; quorum short at the chain end = the honest stall, text-pinned).
+/// - **Committee** (34z-35 修法①, dispatcher ruling R1; 34zV1 V1):
+///   committee=1 is the legacy serial delegation, byte-identical behavior
+///   (the production default). committee=N>=2 collects N signed PASS votes
+///   from DISTINCT SIGNING KEYS — never from distinct endpoint strings,
+///   because one operator behind two endpoints is one voice — walking a
+///   configured-verifier-first chain (operator-registered endpoints, then
+///   --miner-rpc, then --verify-pool; the hit's self-nomination LAST). All
+///   configured verifier endpoints unreachable while the quorum is short is
+///   a LOUD degraded mode (log + metric + typed error), never a silent
+///   stall. Transport failures still fall back along the chain; quorum short
+///   at the chain end = the honest stall, text-pinned.
 ///   Any SIGNED reject vote is a final, attributable rejection. Two PASS
 ///   votes that disagree (impossible under bit-exact recompute) are the
 ///   divergence sentinel — a loud final reject.
@@ -3757,13 +3763,13 @@ fn gpu_recompute(
     });
     let mut hit_miner = [0u8; 33];
     hit_miner.copy_from_slice(&b.header.miner);
-    let endpoints = verify_endpoints_for(
-        hit_verify_rpc,
-        &hit_miner,
-        verify_map,
-        miner_rpc,
-        verify_pool,
-    );
+    let endpoints = if verify_committee <= 1 {
+        // Legacy chain (committee=1): unchanged, byte-identical.
+        verify_endpoints_for(hit_verify_rpc, &hit_miner, verify_map, miner_rpc, verify_pool)
+    } else {
+        // 34zV1 (V1): configured verifier endpoints first, self-nomination last.
+        verify_endpoints_committee(hit_verify_rpc, verify_map, miner_rpc, verify_pool)
+    };
     if verify_committee <= 1 {
         // Legacy serial path (committee=1): byte-identical to the pre-34z-35
         // delegation — one response wins — plus the 34z-35 attribution layer:
@@ -3815,10 +3821,22 @@ fn gpu_recompute(
         return compare_verdict_against_header(&resp, b);
     }
 
-    // Committee path (N >= 2): signed votes from distinct endpoints.
+    // Committee path (N >= 2): signed PASS votes from DISTINCT SIGNING KEYS
+    // (34zV1 V1: keys, not endpoints — one key behind two endpoints is one
+    // voice; two votes from one key can never make a quorum). The chain is
+    // configured-verifier-first ([`verify_endpoints_committee`]); the hit's
+    // self-nomination is last.
     let mut votes: Vec<serde_json::Value> = Vec::new();
+    let mut vote_pks: Vec<Vec<u8>> = Vec::new();
     let mut next = 0usize;
     let mut last_err = String::new();
+    // Liveness bookkeeping (34zV1 V1③): the CONFIGURED set is everything
+    // except the hit's self-nomination. Every member dead = a loud degraded
+    // mode, never a silent stall.
+    let configured: Vec<String> =
+        verify_endpoints_committee(None, verify_map, miner_rpc, verify_pool);
+    let mut configured_failed: Vec<String> = Vec::new();
+    let mut configured_answered: Vec<String> = Vec::new();
     while votes.len() < verify_committee && next < endpoints.len() {
         let want = verify_committee - votes.len();
         let batch = &endpoints[next..(next + want).min(endpoints.len())];
@@ -3847,41 +3865,88 @@ fn gpu_recompute(
                 Err(e) => {
                     last_err = e;
                     println!("verify delegate: {ep} transport failure ({last_err})");
+                    if configured.contains(&ep) && !configured_answered.contains(&ep) {
+                        configured_failed.push(ep.clone());
+                    }
                 }
-                Ok(resp) => match classify_vote(&resp, b, expected_pk_for(&ep, verify_map))? {
-                    Vote::Pass(v) => {
-                        println!("verify delegate: {ep} SIGNED PASS vote ({}/{})", votes.len() + 1, verify_committee);
-                        // 34z-37: attribution passed inside classify_vote —
-                        // lift the pack claim too (verdict-independent fact)
-                        record_pack_claim(pack_sink, &resp, b, &ep, verify_map);
-                        // 34z-61 (K8): receipt coverage (attributed recompute)
-                        record_receipt_metric(metrics, &resp);
-                        votes.push(v);
+                Ok(resp) => {
+                    if configured.contains(&ep) {
+                        configured_answered.push(ep.clone());
                     }
-                    Vote::Reject(err) => {
-                        // a SIGNED rejection is final AND attributable — the
-                        // pack claim rides it as well: the claim is about the
-                        // pack, not about the verdict, and it was recorded
-                        // BEFORE the final reject propagates
-                        record_pack_claim(pack_sink, &resp, b, &ep, verify_map);
-                        println!("verify delegate: {ep} SIGNED reject vote — final: {err}");
-                        return Err(err);
+                    match classify_vote(&resp, b, expected_pk_for(&ep, verify_map))? {
+                        Vote::Pass(v) => {
+                            // 34zV1 (V1): count DISTINCT SIGNING KEYS. A second
+                            // endpoint answering with an already-counted key is
+                            // a duplicate voice — observed, but not a vote.
+                            if !note_vote_signer(&mut vote_pks, &resp) {
+                                println!(
+                                    "verify delegate: {ep} SIGNED PASS from an already-counted signer key — not a new vote (distinct-key quorum)"
+                                );
+                                record_pack_claim(pack_sink, &resp, b, &ep, verify_map);
+                                record_receipt_metric(metrics, &resp);
+                                continue;
+                            }
+                            println!(
+                                "verify delegate: {ep} SIGNED PASS vote ({}/{}; distinct keys={})",
+                                votes.len() + 1,
+                                verify_committee,
+                                vote_pks.len()
+                            );
+                            // 34z-37: attribution passed inside classify_vote —
+                            // lift the pack claim too (verdict-independent fact)
+                            record_pack_claim(pack_sink, &resp, b, &ep, verify_map);
+                            // 34z-61 (K8): receipt coverage (attributed recompute)
+                            record_receipt_metric(metrics, &resp);
+                            votes.push(v);
+                        }
+                        Vote::Reject(err) => {
+                            // a SIGNED rejection is final AND attributable — the
+                            // pack claim rides it as well: the claim is about the
+                            // pack, not about the verdict, and it was recorded
+                            // BEFORE the final reject propagates
+                            record_pack_claim(pack_sink, &resp, b, &ep, verify_map);
+                            println!("verify delegate: {ep} SIGNED reject vote — final: {err}");
+                            return Err(err);
+                        }
+                        Vote::Unsigned => {
+                            println!(
+                                "verify delegate: {ep} returned an UNSIGNED response — no vote (committee mode)"
+                            );
+                        }
                     }
-                    Vote::Unsigned => {
-                        println!(
-                            "verify delegate: {ep} returned an UNSIGNED response — no vote (committee mode)"
-                        );
-                    }
-                },
+                }
             }
         }
         next += batch.len();
     }
     if votes.len() < verify_committee {
+        // 34zV1 (V1③): fail loud. If every configured verifier endpoint is
+        // dead, the committee cannot exist — say so in the log AND in the
+        // error, and flag it on the metrics face. Never a silent stall.
+        if !configured.is_empty()
+            && configured_answered.is_empty()
+            && configured_failed.len() == configured.len()
+        {
+            println!(
+                "VERIFY LIVENESS DEGRADED: all {} configured verifier endpoint(s) unreachable — no independent vote can arrive (quorum {}/{})",
+                configured.len(),
+                votes.len(),
+                verify_committee
+            );
+            let mut m = lock_ok(metrics);
+            m.verify_liveness_degraded();
+            return Err(format!(
+                "verify liveness degraded: all {} configured verifier endpoints unreachable; quorum {}/{}",
+                configured.len(),
+                votes.len(),
+                verify_committee
+            ));
+        }
         return Err(format!(
-            "verify committee incomplete: {}/{} quorum; last: {}",
+            "verify committee incomplete: {}/{} quorum ({} distinct signing key(s)); last: {}",
             votes.len(),
             verify_committee,
+            vote_pks.len(),
             last_err
         ));
     }
@@ -4061,6 +4126,28 @@ fn record_receipt_metric(metrics: &Arc<Mutex<metrics::NodeMetrics>>, resp: &serd
         ),
         None => m.verify_receipt_missing(),
     }
+}
+
+/// 34zV1 (V1): the signing key of an attributed response (its `vr.pk`,
+/// already verified by [`check_vr_signature`] inside [`classify_vote`]).
+/// Committee votes are counted by THIS key, never by endpoint: one key
+/// behind two endpoints is one voice.
+fn vote_signer_pk(resp: &serde_json::Value) -> Option<Vec<u8>> {
+    tnet_core::tx::hex_to_bytes(resp["vr"]["pk"].as_str()?).ok()
+}
+
+/// 34zV1 (V1): register a PASS vote's signer key. Returns false when that
+/// key was already counted (a duplicate operator/endpoint) or the response
+/// carries no decodable pk (impossible after attribution; fail-closed).
+fn note_vote_signer(vote_pks: &mut Vec<Vec<u8>>, resp: &serde_json::Value) -> bool {
+    let Some(pk) = vote_signer_pk(resp) else {
+        return false;
+    };
+    if vote_pks.iter().any(|k| *k == pk) {
+        return false;
+    }
+    vote_pks.push(pk);
+    true
 }
 
 /// Classify one committee response. The `sig` presence decides the vote
@@ -4306,6 +4393,48 @@ fn verify_endpoints_for(
     for e in pool {
         if !out.contains(e) {
             out.push(e.clone());
+        }
+    }
+    out
+}
+
+/// 34zV1 (V1): committee-mode endpoint chain. Operations-configured
+/// verifier endpoints come FIRST — every `--verify-map` registration (the
+/// operator's verifier set, sorted by endpoint so the chain is deterministic
+/// across HashMap iteration order), then `--miner-rpc`, then `--verify-pool`
+/// — and the hit's self-nomination is tried LAST. The independence a
+/// committee buys is key-level (see [`note_vote_signer`]), not endpoint-level:
+/// the submitter may contribute its own vote, but it must not be the first
+/// thing the quorum is built from. Deduped by first occurrence like every
+/// chain member.
+fn verify_endpoints_committee(
+    hit_verify_rpc: Option<&str>,
+    verify_map: &std::collections::HashMap<[u8; 33], VerifyMapEntry>,
+    miner_rpc: &str,
+    pool: &[String],
+) -> Vec<String> {
+    let mut configured: Vec<&str> = verify_map.values().map(|e| e.endpoint.as_str()).collect();
+    configured.sort_unstable();
+    let mut out: Vec<String> = Vec::new();
+    for ep in configured
+        .into_iter()
+        .map(str::to_string)
+        .chain(std::iter::once(miner_rpc.to_string()))
+        .chain(pool.iter().cloned())
+    {
+        // The hit's self-nomination stays LAST even when it is also
+        // operator-configured: the submitter's endpoint never anchors the
+        // quorum build.
+        if hit_verify_rpc == Some(ep.as_str()) {
+            continue;
+        }
+        if !out.contains(&ep) {
+            out.push(ep);
+        }
+    }
+    if let Some(p) = hit_verify_rpc {
+        if !out.iter().any(|e| e == p) {
+            out.push(p.to_string());
         }
     }
     out
@@ -17021,6 +17150,72 @@ mod verify_committee_sig_tests {
             &["10.0.0.7:9222".to_string()],
         );
         assert_eq!(legacy, mapped, "map miss = legacy chain, byte-identical");
+    }
+
+    /// 34zV1 (V1①): committee chain = configured verifier endpoints first
+    /// (map registrations sorted, then --miner-rpc, then the pool), the hit's
+    /// self-nomination LAST; a self-nomination that is also configured is
+    /// not duplicated.
+    #[test]
+    fn committee_chain_puts_configured_before_self_nomination() {
+        let mut map = std::collections::HashMap::new();
+        let mut a = [0u8; 33];
+        a[0] = 0x11;
+        let mut b = [0u8; 33];
+        b[0] = 0x22;
+        map.insert(a, map_entry(&[0xC1u8; 16], "10.0.0.9:9221"));
+        map.insert(b, map_entry(&[0xC2u8; 16], "10.0.0.3:9221"));
+        assert_eq!(
+            verify_endpoints_committee(
+                Some("10.9.9.9:9121"),
+                &map,
+                "127.0.0.1:9222",
+                &["10.0.0.7:9222".to_string(), "10.0.0.3:9221".to_string()],
+            ),
+            vec![
+                "10.0.0.3:9221".to_string(),
+                "10.0.0.9:9221".to_string(),
+                "127.0.0.1:9222".to_string(),
+                "10.0.0.7:9222".to_string(),
+                "10.9.9.9:9121".to_string(),
+            ]
+        );
+        // self-nomination already configured: it still moves to the LAST
+        // position (the submitter never anchors the quorum build).
+        assert_eq!(
+            verify_endpoints_committee(Some("10.0.0.9:9221"), &map, "127.0.0.1:9222", &[]),
+            vec![
+                "10.0.0.3:9221".to_string(),
+                "127.0.0.1:9222".to_string(),
+                "10.0.0.9:9221".to_string(),
+            ]
+        );
+    }
+
+    /// 34zV1 (V1②): votes count DISTINCT SIGNING KEYS, not endpoints — the
+    /// same key answering from a second endpoint is not a second vote, a
+    /// different key is.
+    #[test]
+    fn committee_counts_distinct_signer_keys_not_endpoints() {
+        let (sk, pk) = keys::keypair_from_seed(&[0xB1u8; 32]);
+        let addr = addr_bytes_of_pk(&pk);
+        let blk = miner_block(addr);
+        let same_key_a = signed_response(&sk, &pk, &blk, true, None);
+        let same_key_b = signed_response(&sk, &pk, &blk, true, None);
+        let mut seen: Vec<Vec<u8>> = Vec::new();
+        assert!(note_vote_signer(&mut seen, &same_key_a), "first key is a vote");
+        assert!(
+            !note_vote_signer(&mut seen, &same_key_b),
+            "same key at another endpoint is not a new vote"
+        );
+        assert_eq!(seen.len(), 1);
+        let (sk2, pk2) = keys::keypair_from_seed(&[0xB2u8; 32]);
+        let other_key = signed_response(&sk2, &pk2, &blk, true, None);
+        assert!(
+            note_vote_signer(&mut seen, &other_key),
+            "a different key is a new vote"
+        );
+        assert_eq!(seen.len(), 2);
     }
 
     /// The --verify-map endpoints join the allowlist seed (host-level, like

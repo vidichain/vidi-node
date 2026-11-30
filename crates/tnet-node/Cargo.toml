@@ -20,6 +20,12 @@ autobins = false
 name = "vidid-genesis"
 path = "src/bin/genesis.rs"
 
+# 34zV1 (V1④): derive a miner's ML-DSA-87 public key from its key file and
+# emit the exact --verify-map registration line (committee independence).
+[[bin]]
+name = "vidid-export-verify-pk"
+path = "src/bin/export_verify_pk.rs"
+
 [dependencies]
 tnet-core = { path = "../tnet-core" }
 pow2-pcg64 = { path = "../../../vidi-kernels/crates/pow2-pcg64" }
