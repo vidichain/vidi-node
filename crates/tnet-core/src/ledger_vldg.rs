@@ -154,6 +154,21 @@ pub fn decode_record(buf: &[u8]) -> Result<(LedgerRecord, usize), String> {
     ))
 }
 
+/// Encode a record back into the node's native JSONL line — the exact
+/// inverse of [`decode_v03_jsonl_row`]: `{"face","gpu","hash"}` (serde_json
+/// sorts object keys, so the byte face is canonical and stable). NOTE: the
+/// historical master-relay S0 rows (height/ts/unit/coinbase/miner_pk/sig)
+/// are a DIFFERENT archive schema that carried no `face`; they are
+/// reconstructed from a decoded block, not inverted from this encoder.
+pub fn encode_v03_jsonl_row(rec: &LedgerRecord) -> String {
+    serde_json::to_string(&serde_json::json!({
+        "hash": crate::tx::hex(&rec.hash),
+        "face": crate::tx::hex(&rec.face),
+        "gpu": rec.gpu,
+    }))
+    .expect("ledger row serializes")
+}
+
 /// Decode the legacy A3 JSONL row (`{"hash":"<hex64>","face":"<hex>",
 /// "gpu":<bool-optional>}`) into the same record shape. The auditor reads
 /// pre-binary historical archives through this face forever; the node's
@@ -354,6 +369,39 @@ mod tests {
         assert_eq!(off[5], 0b00);
         let (back, _) = decode_record(&on).unwrap();
         assert!(!back.head_only, "full records never set the head-only bit");
+    }
+
+    #[test]
+    fn encode_v03_jsonl_row_is_the_inverse_of_decode() {
+        let mut hash = [0u8; 32];
+        hash[0] = 0xAB;
+        let rec = LedgerRecord {
+            hash,
+            gpu: true,
+            face: vec![1u8, 2, 3],
+            head_only: false,
+        };
+        let line = encode_v03_jsonl_row(&rec);
+        // canonical layout: serde_json object keys are sorted
+        let expected = format!(
+            "{{\"face\":\"010203\",\"gpu\":true,\"hash\":\"{}\"}}",
+            crate::tx::hex(&hash)
+        );
+        assert_eq!(line, expected);
+        let back = decode_v03_jsonl_row(&line).unwrap();
+        assert_eq!(back, rec, "decode restores the exact record");
+        assert_eq!(
+            encode_v03_jsonl_row(&back),
+            line,
+            "encode(decode(encode(rec))) is byte-stable"
+        );
+        // gpu=false rides as an explicit false, never omitted
+        let rec2 = LedgerRecord {
+            gpu: false,
+            ..rec
+        };
+        assert!(encode_v03_jsonl_row(&rec2).contains("\"gpu\":false"));
+        assert_eq!(decode_v03_jsonl_row(&encode_v03_jsonl_row(&rec2)).unwrap(), rec2);
     }
 
     #[test]
