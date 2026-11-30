@@ -2780,8 +2780,18 @@ fn replay_row(
     if !prev_ok {
         return Err("prev mismatch".into());
     }
-    // 34zV2 (V2): report-only binding audit — see `audit_unit_bindings_report`.
-    audit_unit_bindings_report(&block, hash);
+    // 34zA4 flip: the binding audit ENFORCES by default — violations reject
+    // the replayed row; TN_REPLAY_ENFORCE=0 keeps the report-only face.
+    let reasons = audit_unit_bindings_report(&block, hash);
+    if let Some(reject) = replay_enforcement_decision(replay_enforce_enabled(), &reasons) {
+        REPLAY_AUDIT_REJECTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Err(format!(
+            "h={} {}: {}",
+            block.header.height,
+            &hexs(&hash)[..8],
+            reject
+        ));
+    }
     // Replay faithfulness: seal verdicts (releases + double-seal offenders)
     // are recomputed against the replayed prefix, exactly like live
     // acceptance, so the post-restart state is bit-identical to the
@@ -3290,10 +3300,58 @@ fn verify_unit_bindings(
     Ok(())
 }
 
-// ---------------- 34zV2 (V2): replay binding audit (REPORT-ONLY) ----------------
+// ---------------- 34zV2 (V2): replay binding audit ----------------
+// 34zA4 flip (ruled 2026-12-01): the audit ENFORCES by default — a replayed
+// block that violates any cheap binding is rejected from the replayed prefix.
+// TN_REPLAY_ENFORCE=0 is the emergency escape hatch back to the old
+// report-only face (read once at the first replayed row, logged at boot).
 
 static REPLAY_AUDIT_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_AUDIT_VIOLATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REPLAY_AUDIT_REJECTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REPLAY_ENFORCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// The escape hatch parses exactly: only the literal "0" disables; unset,
+/// "1", or anything else enforces (the ruled default).
+fn replay_enforce_from_env(v: Option<&str>) -> bool {
+    v != Some("0")
+}
+
+/// Lazy one-shot boot read: the first replayed row resolves the flag from
+/// the environment and logs the face; every later row reads the static.
+fn replay_enforce_enabled() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    INIT.get_or_init(|| {
+        let env = std::env::var("TN_REPLAY_ENFORCE").ok();
+        let on = replay_enforce_from_env(env.as_deref());
+        println!(
+            "REPLAY BINDING ENFORCEMENT: {} (TN_REPLAY_ENFORCE={})",
+            if on {
+                "on (violations reject the replayed row)"
+            } else {
+                "off — report-only escape hatch"
+            },
+            env.as_deref().unwrap_or("unset"),
+        );
+        REPLAY_ENFORCE.store(on, Relaxed);
+    });
+    REPLAY_ENFORCE.load(Relaxed)
+}
+
+/// The ruled rejection face: enforce on + non-empty violations = reject.
+/// Returns the rejection line, or None when the row stays accepted
+/// (escape hatch off, or the block audits clean).
+fn replay_enforcement_decision(enforce: bool, reasons: &[String]) -> Option<String> {
+    if enforce && !reasons.is_empty() {
+        Some(format!(
+            "replay binding audit: violates enforced bindings: {}",
+            reasons.join("; ")
+        ))
+    } else {
+        None
+    }
+}
 
 /// The cheap unit self-consistency faces as a REPORT (no enforcement): the
 /// pow-seed envelope recompute, the target-bits face, and
@@ -3322,13 +3380,12 @@ fn unit_binding_violations(b: &BlockV03) -> Vec<String> {
     reasons
 }
 
-/// Report-only audit riding every `replay_row` (boot replay, catch-up
-/// replay, conversion): the same cheap bindings live acceptance enforces,
-/// re-asked against the replayed prefix WITHOUT enforcement. Every violation
-/// prints a loud line and bumps the counters; the boot summary names the
-/// totals. Flipping to enforcement is a separate ruled step once a full
-/// honest ledger has audited clean (34zV2 V2 plan).
-fn audit_unit_bindings_report(b: &BlockV03, hash: [u8; 32]) {
+/// Audit riding every `replay_row` (boot replay, catch-up replay,
+/// conversion): the same cheap bindings live acceptance enforces, re-asked
+/// against the replayed prefix. Violations print a loud line and bump the
+/// counters; ENFORCEMENT of the returned reasons lives at the caller
+/// (34zA4 flip: on by default, TN_REPLAY_ENFORCE=0 escape hatch).
+fn audit_unit_bindings_report(b: &BlockV03, hash: [u8; 32]) -> Vec<String> {
     use std::sync::atomic::Ordering::Relaxed;
     let reasons = unit_binding_violations(b);
     REPLAY_AUDIT_ROWS.fetch_add(1, Relaxed);
@@ -3341,6 +3398,7 @@ fn audit_unit_bindings_report(b: &BlockV03, hash: [u8; 32]) {
             reasons.join("; ")
         );
     }
+    reasons
 }
 
 /// Boot-end summary line for the report-only audit (each boot path calls it
@@ -3348,9 +3406,11 @@ fn audit_unit_bindings_report(b: &BlockV03, hash: [u8; 32]) {
 fn replay_binding_audit_note_boot() {
     use std::sync::atomic::Ordering::Relaxed;
     println!(
-        "replay binding audit: {} row(s) audited, {} violation(s) (report-only; 34zV2 V2)",
+        "replay binding audit: {} row(s) audited, {} violation(s), {} reject(s) (enforce={}; 34zA4 flip)",
         REPLAY_AUDIT_ROWS.load(Relaxed),
-        REPLAY_AUDIT_VIOLATIONS.load(Relaxed)
+        REPLAY_AUDIT_VIOLATIONS.load(Relaxed),
+        REPLAY_AUDIT_REJECTS.load(Relaxed),
+        if replay_enforce_enabled() { "on" } else { "off" },
     );
 }
 
@@ -11683,6 +11743,54 @@ mod n1_unit_binding_tests {
                 .iter()
                 .any(|r| r.contains("target")),
             "below-target digest must be flagged"
+        );
+    }
+
+    /// 34zA4 flip: the escape hatch parses exactly — only the literal "0"
+    /// disables enforcement; unset/anything-else enforces. The value is
+    /// process-global, so only the pure parser is under test here (the
+    /// live-actor path reads the env once via replay_enforce_enabled()).
+    #[test]
+    fn replay_enforce_escape_hatch_parses_exactly_zero() {
+        assert!(
+            super::replay_enforce_from_env(None),
+            "unset = enforce (the ruled default)"
+        );
+        assert!(
+            super::replay_enforce_from_env(Some("1")),
+            "explicit 1 = enforce"
+        );
+        assert!(
+            super::replay_enforce_from_env(Some("on")),
+            "any non-0 value = enforce"
+        );
+        assert!(
+            !super::replay_enforce_from_env(Some("0")),
+            "literal 0 = the report-only escape hatch"
+        );
+    }
+
+    /// 34zA4 flip: the rejection face exists only when enforcement is on AND
+    /// violations are non-empty; the face names the audit and carries the
+    /// reasons verbatim (the replay_row caller prefixes h=<height> <hash8>).
+    #[test]
+    fn replay_enforcement_decision_faces() {
+        let reasons = vec!["unit.seed does not recompute via pow_seed_v03".to_string()];
+        let reject = super::replay_enforcement_decision(true, &reasons)
+            .expect("enforce + violations must reject");
+        assert!(
+            reject.contains("replay binding audit")
+                && reject.contains("violates enforced bindings")
+                && reject.contains("pow_seed_v03"),
+            "ruled face: {reject}"
+        );
+        assert!(
+            super::replay_enforcement_decision(false, &reasons).is_none(),
+            "escape hatch off = report-only, no rejection"
+        );
+        assert!(
+            super::replay_enforcement_decision(true, &[]).is_none(),
+            "clean audit = no rejection even with enforce on"
         );
     }
 
