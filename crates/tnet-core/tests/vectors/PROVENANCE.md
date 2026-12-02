@@ -32,8 +32,44 @@ lock/unlock/gov/vouch); locally synthesized rows would be labeled
 ENCODER truth, never historical blocks, and this file gains a matching
 section the day that happens.
 
-## Row inventory (9 rows as of this file)
+## Row inventory (14 rows as of 2026-12-02)
 
 `empty-first`(h1), `checkpoint-50`(h50), `seal-bearing-80`(h80),
 `single-send-6`(h6), `send-and-seal-25`(h25), `batch-27`(h27),
-`ten-sends-301`(h301), `tip-312`(h312), `replica-tip-44`(h44).
+`ten-sends-301`(h301), `tip-312`(h312), `replica-tip-44`(h44) — the nine
+chain rows; plus the five synthesized rows of the next section.
+
+## Synthesized rows (2026-12-02, 34zP8b-B ruling 乙)
+
+The tx-kind census (a tool face in `tests/wire_golden.rs`,
+`G8_CENSUS_LEDGER` env) proved **lock (0), unlock (1), gov propose/vote/
+challenge (4/5/6) and vouch-bearing blocks exist in NEITHER source
+ledger** (replica: send×5 + batch×1; run5: send×120) — so those rows are
+synthesized in-process by the `synthesize_wire_golden_rows` tool face
+(`G8_CENSUS_LEDGER` + `G8_SYNTH_OUT` env; rows are file-written, never
+hand-copied). Honest deltas, all preimage-level:
+
+- **Chain adjacency, not chain membership**: each synthesized block's
+  `prev` chains from the REAL replica tip (h=44,
+  `944dd58f82be4367742aabb353026c6f89e366a1014e1cc565bd3444e45a4f78`);
+  the rows are descendants of a real chain, not records of one.
+- **No state_root synthesized**: the five blocks sit strictly below the
+  next checkpoint (h45..=49), so every `state_root` is the honest
+  not-a-checkpoint `None`; the real `checkpoint-50` row remains the
+  chain's own.
+- **Signatures are wire-shaped**: txs are signed with deterministic test
+  seeds through the core's own `tx_sign_msg` + `sign_checked` (the exact
+  tail the SDK builders run), but the signers hold no on-chain balances —
+  rows pin WIRE SHAPE, not state validity.
+- **The vouch row** rides `assemble_block_with_vouch_verdict` (the 34v
+  seam, verdict=true); its vouch sig is SIG_LEN-shaped (4627B) dummy
+  bytes, **not** a real ML-DSA-87 signature — the segment-shape gate is
+  what is exercised, per the 46 ruling on stating preimage deltas
+  plainly.
+- **PoW units are zeroed** (assemble = the pre-mining template face);
+  the golden test does not consume PoW, and these rows are never passed
+  off as mined blocks.
+
+Rows: `synth-lock-45`, `synth-unlock-46`, `synth-gov-pv-47` (two txs),
+`synth-gov-ch-48`, `synth-vouch-49` — kinds `0-synth`, `1-synth`,
+`4,5-synth`, `6-synth`, `vouch-synth` respectively.
