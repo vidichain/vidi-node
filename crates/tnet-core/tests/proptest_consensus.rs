@@ -16,7 +16,7 @@ use tnet_core::v03::{
     bits_for_height_v03, coinbase_for, merkle_proof, merkle_root, merkle_verify, reward_at,
     REWARD_DECAY, REWARD_R0, REWARD_RAMP, REWARD_TAIL,
 };
-use tnet_core::{BITS_MAX, START_BITS};
+use tnet_core::{BITS_MAX, EPOCH2_BLOCKS, START_BITS};
 
 proptest! {
     #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })]
@@ -93,6 +93,67 @@ proptest! {
         bad[idx][1] ^= leaf_byte;
         if bad[idx] != leaves[idx] {
             prop_assert!(!merkle_verify(&root, &bad[idx], idx, &proof), "tampered leaf verified");
+        }
+    }
+
+    /// 34zP8b-D (ruling 2026-12-02): difficulty ladder transition
+    /// continuity. Exactly ONE disturbed epoch timestamp moves the ladder
+    /// by exactly one bit at that boundary, holds it through the disturbed
+    /// epoch window, and steps it back at the next boundary (a fast window
+    /// is followed by the mirror-slow one — one bit up, one bit down, no
+    /// runaway). And whatever the schedule does — every epoch fast, every
+    /// epoch slow — the clamp keeps the ladder inside [1, BITS_MAX].
+    #[test]
+    fn epoch_boundary_one_bit_then_back_and_clamped(
+        m in 1u64..8u64,
+        fast in prop::bool::ANY,
+    ) {
+        let e = EPOCH2_BLOCKS;
+        let p = m * e; // the single disturbed timestamp point
+        let ts = move |x: u64| {
+            if x == p {
+                if fast {
+                    x * 60 / 4 // window ending at p runs 4x fast
+                } else {
+                    x * 60 * 4 // window ending at p runs 4x slow
+                }
+            } else {
+                x * 60 // every other window is exactly ideal
+            }
+        };
+        let bits = |h: u64| bits_for_height_v03(h, &ts);
+        let base = bits(p);
+        prop_assert_eq!(base, START_BITS, "everything before the disturbed boundary is ideal at h={}", p);
+        let bumped = bits(p + 1);
+        let want = if fast { START_BITS + 1 } else { START_BITS - 1 };
+        prop_assert_eq!(
+            bumped,
+            want.clamp(1, BITS_MAX),
+            "one disturbed epoch = one bit step at h={}",
+            p + 1
+        );
+        prop_assert_eq!(
+            bits(p + e),
+            want.clamp(1, BITS_MAX),
+            "the step holds through the disturbed epoch window"
+        );
+        prop_assert_eq!(
+            bits(p + e + 1),
+            base,
+            "the ladder steps back at the next epoch boundary"
+        );
+        // extremes: the clamp is the floor and the ceiling, whatever the
+        // schedule does — all-fast climbs to BITS_MAX and stops, all-slow
+        // descends to 1 and stops.
+        let all_fast = |x: u64| if x == 0 { 0 } else { x / 4 };
+        let all_slow = |x: u64| x.saturating_mul(240);
+        for h in [1u64, 8 * e, 16 * e, 40 * e + 7] {
+            let f = bits_for_height_v03(h, all_fast);
+            let s = bits_for_height_v03(h, all_slow);
+            prop_assert!(
+                (1..=BITS_MAX).contains(&f) && (1..=BITS_MAX).contains(&s),
+                "clamp broken at h={h}: fast {f} slow {s}"
+            );
         }
     }
 }
