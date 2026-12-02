@@ -524,7 +524,6 @@ dependencies = [
 name = "tnet-node"
 version = "0.1.0"
 dependencies = [
- "pow2-pcg64",
  "serde",
  "serde_json",
  "sha2",
