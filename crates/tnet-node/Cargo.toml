@@ -28,7 +28,13 @@ path = "src/bin/export_verify_pk.rs"
 
 [dependencies]
 tnet-core = { path = "../tnet-core" }
-pow2-pcg64 = { path = "../../../vidi-kernels/crates/pow2-pcg64" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+
+# 34zP13: serde IS used (snapshot.rs:46 `use serde::{Deserialize, Serialize}`)
+# — cargo-machete's grouped-`use` heuristic misses it. Documented false
+# positive, not an unused dependency.
+[package.metadata.cargo-machete]
+ignored = ["serde"]
+
