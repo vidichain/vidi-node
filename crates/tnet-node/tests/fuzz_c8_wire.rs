@@ -66,13 +66,42 @@ fn unit_placeholder() -> UnitV03 {
     }
 }
 
-/// One header whose PoW surface passes at ANY carried bits: a single
-/// trailing `1` byte (248 leading zero bits) clears the zero-digest gate and
-/// meets `BITS_MAX`.
-fn honest_pow() -> [u8; 32] {
-    let mut d = [0u8; 32];
-    d[31] = 1;
-    d
+/// Fill the unit to full replay-audit consistency (34zA4 follow-through,
+/// 34zP13): the seed derives from the envelope — which covers NO unit
+/// fields, so there is no circularity; prompt_sha recomputes from the seed;
+/// and (toks, logits_digest) are ground until pow_digest both matches the
+/// formula and clears the carried target. These are exactly the three faces
+/// the replay binding audit enforces since 59e001b, in the fleet-drill
+/// synthetic shape (the live test-mode accept skips them; the boot and
+/// reorg-rebuild replay paths do not — 34zP13 finding).
+fn fill_honest_unit(h: &mut HeaderV03) {
+    let hx = |b: &[u8]| -> String { b.iter().map(|x| format!("{x:02x}")).collect() };
+    let hex32 = |s: &str| -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for i in 0..32 {
+            out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).expect("hex digest");
+        }
+        out
+    };
+    h.unit.seed = pow_seed_v03(h, h.unit.nonce).expect("honest seed recomputes");
+    h.unit.prompt_sha = hex32(
+        &tnet_core::validate::prompt_sha_of(&hx(&h.unit.seed)).expect("prompt_sha recompute"),
+    );
+    let logits = [0u8; 32];
+    h.unit.logits_digest = logits;
+    let mut toks = vec![0i64, 0, 0, 0];
+    let mut pd = tnet_core::validate::pow_digest_of(&toks, &hx(&logits));
+    let mut g: u64 = 0;
+    while !tnet_core::validate::check_target_v2(&pd, h.bits as usize) {
+        g += 1;
+        toks[0] = (g % 1_000) as i64;
+        toks[1] = ((g / 1_000) % 1_000) as i64;
+        toks[2] = ((g / 1_000_000) % 1_000) as i64;
+        toks[3] = ((g / 1_000_000_000) % 1_000) as i64;
+        pd = tnet_core::validate::pow_digest_of(&toks, &hx(&logits));
+    }
+    h.unit.toks = toks;
+    h.unit.pow_digest = hex32(&pd);
 }
 
 /// Build an honest window of `len` headers binding to an anchor at
@@ -118,9 +147,7 @@ fn honest_window(anchor_height: u64, len: usize, ts_step: u64) -> (AnchorV03, Ve
         } else {
             header_hash(&headers[i - 1]).expect("honest header hash")
         };
-        headers[i].unit.pow_digest = honest_pow();
-        headers[i].unit.seed =
-            pow_seed_v03(&headers[i], headers[i].unit.nonce).expect("honest seed recomputes");
+        fill_honest_unit(&mut headers[i]);
     }
     (anchor, headers)
 }
@@ -236,13 +263,12 @@ fn c8_relay_honest_windows_and_blind_spot() {
             base_fee: 0,
             fee_burned: 0,
         };
-        h1.unit.pow_digest = honest_pow();
-        h1.unit.seed = pow_seed_v03(&h1, h1.unit.nonce).expect("seed");
+        fill_honest_unit(&mut h1);
         let mut h2 = h1.clone();
         h2.height = u64::MAX;
         h2.ts = ANCHOR_TS + 2;
         h2.prev = header_hash(&h1).expect("h1 hash");
-        h2.unit.seed = pow_seed_v03(&h2, h2.unit.nonce).expect("seed");
+        fill_honest_unit(&mut h2);
         let exp_tip = header_hash(&h2).expect("h2 hash");
         let verdict = validate_window(&anchor, &[h1, h2], NOW_S, &Checks::default());
         let (tip_hash, tip_height) = expect_valid(verdict, "near-MAX window");
@@ -492,8 +518,7 @@ fn c8_relay_error_families_exact() {
             base_fee: 0,
             fee_burned: 0,
         };
-        h50.unit.pow_digest = honest_pow();
-        h50.unit.seed = pow_seed_v03(&h50, h50.unit.nonce).expect("seed");
+        fill_honest_unit(&mut h50);
         let err = expect_reject(
             validate_window(&anchor, &[h50], NOW_S, &checks),
             "state_root missing at checkpoint",
@@ -527,8 +552,7 @@ fn c8_relay_error_families_exact() {
             base_fee: 0,
             fee_burned: 0,
         };
-        h51.unit.pow_digest = honest_pow();
-        h51.unit.seed = pow_seed_v03(&h51, h51.unit.nonce).expect("seed");
+        fill_honest_unit(&mut h51);
         let err = expect_reject(
             validate_window(&anchor, &[h51], NOW_S, &checks),
             "state_root spurious off-checkpoint",

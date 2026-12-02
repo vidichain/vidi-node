@@ -341,8 +341,34 @@ fn template_to_face(tpl: &Value, seals: Vec<SealV03>, ts: u64) -> (String, [u8; 
         },
     )
     .unwrap_or_else(|e| panic!("assemble template block h{height}: {e}"));
+    // 34zP13 (34zA4 follow-through): the unit must be full replay-audit
+    // consistency — the boot/reorg-rebuild replay enforces the bindings and
+    // the pow target even though the live test-mode accept skips them
+    // (34zP13 finding: a formula-only unit dead-locks the rebuild replay).
+    // Seed derives from the envelope (no unit fields — no circularity);
+    // prompt_sha recomputes from the seed; (toks, logits_digest) ground
+    // until pow_digest clears the carried target.
     block.header.unit.seed =
         pow_seed_v03(&block.header, block.header.unit.nonce).expect("seed");
+    block.header.unit.prompt_sha = hex32(
+        &tnet_core::validate::prompt_sha_of(&to_hex(&block.header.unit.seed))
+            .unwrap_or_else(|e| panic!("prompt_sha recompute: {e}")),
+    );
+    let logits = [0u8; 32];
+    block.header.unit.logits_digest = logits;
+    let mut toks = vec![0i64, 0, 0, 0];
+    let mut pd = tnet_core::validate::pow_digest_of(&toks, &to_hex(&logits));
+    let mut g: u64 = 0;
+    while !tnet_core::validate::check_target_v2(&pd, bits as usize) {
+        g += 1;
+        toks[0] = (g % 1_000) as i64;
+        toks[1] = ((g / 1_000) % 1_000) as i64;
+        toks[2] = ((g / 1_000_000) % 1_000) as i64;
+        toks[3] = ((g / 1_000_000_000) % 1_000) as i64;
+        pd = tnet_core::validate::pow_digest_of(&toks, &to_hex(&logits));
+    }
+    block.header.unit.toks = toks;
+    block.header.unit.pow_digest = hex32(&pd);
     let hash = block_hash_v03(&block).expect("block hash");
     let face = encode_block_v03(&block).expect("encode block");
     (to_hex(&face), hash)
