@@ -39,6 +39,47 @@ re-runnable — it is not trustless.
 | `crates/tnet-node/` | `vidid-genesis` (the v0.3 testnet node: gossip / ledger / RPC / miner GPU-verify service / snapshot & state-proof serving). The retired v0.2 dev binary (`vidid-test`) was removed in batch 34c; the frozen v0.2 faces stay in `tnet-core` for chain-audit replay |
 | `crates/tnet-second-impl/` | independent second implementation of the state folds — a published audit asset, differentially cross-checked against `tnet-core` |
 
+## Operating the node (vidid-genesis)
+
+Boot flags (each takes a value unless noted):
+
+| flag | meaning |
+|---|---|
+| `--mode` | **mandatory** — `ordering` \| `follower` \| `solo` \| `archive` \| `pruned` (34z-26 pruned face; 34z-28 snapshot catch-up upgrades archive/pruned joins) |
+| `--data` | datadir (created if missing; WAL + ledger live here) |
+| `--rpc` | newline-JSON RPC listen address (e.g. `127.0.0.1:9211`) |
+| `--gossip` | gossip listen address; repeat `--peer <addr>` to join existing peers |
+| `--miner-rpc` | GPU-verify service endpoint the node queries |
+| `--verify-pool` / `--verify-allow-host` / `--verify-map` / `--verify-committee` | verifier-endpoint pool, allowed hosts, per-height map, and the committee size N (an acceptance requires N distinct endpoints' signed PASS votes) |
+| `--selftest` | boot-time self-test face |
+| `--convert-ledger` | legacy ledger conversion face |
+| `--version` / `-V` | print the build version line |
+
+Environment doors (all optional; unset = defaults):
+
+| variable | meaning |
+|---|---|
+| `TN_TEST_SKIP_GPU` | run the GPU-verify stack in its CPU-only test gate (replica drills and CI; production nodes never set this) |
+| `TN_REPLAY_ENFORCE` | replay binding enforcement — `0` is a **report-only escape hatch** (violations are logged, not rejected; the SOP for re-opening a test datadir on a restarted tree). Unset/other = enforced: a replayed row that violates its binding rejects the replay. The boot line announces the resolved face |
+| `TN_EXPECT_NETWORK` | expected network id — refuse to start (fail-closed) if the chain answers with a different one |
+| `TN_VERIFY_QUIET_SECS` | verifier-endpoint read timeout in seconds (the quiet window before an endpoint is judged dead) |
+| `TN_HIT_HEARTBEAT` | presence enables the hit-heartbeat thread (verify-recompute liveness line) |
+| `TN_REAL_LEDGER` | audit face: scan the live ledger for binding violations, report-only |
+
+Datadir layout (relative to `--data`):
+
+| file | contents |
+|---|---|
+| `genesis_ledger.vldg` | the binary ledger (VLDG record format, fsynced per block) |
+| `genesis_ledger.jsonl` | legacy line-JSON ledger face (v0.2-era / audit tooling) |
+| `wal.jsonl` | write-ahead log |
+| `manifest.json` / `stamp.json` / `snapshot_state.json` | snapshot bookkeeping (chunked snapshot parts land in `snapshot_parts/`) |
+
+The RPC is the same newline-JSON protocol the SDK speaks — `tip` / `acct`
+/ `pool` / `submit` / `template` / `status` plus the miner-facing `hit`
+accept verb; see [`vidi-sdk/`](../vidi-sdk/) for a client walkthrough.
+`--help` prints the flag table.
+
 ## Build and test
 
 ```sh
