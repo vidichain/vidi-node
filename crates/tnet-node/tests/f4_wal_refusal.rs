@@ -78,6 +78,7 @@ fn set_readonly(path: &Path, ro: bool) {
         .unwrap_or_else(|e| panic!("f4wr: set_permissions ro={ro} on {}: {e}", path.display()));
 }
 
+
 // ---------------- node process handling (kill on every exit path) ----------------
 
 struct NodeProc {
@@ -283,9 +284,16 @@ fn f4_mempool_wal_write_refusal_is_loud_and_recoverable() {
 
     let dir = unique_temp_dir("ordering");
     let wal = dir.join("mempool.wal");
-    // pre-create the WAL READ-ONLY: the disk-full class hits the WAL open
-    File::create(&wal).unwrap_or_else(|e| panic!("f4wr: pre-create wal: {e}"));
-    set_readonly(&wal, true);
+    // 34zP24: block the WAL PATH itself — a directory occupies mempool.wal,
+    // so the lazy append open fails with "Is a directory" on every platform
+    // (the unopenable-target class of write refusal). The earlier shape (a
+    // read-only FILE) only bound on Windows: on POSIX the boot compaction's
+    // tmp+rename replaces a read-only file (rename needs just a writable
+    // directory) and the face never fired — the 221 first run accepted the
+    // tx where \"wal open\" was expected. A directory also survives the boot
+    // replay: read_to_string fails with EISDIR -> empty pool, ORIGINAL
+    // PRESERVED, compaction skipped (read_ok=false refuses to compact).
+    fs::create_dir(&wal).unwrap_or_else(|e| panic!("f4wr: occupy wal path with dir: {e}"));
 
     // batch 34n 2b-i: `:0` + learn the real address off the node's own
     // listening line (bind precedes the print — the learn IS the readiness;
@@ -297,15 +305,22 @@ fn f4_mempool_wal_write_refusal_is_loud_and_recoverable() {
         &dir.join("ordering-stderr.log"),
     );
 
-    // startup: the read-only WAL is tolerated (empty replay, compaction
-    // cannot replace a read-only target and logs it, node starts alive)
-    let out0 = kids.stdout_of(inode);
+    // startup: the blocked WAL is tolerated — the read fails, so the pool
+    // starts empty and the compaction SKIPS (the honest face prints on
+    // stderr; a read-fail day has no replay summary on stdout).
+    let err0 = fs::read_to_string(dir.join("ordering-stderr.log")).unwrap_or_default();
     assert!(
-        out0.contains("mempool WAL: 0 line(s) replayed, 0 tx(s) live, 0 skipped"),
-        "f4wr: the pre-existing read-only WAL must replay as empty; stdout:\n{out0}"
+        err0.contains("mempool WAL: read failed")
+            && err0.contains("ORIGINAL FILE PRESERVED, compaction skipped"),
+        "f4wr: the blocked WAL must be tolerated loudly on stderr; stderr:\n{err0}"
     );
-    node_alive(&mut kids, inode, "startup with read-only WAL");
-    println!("f4wr: phase 1 node up with a pre-created read-only mempool.wal");
+    assert_eq!(
+        pool_ids(&rpc).len(),
+        0,
+        "f4wr: a blocked WAL must start with an empty pool"
+    );
+    node_alive(&mut kids, inode, "startup with blocked WAL");
+    println!("f4wr: phase 1 node up with the WAL path occupied by a directory");
 
     // ---- face: submit while the WAL refuses writes -> LOUD rejection ----
     let (face1, id1) = signed_lock0(0xD1);
@@ -322,8 +337,12 @@ fn f4_mempool_wal_write_refusal_is_loud_and_recoverable() {
     node_alive(&mut kids, inode, "WAL-refused submit");
     println!("f4wr: phase 2 submit rejected loudly under WAL write refusal (err=wal open ...)");
 
-    // ---- recovery: writability restored -> the SAME tx commits ----
-    set_readonly(&wal, false);
+    // ---- recovery: the path unblocked -> the SAME tx commits ----
+    // remove the occupying directory and lay down a fresh writable WAL; the
+    // node's lazy append handle was never opened (every attempt failed), so
+    // the next submit opens it cleanly.
+    fs::remove_dir(&wal).unwrap_or_else(|e| panic!("f4wr: remove occupying dir: {e}"));
+    File::create(&wal).unwrap_or_else(|e| panic!("f4wr: create fresh wal: {e}"));
     let resp1b = submit(&rpc, &face1);
     assert_eq!(
         resp1b["ok"].as_bool(),
