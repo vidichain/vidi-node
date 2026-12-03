@@ -37,7 +37,7 @@ re-runnable — it is not trustless.
 |---|---|
 | `crates/tnet-core/` | block format + canonical KV-LF serialization + cheap validation + coinbase (70/30 staking split) + staking state machine (lock/unlock/slashing) + difficulty retarget v1/v2 + text KATs (`vectors/tnet-core/`, compile-time `include_str!` dependencies) |
 | `crates/tnet-node/` | `vidid-genesis` (the v0.3 testnet node: gossip / ledger / RPC / miner GPU-verify service / snapshot & state-proof serving). The retired v0.2 dev binary (`vidid-test`) was removed in batch 34c; the frozen v0.2 faces stay in `tnet-core` for chain-audit replay |
-| `crates/tnet-second-impl/` | independent second implementation of the state folds — a published audit asset, differentially cross-checked against `tnet-core` (it caught the constant-basis staking-split bug fixed in 2026-11-18) |
+| `crates/tnet-second-impl/` | independent second implementation of the state folds — a published audit asset, differentially cross-checked against `tnet-core` |
 
 ## Build and test
 
