@@ -75,9 +75,9 @@ fn hexs(b: &[u8]) -> String {
 pub fn account_leaf(comp: StateLeafComp, key: &[u8], value: u64) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(DOMAIN_STATE_LEAF.as_bytes());
-    h.update(&[comp as u8]);
+    h.update([comp as u8]);
     h.update(key);
-    h.update(&[0x00]);
+    h.update([0x00]);
     h.update(value.to_le_bytes());
     sha(&h.finalize())
 }
@@ -165,9 +165,9 @@ pub fn fee_pool_leaf(fee_pool: u64) -> [u8; 32] {
 pub fn account_leaf32(comp: StateLeafComp, key: &[u8], value32: &[u8; 32]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(DOMAIN_STATE_LEAF.as_bytes());
-    h.update(&[comp as u8]);
+    h.update([comp as u8]);
     h.update(key);
-    h.update(&[0x01]);
+    h.update([0x01]);
     h.update(value32);
     sha(&h.finalize())
 }
@@ -457,7 +457,7 @@ fn escrow_base(st: &StateV03) -> usize {
 /// Total number of leaves preceding the Pubkeys component in tag order:
 /// escrow base + all escrow entries.
 fn pubkey_base(st: &StateV03) -> usize {
-    let escrow_total: usize = st.escrow.values().map(|v| v.len()).sum();
+    let escrow_total: usize = st.escrow.values().map(std::vec::Vec::len).sum();
     escrow_base(st) + escrow_total
 }
 

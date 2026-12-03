@@ -79,7 +79,7 @@ pub fn verify_block_tx_signatures(
     }
     // Phase 2: parallel signature verification over the resolved pks.
     let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
+        .map(std::num::NonZero::get)
         .unwrap_or(1)
         .min(8)
         .max(1)

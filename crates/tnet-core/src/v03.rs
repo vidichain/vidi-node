@@ -479,7 +479,7 @@ pub fn merkle_root(leaves: &[[u8; 32]]) -> [u8; 32] {
         })
         .collect();
     while level.len() > 1 {
-        let mut next = Vec::with_capacity((level.len() + 1) / 2);
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
         let mut i = 0;
         while i < level.len() {
             let l = level[i];
@@ -511,7 +511,7 @@ pub fn merkle_proof(leaves: &[[u8; 32]], idx: usize) -> Option<Vec<[u8; 32]>> {
         h.update(l);
         sha(&h.finalize())
     };
-    let mut level: Vec<[u8; 32]> = leaves.iter().map(|l| hash_leaf(l)).collect();
+    let mut level: Vec<[u8; 32]> = leaves.iter().map(hash_leaf).collect();
     let mut i = idx;
     let mut proof = Vec::new();
     while level.len() > 1 {
@@ -525,7 +525,7 @@ pub fn merkle_proof(leaves: &[[u8; 32]], idx: usize) -> Option<Vec<[u8; 32]>> {
             level[i]
         };
         proof.push(sib);
-        let mut next = Vec::with_capacity((level.len() + 1) / 2);
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
         let mut j = 0;
         while j < level.len() {
             let l = level[j];
@@ -563,9 +563,9 @@ pub fn merkle_verify(
         h.update(DOMAIN_MERKLE_NODE.as_bytes());
         if idx & 1 == 1 {
             h.update(sib);
-            h.update(&cur);
+            h.update(cur);
         } else {
-            h.update(&cur);
+            h.update(cur);
             h.update(sib);
         }
         cur = sha(&h.finalize());
@@ -1724,7 +1724,7 @@ pub fn decode_block_v03(buf: &[u8]) -> Result<BlockV03, String> {
     }
     let body_raw = r.take(blen, "body").map_err(b2s)?;
     r.done().map_err(b2s)?;
-    if &sha(body_raw)[..] != &body_id[..] {
+    if sha(body_raw)[..] != body_id[..] {
         return Err("body_id mismatch (body does not match its digest)".into());
     }
     let mut br = Reader::new(body_raw);
@@ -1787,17 +1787,17 @@ pub fn body_id_v03(b: &BlockV03) -> Result<[u8; 32], String> {
 pub fn envelope_hash_v03(h: &HeaderV03) -> Result<[u8; 32], String> {
     let mut out = Sha256::new();
     out.update(DOMAIN_ENV.as_bytes());
-    out.update(&varint_bytes(CHAIN_ID_TESTNET));
-    out.update(&[BLOCK_VERSION_V03]);
-    out.update(&[h.bits]);
-    out.update(&h.ts.to_le_bytes());
-    out.update(&h.miner);
-    out.update(&h.tx_root);
-    out.update(&h.state_root.unwrap_or([0u8; 32]));
-    out.update(&h.seals_root);
-    out.update(&h.vouches_root);
-    out.update(&h.base_fee.to_le_bytes());
-    out.update(&h.fee_burned.to_le_bytes());
+    out.update(varint_bytes(CHAIN_ID_TESTNET));
+    out.update([BLOCK_VERSION_V03]);
+    out.update([h.bits]);
+    out.update(h.ts.to_le_bytes());
+    out.update(h.miner);
+    out.update(h.tx_root);
+    out.update(h.state_root.unwrap_or([0u8; 32]));
+    out.update(h.seals_root);
+    out.update(h.vouches_root);
+    out.update(h.base_fee.to_le_bytes());
+    out.update(h.fee_burned.to_le_bytes());
     Ok(sha(&out.finalize()))
 }
 
@@ -1895,7 +1895,7 @@ pub fn assemble_block_with_vouch_verdict(
     let tx_ids: Vec<[u8; 32]> = body
         .txs
         .iter()
-        .map(|t| tx_id_v03(t))
+        .map(tx_id_v03)
         .collect::<Result<_, String>>()?;
     let tx_root = merkle_root(&tx_ids);
     // seals sorted by (miner 33B byte order, first_height); byte order, never string order
@@ -1963,7 +1963,7 @@ pub fn validate_ts_v03(h: &HeaderV03, prev_ts: u64, now_s: u64) -> Result<(), St
 /// (height 0) carries the empty-state root by definition (spec §7.3) and is exempt
 /// from the "only when required" half.
 pub fn validate_state_root_rule(h: &HeaderV03) -> Result<(), String> {
-    let required = h.height > 0 && h.height % STATE_ROOT_EVERY == 0;
+    let required = h.height > 0 && h.height.is_multiple_of(STATE_ROOT_EVERY);
     match (required, &h.state_root) {
         (true, None) => Err(format!(
             "height {} requires state_root (every {STATE_ROOT_EVERY} blocks)",
@@ -1980,7 +1980,7 @@ pub fn validate_state_root_rule(h: &HeaderV03) -> Result<(), String> {
 pub fn tx_root_of_body(txs: &[TxV03]) -> Result<[u8; 32], String> {
     let ids: Vec<[u8; 32]> = txs
         .iter()
-        .map(|t| tx_id_v03(t))
+        .map(tx_id_v03)
         .collect::<Result<_, String>>()?;
     Ok(merkle_root(&ids))
 }

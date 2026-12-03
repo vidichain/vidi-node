@@ -186,7 +186,7 @@ pub fn hex_to_bytes(s: &str) -> Result<Vec<u8>, String> {
             s.len()
         ));
     }
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err("odd hex length".into());
     }
     fn half(b: u8) -> Result<u8, String> {
@@ -198,7 +198,7 @@ pub fn hex_to_bytes(s: &str) -> Result<Vec<u8>, String> {
         }
     }
     let mut out = Vec::with_capacity(s.len() / 2);
-    for pair in s.as_bytes().chunks_exact(2) {
+    for pair in s.as_bytes().as_chunks::<2>().0 {
         out.push(half(pair[0])? << 4 | half(pair[1])?);
     }
     Ok(out)

@@ -97,7 +97,7 @@ pub fn coinbase_split(total: u64, height: u64) -> (u64, u64) {
     let r = total - miner - stake;
     if r == 0 {
         (miner, stake)
-    } else if height % 2 == 0 {
+    } else if height.is_multiple_of(2) {
         (miner + r, stake)
     } else {
         (miner, stake + r)
@@ -124,7 +124,7 @@ fn varint_len(v: u64) -> u64 {
     } else {
         64 - v.leading_zeros()
     };
-    u64::from((bits + 6) / 7)
+    u64::from(bits.div_ceil(7))
 }
 
 /// Independent re-derivation of the fee weight: the body length computed

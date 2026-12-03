@@ -382,7 +382,7 @@ pub struct DecodedSnapshot {
 /// Encode the state at a checkpoint height into an envelope. Fails closed
 /// for non-checkpoint heights (no header root could anchor them).
 pub fn encode_snapshot(height: u64, st: &StateV03) -> Result<Vec<u8>, String> {
-    if height == 0 || height % STATE_ROOT_EVERY != 0 {
+    if height == 0 || !height.is_multiple_of(STATE_ROOT_EVERY) {
         return Err(format!(
             "height {height} is not a checkpoint (want > 0, % {STATE_ROOT_EVERY} == 0)"
         ));
@@ -504,7 +504,7 @@ pub fn chunk_root(manifest: &[[u8; 32]], root: &[u8; 32], height: u64) -> [u8; 3
         h.update(m);
     }
     h.update(root);
-    h.update(&height.to_le_bytes());
+    h.update(height.to_le_bytes());
     h.finalize().into()
 }
 

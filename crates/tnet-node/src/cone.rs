@@ -204,43 +204,43 @@ fn resolve_entry(st: &StateV03, query: &ConeQuery) -> Result<(usize, ConeClaim),
     let addr = &query.addr;
     match query.field {
         ConeField::Balance => {
-            let idx = account_leaf_index(st, AccountField::Balance, addr).ok_or_else(|| {
+            let idx = account_leaf_index(st, AccountField::Balance, addr).ok_or({
                 ConeError::MissingAccount { addr: *addr, field: ConeField::Balance }
             })?;
-            let v = *st.balances.get(addr).ok_or_else(|| {
+            let v = *st.balances.get(addr).ok_or({
                 ConeError::MissingAccount { addr: *addr, field: ConeField::Balance }
             })?;
             Ok((idx, ConeClaim::Scalar(v)))
         }
         ConeField::Locked => {
-            let idx = account_leaf_index(st, AccountField::Locked, addr).ok_or_else(|| {
+            let idx = account_leaf_index(st, AccountField::Locked, addr).ok_or({
                 ConeError::MissingAccount { addr: *addr, field: ConeField::Locked }
             })?;
-            let v = *st.locked.get(addr).ok_or_else(|| {
+            let v = *st.locked.get(addr).ok_or({
                 ConeError::MissingAccount { addr: *addr, field: ConeField::Locked }
             })?;
             Ok((idx, ConeClaim::Scalar(v)))
         }
         ConeField::Nonce => {
-            let idx = account_leaf_index(st, AccountField::Nonce, addr).ok_or_else(|| {
+            let idx = account_leaf_index(st, AccountField::Nonce, addr).ok_or({
                 ConeError::MissingAccount { addr: *addr, field: ConeField::Nonce }
             })?;
-            let v = *st.nonces.get(addr).ok_or_else(|| {
+            let v = *st.nonces.get(addr).ok_or({
                 ConeError::MissingAccount { addr: *addr, field: ConeField::Nonce }
             })?;
             Ok((idx, ConeClaim::Scalar(v)))
         }
         ConeField::Pubkey => {
-            let idx = account_leaf_index(st, AccountField::Pubkey, addr).ok_or_else(|| {
+            let idx = account_leaf_index(st, AccountField::Pubkey, addr).ok_or({
                 ConeError::MissingAccount { addr: *addr, field: ConeField::Pubkey }
             })?;
-            let pk = st.pubkeys.get(addr).ok_or_else(|| {
+            let pk = st.pubkeys.get(addr).ok_or({
                 ConeError::MissingAccount { addr: *addr, field: ConeField::Pubkey }
             })?;
             Ok((idx, ConeClaim::Pubkey(pk.clone())))
         }
         ConeField::Unlocking { mature } => {
-            let idx = unlocking_leaf_index(st, addr, mature).ok_or_else(|| {
+            let idx = unlocking_leaf_index(st, addr, mature).ok_or({
                 ConeError::MissingEntry { addr: *addr, field: ConeField::Unlocking { mature } }
             })?;
             // same sorted traversal as `unlocking_leaf_index`: entries sort by
@@ -252,13 +252,13 @@ fn resolve_entry(st: &StateV03, query: &ConeQuery) -> Result<(usize, ConeClaim),
                 .iter()
                 .find(|(a, _, m)| a == addr && *m == mature)
                 .map(|(_, amt, _)| *amt)
-                .ok_or_else(|| {
+                .ok_or({
                     ConeError::MissingEntry { addr: *addr, field: ConeField::Unlocking { mature } }
                 })?;
             Ok((idx, ConeClaim::Unlocking { amount, mature }))
         }
         ConeField::Escrow { credited_height } => {
-            let idx = escrow_leaf_index(st, addr, credited_height).ok_or_else(|| {
+            let idx = escrow_leaf_index(st, addr, credited_height).ok_or({
                 ConeError::MissingEntry {
                     addr: *addr,
                     field: ConeField::Escrow { credited_height },
@@ -266,7 +266,7 @@ fn resolve_entry(st: &StateV03, query: &ConeQuery) -> Result<(usize, ConeClaim),
             })?;
             // same stored-order traversal as `escrow_leaf_index`: the first
             // entry matching the credited height wins
-            let entries = st.escrow.get(addr).ok_or_else(|| {
+            let entries = st.escrow.get(addr).ok_or({
                 ConeError::MissingEntry {
                     addr: *addr,
                     field: ConeField::Escrow { credited_height },
@@ -276,7 +276,7 @@ fn resolve_entry(st: &StateV03, query: &ConeQuery) -> Result<(usize, ConeClaim),
                 .iter()
                 .find(|(h, _)| *h == credited_height)
                 .map(|(_, a)| *a)
-                .ok_or_else(|| {
+                .ok_or({
                     ConeError::MissingEntry {
                         addr: *addr,
                         field: ConeField::Escrow { credited_height },

@@ -94,7 +94,7 @@ fn hex_to_bytes(s: &str) -> Result<Vec<u8>, String> {
     if !s.is_ascii() {
         return Err("hex must be ASCII".into());
     }
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err(format!("odd hex length: len={}", s.len()));
     }
     fn half(b: u8) -> Result<u8, String> {
@@ -106,7 +106,7 @@ fn hex_to_bytes(s: &str) -> Result<Vec<u8>, String> {
         }
     }
     let mut out = Vec::with_capacity(s.len() / 2);
-    for pair in s.as_bytes().chunks_exact(2) {
+    for pair in s.as_bytes().as_chunks::<2>().0 {
         out.push(half(pair[0])? << 4 | half(pair[1])?);
     }
     Ok(out)
@@ -124,7 +124,7 @@ pub fn canonical_block_string_inner(b: &Block, include_sig: bool) -> String {
         .unit
         .toks
         .iter()
-        .map(|t| t.to_string())
+        .map(std::string::ToString::to_string)
         .collect::<Vec<_>>()
         .join(",");
     let mut s = format!(
@@ -205,7 +205,7 @@ pub fn coinbase_split(total: u64, height: u64) -> (u64, u64) {
     let r = total - miner_share - stake_share;
     if r == 0 {
         (miner_share, stake_share)
-    } else if height % 2 == 0 {
+    } else if height.is_multiple_of(2) {
         (miner_share + r, stake_share)
     } else {
         (miner_share, stake_share + r)

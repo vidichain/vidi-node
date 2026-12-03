@@ -93,7 +93,7 @@ pub fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
 }
 
 fn is_lower_hex(s: &str) -> bool {
-    s.len() % 2 == 0 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    s.len().is_multiple_of(2) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Wire text -> internal hex (dual-read migration entry point).

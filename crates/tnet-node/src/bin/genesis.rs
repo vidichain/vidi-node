@@ -1120,7 +1120,7 @@ fn replay_mempool_wal_at(path: &Path, cap: usize) -> (Vec<TxV03>, Arc<MempoolWal
     // succeeded there, so the restored pool above is already correct either
     // way, and appends continue against it.
     if existed && read_ok {
-        let compact = (|| -> Result<(), String> {
+        let compact = {
             let mut body = String::new();
             for (_, t) in &live {
                 match encode_tx_v03(t) {
@@ -1131,7 +1131,7 @@ fn replay_mempool_wal_at(path: &Path, cap: usize) -> (Vec<TxV03>, Arc<MempoolWal
                 }
             }
             wal_compact_atomic(path, body)
-        })();
+        };
         match compact {
             Ok(()) => {}
             Err(e) => eprintln!("mempool WAL: compaction failed ({e}); keeping the original file"),
@@ -2002,7 +2002,7 @@ fn pruned_boot_build(
                 // envelope + replay must reproduce the header's own
                 // commitment — the strongest end-to-end check a pruned boot
                 // can run
-                if h % STATE_ROOT_EVERY == 0 {
+                if h.is_multiple_of(STATE_ROOT_EVERY) {
                     let row = c.rows.last().expect("replay pushed a row");
                     let recomputed = tnet_core::state_v03::state_root_v03(&c.state);
                     let ok = match row.header.state_root {
@@ -2016,7 +2016,7 @@ fn pruned_boot_build(
                                 .header
                                 .state_root
                                 .map(|x| hexs(&x)[..16].to_string()),
-                            hexs(&recomputed)[..16].to_string()
+                            &hexs(&recomputed)[..16]
                         );
                         if is_final {
                             // offsets stay FULL here — the caller checks the
@@ -2216,7 +2216,7 @@ fn install_snapshot_marker(data: &Path) -> Chain {
     println!(
         "snapshot fast-sync state installed at h={} (root {})",
         dec.height,
-        hexs(&dec.state_root)[..16].to_string()
+        &hexs(&dec.state_root)[..16]
     );
     Chain {
         rows: vec![],
@@ -2312,7 +2312,7 @@ fn pruned_write_marker(c: &Chain, data: &Path, b: &BlockV03) -> Result<(), Strin
                 .state_root
                 .map(|x| hexs(&x)[..16].to_string())
                 .unwrap_or_else(|| "none".into()),
-            hexs(&root)[..16].to_string()
+            &hexs(&root)[..16]
         ));
     }
     let env = snapshot::encode_snapshot(h, &c.state)?;
@@ -3108,7 +3108,7 @@ fn accept_phase1_with(
             // GEN-3: height-checked — a full chain answers every hh ≤ tip; a
             // fast-sync replica answers only its held tail (it never validates
             // against history it does not hold)
-            row_at(&c, hh).map(|r| r.header.ts).unwrap_or(0)
+            row_at(c, hh).map(|r| r.header.ts).unwrap_or(0)
         })
     };
     if b.header.bits as u32 != exp_bits {
@@ -3604,7 +3604,7 @@ fn observe_participation_with(c: &mut Chain, b: &BlockV03, vouch_active: bool) {
         let in_expected = c
             .height_of_hash(&v.block_hash)
             .and_then(|t| c.expected_committees.get(&t))
-            .map_or(false, |m| m.contains(&v.signer));
+            .is_some_and(|m| m.contains(&v.signer));
         if in_expected {
             let p = c.vouch_participation.entry(v.signer).or_default();
             p.vouched = p.vouched.saturating_add(1);
@@ -3722,7 +3722,7 @@ fn commit_row(
     // is already durable in the ledger, and retention is an ops concern,
     // not a consensus one.
     let mut compact_due = false;
-    if c.pruned && b.header.height % STATE_ROOT_EVERY == 0 {
+    if c.pruned && b.header.height.is_multiple_of(STATE_ROOT_EVERY) {
         if let Err(e) = pruned_write_marker(c, data, b) {
             eprintln!(
                 "pruned marker write failed at h={}: {e} (non-fatal — keeping the previous marker)",
@@ -3765,7 +3765,7 @@ fn commit_row(
     println!(
         "ACCEPT h={} hash={} txs={} seals={} gpu={gpu_flag}",
         b.header.height,
-        hexs(&hash)[..16].to_string(),
+        &hexs(&hash)[..16],
         b.body.txs.len(),
         b.body.seals.len(),
     );
@@ -4201,7 +4201,7 @@ fn check_vr_signature(
     // the same builder), ok=true requires exactly the header-matching shape
     let toks: Vec<i64> = resp["vr"]["toks"]
         .as_array()
-        .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+        .map(|a| a.iter().filter_map(serde_json::Value::as_i64).collect())
         .unwrap_or_default();
     let fields = if ok {
         tnet_core::keys::VrSignFields {
@@ -4307,7 +4307,7 @@ fn note_vote_signer(vote_pks: &mut Vec<Vec<u8>>, resp: &serde_json::Value) -> bo
     let Some(pk) = vote_signer_pk(resp) else {
         return false;
     };
-    if vote_pks.iter().any(|k| *k == pk) {
+    if vote_pks.contains(&pk) {
         return false;
     }
     vote_pks.push(pk);
@@ -4358,7 +4358,7 @@ fn compare_verdict_against_header(
     }
     let toks: Vec<i64> = resp["vr"]["toks"]
         .as_array()
-        .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+        .map(|a| a.iter().filter_map(serde_json::Value::as_i64).collect())
         .unwrap_or_default();
     if toks != b.header.unit.toks {
         return Err(format!("GPU recompute toks divergence: {toks:?}"));
@@ -4960,7 +4960,7 @@ fn face_of_height(data: &Path, c: &Chain, h: u64) -> Result<Vec<u8>, String> {
     read_face_at_offset(data, row.ledger_offset)
 }
 
-fn row_at<'a>(c: &'a Chain, h: u64) -> Option<&'a Row> {
+fn row_at(c: &Chain, h: u64) -> Option<&Row> {
     if h == 0 {
         return None;
     }
@@ -4983,7 +4983,7 @@ fn row_at<'a>(c: &'a Chain, h: u64) -> Option<&'a Row> {
 /// derivation can never answer a height the rows do not actually hold.
 /// [`row_at`] itself is untouched (34z-28 task order: the shared lookup
 /// stays as-is; only the promotion-side walk derives its base).
-fn tail_row_at<'a>(c: &'a Chain, h: u64) -> Option<&'a Row> {
+fn tail_row_at(c: &Chain, h: u64) -> Option<&Row> {
     if h == 0 {
         return None;
     }
@@ -5201,7 +5201,7 @@ fn recv_frame(r: &mut BufReader<TcpStream>) -> Result<Option<(u8, Vec<u8>)>, Str
         Err(e) => return Err(format!("frame recv: {e}")),
     }
     let len = u32::from_le_bytes(lenb) as usize;
-    if len < 2 || len > MAX_FRAME {
+    if !(2..=MAX_FRAME).contains(&len) {
         return Err(format!("frame length {len} out of range"));
     }
     let mut buf = vec![0u8; len + 4];
@@ -5904,7 +5904,7 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
     // SAME transition that validated the pinned prefix — seal releases and
     // slashes included (the coinbase at h is credited to `miner` — see
     // template_placeholder_miner)
-    let state_root_hex = if h % STATE_ROOT_EVERY == 0 {
+    let state_root_hex = if h.is_multiple_of(STATE_ROOT_EVERY) {
         pinned_proj.map(|p| hexs(&state_root_v03(&p)))
     } else {
         None
@@ -6819,7 +6819,7 @@ fn catchup_apply(ctx: &GossipCtx, blocks: &[BlockV03]) {
                         "gossip: catch-up checkpoint root mismatch at h={h} (claimed {:?}, \
                          recomputed {}) — restart reinstalls the marker state (fail-closed)",
                         other.map(|x| hexs(&x)[..16].to_string()),
-                        hexs(&state_root_v03(&c.state))[..16].to_string()
+                        &hexs(&state_root_v03(&c.state))[..16]
                     );
                     std::process::exit(2);
                 }
@@ -7066,7 +7066,7 @@ fn follower_on_blks(ctx: &GossipCtx, blocks: Vec<BlockV03>) {
         }
         // identical-chain no-op: the authority adds nothing above a fork that
         // is already my tip — nothing to roll back, nothing to apply
-        if fork as usize == hashes.len() && fork as u64 == c.tip_height() {
+        if fork as usize == hashes.len() && fork == c.tip_height() {
             Outcome::Keep("no rollback needed (chains identical)".to_string())
         } else {
             let branch = &blocks[(fork as usize)..];
@@ -8030,7 +8030,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                         continue;
                     }
                 };
-                let resp = match req.as_object().map(|o| o.keys().next().cloned()).flatten() {
+                let resp = match req.as_object().and_then(|o| o.keys().next().cloned()) {
                     Some(k) if k == "tip" => {
                         let c = lock_ok(&ctx.chain);
                         serde_json::json!({
@@ -8073,12 +8073,9 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                         } else {
                             None
                         };
-                        let resp = (|| {
+                        let resp = {
                         let face_hex = req["hit"]["face"].as_str().unwrap_or("");
-                        let face = match unhex(face_hex) {
-                            Ok(f) => f,
-                            Err(_) => Vec::new(),
-                        };
+                        let face = unhex(face_hex).unwrap_or_default();
                         if face.is_empty() && !face_hex.is_empty() {
                             serde_json::json!({"hitr": {"ok": false, "err": "bad face hex"}})
                         } else if face.is_empty() {
@@ -8223,7 +8220,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                                 }
                             }
                         }
-                        })();
+                        };
                         hb_done.store(true, Ordering::SeqCst);
                         if let Some(t) = hb_thread {
                             let _ = t.join();
@@ -8256,7 +8253,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                                     .state
                                     .escrow
                                     .get(&a)
-                                    .map(|v| v.len())
+                                    .map(std::vec::Vec::len)
                                     .unwrap_or(0),
                             }}),
                             Err(e) => serde_json::json!({"err": e}),
@@ -9049,7 +9046,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                                 "SNAPSHOT APPLY h={h} root={} — fast-sync state installed; \
                                  block acceptance stays disabled while the retarget \
                                  epoch history is not held (tail-only replica)",
-                                root_out[..16].to_string()
+                                &root_out[..16]
                             );
                             Ok(serde_json::json!({"snapshot_apply": {
                                 "ok": true,
@@ -9833,7 +9830,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                                  block acceptance stays disabled while the retarget \
                                  epoch history is not held (tail-only replica) \
                                  (chunked transfer)",
-                                root_out[..16].to_string()
+                                &root_out[..16]
                             );
                             // success: the staging area for this transfer is
                             // consumed
@@ -10083,7 +10080,7 @@ fn main() {
     // byte-for-byte (tests wait on it); new fields go at the tail only.
     let build_id = option_env!("VIDI_BUILD_ID").unwrap_or("unknown");
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    if matches!(raw_args.first().map(|s| s.as_str()), Some("--version") | Some("-V")) {
+    if matches!(raw_args.first().map(std::string::String::as_str), Some("--version") | Some("-V")) {
         println!("vidid-genesis {} build={}", env!("CARGO_PKG_VERSION"), build_id);
         return;
     }
@@ -10314,7 +10311,7 @@ fn main() {
             c.tip_height(),
             peers,
             skip_gpu,
-            hexs(&c.anchor())[..16].to_string(),
+            &hexs(&c.anchor())[..16],
             build_id,
         );
     }

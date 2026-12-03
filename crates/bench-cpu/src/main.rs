@@ -502,7 +502,7 @@ fn bv_verify(fx: &BvFixture) -> Result<[u8; 32], String> {
             return Err("state_root mismatch".into());
         }
     }
-    Ok(block_hash_v03(&b)?)
+    block_hash_v03(&b)
 }
 
 // ---------------- fixture: 1000-block sync replay ----------------
@@ -700,8 +700,8 @@ fn big_state(dense_nonces: bool) -> StateV03 {
 }
 
 fn leaf_count(st: &StateV03) -> usize {
-    let escrow: usize = st.escrow.values().map(|v| v.len()).sum();
-    let sealed: usize = st.sealed_ranges.values().map(|v| v.len()).sum();
+    let escrow: usize = st.escrow.values().map(std::vec::Vec::len).sum();
+    let sealed: usize = st.sealed_ranges.values().map(std::vec::Vec::len).sum();
     st.balances.len()
         + st.locked.len()
         + st.nonces.len()
@@ -782,7 +782,7 @@ fn sc_sig_verify_32() -> Stats {
     // The thread count is the node's own P-4 formula; reported so the
     // budget is never read as a serial number (user ruling, batch 7).
     let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
+        .map(std::num::NonZero::get)
         .unwrap_or(1)
         .min(8)
         .max(1);

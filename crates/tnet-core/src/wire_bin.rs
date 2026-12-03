@@ -94,7 +94,7 @@ impl<'a> Reader<'a> {
                 let expected = if v == 0 {
                     1
                 } else {
-                    ((64 - v.leading_zeros() as usize) + 6) / 7
+                    (64 - v.leading_zeros() as usize).div_ceil(7)
                 };
                 if bytes != expected {
                     return Err(BinError(format!(
@@ -359,7 +359,7 @@ pub fn unframe(buf: &[u8]) -> R<(u8, u8, &[u8])> {
         return Err(BinError("frame shorter than header".into()));
     }
     let len = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
-    if len < 2 || len > MAX_FRAME {
+    if !(2..=MAX_FRAME).contains(&len) {
         return Err(BinError(format!("frame length {len} out of range")));
     }
     if buf.len() != len + 4 {

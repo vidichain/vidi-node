@@ -25,12 +25,12 @@
 //! millisecond verifies land there once the caller truncates to whole ms);
 //! bucket i >= 1 covers [BOUNDS[i-1], BOUNDS[i]); the overflow bucket covers
 //! >= 1024 ms. Rationale: verification on this chain is an int8 LLM forward
-//! recompute, normally tens to hundreds of ms on a discrete GPU; the doubling
-//! layout gives one-bucket resolution across that whole scale with a small,
-//! frozen table, so snapshots stay comparable across releases. Overflow is
-//! NOT an error — a verify slower than ~1 s (e.g. a CPU fallback) is counted
-//! in the overflow bucket, never lost. The bounds are a one-line constant if
-//! real traffic ever demands a reshape.
+//! > recompute, normally tens to hundreds of ms on a discrete GPU; the doubling
+//! > layout gives one-bucket resolution across that whole scale with a small,
+//! > frozen table, so snapshots stay comparable across releases. Overflow is
+//! > NOT an error — a verify slower than ~1 s (e.g. a CPU fallback) is counted
+//! > in the overflow bucket, never lost. The bounds are a one-line constant if
+//! > real traffic ever demands a reshape.
 //!
 //! REJECT VOCABULARY: variant names mirror the node's acceptance path in
 //! order of checking (`accept_phase1` + `state_transition` + `gpu_recompute`

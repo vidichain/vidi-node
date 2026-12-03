@@ -211,7 +211,7 @@ pub fn decode_record_block(
     let block =
         crate::v03::decode_block_v03(&rec.face).map_err(|e| format!("decode failed: {e}"))?;
     let hash = crate::v03::block_hash_v03(&block)?;
-    if &hash != &rec.hash {
+    if hash != rec.hash {
         return Err("hash mismatch".into());
     }
     Ok(block)

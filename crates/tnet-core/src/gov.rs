@@ -307,14 +307,14 @@ pub fn gov_proposal_commitment(p: &GovProposal) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(GOV_PROPOSAL_COMMITMENT_DOMAIN.as_bytes());
-    h.update(&[p.param_id]);
-    h.update(&p.new_value.to_le_bytes());
-    h.update(&p.proposed_at.to_le_bytes());
-    h.update(&p.deposit_from);
-    h.update(&(p.voters.len() as u64).to_le_bytes());
+    h.update([p.param_id]);
+    h.update(p.new_value.to_le_bytes());
+    h.update(p.proposed_at.to_le_bytes());
+    h.update(p.deposit_from);
+    h.update((p.voters.len() as u64).to_le_bytes());
     for (voter, dir) in &p.voters {
         h.update(voter);
-        h.update(&[u8::from(*dir)]);
+        h.update([u8::from(*dir)]);
     }
     h.finalize().into()
 }

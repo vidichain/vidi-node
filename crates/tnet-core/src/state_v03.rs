@@ -185,9 +185,9 @@ pub struct StateV03 {
 fn state_leaf(comp: StateLeafComp, key: &[u8], value: u64) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(DOMAIN_STATE_LEAF.as_bytes());
-    h.update(&[comp as u8]);
+    h.update([comp as u8]);
     h.update(key);
-    h.update(&[0x00]);
+    h.update([0x00]);
     h.update(value.to_le_bytes());
     sha(&h.finalize())
 }
@@ -199,9 +199,9 @@ fn state_leaf(comp: StateLeafComp, key: &[u8], value: u64) -> [u8; 32] {
 fn state_leaf32(comp: StateLeafComp, key: &[u8], value32: &[u8; 32]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(DOMAIN_STATE_LEAF.as_bytes());
-    h.update(&[comp as u8]);
+    h.update([comp as u8]);
     h.update(key);
-    h.update(&[0x01]);
+    h.update([0x01]);
     h.update(value32);
     sha(&h.finalize())
 }
@@ -543,7 +543,7 @@ impl StateV03 {
         let mut i = 0;
         while i < self.unlocking.len() {
             if self.unlocking[i].2 <= h {
-                let (addr, amt, _) = self.unlocking[i].clone();
+                let (addr, amt, _) = self.unlocking[i];
                 // GEN-5: consensus-path credits are checked — an overflow is a
                 // typed abort, never a silent wrap
                 let cur = self.balances.entry(addr).or_insert(0);
