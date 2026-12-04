@@ -466,7 +466,7 @@ fn mine_block(
         Some(to_hex(prev).as_str()),
         "{label}: template prev must be the tracked tip hash ({tpl})"
     );
-    let tpl_root = if height % CP == 0 {
+    let tpl_root = if height.is_multiple_of(CP) {
         let sr = tpl
             .get("state_root")
             .and_then(Value::as_str)
@@ -703,7 +703,7 @@ fn cone_snapshot_tail_reorg_end_to_end() {
     // THE ANCHORING ASSERTION: the cone checkpoint root equals the h=50
     // header's state_root — the proof is bound to a header, not to a rumor.
     let q_ma50 = q_escrow(&ma_hex, CP);
-    let prove_a = cone_prove(&rpc_a, CP, &[q_ma50.clone()]);
+    let prove_a = cone_prove(&rpc_a, CP, std::slice::from_ref(&q_ma50));
     let root_a_hex = assert_checkpoint_shape(&prove_a, CP);
     assert_eq!(
         root_a_hex, sr50a_hex,
@@ -760,7 +760,7 @@ fn cone_snapshot_tail_reorg_end_to_end() {
 
     // cross-process proof byte equality: the same state + the same query
     // must produce the same claim/leaf/index/path on both processes.
-    let prove_r = cone_prove(&rpc_r, CP, &[q_ma50.clone()]);
+    let prove_r = cone_prove(&rpc_r, CP, std::slice::from_ref(&q_ma50));
     let root_r_hex = assert_checkpoint_shape(&prove_r, CP);
     assert_eq!(root_r_hex, sr50a_hex, "replica proves the same checkpoint root");
     let proofs_r = prove_r.get("proofs").cloned().expect("proofs array");
@@ -770,11 +770,11 @@ fn cone_snapshot_tail_reorg_end_to_end() {
     );
     // cross-verifies: each process verifies the other's proof state-free
     assert!(
-        cone_verify(&rpc_r, CP, &sr50a_hex, &[q_ma50.clone()], &proofs_a),
+        cone_verify(&rpc_r, CP, &sr50a_hex, std::slice::from_ref(&q_ma50), &proofs_a),
         "replica must verify the ordering's proof"
     );
     assert!(
-        cone_verify(&rpc_a, CP, &sr50a_hex, &[q_ma50.clone()], &proofs_r),
+        cone_verify(&rpc_a, CP, &sr50a_hex, std::slice::from_ref(&q_ma50), &proofs_r),
         "ordering must verify the replica's proof"
     );
     assert_acct_miner_share(&rpc_r, &ma_hex, CP, "replica install-time conservation");
@@ -811,10 +811,10 @@ fn cone_snapshot_tail_reorg_end_to_end() {
     // the typed horizon: the fast-sync replica no longer holds pre-snapshot
     // rows, so PROVE at the checkpoint height refuses — but VERIFY stays
     // state-free and keeps working (the light-client surface survives).
-    let late_prove = cone_prove(&rpc_r, CP, &[q_ma50.clone()]);
+    let late_prove = cone_prove(&rpc_r, CP, std::slice::from_ref(&q_ma50));
     prove_err_contains(&late_prove, "predates", "fast-sync prove horizon");
     assert!(
-        cone_verify(&rpc_r, CP, &sr50a_hex, &[q_ma50.clone()], &proofs_a),
+        cone_verify(&rpc_r, CP, &sr50a_hex, std::slice::from_ref(&q_ma50), &proofs_a),
         "state-free verify must keep working past the horizon"
     );
 
@@ -877,7 +877,7 @@ fn cone_snapshot_tail_reorg_end_to_end() {
     // B's own checkpoint proof; the cross-branch staleness mirror: each
     // branch's proof fails against the OTHER branch's checkpoint root.
     let q_mb50 = q_escrow(&mb_hex, CP);
-    let prove_b = cone_prove(&rpc_b, CP, &[q_mb50.clone()]);
+    let prove_b = cone_prove(&rpc_b, CP, std::slice::from_ref(&q_mb50));
     let root_b_hex = assert_checkpoint_shape(&prove_b, CP);
     assert_eq!(
         root_b_hex, sr50b_hex,
@@ -886,11 +886,11 @@ fn cone_snapshot_tail_reorg_end_to_end() {
     let proofs_b = prove_b.get("proofs").cloned().expect("proofs array");
     assert_escrow_claim(&proofs_b, CP, "prove-b");
     assert!(
-        !cone_verify(&rpc_b, CP, &sr50a_hex, &[q_mb50.clone()], &proofs_b),
+        !cone_verify(&rpc_b, CP, &sr50a_hex, std::slice::from_ref(&q_mb50), &proofs_b),
         "B's proof must fail against A's checkpoint root"
     );
     assert!(
-        !cone_verify(&rpc_a, CP, &sr50b_hex, &[q_ma50.clone()], &proofs_a),
+        !cone_verify(&rpc_a, CP, &sr50b_hex, std::slice::from_ref(&q_ma50), &proofs_a),
         "A's proof must fail against B's checkpoint root"
     );
 
@@ -920,7 +920,7 @@ fn cone_snapshot_tail_reorg_end_to_end() {
 
     // pre-reorg: F proves at h=50 and produces A's proof bytes — the proof
     // is a function of the held state, not of who answers.
-    let prove_f_pre = cone_prove(&rpc_f, CP, &[q_ma50.clone()]);
+    let prove_f_pre = cone_prove(&rpc_f, CP, std::slice::from_ref(&q_ma50));
     let root_f_pre = assert_checkpoint_shape(&prove_f_pre, CP);
     assert_eq!(root_f_pre, sr50a_hex, "pre-reorg F holds A's checkpoint");
     assert_eq!(
@@ -998,7 +998,7 @@ fn cone_snapshot_tail_reorg_end_to_end() {
     // ================= phase 7: post-reorg cone — proofs bind roots =========
     // F now holds B's chain segment below/at the checkpoint: its h=50 state
     // is B's state, its checkpoint root is B's header root.
-    let prove_f_post = cone_prove(&rpc_f, CP, &[q_mb50.clone()]);
+    let prove_f_post = cone_prove(&rpc_f, CP, std::slice::from_ref(&q_mb50));
     let root_f_post = assert_checkpoint_shape(&prove_f_post, CP);
     assert_eq!(
         root_f_post, sr50b_hex,
@@ -1011,7 +1011,7 @@ fn cone_snapshot_tail_reorg_end_to_end() {
     );
 
     // the reorged-away entry is a typed miss on the surviving chain
-    let gone = cone_prove(&rpc_f, CP, &[q_ma50.clone()]);
+    let gone = cone_prove(&rpc_f, CP, std::slice::from_ref(&q_ma50));
     prove_err_contains(&gone, "MissingEntry", "miner A's h=50 entry died with the old branch");
 
     // the header anchor moved: F's h=50 snapshot serve carries B's header
@@ -1049,16 +1049,16 @@ fn cone_snapshot_tail_reorg_end_to_end() {
 
     // THE core assertions — proof binds root, root moved, old proof void:
     assert!(
-        !cone_verify(&rpc_f, CP, &sr50b_hex, &[q_ma50.clone()], &proofs_a),
+        !cone_verify(&rpc_f, CP, &sr50b_hex, std::slice::from_ref(&q_ma50), &proofs_a),
         "STALE PROOF: A's pre-reorg proof must FAIL against the post-reorg \
          checkpoint root — this is the integration payoff"
     );
     assert!(
-        cone_verify(&rpc_f, CP, &sr50b_hex, &[q_mb50.clone()], &proofs_b),
+        cone_verify(&rpc_f, CP, &sr50b_hex, std::slice::from_ref(&q_mb50), &proofs_b),
         "FRESH PROOF: B's proof must verify against the post-reorg checkpoint"
     );
     assert!(
-        cone_verify(&rpc_f, CP, &sr50a_hex, &[q_ma50.clone()], &proofs_a),
+        cone_verify(&rpc_f, CP, &sr50a_hex, std::slice::from_ref(&q_ma50), &proofs_a),
         "the old proof still folds TRUE against its own old root: verify is \
          checkpoint-bound, so detection comes from the ANCHORING step (which \
          header is the chain's h=50 header), not from the fold itself"

@@ -17,15 +17,15 @@
 //! - row 3: foreign host -> degrade + pinned loud line exactly once; hit flows
 //! - row 4: malformed nominee -> the existing malformed path, unchanged
 //! - row 5: --verify-allow-host admits a host -> the nominee is ATTEMPTED (its
-//!          dial fails on a refused port, the transport fallback fires — the
-//!          dial itself is the proof of admission; 127.0.0.2 keeps it
-//!          DNS-free and instant)
+//!   dial fails on a refused port, the transport fallback fires — the
+//!   dial itself is the proof of admission; 127.0.0.2 keeps it
+//!   DNS-free and instant)
 //! - row 6: empty pool + default --miner-rpc -> 127.0.0.1 is in the set
 //! - row 7: TN_TEST_SKIP_GPU=1 -> the gate fires (loud line) but the hit is
-//!          accepted on the cheap layers; the verify face is skipped entirely
+//!   accepted on the cheap layers; the verify face is skipped entirely
 //! - row 8: same host, other port -> passes (host-level semantics)
 //! - row 9: foreign nominee + dishonest block -> still adjudicated and
-//!          REJECTED by the real recompute face (+ loud line)
+//!   REJECTED by the real recompute face (+ loud line)
 //! - row 10 (regression, no drill here): verify_delegation + fuzz_c8_live
 //!   stay green in the FULL gate — their fixtures nominate 127.0.0.1
 //!   endpoints, naturally inside the default set.
@@ -396,7 +396,7 @@ fn build_hit_block(
                 h.update(format!("vidi/test/v0/pow/v1|{ld_hex}").as_bytes());
                 h.update(b"|int64|(4,)|");
                 for t in &toks_vec {
-                    h.update(&t.to_le_bytes());
+                    h.update(t.to_le_bytes());
                 }
                 h.update(b";");
                 h.finalize()

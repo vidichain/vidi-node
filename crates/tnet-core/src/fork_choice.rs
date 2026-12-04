@@ -329,7 +329,7 @@ mod tests {
         let mut side_hashes = Vec::new();
         let mut prev = anchor;
         for h in 1..=2u64 {
-            let (b, hsh) = chain_block(h, prev, 4);
+            let (b, _hsh) = chain_block(h, prev, 4);
             // same height as main's first two but different ts -> different hash
             let mut b2 = b;
             b2.header.ts += 1;

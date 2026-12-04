@@ -111,8 +111,8 @@ fn case_rng(decoder: u64, family: usize, i: usize) -> Rng {
 // ---------------- panic bookkeeping ----------------
 
 thread_local! {
-    static FUZZING: Cell<bool> = Cell::new(false);
-    static LAST_PANIC: RefCell<Option<String>> = RefCell::new(None);
+    static FUZZING: Cell<bool> = const { Cell::new(false) };
+    static LAST_PANIC: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 static HOOK_ONCE: Once = Once::new();

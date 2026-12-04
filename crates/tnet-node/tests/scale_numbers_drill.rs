@@ -49,16 +49,16 @@
 //!    - one miner's sealed ranges must stay pairwise disjoint (any overlap is
 //!      a duplicate reject or a DoubleSeal slash), and
 //!    - each accepted block adds exactly one mined height,
-//!    therefore total valid seals over a 1000-block chain <= 999. The drill
-//!    seals every height exactly once with single-height seals (count=1,
-//!    span=1) in rolling order, at the per-block cap MAX_SEALS=4 whenever
-//!    four fresh heights exist: blocks 5,9,...,997 carry 4 seals each
-//!    (249 blocks), block 1000 carries the last 3, the other 750 carry none.
-//!    Every seal is a real ML-DSA-87 signature over the real recount leaves;
-//!    nothing is rejected. The SEAL_RUN_MAX=32 cap itself is checked on
-//!    every validation but its boundary value is not exercised here — that
-//!    would cost seal count (32-height windows yield only ~31 seals), and
-//!    ML-DSA verify count is the dominant acceptance cost this drill surveys.
+//!      therefore total valid seals over a 1000-block chain <= 999. The drill
+//!      seals every height exactly once with single-height seals (count=1,
+//!      span=1) in rolling order, at the per-block cap MAX_SEALS=4 whenever
+//!      four fresh heights exist: blocks 5,9,...,997 carry 4 seals each
+//!      (249 blocks), block 1000 carries the last 3, the other 750 carry none.
+//!      Every seal is a real ML-DSA-87 signature over the real recount leaves;
+//!      nothing is rejected. The SEAL_RUN_MAX=32 cap itself is checked on
+//!      every validation but its boundary value is not exercised here — that
+//!      would cost seal count (32-height windows yield only ~31 seals), and
+//!      ML-DSA verify count is the dominant acceptance cost this drill surveys.
 //!
 //! Gate note: all three drills are `#[ignore]`d, so the normal gate run of
 //! this file executes only the unit tests carried in by the `#[path]`
@@ -310,14 +310,14 @@ fn hex32(s: &str) -> [u8; 32] {
     <[u8; 32]>::try_from(b.as_slice()).expect("32B")
 }
 
-fn pct(samples: &mut Vec<Duration>) -> (Duration, Duration, Duration) {
+fn pct(samples: &mut [Duration]) -> (Duration, Duration, Duration) {
     samples.sort();
     let p50 = samples[samples.len() / 2];
     let p95 = samples[(samples.len() as f32 * 0.95).ceil() as usize - 1];
     (p50, p95, samples[samples.len() - 1])
 }
 
-fn stats_line(label: &str, samples: &mut Vec<Duration>) {
+fn stats_line(label: &str, samples: &mut [Duration]) {
     let n = samples.len();
     let (p50, p95, mx) = pct(samples);
     println!(
@@ -702,7 +702,7 @@ fn snapshot_100k_leaf_install() {
     let dir_rpc = base.join("installrpc");
     std::fs::create_dir_all(&dir_rpc).expect("dir");
     let mut kid_b = Kid::spawn(&dir_rpc, "rpcinstall");
-    let _ = wait_log_line(&mut kid_b, Instant::now(), "node rpc listening on", 120);
+    let _ = wait_log_line(&kid_b, Instant::now(), "node rpc listening on", 120);
     let rpc_b = common::wait_listening_port_within(
         &kid_b.log_path,
         "node rpc listening on ",
@@ -833,7 +833,7 @@ fn snapshot_100k_leaf_install() {
     let dir_e = base.join(format!("rpcapply{k_up}"));
     std::fs::create_dir_all(&dir_e).expect("dir");
     let mut kid_e = Kid::spawn(&dir_e, &format!("apply{k_up}"));
-    let _ = wait_log_line(&mut kid_e, Instant::now(), "node rpc listening on", 120);
+    let _ = wait_log_line(&kid_e, Instant::now(), "node rpc listening on", 120);
     let rpc_e = common::wait_listening_port_within(
         &kid_e.log_path,
         "node rpc listening on ",
@@ -940,7 +940,7 @@ fn snapshot_100k_leaf_install() {
 /// Every height is sealed exactly once by its miner; ranges stay disjoint
 /// forever (see the §4.2 legality note in the module header).
 fn seal_plan_for(h: u64) -> Vec<u64> {
-    if h >= 5 && h < 1000 && (h - 1) % 4 == 0 {
+    if (5..1000).contains(&h) && (h - 1).is_multiple_of(4) {
         ((h - 4)..h).collect()
     } else if h == 1000 {
         vec![997, 998, 999]

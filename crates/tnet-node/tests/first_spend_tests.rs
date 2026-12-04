@@ -20,9 +20,9 @@
 //!    snapshot-only precheck (liveness bug).
 //! 2. Reverse order [no-pk spend, then the registering tx] — BOTH sides
 //!    reject: per-tx order fidelity, not two-phase block-wide registration.
-//! Plus the guard rails: prior-block registrations still resolve, unknown
-//! no-pk spends still fail closed, tampered signatures still reject, and a
-//! mismatched first_pk registers nothing.
+//!    Plus the guard rails: prior-block registrations still resolve, unknown
+//!    no-pk spends still fail closed, tampered signatures still reject, and a
+//!    mismatched first_pk registers nothing.
 
 #[path = "../src/first_spend.rs"]
 mod first_spend;

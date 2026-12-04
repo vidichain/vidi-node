@@ -233,14 +233,14 @@ fn hex32(s: &str) -> [u8; 32] {
     <[u8; 32]>::try_from(b.as_slice()).expect("32B")
 }
 
-fn pct(samples: &mut Vec<Duration>) -> (Duration, Duration, Duration) {
+fn pct(samples: &mut [Duration]) -> (Duration, Duration, Duration) {
     samples.sort();
     let p50 = samples[samples.len() / 2];
     let p95 = samples[(samples.len() as f32 * 0.95).ceil() as usize - 1];
     (p50, p95, samples[samples.len() - 1])
 }
 
-fn stats_line(label: &str, samples: &mut Vec<Duration>) {
+fn stats_line(label: &str, samples: &mut [Duration]) {
     let n = samples.len();
     let (p50, p95, mx) = pct(samples);
     println!(
@@ -334,6 +334,7 @@ fn submit_ok(rpc: &str, face_hex: &str, ctx: &str) {
 /// (hash, face bytes, hit round trip, template base_fee). The body is
 /// exactly the template's tx order (the template's state_root is computed
 /// for that order — reordering would change the state commitment).
+#[allow(clippy::too_many_arguments)] // fix-form: allow 优先,e2e_soak:472 在案先例,struct 备选候窗,34zP123
 fn mine_pooled_block(
     rpc: &str,
     miner_hex: &str,
@@ -455,7 +456,7 @@ fn make_range_seal(
     let first = *heights.first().expect("first");
     let last = *heights.last().expect("last");
     assert!(
-        last - first + 1 <= SEAL_RUN_MAX,
+        last - first < SEAL_RUN_MAX,
         "seal span {} exceeds SEAL_RUN_MAX={SEAL_RUN_MAX}",
         last - first + 1
     );
@@ -492,7 +493,7 @@ fn n32_end_to_end() {
     let (fu_probe, _) = make_send(101, 1, 1, false, sink_addr(0));
     let fund_i = fs_probe.fee + fu_probe.fee + 1 + FUND_MARGIN;
     let m_own = fs_probe.fee + fu_probe.fee * (senders as u64 - 1);
-    let need = fund_i as u64 * senders as u64 + m_own + FUND_MARGIN;
+    let need = fund_i * senders as u64 + m_own + FUND_MARGIN;
 
     let base = uniq_dir("txtp32");
     let mut kid = Kid::spawn(&base, "ord");
@@ -568,7 +569,7 @@ fn n32_end_to_end() {
     // ---- fund the senders from M in TXS_PER_BLOCK batches ----
     let t_fa = Instant::now();
     let mut m_nonce: u64 = 0;
-    let fund_blocks = (senders + TXS_PER_BLOCK - 1) / TXS_PER_BLOCK;
+    let fund_blocks = senders.div_ceil(TXS_PER_BLOCK);
     for batch in 0..fund_blocks {
         let mut faces: BTreeSet<String> = BTreeSet::new();
         for k in 0..TXS_PER_BLOCK {
@@ -776,8 +777,7 @@ fn cost_only_counts() {
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
-        .min(8)
-        .max(1);
+        .clamp(1, 8);
 
     for &(count, first) in &[
         (32usize, true),

@@ -132,7 +132,7 @@ fn frame_cases() -> Vec<Vec<u8>> {
 }
 
 fn hello_cases() -> Vec<Vec<u8>> {
-    let mut rng = 0x5eedu64;
+    let rng = 0x5eedu64;
     let mut cases: Vec<Vec<u8>> = Vec::new();
     // valid hellos across roles/versions
     for role in [1u8, 2, 3] {
@@ -158,7 +158,6 @@ fn hello_cases() -> Vec<Vec<u8>> {
         cases.push(flip_bits(&base, xorshift(&mut r), 1));
         cases.push(flip_bits(&base, xorshift(&mut r), 2));
     }
-    rng = r;
     cases
 }
 

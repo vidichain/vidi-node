@@ -267,6 +267,7 @@ fn policy_p1_reject_zero_amount_sends() {
 
     // The policy assertions live below the return. Activate them when P1 is
     // ruled in (see FLIP PROTOCOL in the module docs).
+    #[allow(clippy::needless_return)] // keep: FLIP PROTOCOL 显式激活闸,34zP123
     return;
 
     // ---- ACTIVE WHEN POLICY P1 IS CHOSEN (delete the `return;` above) ----

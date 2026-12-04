@@ -480,7 +480,7 @@ fn mine_from_template(
     expect_txs: &[String],
     label: &str,
 ) -> ([u8; 32], Option<[u8; 32]>) {
-    let seal_wires: Vec<String> = seals.iter().map(|s| seal_wire_hex(s)).collect();
+    let seal_wires: Vec<String> = seals.iter().map(seal_wire_hex).collect();
     let seal_refs: Vec<&str> = seal_wires.iter().map(|s| s.as_str()).collect();
     let tpl = template_call(addr, miner_hex, &seal_refs);
     assert_eq!(
@@ -499,7 +499,7 @@ fn mine_from_template(
         "{label}: template prev_ts must be the last block ts"
     );
     let root = tpl.get("state_root").and_then(Value::as_str).map(hex32);
-    if height % 50 == 0 {
+    if height.is_multiple_of(50) {
         assert!(
             root.is_some(),
             "{label}: h={height} is a checkpoint: state_root must be present ({tpl})"
@@ -738,7 +738,7 @@ fn e2e_soak_drill_full_fleet() {
         &mut prev,
         &mut prev_ts,
         vec![],
-        &[tx1_wire.clone()],
+        std::slice::from_ref(&tx1_wire),
         "tx block",
     );
     hashes.insert(TX1_H, h_tx1);

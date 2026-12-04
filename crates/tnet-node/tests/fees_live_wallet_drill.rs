@@ -146,6 +146,7 @@ fn hex32(s: &str) -> [u8; 32] {
 /// One template -> assemble -> hit cycle; returns (hash, base_fee,
 /// fee_burned) — the template's fee face is the node's own pricing for this
 /// exact body, echoed byte-exact into the header.
+#[allow(clippy::too_many_arguments)] // fix-form: allow 优先,e2e_soak:472 在案先例,struct 备选候窗,34zP123
 fn mine_from_template(
     rpc: &str,
     miner_hex: &str,

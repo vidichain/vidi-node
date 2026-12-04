@@ -273,14 +273,13 @@ fn snapshot_sync_replica_drill() {
 
     // ---- phase 1: mine h=1..=100 via templates (checkpoints at 50 and 100) ----
     let mut prev_hex = genesis_anchor_hex();
-    let mut prev_ts = 0u64;
     // per-height (index 0 = h=1): faces and header hashes
     let mut faces: Vec<String> = Vec::new();
     let mut hashes: Vec<[u8; 32]> = Vec::new();
     let mut sr50: Option<[u8; 32]> = None;
     let mut sr100: Option<[u8; 32]> = None;
     let mut env_at_50 = String::new();
-    for h in 1..=100u64 {
+    for (prev_ts, h) in (1u64..=100u64).enumerate() {
         let tpl = template_call(&addr_a, &miner_hex);
         assert_eq!(tpl["height"].as_u64(), Some(h), "template height = tip+1");
         assert_eq!(
@@ -322,12 +321,11 @@ fn snapshot_sync_replica_drill() {
                 );
             }
         }
-        let face = assemble_from_template(&tpl, prev_ts + 1);
+        let face = assemble_from_template(&tpl, prev_ts as u64 + 1);
         let hash = submit_hit_ok(&addr_a, &face, h);
         faces.push(face);
         hashes.push(hash);
         prev_hex = to_hex(&hash);
-        prev_ts += 1;
         if h == 50 {
             // live-path serve at the checkpoint tip
             let resp = rpc_raw(&addr_a, r#"{"snapshot":{"height":50}}"#);
@@ -708,12 +706,10 @@ fn chunked_transfer_audit_regressions() {
     miner[0] = 0x01;
     miner[1] = 0x5a;
     let miner_hex = to_hex(&miner);
-    let mut prev_ts = 0u64;
-    for h in 1..=50u64 {
+    for (prev_ts, h) in (1u64..=50u64).enumerate() {
         let tpl = template_call(&addr_a, &miner_hex);
-        let face = assemble_from_template(&tpl, prev_ts + 1);
+        let face = assemble_from_template(&tpl, prev_ts as u64 + 1);
         submit_hit_ok(&addr_a, &face, h);
-        prev_ts += 1;
     }
 
     // serve the h=50 checkpoint both ways; the anchor must be identical on
@@ -746,7 +742,7 @@ fn chunked_transfer_audit_regressions() {
     // fetch chunk 0 and stage it honestly under h=50
     let c0 = rpc_raw(
         &addr_a,
-        &format!(r#"{{"snapshot_chunk":{{"height":50,"index":0}}}}"#),
+        r#"{"snapshot_chunk":{"height":50,"index":0}}"#,
     );
     assert_eq!(c0["snapshot_chunk"]["ok"].as_bool(), Some(true), "chunk 0: {c0}");
     assert_eq!(c0["snapshot_chunk"]["total"].as_u64(), Some(total));
@@ -982,7 +978,8 @@ fn synthetic_anchor(height: u64, root: [u8; 32]) -> Value {
 /// synthetic state of `addrs` addresses. I1 uses 3,000 (2 chunks, still
 /// small enough for the single-shot apply face's 512 KiB envelope cap);
 /// the resume tests use 4,000 (≥3 chunks, so a MIDDLE chunk can be missing).
-fn chunk_material(height: u64, addrs: usize) -> (Vec<u8>, [u8; 32], Vec<Vec<u8>>, Vec<[u8; 32]>, [u8; 32], Value) {
+type ChunkMaterial = (Vec<u8>, [u8; 32], Vec<Vec<u8>>, Vec<[u8; 32]>, [u8; 32], Value);
+fn chunk_material(height: u64, addrs: usize) -> ChunkMaterial {
     let st = synthetic_big_state(addrs);
     let env = snapshot::encode_snapshot(height, &st).expect("encode synthetic envelope");
     let root = state_root_v03(&st);

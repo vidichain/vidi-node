@@ -207,7 +207,7 @@ fn f4_ledger_write_refusal_is_atomic_and_recoverable() {
         "--gossip".into(),
         "127.0.0.1:0".into(),
     ];
-    let (mut node, log) = spawn_node(exe, &args, &dir, "ordering");
+    let (node, log) = spawn_node(exe, &args, &dir, "ordering");
     // `:0` + learn the real address off the node's own listening line (bind
     // precedes the print — the learn IS the readiness gate)
     let rpc = common::wait_listening_port(
@@ -262,6 +262,7 @@ fn f4_ledger_write_refusal_is_atomic_and_recoverable() {
     assert_eq!(tip_hash_after, tip_hash2, "f4: tip hash unchanged");
 
     // ---- recovery: writability restored -> the same block commits cleanly ----
+    #[allow(clippy::permissions_set_readonly_false)] // keep: set_readonly(false) 即测试对象本体,34zP123
     perms.set_readonly(false);
     fs::set_permissions(&ledger, perms).unwrap();
     let hitr3b = rpc_call(&rpc, &format!(r#"{{"hit":{{"face":"{face3}"}}}}"#));
@@ -281,7 +282,7 @@ fn f4_ledger_write_refusal_is_atomic_and_recoverable() {
 
     // restart: the recovered ledger replays fully (no quarantine, no loss)
     drop(node);
-    let (mut node2, log2) = spawn_node(exe, &args, &dir, "restart");
+    let (node2, log2) = spawn_node(exe, &args, &dir, "restart");
     // batch 34n 2b-i: the restart rebinds a fresh `:0` port — learning the
     // listening line IS the readiness gate; no rpc consumer exists after
     // the restart, so the learned address is intentionally discarded

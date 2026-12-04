@@ -28,7 +28,7 @@
 //! - T3 transport failure     -> exactly one fallback attempt -> accepted
 //! - T4 both unreachable      -> rejected (fail-closed)
 //! - T5 stale race            -> primary stalls, chain advances, released
-//!                               primary's Ok still loses ("chain advanced")
+//!   primary's Ok still loses ("chain advanced")
 //! - T6 recompute divergence  -> rejected (toks mismatch)
 
 use serde_json::Value;
@@ -422,7 +422,7 @@ fn build_hit_block(
                 h.update(format!("vidi/test/v0/pow/v1|{ld_hex}").as_bytes());
                 h.update(b"|int64|(4,)|");
                 for t in &toks_vec {
-                    h.update(&t.to_le_bytes());
+                    h.update(t.to_le_bytes());
                 }
                 h.update(b";");
                 h.finalize()

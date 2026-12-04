@@ -414,7 +414,6 @@ fn fc7_reorg_semantics() {
     let (face_d4, hash_d4) = build_block(4, d_prev, ts_clock, m_addr, vec![], vec![seal]);
     submit_hit(&follower_rpc, &face_d4, 4, true, "d4");
     wait_file_contains(&follower_err, "DEGRADED local acceptance", 15);
-    hash_d[4] = hash_d4;
     d_prev = hash_d4;
 
     {

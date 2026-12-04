@@ -243,7 +243,7 @@ mod tests {
         assert_eq!(hex_to_bytes("deADbeef").unwrap(), vec![0xde, 0xad, 0xbe, 0xef]);
     }
 
-    fn mk(kind: TxKind, seed: &[u8; 32], pk: &[u8], sk: &[u8], amount: u64, nonce: u64) -> Tx {
+    fn mk(kind: TxKind, _seed: &[u8; 32], pk: &[u8], sk: &[u8], amount: u64, nonce: u64) -> Tx {
         let mut tx = Tx {
             kind,
             from: crate::tx::hex(pk),
@@ -257,7 +257,7 @@ mod tests {
         tx
     }
 
-    fn mk_send(seed: &[u8; 32], pk: &[u8], sk: &[u8], to: &str, amount: u64, nonce: u64) -> Tx {
+    fn mk_send(_seed: &[u8; 32], pk: &[u8], sk: &[u8], to: &str, amount: u64, nonce: u64) -> Tx {
         let mut tx = Tx {
             kind: TxKind::Send,
             from: crate::tx::hex(pk),
@@ -404,7 +404,7 @@ mod tests {
     #[test]
     fn slash_burns_and_idempotent() {
         let seed: [u8; 32] = [5u8; 32];
-        let (sk, pk) = keys::keypair_from_seed(&seed);
+        let (_sk, pk) = keys::keypair_from_seed(&seed);
         let a = keys::addr_of_pk(&pk);
         let mut st = StakeState::default();
         st.advance(1, &a, 350 * E9, 150 * E9, &[]).unwrap();

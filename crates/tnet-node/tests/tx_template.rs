@@ -347,7 +347,7 @@ fn mine_from_template(
         "template prev_ts must be the last block ts"
     );
     let state_root = tpl.get("state_root");
-    if height % 50 == 0 {
+    if height.is_multiple_of(50) {
         assert!(
             state_root.map(Value::is_null) == Some(false),
             "h={height} is a checkpoint: state_root must be present ({tpl})"

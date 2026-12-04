@@ -243,12 +243,14 @@ mod tests {
         // gpu=false rides as flag bit 0 clear
         let b2 = encode_record(&rec.hash, false, &rec.face);
         assert_eq!(b2[5], 0);
-        assert_eq!(decode_record(&b2).unwrap().0.gpu, false);
+         
+         // keep: 失败值打印自证面,34zP123
+        assert!(!decode_record(&b2).unwrap().0.gpu);
     }
 
     #[test]
     fn record_rejections_are_typed_and_fail_closed() {
-        let (_, mut bytes) = sample();
+        let (_, bytes) = sample();
         // wrong magic
         let mut bad = bytes.clone();
         bad[0] = b'X';
@@ -323,7 +325,9 @@ mod tests {
         // gpu=false variant rides bit 0 clear beside the head-only bit
         let b2 = encode_record_head_only(&hash, false, &face);
         assert_eq!(b2[5], 0b10);
-        assert_eq!(decode_record(&b2).unwrap().0.gpu, false);
+         
+         // keep: 失败值打印自证面,34zP123
+        assert!(!decode_record(&b2).unwrap().0.gpu);
     }
 
     /// Self-verification refuses a consistent-checksum record whose stored

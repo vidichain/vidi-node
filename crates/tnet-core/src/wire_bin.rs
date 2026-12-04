@@ -510,6 +510,7 @@ mod tests {
         }
     }
 
+    #[allow(dead_code)] // needs-ruling 候裁: 删/留两可(agentA 判词清单),34zP123
     fn sk_of(_t: &Tx) -> Vec<u8> {
         let seed: [u8; 32] = std::array::from_fn(|i| i as u8);
         crate::keys::keypair_from_seed(&seed).0

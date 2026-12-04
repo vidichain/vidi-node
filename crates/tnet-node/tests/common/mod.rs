@@ -31,7 +31,7 @@
 // file but consumes only its own subset, so per-item dead_code here is
 // inclusion noise, not dead weight — every item is exercised by at least
 // one including target. Allow, don't trim.
-#![allow(dead_code)]
+#![allow(dead_code, clippy::duplicated_attributes)] // keep: 模块文档钦定 Allow, don't trim,34zP123
 
 use std::fs::OpenOptions;
 use std::io::Write;

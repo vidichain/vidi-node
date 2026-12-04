@@ -435,7 +435,7 @@ fn mine_one(
         "template prev must be the tip hash at h={height}"
     );
     let root = tpl.get("state_root").and_then(Value::as_str).map(hex32);
-    if height % 50 == 0 {
+    if height.is_multiple_of(50) {
         assert!(
             root.is_some(),
             "h={height} is a checkpoint: template must carry the state root"
@@ -664,7 +664,7 @@ impl ProxyShared {
 fn proxy_read_frame(r: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
     let hdr = read_exact_n(r, 4)?;
     let len = u32::from_le_bytes(hdr.as_slice().try_into().expect("4-byte length")) as usize;
-    if len < 2 || len > MAX_FRAME {
+    if !(2..=MAX_FRAME).contains(&len) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "proxy: frame length out of range",

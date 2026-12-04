@@ -40,6 +40,7 @@ struct NodeProc {
     child: Child,
 }
 
+#[derive(Default)]
 struct Kid {
     node: Option<NodeProc>,
 }
@@ -237,6 +238,7 @@ fn make_seal(
 }
 
 #[test]
+#[allow(unused_assignments)] // keep: 循环携带态末轮存储固有,34zP123(函数级:表达式属性 E0658 不达)
 fn cross_block_double_seal_is_logged_counted_and_restart_consistent() {
     let _fleet = common::FleetLock::acquire("slashing_observability");
     let seed_m: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(71).wrapping_add(17));
@@ -406,8 +408,3 @@ fn cross_block_double_seal_is_logged_counted_and_restart_consistent() {
     );
 }
 
-impl Default for Kid {
-    fn default() -> Self {
-        Kid { node: None }
-    }
-}

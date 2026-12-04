@@ -29,6 +29,7 @@ use serde_json::json;
 // ---------------------------------------------------------------------------
 
 #[test]
+#[allow(clippy::needless_range_loop)] // keep: 索引形=长度自证,P94 panic-bound 先例,34zP123
 fn histogram_bucket_placement_at_boundaries_and_overflow() {
     // Bucket 0 is [0, 1): sub-millisecond observations.
     assert_eq!(VerifyHistogram::bucket_of(0), 0);
@@ -70,6 +71,7 @@ fn histogram_observe_places_every_bucket_exactly() {
     m.observe_verify_ms(u64::MAX); // overflow again
     let counts = m.verify_counts();
     assert_eq!(counts[0], 1);
+    #[allow(clippy::needless_range_loop)] // keep: 越界 panic=长度自证,P94 panic-bound 先例,34zP123
     for i in 1..VERIFY_BOUNDS_MS.len() {
         assert_eq!(counts[i], 1, "bucket {i} must hold exactly one sample");
     }
@@ -587,6 +589,7 @@ fn histogram_first_and_last_bucket_edges_exact() {
     let counts = h.counts();
     assert_eq!(counts[0], 1, "0 ms alone occupies bucket 0");
     assert_eq!(counts[1], 1, "exactly bounds[0] ms lands in bucket 1");
+    #[allow(clippy::needless_range_loop)] // keep: 越界 panic=长度自证,P94 panic-bound 先例,34zP123
     for i in 2..VERIFY_BOUNDS_MS.len() - 1 {
         assert_eq!(counts[i], 0, "untouched finite bucket {i}");
     }

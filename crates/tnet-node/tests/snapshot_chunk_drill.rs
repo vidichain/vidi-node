@@ -331,7 +331,7 @@ fn chunked_snapshot_e2e_drill() {
     let miner_hex = to_hex(&miner);
     let mut prev_hex = genesis_anchor_hex();
     let mut prev_ts = 0u64;
-    for h in 1..=50u64 {
+    for _h in 1..=50u64 {
         let hash = mine_one(&addr_a, &miner_hex, &prev_hex, &mut prev_ts);
         prev_hex = to_hex(&hash);
     }
@@ -363,7 +363,7 @@ fn chunked_snapshot_e2e_drill() {
     );
     let chunk0 = rpc_raw(
         &addr_a,
-        &format!(r#"{{"snapshot_chunk":{{"height":50,"index":0}}}}"#),
+        r#"{"snapshot_chunk":{"height":50,"index":0}}"#,
     );
     assert_eq!(chunk0["snapshot_chunk"]["ok"].as_bool(), Some(true), "chunk 0: {chunk0}");
     let chunk0_hex = chunk0["snapshot_chunk"]["chunk"].as_str().expect("chunk").to_string();
@@ -507,7 +507,7 @@ fn chunked_snapshot_e2e_drill() {
     println!("MEASURED resume (status+commit) after crash: {resume_ms} ms");
 
     // ---- the source mines ahead; the fast-synced replica catches up ----
-    for h in 51..=60u64 {
+    for _h in 51..=60u64 {
         let hash = mine_one(&addr_a, &miner_hex, &prev_hex, &mut prev_ts);
         prev_hex = to_hex(&hash);
     }

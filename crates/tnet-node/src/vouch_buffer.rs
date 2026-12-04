@@ -198,10 +198,11 @@ mod tests {
         }
     }
 
+    type KeyTriple = (Vec<u8>, Vec<u8>, [u8; 33]);
     fn registry() -> (
         impl Fn(&[u8; 33]) -> Option<Vec<u8>>,
-        (Vec<u8>, Vec<u8>, [u8; 33]),
-        (Vec<u8>, Vec<u8>, [u8; 33]),
+        KeyTriple,
+        KeyTriple,
     ) {
         let (sk1, pk1) = keys::keypair_from_seed(&[0xC1u8; 32]);
         let (sk2, pk2) = keys::keypair_from_seed(&[0xC2u8; 32]);
@@ -406,10 +407,10 @@ mod tests {
         buf.insert(10, 10, &v2, &pk_of, hash_at).expect("v2");
         let (sk3, pk3) = keys::keypair_from_seed(&[0xC3u8; 32]);
         let v3 = mk_vouch(&sk3, &pk3, [9; 32]); // h-2 target at carrying 11
-        buf.insert(10, 9, &v3, &pk_of_one(&pk3), hash_at).expect("v3");
+        buf.insert(10, 9, &v3, pk_of_one(&pk3), hash_at).expect("v3");
         let (sk4, pk4) = keys::keypair_from_seed(&[0xC4u8; 32]);
         let v4 = mk_vouch(&sk4, &pk4, [7; 32]); // outside the window for h=11
-        buf.insert(8, 7, &v4, &pk_of_one(&pk4), hash_at).expect("v4"); // carriable only at carrying 9
+        buf.insert(8, 7, &v4, pk_of_one(&pk4), hash_at).expect("v4"); // carriable only at carrying 9
 
         let sel = buf.select_for_carrying(11);
         assert_eq!(sel.len(), 3, "h-1 and h-2 targets carry; h-3 does not");

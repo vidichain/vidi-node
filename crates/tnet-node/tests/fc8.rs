@@ -14,8 +14,8 @@
 //!   7. Both followers converge BACK to the ordering branch via the authority
 //!      override (REORG log lines; all three tips equal at height 2 again).
 //!   8. All children stopped.
-//! Blocks are empty v0.3 blocks assembled with tnet_core (heights < 30 so bits is
-//! START_BITS; unit stays zeroed, which is fine under TN_TEST_SKIP_GPU=1).
+//!      Blocks are empty v0.3 blocks assembled with tnet_core (heights < 30 so bits is
+//!      START_BITS; unit stays zeroed, which is fine under TN_TEST_SKIP_GPU=1).
 
 // Copyright 2026 The VIDI Project Authors
 // SPDX-License-Identifier: Apache-2.0

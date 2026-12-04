@@ -207,7 +207,7 @@ fn sreb_mine_and_block_verbs_roundtrip() {
         "--gossip".into(),
         "127.0.0.1:0".into(),
     ];
-    let (mut node, log) = spawn_node(exe, &args, &dir, "ordering");
+    let (node, log) = spawn_node(exe, &args, &dir, "ordering");
     // `:0` + learn the real address off the node's own listening line (bind
     // precedes the print — the learn IS the readiness gate)
     let rpc = common::wait_listening_port(

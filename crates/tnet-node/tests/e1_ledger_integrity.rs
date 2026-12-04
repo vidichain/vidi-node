@@ -246,7 +246,7 @@ fn e1_ledger_torn_tail_index_refusal_and_self_heal() {
     // reserve->drop->spawn handoff windows are gone by construction; this
     // drill has no gossip-address consumer, and the phase-3 restart has no
     // same-port consumer either (fresh `:0`, relearned, no pin needed)
-    let mut args = vec![
+    let args = vec![
         "--mode".into(),
         "ordering".into(),
         "--data".into(),
@@ -363,8 +363,8 @@ fn e1_ledger_torn_tail_index_refusal_and_self_heal() {
         24,
         "e1: index rebuilt with three u64 offsets"
     );
-    for (i, chunk) in idx_after.chunks_exact(8).enumerate() {
-        let off = u64::from_le_bytes(chunk.try_into().unwrap()) as usize;
+    for (i, chunk) in idx_after.as_chunks::<8>().0.iter().enumerate() {
+        let off = u64::from_le_bytes(*chunk) as usize;
         assert_eq!(
             &healed[off..off + 4],
             b"VLDG",
@@ -418,10 +418,10 @@ fn e1_ledger_torn_tail_index_refusal_and_self_heal() {
     }
     let (ok, out4, err4) = spawn_refused(exe, &args3, &dir3, "midflip");
     assert!(!ok, "e1: a mid-file checksum flip must refuse to start (stdout: {out4})");
+    let combined = format!("{out4}{err4}");
     assert!(
-        (format!("{out4}{err4}")).contains("checksum mismatch"),
-        "e1: the panic must name the checksum failure: {}",
-        format!("{out4}{err4}")
+        combined.contains("checksum mismatch"),
+        "e1: the panic must name the checksum failure: {combined}"
     );
 
     fs::remove_dir_all(&dir).ok();

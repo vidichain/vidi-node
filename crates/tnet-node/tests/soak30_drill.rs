@@ -73,6 +73,7 @@ struct NodeProc {
     child: Child,
 }
 
+#[derive(Default)]
 struct Kid {
     node: Option<NodeProc>,
 }
@@ -124,11 +125,6 @@ impl Drop for Kid {
     }
 }
 
-impl Default for Kid {
-    fn default() -> Self {
-        Kid { node: None }
-    }
-}
 
 fn rpc_raw(addr: &str, request: &str) -> Value {
     let stream = TcpStream::connect(addr).expect("connect rpc");
@@ -603,7 +599,7 @@ fn soak(role_rotation: u32) {
             // (h ≡ 1 mod 32) are never checkpoints either (no solution to
             // the congruence) — the schedule keeps both event classes off
             // checkpoint heights.
-            let to = if (h / 100) % 2 == 0 { r1 } else { r2 };
+            let to = if (h / 100).is_multiple_of(2) { r1 } else { r2 };
             let t = signed_send(&m_sk, &m_pk, nonce_m, to, 1_000_000 + h, nonce_m == 0, h);
             // 34k M1: the stamped fee IS the exact charge at h (zero tip —
             // M mines this block too), so the burn ledger accumulates t.fee
@@ -629,7 +625,7 @@ fn soak(role_rotation: u32) {
         hashes.insert(h, hash);
 
         // checkpoint events
-        if h % 50 == 0 {
+        if h.is_multiple_of(50) {
             // cross-process account equality whenever all three are at the tip
             if replica_joined {
                 let a_o = acct(&rpc_o, &miner_hex);
@@ -737,7 +733,7 @@ fn soak(role_rotation: u32) {
     // cross-process (v6: the tip landed on 1358 and the probe tripped the
     // honest "not a checkpoint" refusal — the face was right, the run shape
     // was wrong).
-    while h % 50 != 0 {
+    while !h.is_multiple_of(50) {
         h += 1;
         std::thread::sleep(Duration::from_millis(PACE_MS));
         // keep the seal schedule through the tail: the closing conservation

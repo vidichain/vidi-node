@@ -336,7 +336,7 @@ fn l(s: &str) -> Vec<u8> {
 
 fn giant_json_line(mib: usize) -> Vec<u8> {
     let mut v = l("{\"junk\":\"");
-    v.extend(std::iter::repeat(b'A').take(mib * 1024 * 1024));
+    v.extend(std::iter::repeat_n(b'A', mib * 1024 * 1024));
     v.extend_from_slice(b"\"}");
     v
 }
@@ -417,7 +417,7 @@ fn build_hit_block(
                 h.update(format!("vidi/test/v0/pow/v1|{ld_hex}").as_bytes());
                 h.update(b"|int64|(4,)|");
                 for t in &toks_vec {
-                    h.update(&t.to_le_bytes());
+                    h.update(t.to_le_bytes());
                 }
                 h.update(b";");
                 h.finalize()
@@ -458,7 +458,7 @@ const QUIET: Duration = Duration::from_secs(2);
 /// (no gossip consumer); the caller learns the rpc address off the
 /// returned (stdout, stderr) pair — the learn IS the readiness gate.
 fn spawn_verify_node(kid: &mut Kid, miner_rpc: &str, extra: &[String]) -> (PathBuf, PathBuf) {
-    let dir = fresh_dir(&format!("v{}", now_unix() as u64 % 100_000));
+    let dir = fresh_dir(&format!("v{}", now_unix() % 100_000));
     let stdout = kid.spawn(
         "ordering",
         &dir,
@@ -568,7 +568,7 @@ fn c8_verify_chain_walks_hostile_endpoints_to_honest_tail() {
     assert_alive(&mut kid, &rpc, "after the hostile chain walk");
     kid.kill();
     std::fs::remove_dir_all(
-        &stdout_log.parent().expect("data dir"),
+        stdout_log.parent().expect("data dir"),
     )
     .ok();
 }
@@ -1233,7 +1233,7 @@ fn c8_snapshot_and_cone_verb_corpus() {
     }
     {
         let mut tampered = legal_anchor.clone();
-        tampered["hash"] = json!(format!("{}", "11".repeat(32)));
+        tampered["hash"] = json!("11".repeat(32).to_string());
         refuse(
             "anchor hash lie",
             apply_req(&envelope, &root, &tampered),
@@ -1444,7 +1444,7 @@ fn c8_nominee_allowlist_gate_hostile_corpus_never_kills_the_hit() {
         "malformed-line count must equal the shape-failure corpus: stderr:\n{err}"
     );
     // every dropped nominee is echoed verbatim in its own drop line
-    for (label, nominee, dropped) in corpus.iter().filter(|(_, _, d)| *d) {
+    for (label, nominee, _dropped) in corpus.iter().filter(|(_, _, d)| *d) {
         assert!(
             err.contains(nominee.as_str()),
             "[{label}] the drop line must echo the nominee verbatim"

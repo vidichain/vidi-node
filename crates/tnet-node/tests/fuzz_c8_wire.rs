@@ -439,7 +439,8 @@ fn c8_relay_error_families_exact() {
     }
 
     // -- well-formedness (step 1) ------------------------------------------
-    let table: [(&str, fn(&mut HeaderV03)); 6] = [
+    type MutCase = (&'static str, fn(&mut HeaderV03));
+    let table: [MutCase; 6] = [
         ("tx_count over", |h: &mut HeaderV03| h.tx_count = MAX_TXS as u32 + 1), // cap+1: 33 is legal since 34t (MAX_TXS=44)
         ("seals_count over", |h: &mut HeaderV03| h.seals_count = 5),
         ("vouches_count over", |h: &mut HeaderV03| h.vouches_count = 65),
@@ -725,11 +726,11 @@ fn apply_family(fam: Fam, headers: &mut [HeaderV03], idx: usize, prev_ts: u64, n
 fn c8_relay_mutation_families_lcg() {
     let checks = Checks::default();
     let mut rng: u64 = 0x00c8_0001u64; // fixed seed, written
-    let (mut cases, mut rejected, mut controls, mut panics) = (0u64, 0u64, 0u64, 0u64);
+    let (mut cases, mut rejected, mut controls, panics) = (0u64, 0u64, 0u64, 0u64);
     for iter in 0..600u64 {
         let len = 1 + (lcg(&mut rng) % 6) as usize;
         let ts_step = 1 + (lcg(&mut rng) % 3);
-        let anchor_h = if lcg(&mut rng) % 2 == 0 { 0 } else { 25 };
+        let anchor_h = if lcg(&mut rng).is_multiple_of(2) { 0 } else { 25 };
         let (anchor, mut headers) = honest_window(anchor_h, len, ts_step);
         let now_s = NOW_S + iter; // drifting but always honest-bounded
 
@@ -858,7 +859,7 @@ fn c8_relay_mutation_families_lcg() {
 fn c8_relay_garbage_fields_lcg() {
     let checks = Checks::default();
     let mut rng: u64 = 0x00c8_0002u64; // fixed seed, written
-    let (mut cases, mut rejected, mut controls, mut panics) = (0u64, 0u64, 0u64, 0u64);
+    let (mut cases, mut rejected, mut controls, panics) = (0u64, 0u64, 0u64, 0u64);
     for iter in 0..400u64 {
         let honest = iter % 8 == 0;
         let (anchor, mut headers) = honest_window(0, 1, 1);
@@ -868,7 +869,7 @@ fn c8_relay_garbage_fields_lcg() {
                 // shallow: guaranteed fatal at steps 2-5
                 0 => {
                     pick(&mut h.height, &mut rng, &[0u64, 2, 3, u64::MAX]);
-                    if lcg(&mut rng) % 2 == 0 {
+                    if lcg(&mut rng).is_multiple_of(2) {
                         h.prev = lcg_bytes(&mut rng);
                     }
                     pick(

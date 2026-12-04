@@ -695,6 +695,7 @@ mod pack_report_tests {
 mod vr_sig_tests {
     use super::*;
 
+    #[allow(clippy::too_many_arguments)] // fix-form: allow 优先,e2e_soak:472 在案先例,struct 备选候窗,34zP123
     fn ok_fields<'a>(
         seed: &'a [u8; 32],
         nonce: u64,

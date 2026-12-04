@@ -124,7 +124,7 @@ fn extend_chain(
             ts,
             bits,
             miner: miner_id(0x20),
-            state_root: if height % STATE_ROOT_EVERY == 0 {
+            state_root: if height.is_multiple_of(STATE_ROOT_EVERY) {
                 Some(sha32(&height.to_le_bytes()))
             } else {
                 None
@@ -537,7 +537,7 @@ fn blind_window_skips_unobservable_epoch_and_carries_anchor_bits() {
     let anchor = anchor_at(&chain, 40);
     assert_eq!(anchor.bits, (START_BITS + 1) as u8);
     extend_chain(&mut chain, 25, 10, Some(anchor.bits), false); // heights 41..=65
-    let headers = post_genesis_headers(&chain[40..].to_vec());
+    let headers = post_genesis_headers(&chain[40..]);
     let checks = Checks {
         target_check: false,
     };
@@ -629,7 +629,7 @@ fn pow_target_gate_and_mined_chain() {
     match err {
         RelayError::TargetMiss { at_height, bits } => {
             assert_eq!(*at_height, 3);
-            assert_eq!(*bits, START_BITS as u32);
+            assert_eq!(*bits, START_BITS);
         }
         other => panic!("expected TargetMiss, got {other:?}"),
     }

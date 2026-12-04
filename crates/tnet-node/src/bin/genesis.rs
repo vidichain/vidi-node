@@ -10655,7 +10655,7 @@ mod s2_wal_tests {
     use tnet_core::keys;
     use tnet_core::state_v03::zero_addr;
     use tnet_core::v03::{
-        addr_bytes_of_pk, seal_leaf, sign_seal, tx_sign_msg, TX_KIND_LOCK,
+        addr_bytes_of_pk, seal_leaf, sign_seal, tx_sign_msg,
     };
     use tnet_core::START_BITS;
 
@@ -11254,7 +11254,7 @@ mod e5_status_tests {
             "base_fee_next must name h=1's face (FEE_BASE_INITIAL), not next(0,0)=0"
         );
         // a snapshot-anchored chain: the walk starts FROM the anchor carry-in
-        let mut snap = Chain {
+        let snap = Chain {
             rows: vec![],
             hashes: vec![],
             body_cache: Default::default(),
@@ -13130,7 +13130,7 @@ mod mempool_wal_idempotency_tests {
         // block-commit path runs under the chain lock
         wal.append_dels(&[id_b.clone(), id_c.clone()])
             .expect("group tombstone");
-        assert!(wal.runtime_compact_if_due(&[ta.clone()], size - 1, 1));
+        assert!(wal.runtime_compact_if_due(std::slice::from_ref(&ta), size - 1, 1));
         let lines = wal_lines(&path);
         assert_eq!(lines.len(), 1, "only the surviving live add: {lines:?}");
         assert!(lines[0].contains(&face_a));
@@ -13325,7 +13325,7 @@ mod mempool_wal_group_tests {
         // no file (the handle is never opened)
         let (dir2, path2) = wal_group_dir("empty");
         let wal2 = MempoolWal::new(path2.clone());
-        wal2.append_dels(&[unknown.to_string()]).unwrap();
+        wal2.append_dels(std::slice::from_ref(&unknown)).unwrap();
         assert!(
             !path2.exists(),
             "an empty group must not create the wal file"
@@ -13772,7 +13772,7 @@ mod mempool_fee_floor_tests {
         let dir = floor_dir("loop");
         let mut c = chain_empty();
         // first attempt: underpriced (zero fee) — refused with guidance
-        let (t0, _id0, face0) = signed_send_with_fee(0x61, 1_000, 0);
+        let (_t0, _id0, face0) = signed_send_with_fee(0x61, 1_000, 0);
         let err = admit(&mut c, &face0, &dir).unwrap_err();
         // parse `minimum {n}` out of the message the way a client would
         let marker = "minimum ";
@@ -15651,7 +15651,8 @@ mod vldg_tail_window_tests {
 
     /// Write a small chain ON DISK exactly as the node would have (records +
     /// idx), then boot through the real load_chain.
-    fn boot_chain(dir: &std::path::Path, n: u64) -> (Chain, Vec<(Vec<u8>, [u8; 32])>) {
+    type BlockFixtures = Vec<(Vec<u8>, [u8; 32])>;
+    fn boot_chain(dir: &std::path::Path, n: u64) -> (Chain, BlockFixtures) {
         let mut prev = genesis_anchor().expect("anchor");
         let mut ts = 1_700_300_000u64;
         let mut fixtures = Vec::new();
@@ -15708,7 +15709,7 @@ mod vldg_tail_window_tests {
         let hit = face_of_height(&dir, &c, 1).unwrap();
         assert_eq!(&hit, &fixtures[0].0, "in-window face from the cache");
         // filler (dummy-first so the real entries fall out the front)
-        for k in 0..(TAIL_WINDOW as u64 + 2) {
+        for k in 0..(TAIL_WINDOW + 2) {
             push_body_cache(&mut c, 10_000 + k, vec![0xEE; 64]);
         }
         assert_eq!(c.body_cache.len() as u64, TAIL_WINDOW, "cache is capped");
@@ -15781,7 +15782,8 @@ mod pruned_node_tests {
     /// effects are identical both passes). Returns the blocks, hashes, faces
     /// and the full replay chain — the equality oracle every pruned boot is
     /// pinned against.
-    fn pn_mint(n: u64) -> (Vec<BlockV03>, Vec<[u8; 32]>, Vec<Vec<u8>>, Chain) {
+    type Minted = (Vec<BlockV03>, Vec<[u8; 32]>, Vec<Vec<u8>>, Chain);
+    fn pn_mint(n: u64) -> Minted {
         let mut prev = genesis_anchor().expect("anchor");
         let mut ts = 1_700_300_000u64;
         let mut c = fresh_replay_chain();
@@ -16275,8 +16277,7 @@ mod pruned_node_tests {
         // live commits: replay-broken blocks through the real commit_row
         // (writes the ledger, runs the checkpoint hook)
         let mut prev = genesis_anchor().expect("anchor");
-        for i in 0..140usize {
-            let blk = &blocks[i];
+        for blk in blocks.iter().take(140) {
             let mut b = blk.clone();
             b.header.prev = prev;
             let mut proj = c.state.clone();
@@ -16467,7 +16468,7 @@ mod pruned_node_tests {
         let bits = template_retarget_gate(&replica, 204).expect("template opens");
         assert_eq!(
             bits,
-            tnet_core::START_BITS as u32,
+            tnet_core::START_BITS,
             "the splice returns the carried schedule (no boundary below the tail)"
         );
 
@@ -17221,10 +17222,10 @@ mod pack_report_tests {
     /// zero errors, zero rows.
     #[test]
     fn missing_pack_key_is_graceful() {
-        let (sk, pk) = keys::keypair_from_seed(&[0xE1u8; 32]);
+        let (_sk, pk) = keys::keypair_from_seed(&[0xE1u8; 32]);
         let addr = addr_bytes_of_pk(&pk);
         let blk = miner_block(addr);
-        let mut resp = serde_json::json!({ "vr": { "ok": true, "pk": hexs(&pk), "sig": "00" } });
+        let resp = serde_json::json!({ "vr": { "ok": true, "pk": hexs(&pk), "sig": "00" } });
         // registered form
         let map = ep_map(&addr, &pk, "ep-a");
         assert!(pack_observation_of(&resp, &blk, "ep-a", &map).is_none());
@@ -17806,7 +17807,7 @@ mod verify_committee_sig_tests {
     /// maintenance window: every cross vote was a typed mis-bind kill).
     #[test]
     fn registered_peer_vote_passes() {
-        let (sk_a, pk_a) = keys::keypair_from_seed(&[0xB1u8; 32]);
+        let (_sk_a, pk_a) = keys::keypair_from_seed(&[0xB1u8; 32]);
         let (sk_b, pk_b) = keys::keypair_from_seed(&[0xB2u8; 32]);
         let addr_a = addr_bytes_of_pk(&pk_a);
         let blk = miner_block(addr_a);
@@ -17823,7 +17824,7 @@ mod verify_committee_sig_tests {
     /// registration IS the trust root).
     #[test]
     fn registered_key_mismatch_rejects() {
-        let (sk_a, pk_a) = keys::keypair_from_seed(&[0xB3u8; 32]);
+        let (_sk_a, pk_a) = keys::keypair_from_seed(&[0xB3u8; 32]);
         let (sk_b, pk_b) = keys::keypair_from_seed(&[0xB4u8; 32]);
         let (sk_c, pk_c) = keys::keypair_from_seed(&[0xB5u8; 32]);
         let addr_a = addr_bytes_of_pk(&pk_a);

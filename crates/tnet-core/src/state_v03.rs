@@ -1315,7 +1315,7 @@ mod tests {
         let mut st = StateV03::default();
         st.balances.insert(sender, 1_000_000);
         let base_fee = 50u64;
-        let mut tx = crate::v03::TxV03 {
+        let tx = crate::v03::TxV03 {
             htlc: None,
             kind: crate::v03::TX_KIND_SEND,
             from: sender,
@@ -1680,7 +1680,7 @@ mod tests {
         // replay determinism: same block applied twice from the same start state
         let mut s1 = st.clone();
         let mut s2 = st.clone();
-        let txs = vec![tx(None, 2, 7)];
+        let txs = [tx(None, 2, 7)];
         s1.apply_tx(1, &txs[0], 0, &miner).unwrap();
         s2.apply_tx(1, &txs[0], 0, &miner).unwrap();
         assert_eq!(s1, s2, "replay determinism");
@@ -1690,7 +1690,7 @@ mod tests {
     /// SPEC-4: batch atomicity — all-or-nothing, single nonce, 256 ops, tamper.
     #[test]
     fn spec4_batch_atomicity() {
-        let (sk, pk) = keys::keypair_from_seed(&[0x31u8; 32]);
+        let (_sk, pk) = keys::keypair_from_seed(&[0x31u8; 32]);
         let miner = addr_bytes_of_pk(&pk);
         let alice = fixed_addr(0xA0);
         let mut st = StateV03::default();
@@ -1895,6 +1895,7 @@ mod tests {
         let bob = fixed_addr(0xB0);
         let (sk_m, pk_m) = keys::keypair_from_seed(&[0x52u8; 32]);
         let miner = addr_bytes_of_pk(&pk_m);
+        #[allow(non_snake_case)] // keep: 协议常量命名即文档,34zP123
         let BASE_FEE = 7u64;
 
         let mk = |fee: u64,
@@ -1913,7 +1914,7 @@ mod tests {
             amount,
             ops,
             gov: None,
-            first_pk: first_pk,
+            first_pk,
             sig: vec![1u8; keys::SIG_LEN],
         };
         let _ = sk_a;
@@ -2346,7 +2347,7 @@ mod tests {
         loop {
             let base_fee = expected_base_fee(h, prev_base, w_prev);
             max_base = max_base.max(base_fee);
-            if (h - 1) % 25 == 0 {
+            if (h - 1).is_multiple_of(25) {
                 base_path.push((h, base_fee));
             }
             let seat = ((h - 1) % n_payers as u64) as usize; // rotating miner
@@ -2464,7 +2465,7 @@ mod tests {
     /// same miner in ONE block -> confiscation + both dropped.
     #[test]
     fn in_block_double_seal_evidence() {
-        let (sk, pk) = keys::keypair_from_seed(&[0x41u8; 32]);
+        let (_sk, pk) = keys::keypair_from_seed(&[0x41u8; 32]);
         let miner = addr_bytes_of_pk(&pk);
         let mut st = StateV03::default();
         st.advance_block_v03(1, miner, &[], 0, &[]).unwrap();
@@ -2882,7 +2883,9 @@ mod tests {
         assert_eq!(st.nonces.get(&sender).copied(), None, "nonce never spent");
         // the scratch clone holds the first tx's effects (pre-abort commit) —
         // visible only to the caller that kept it, never to the chain
-        assert_eq!(scratch.fee_burned_total > 0, true, "the clone saw tx 1 applied");
+         
+         // keep: 失败值打印自证面,34zP123
+        assert!(scratch.fee_burned_total > 0, "the clone saw tx 1 applied");
     }
 
     /// Batch 34i M1: the tip is booked inside apply_tx's projection, so a
@@ -3182,7 +3185,7 @@ mod gov_lifecycle_tests {
     };
     use crate::keys;
     use crate::v03::{
-        addr_bytes_of_pk, header_hash_v03, sign_vouch, tx_id_v03, HeaderV03, VouchV03,
+        addr_bytes_of_pk, header_hash_v03, tx_id_v03, VouchV03,
         TX_KIND_GOV_PROPOSE, TX_KIND_GOV_VOTE,
     };
 
@@ -3294,7 +3297,7 @@ mod gov_lifecycle_tests {
             "the deposit left the balance"
         );
         assert!(
-            st.locked.get(&proposer).is_none(),
+            !st.locked.contains_key(&proposer),
             "the deposit never touched locked"
         );
     }

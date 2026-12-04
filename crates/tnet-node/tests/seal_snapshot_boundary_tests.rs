@@ -385,7 +385,7 @@ fn mine_seal_block(
     seals: Vec<SealV03>,
     label: &str,
 ) -> [u8; 32] {
-    let seal_wires: Vec<String> = seals.iter().map(|s| seal_wire_hex(s)).collect();
+    let seal_wires: Vec<String> = seals.iter().map(seal_wire_hex).collect();
     let seal_refs: Vec<&str> = seal_wires.iter().map(|s| s.as_str()).collect();
     let tpl = template_call(addr, miner_hex, &seal_refs);
     assert_eq!(
@@ -601,8 +601,8 @@ fn bring_up_fleet(lock_name: &str) -> Fleet {
         root50_hex,
         anchor50,
         miner_hex,
-        m_sk: m_sk,
-        m_pk: m_pk,
+        m_sk,
+        m_pk,
         m_addr,
     }
 }

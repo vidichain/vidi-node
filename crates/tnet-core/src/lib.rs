@@ -589,7 +589,7 @@ mod tests {
         hh.update(b"(4,)");
         hh.update(b"|");
         for t in &toks {
-            hh.update(&t.to_le_bytes());
+            hh.update(t.to_le_bytes());
         }
         hh.update(b";");
         let via_miner_pd: String = hh.finalize().iter().map(|b| format!("{b:02x}")).collect();
@@ -653,7 +653,7 @@ mod tests {
                 106000 // epoch3: el = 3000s > 2700 -> -1
             } else if h > 1000 && h < 1030 {
                 100000
-            } else if h % 20 == 0 {
+            } else if h.is_multiple_of(20) {
                 (h / 20) * 2000
             } else {
                 (h / 20) * 2000 + 100

@@ -69,7 +69,7 @@ proptest! {
     #[test]
     fn difficulty_bounds_and_ideal_hold(h in 0u64..10_000_000) {
         let b = bits_for_height_v03(h, |x| x.saturating_mul(60));
-        prop_assert!(b >= 1 && b <= BITS_MAX, "bits {} out of [1,{}] at {}", b, BITS_MAX, h);
+        prop_assert!((1..=BITS_MAX).contains(&b), "bits {} out of [1,{}] at {}", b, BITS_MAX, h);
         prop_assert_eq!(b, START_BITS, "ideal schedule must not move the ladder at {}", h);
         let t = bits_for_height_v03(h, |x| x.saturating_mul(60));
         prop_assert_eq!(b, t, "determinism");
@@ -121,7 +121,7 @@ proptest! {
                 x * 60 // every other window is exactly ideal
             }
         };
-        let bits = |h: u64| bits_for_height_v03(h, &ts);
+        let bits = |h: u64| bits_for_height_v03(h, ts);
         let base = bits(p);
         prop_assert_eq!(base, START_BITS, "everything before the disturbed boundary is ideal at h={}", p);
         let bumped = bits(p + 1);

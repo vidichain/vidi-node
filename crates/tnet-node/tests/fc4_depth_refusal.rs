@@ -319,7 +319,7 @@ fn fc4_depth_refusal_keeps_the_local_chain() {
     let dir_o = unique_dir("ordering");
 
     let follower_args_peer = gossip_o.clone();
-    let mut follower = spawn_node("follower", &dir_f, Some(&follower_args_peer));
+    let follower = spawn_node("follower", &dir_f, Some(&follower_args_peer));
     // From here on the follower is guarded (Drop kills it on panic).
     // batch 34n 2b-ii: rpc rides `:0`; learning the listening line IS the
     // readiness gate.
@@ -354,7 +354,7 @@ fn fc4_depth_refusal_keeps_the_local_chain() {
 
     // ---- phase 2: ordering comes up and builds a one-block branch ----
     drop(gossip_o_r);
-    let mut ordering = spawn_ordering_with_gossip(&dir_o, &gossip_o);
+    let ordering = spawn_ordering_with_gossip(&dir_o, &gossip_o);
     let rpc_o = common::wait_listening_port(
         &ordering.stdout_path,
         "node rpc listening on ",
@@ -453,7 +453,7 @@ fn fc4_depth20_boundary_reorg_applies_with_wall_clock() {
     let dir_o = unique_dir("d20-ordering");
 
     let follower_args_peer = gossip_o.clone();
-    let mut follower = spawn_node("follower", &dir_f, Some(&follower_args_peer));
+    let follower = spawn_node("follower", &dir_f, Some(&follower_args_peer));
     // batch 34n 2b-ii: rpc rides `:0`; the learn IS the readiness gate.
     let rpc_f = common::wait_listening_port(
         &follower.stdout_path,
@@ -480,7 +480,7 @@ fn fc4_depth20_boundary_reorg_applies_with_wall_clock() {
 
     // ordering: one honest block on the same anchor
     drop(gossip_o_r);
-    let mut ordering = spawn_ordering_with_gossip(&dir_o, &gossip_o);
+    let ordering = spawn_ordering_with_gossip(&dir_o, &gossip_o);
     let rpc_o = common::wait_listening_port(
         &ordering.stdout_path,
         "node rpc listening on ",

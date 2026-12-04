@@ -668,7 +668,7 @@ mod tests {
         );
 
         // rule 1: different signers
-        let (ha2, mut va2, hb2, mut vb2, pk2, signer2) = equivocation_evidence();
+        let (ha2, _va2, hb2, mut vb2, pk2, signer2) = equivocation_evidence();
         let (_sk_b, pk_b) = keys::keypair_from_seed(&[0xE2u8; 32]);
         vb2 = VouchV03 {
             signer: crate::v03::addr_bytes_of_pk(&pk_b),

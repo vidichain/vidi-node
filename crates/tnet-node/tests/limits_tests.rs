@@ -59,13 +59,18 @@ fn conn_admit_zero_caps_deny_everything() {
 }
 
 #[test]
+#[allow(clippy::assertions_on_constants)] // keep: 文档言明常量钉子,P110-2 族保形,34zP123(函数级:lint 发于宏展开内)
 fn conn_admit_default_constants_match_the_shipped_total() {
     // the total default must stay 16: that is the live MAX_CONNECTIONS
     // (genesis.rs:67) — a drift here would silently change the shipped face
     assert_eq!(DEFAULT_MAX_TOTAL_CONNECTIONS, 16);
     // per-addr is a proposal; the test only pins that it is strictly inside
     // the total so both gates are reachable
+     
+     // keep: 文档言明常量钉子,P110-2 族保形,34zP123
     assert!(DEFAULT_MAX_CONNECTIONS_PER_ADDR > 0);
+     
+     // keep: 文档言明常量钉子,P110-2 族保形,34zP123
     assert!(DEFAULT_MAX_CONNECTIONS_PER_ADDR < DEFAULT_MAX_TOTAL_CONNECTIONS);
 }
 
@@ -298,14 +303,19 @@ fn snapshot_chunk_capacity_covers_the_projected_envelope() {
 }
 
 #[test]
+#[allow(clippy::assertions_on_constants)] // keep: 文档言明常量钉子,P110-2 族保形,34zP123(函数级:lint 发于宏展开内)
 fn snapshot_parts_quota_holds_one_projected_envelope() {
     // Staging quota = one in-flight projected envelope (~64 MiB, inferred
     // projection as above) plus margin; below that an honest 10^6-leaf
     // transfer could not stage at all. USER-APPROVED value: 128 MiB.
+     
+     // keep: 文档言明常量钉子,P110-2 族保形,34zP123
     assert!(SNAPSHOT_PARTS_QUOTA_BYTES >= 64 * 1024 * 1024);
     assert_eq!(SNAPSHOT_PARTS_QUOTA_BYTES, 128 * 1024 * 1024);
     // TTL must outlast any honest slow transfer (an hour is the floor;
     // approved value is 24h).
+     
+     // keep: 文档言明常量钉子,P110-2 族保形,34zP123
     assert!(SNAPSHOT_PARTS_TTL_SECS >= 3_600);
     assert_eq!(SNAPSHOT_PARTS_TTL_SECS, 86_400);
 }

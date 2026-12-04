@@ -41,6 +41,7 @@ use tnet_core::v03::{
 
 const SEAL_LAST: u64 = 32;
 const CONSUME_H: u64 = 34;
+#[allow(dead_code)] // needs-ruling 候裁: 删/留两可(agentA 判词清单),34zP123
 const EVICT_H: u64 = 35;
 
 // ---------------- node process handling (kill on every exit path) ----------------

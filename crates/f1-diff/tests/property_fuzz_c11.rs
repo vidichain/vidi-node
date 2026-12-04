@@ -356,9 +356,7 @@ fn gen_tx(rng: &mut Lcg, run: &Run) -> (TxV03, String) {
     // NOT derive their address, so inline would be an addr mismatch).
     let first_pk: Option<Vec<u8>> = if id.synthetic {
         None
-    } else if !reg && rng.chance(85) {
-        Some(id.pk.clone())
-    } else if reg && rng.chance(10) {
+    } else if (!reg && rng.chance(85)) || (reg && rng.chance(10)) {
         Some(id.pk.clone())
     } else {
         None
@@ -500,9 +498,7 @@ fn gen_tx(rng: &mut Lcg, run: &Run) -> (TxV03, String) {
                 ops.push(BatchOp::Send { to, amount });
                 desc.push(format!("send->{td}:{amount}"));
             } else if r < 75 {
-                let amount = if rng.chance(8) {
-                    0
-                } else if budget == 0 {
+                let amount = if rng.chance(8) || budget == 0 {
                     0
                 } else {
                     1 + rng.below(budget.min(AMOUNT_CEIL))
@@ -544,21 +540,18 @@ fn gen_tx(rng: &mut Lcg, run: &Run) -> (TxV03, String) {
 
 // ---------------- verdict-path seals (real ML-DSA, memoized) ----------------
 
+/// Memoization key: one seal face's identity (miner index, range, count,
+/// block root, carries-pk). The memo value is the real ML-DSA signature.
+type FaceKey = (usize, u64, u64, u32, [u8; 32], bool);
+/// face-hash -> signature cache shared across the whole fuzz run.
+type SealMemo = HashMap<FaceKey, Vec<u8>>;
+
 /// Builds the seal face for (miner, range, count, root, carries_pk) and
 /// returns it with a REAL ML-DSA-87 signature. `memo` dedupes identical
 /// faces (same face -> same signature), bounding signing cost by the number
 /// of distinct faces; `memo.len()` at the end = total real signatures made.
-fn signed_face(
-    memo: &mut HashMap<(usize, u64, u64, u32, [u8; 32], bool), Vec<u8>>,
-    tab: &[Ident],
-    mi: usize,
-    first: u64,
-    last: u64,
-    count: u32,
-    root: [u8; 32],
-    carries_pk: bool,
-) -> SealV03 {
-    let key = (mi, first, last, count, root, carries_pk);
+fn signed_face(memo: &mut SealMemo, tab: &[Ident], key: FaceKey) -> SealV03 {
+    let (mi, first, last, count, root, carries_pk) = key;
     let sig = match memo.get(&key) {
         Some(s) => s.clone(),
         None => {
@@ -622,12 +615,12 @@ fn c11_state_machine_property_fuzz() {
     );
 
     let tab = identity_table();
-    let mut memo: HashMap<(usize, u64, u64, u32, [u8; 32], bool), Vec<u8>> = HashMap::new();
+    let mut memo: SealMemo = HashMap::new();
     let mut stats = Stats::default();
     let start = Instant::now();
 
     for seq in 0..SEQUENCES {
-        let seq_seed = FUZZ_SEED ^ (seq as u64).wrapping_mul(GOLDEN);
+        let seq_seed = FUZZ_SEED ^ seq.wrapping_mul(GOLDEN);
         let mut rng = Lcg::new(seq_seed);
         let mut run = Run::new(&tab);
         let mut repro = Repro {
@@ -776,7 +769,7 @@ fn c11_state_machine_property_fuzz() {
                                 let count = leaves.len() as u32;
                                 let cp = !reg;
                                 face = Some(signed_face(
-                                    &mut memo, &tab, mi, a, b, count, root, cp,
+                                    &mut memo, &tab, (mi, a, b, count, root, cp),
                                 ));
                                 form_desc =
                                     format!("honest [{a}..={b}] count={count} root=merkle cp={cp}");
@@ -823,10 +816,10 @@ fn c11_state_machine_property_fuzz() {
                                     .collect();
                                 let root = merkle_root(&leaves);
                                 let count = leaves.len() as u32;
-                                if count >= 1 && count <= 32 && root != r.block_root {
+                                if (1..=32).contains(&count) && root != r.block_root {
                                     let cp = !reg;
                                     face = Some(signed_face(
-                                        &mut memo, &tab, mi, na, nb, count, root, cp,
+                                        &mut memo, &tab, (mi, na, nb, count, root, cp),
                                     ));
                                     form_desc = format!(
                                         "attack [{na}..={nb}] count={count} root=merkle cp={cp} vs stored [{}/{}..={}]",
@@ -1092,6 +1085,7 @@ fn c11_state_machine_property_fuzz() {
                     let total_locked: u128 =
                         st.locked.values().map(|&v| v as u128).sum();
                     let mut paid: u128 = 0;
+                    #[allow(clippy::manual_checked_ops)] // keep: 分配循环前置守卫非单点除零护栏,34zP123
                     if total_locked > 0 {
                         for &amt in st.locked.values() {
                             paid += budget * amt as u128 / total_locked;
@@ -1214,6 +1208,7 @@ fn c11_state_machine_property_fuzz() {
     }
 }
 
+#[derive(Default)]
 struct Stats {
     seqs: u64,
     steps: u64,
@@ -1228,20 +1223,3 @@ struct Stats {
     seal_double_seal: u64,
 }
 
-impl Default for Stats {
-    fn default() -> Self {
-        Stats {
-            seqs: 0,
-            steps: 0,
-            ok_blocks: 0,
-            err_blocks: 0,
-            txs: 0,
-            rels: 0,
-            offender_slashes: 0,
-            inblock_pairs: 0,
-            seal_valid: 0,
-            seal_reject: 0,
-            seal_double_seal: 0,
-        }
-    }
-}

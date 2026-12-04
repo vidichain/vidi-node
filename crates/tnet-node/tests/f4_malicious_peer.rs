@@ -11,11 +11,11 @@
 //!     a Hello with a wrong chain_id, and — after a LEGITIMATE handshake — a
 //!     malformed varint GET (must NAK, not die) and an out-of-range frame
 //!     length (must drop the connection, not the process).
-//! Contract under test: no byte sequence on either port may panic or wedge
-//! the process; `{"tip":null}` keeps answering; the chain height is
-//! unchanged by all hostile traffic; honest probes (rpc tip, a fresh gossip
-//! handshake + TIP round-trip) still work afterwards; and a legitimate
-//! block still commits through the same rpc that just absorbed the abuse.
+//!     Contract under test: no byte sequence on either port may panic or wedge
+//!     the process; `{"tip":null}` keeps answering; the chain height is
+//!     unchanged by all hostile traffic; honest probes (rpc tip, a fresh gossip
+//!     handshake + TIP round-trip) still work afterwards; and a legitimate
+//!     block still commits through the same rpc that just absorbed the abuse.
 //!
 //! The other F4 faces: ledger write refusal in f4_chaos, kill-mid-append /
 //! offline bad rows in e1, disconnect+degraded+override in fc8, follower

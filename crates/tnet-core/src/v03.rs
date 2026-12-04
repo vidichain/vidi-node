@@ -2810,7 +2810,7 @@ mod tests {
             if ls.is_empty() {
                 return [0u8; 32];
             }
-            let mut level: Vec<[u8; 32]> = ls.iter().map(|l| hl(l)).collect();
+            let mut level: Vec<[u8; 32]> = ls.iter().map(&hl).collect();
             while level.len() > 1 {
                 let mut next = vec![];
                 for i in 0..level.len() / 2 + level.len() % 2 {
@@ -3802,7 +3802,7 @@ mod tests {
     #[test]
     fn c10_seal_horizon_edge_fuzz() {
         let mut rng: u64 = 0x00c1_0000_0001;
-        let mut lcg = |rng: &mut u64| {
+        let lcg = |rng: &mut u64| {
             *rng = rng
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
@@ -4207,14 +4207,20 @@ mod tests {
     /// byte bound on a block body. If either cap moves, this forces a fresh
     /// look at which bound actually bites.
     #[test]
+    #[allow(clippy::assertions_on_constants)] // keep: 文档言明常量钉子,P110-2 族保形,34zP123(函数级:lint 发于宏展开内)
     fn block_body_cap_binds_before_count_times_tx_cap() {
+         
+         // keep: 文档言明常量钉子,P110-2 族保形,34zP123
         assert!(MAX_TXS * TX_MAX_BYTES > MAX_BLOCK_BYTES);
     }
 
     /// Batch 32b: the header has its own, smaller cap (MAX_BLOCK_BYTES doc
     /// comment). Trivial today; it pins the cap ordering the framing relies on.
     #[test]
+    #[allow(clippy::assertions_on_constants)] // keep: 文档言明常量钉子,P110-2 族保形,34zP123(函数级:lint 发于宏展开内)
     fn header_cap_is_smaller_than_the_body_cap() {
+         
+         // keep: 文档言明常量钉子,P110-2 族保形,34zP123
         assert!(HEADER_MAX_BYTES < MAX_BLOCK_BYTES);
     }
 
@@ -4384,7 +4390,7 @@ mod tests {
         alt.extend_from_slice(&signer);
         alt.extend_from_slice(&target);
         let foreign_sig = keys::sign_checked(&sk, &pk, &alt).expect("sign under foreign preimage");
-        let mut foreign = VouchV03 {
+        let foreign = VouchV03 {
             signer,
             block_hash: target,
             sig: foreign_sig,
@@ -4421,6 +4427,7 @@ mod tests {
     /// not hand-picked — pinned here so a budget change cannot silently
     /// walk the cap.
     #[test]
+    #[allow(clippy::assertions_on_constants)] // keep: 文档言明常量钉子,P110-2 族保形,34zP123(函数级:lint 发于宏展开内)
     fn max_vouches_is_budget_derived() {
         assert_eq!(
             VOUCH_WIRE_BYTES, 4_692,
@@ -4431,14 +4438,20 @@ mod tests {
             MAX_VOUCHES, 17,
             "81,920 / 4,692 = 17; 18 vouches would burst the budget"
         );
+         
+         // keep: 文档言明常量钉子,P110-2 族保形,34zP123
         assert!(
             MAX_VOUCHES * VOUCH_WIRE_BYTES <= VOUCH_BUDGET_BYTES,
             "a full vouch face fits the budget (compile-time asserted too)"
         );
+         
+         // keep: 文档言明常量钉子,P110-2 族保形,34zP123
         assert!(
             (MAX_VOUCHES + 1) * VOUCH_WIRE_BYTES > VOUCH_BUDGET_BYTES,
             "one more vouch would burst the budget: the cap is tight"
         );
+         
+         // keep: 文档言明常量钉子,P110-2 族保形,34zP123
         assert!(MAX_VOUCHES <= 255, "the u8 count field is the encoding ceiling");
     }
 
@@ -4579,7 +4592,7 @@ mod tests {
         let ok1 = mk_vouch(&sk1, &pk1, [3; 32]);
         let ok2 = mk_vouch(&sk2, &pk2, [2; 32]);
         assert_eq!(
-            check_vouch_set(3, &[ok1.clone(), ok2.clone()], &pk_of, &hash_at),
+            check_vouch_set(3, &[ok1.clone(), ok2.clone()], &pk_of, hash_at),
             Ok(())
         );
 
@@ -4587,20 +4600,20 @@ mod tests {
         let mut bad_sig = mk_vouch(&sk1, &pk1, [3; 32]);
         bad_sig.sig[0] ^= 0x01;
         assert_eq!(
-            check_vouch_set(3, &[bad_sig], &pk_of, &hash_at).unwrap_err(),
+            check_vouch_set(3, &[bad_sig], &pk_of, hash_at).unwrap_err(),
             "vouch signature invalid"
         );
 
         // rule 2: unregistered signer
         let stranger = mk_vouch(&sk3, &pk3, [3; 32]);
         assert_eq!(
-            check_vouch_set(3, &[stranger], &pk_of, &hash_at).unwrap_err(),
+            check_vouch_set(3, &[stranger], &pk_of, hash_at).unwrap_err(),
             "unregistered vouch signer"
         );
 
         // rule 5: the same signer twice
         assert_eq!(
-            check_vouch_set(3, &[ok1.clone(), ok1.clone()], &pk_of, &hash_at)
+            check_vouch_set(3, &[ok1.clone(), ok1.clone()], &pk_of, hash_at)
                 .unwrap_err(),
             "duplicate vouch signer"
         );
@@ -4608,13 +4621,13 @@ mod tests {
         // rule 4: target outside the window (neither h-1 nor h-2)
         let stray = mk_vouch(&sk1, &pk1, [9; 32]);
         assert_eq!(
-            check_vouch_set(3, &[stray], &pk_of, &hash_at).unwrap_err(),
+            check_vouch_set(3, &[stray], &pk_of, hash_at).unwrap_err(),
             "vouch target not within the window"
         );
 
         // rule 1: over cap (fires before any per-vouch work)
         let flooded = vec![ok1.clone(); MAX_VOUCHES + 1];
-        let err = check_vouch_set(3, &flooded, &pk_of, &hash_at).unwrap_err();
+        let err = check_vouch_set(3, &flooded, &pk_of, hash_at).unwrap_err();
         assert!(
             err.contains(&format!("exceed MAX_VOUCHES={MAX_VOUCHES}")),
             "cap refusal: {err}"
@@ -4623,7 +4636,7 @@ mod tests {
         // genesis-adjacent: carrying 1 has exactly ONE ancestor — a d=1
         // target (the genesis hash) still verifies; no underflow slips by
         let gen_target = mk_vouch(&sk1, &pk1, [1; 32]);
-        assert_eq!(check_vouch_set(1, &[gen_target], &pk_of, &hash_at), Ok(()));
+        assert_eq!(check_vouch_set(1, &[gen_target], &pk_of, hash_at), Ok(()));
     }
 
     /// Batch 34u-2a: the standalone `{"vouch"}` transport codec — the face
@@ -4685,12 +4698,17 @@ mod tests {
     /// the count cap sits exactly where the byte cap binds, so the count
     /// never promises a block the bytes cannot carry.
     #[test]
+    #[allow(clippy::assertions_on_constants)] // keep: 文档言明常量钉子,P110-2 族保形,34zP123(函数级:lint 发于宏展开内)
     fn max_txs_is_first_spend_fill() {
         assert_eq!(MAX_TXS, 44);
+         
+         // keep: 文档言明常量钉子,P110-2 族保形,34zP123
         assert!(
             MAX_TXS * 7_295 <= MAX_BLOCK_BYTES,
             "44 × 7,295 = 320,980 ≤ 327,680"
         );
+         
+         // keep: 文档言明常量钉子,P110-2 族保形,34zP123
         assert!(
             (MAX_TXS + 1) * 7_295 > MAX_BLOCK_BYTES,
             "45 × 7,295 = 328,275 > 327,680: the byte cap binds one tx earlier"
@@ -4708,16 +4726,21 @@ mod tests {
     /// threshold k a soft, client-side setting — never two hard caps
     /// fighting over the same bytes.
     #[test]
+    #[allow(clippy::assertions_on_constants)] // keep: 文档言明常量钉子,P110-2 族保形,34zP123(函数级:lint 发于宏展开内)
     fn full_vouch_face_bounds_first_spend_txs_to_33() {
         // first-spend send tx wire, typical (34r measures the real face; this
         // test only needs the arithmetic to hold at the typical size)
         const FIRST_SPEND_TX_BYTES: usize = 7_300;
         assert_eq!(MAX_VOUCHES * VOUCH_WIRE_BYTES, 79_764);
+         
+         // keep: 文档言明常量钉子,P110-2 族保形,34zP123
         assert!(
             MAX_VOUCHES * VOUCH_WIRE_BYTES + 33 * FIRST_SPEND_TX_BYTES
                 <= MAX_BLOCK_BYTES,
             "79,764 + 33×7,300 = 320,664 ≤ 327,680: a full vouch face still fits 33 first-spend txs"
         );
+         
+         // keep: 文档言明常量钉子,P110-2 族保形,34zP123
         assert!(
             MAX_VOUCHES * VOUCH_WIRE_BYTES + 34 * FIRST_SPEND_TX_BYTES
                 > MAX_BLOCK_BYTES,
