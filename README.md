@@ -47,7 +47,7 @@ Boot flags (each takes a value unless noted):
 |---|---|
 | `--mode` | **mandatory** — `ordering` \| `follower` \| `solo` \| `archive` \| `pruned` (34z-26 pruned face; 34z-28 snapshot catch-up upgrades archive/pruned joins) |
 | `--data` | datadir (created if missing; WAL + ledger live here) |
-| `--rpc` | newline-JSON RPC listen address (e.g. `127.0.0.1:9211`) |
+| `--rpc` | newline-JSON RPC listen address (default `127.0.0.1:9211`) |
 | `--gossip` | gossip listen address; repeat `--peer <addr>` to join existing peers |
 | `--miner-rpc` | GPU-verify service endpoint the node queries |
 | `--verify-pool` / `--verify-allow-host` / `--verify-map` / `--verify-committee` | verifier-endpoint pool, allowed hosts, per-height map, and the committee size N (an acceptance requires N distinct endpoints' signed PASS votes) |
