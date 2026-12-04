@@ -28,9 +28,9 @@ fn conn_admit_passes_below_and_rejects_at_total_cap() {
     // below cap passes
     assert_eq!(conn_admit(15, 0, &lim), Ok(()));
     // at cap denies
-    assert_eq!(conn_admit(16, 0, &lim), Err(DenyReason::TotalCap));
+    assert_eq!(conn_admit(16, 0, &lim), Err(DenyReason::Total));
     // over cap denies too
-    assert_eq!(conn_admit(17, 0, &lim), Err(DenyReason::TotalCap));
+    assert_eq!(conn_admit(17, 0, &lim), Err(DenyReason::Total));
 }
 
 #[test]
@@ -39,23 +39,23 @@ fn conn_admit_passes_below_and_rejects_at_per_addr_cap() {
     // total has headroom, per-addr below cap passes
     assert_eq!(conn_admit(10, 3, &lim), Ok(()));
     // total headroom but per-addr at cap denies with the PER-ADDR reason
-    assert_eq!(conn_admit(10, 4, &lim), Err(DenyReason::PerAddrCap));
-    assert_eq!(conn_admit(10, 9, &lim), Err(DenyReason::PerAddrCap));
+    assert_eq!(conn_admit(10, 4, &lim), Err(DenyReason::PerAddr));
+    assert_eq!(conn_admit(10, 9, &lim), Err(DenyReason::PerAddr));
 }
 
 #[test]
 fn conn_admit_total_gate_wins_when_both_saturated() {
     let lim = ConnectionLimits::new(16, 4);
     // documented order: total first (same order as the shipped single gate)
-    assert_eq!(conn_admit(16, 4, &lim), Err(DenyReason::TotalCap));
+    assert_eq!(conn_admit(16, 4, &lim), Err(DenyReason::Total));
 }
 
 #[test]
 fn conn_admit_zero_caps_deny_everything() {
     let lim = ConnectionLimits::new(0, 4);
-    assert_eq!(conn_admit(0, 0, &lim), Err(DenyReason::TotalCap));
+    assert_eq!(conn_admit(0, 0, &lim), Err(DenyReason::Total));
     let lim = ConnectionLimits::new(16, 0);
-    assert_eq!(conn_admit(0, 0, &lim), Err(DenyReason::PerAddrCap));
+    assert_eq!(conn_admit(0, 0, &lim), Err(DenyReason::PerAddr));
 }
 
 #[test]
@@ -91,12 +91,12 @@ fn size_admit_boundary_is_strict_greater() {
     // len + 1 denies
     assert_eq!(
         size_admit(RPC_LINE_MAX_BYTES + 1, RPC_LINE_MAX_BYTES),
-        Err(DenyReason::SizeCap)
+        Err(DenyReason::Size)
     );
     // zero-byte payload under a zero cap passes
     assert_eq!(size_admit(0, 0), Ok(()));
     // any payload over a zero cap denies
-    assert_eq!(size_admit(1, 0), Err(DenyReason::SizeCap));
+    assert_eq!(size_admit(1, 0), Err(DenyReason::Size));
 }
 
 #[test]
@@ -106,7 +106,7 @@ fn size_admit_matches_the_shipped_rpc_and_gossip_caps() {
     // a 1 MiB rpc line passes its own cap; a 16 MiB frame passes MAX_FRAME
     assert_eq!(size_admit(1_048_576, RPC_LINE_MAX_BYTES), Ok(()));
     assert_eq!(size_admit(16 * 1024 * 1024, 16 * 1024 * 1024), Ok(()));
-    assert_eq!(size_admit(16 * 1024 * 1024 + 1, 16 * 1024 * 1024), Err(DenyReason::SizeCap));
+    assert_eq!(size_admit(16 * 1024 * 1024 + 1, 16 * 1024 * 1024), Err(DenyReason::Size));
 }
 
 // ---------------------------------------------------------------------------
@@ -237,12 +237,12 @@ fn clock_verdict_helpers_and_display() {
     assert_eq!(Skew::Ahead.to_string(), "peer clock ahead");
     assert_eq!(Skew::Behind.to_string(), "peer clock behind");
     // Display distinguishes the three deny reasons (log-line contract)
-    assert_eq!(DenyReason::TotalCap.to_string(), "connection refused: total cap");
+    assert_eq!(DenyReason::Total.to_string(), "connection refused: total cap");
     assert_eq!(
-        DenyReason::PerAddrCap.to_string(),
+        DenyReason::PerAddr.to_string(),
         "connection refused: per-address cap"
     );
-    assert_eq!(DenyReason::SizeCap.to_string(), "payload rejected: over size cap");
+    assert_eq!(DenyReason::Size.to_string(), "payload rejected: over size cap");
 }
 
 // ---------------------------------------------------------------------------

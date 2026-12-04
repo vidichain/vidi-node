@@ -78,19 +78,19 @@ pub const DEFAULT_MAX_SKEW_SECS: u64 = 5;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DenyReason {
     /// Total live-connection count is at the cap.
-    TotalCap,
+    Total,
     /// Live connections from this one peer address are at the cap.
-    PerAddrCap,
+    PerAddr,
     /// Payload is over the size cap.
-    SizeCap,
+    Size,
 }
 
 impl fmt::Display for DenyReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            DenyReason::TotalCap => write!(f, "connection refused: total cap"),
-            DenyReason::PerAddrCap => write!(f, "connection refused: per-address cap"),
-            DenyReason::SizeCap => write!(f, "payload rejected: over size cap"),
+            DenyReason::Total => write!(f, "connection refused: total cap"),
+            DenyReason::PerAddr => write!(f, "connection refused: per-address cap"),
+            DenyReason::Size => write!(f, "payload rejected: over size cap"),
         }
     }
 }
@@ -145,10 +145,10 @@ pub fn conn_admit(
     limits: &ConnectionLimits,
 ) -> Result<(), DenyReason> {
     if current_total >= limits.max_total {
-        return Err(DenyReason::TotalCap);
+        return Err(DenyReason::Total);
     }
     if current_from_addr >= limits.max_per_addr {
-        return Err(DenyReason::PerAddrCap);
+        return Err(DenyReason::PerAddr);
     }
     Ok(())
 }
@@ -172,7 +172,7 @@ pub fn conn_admit(
 /// both as they are.
 pub fn size_admit(len: usize, max_bytes: usize) -> Result<(), DenyReason> {
     if len > max_bytes {
-        Err(DenyReason::SizeCap)
+        Err(DenyReason::Size)
     } else {
         Ok(())
     }

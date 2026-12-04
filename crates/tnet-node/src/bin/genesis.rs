@@ -308,7 +308,10 @@ const TEST_SKIP_GPU_ENV: &str = "TN_TEST_SKIP_GPU";
 fn now_s() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap()
+        .unwrap_or_else(|e| {
+            eprintln!("vidid-genesis: system clock before UNIX_EPOCH: {e}");
+            std::process::exit(2);
+        })
         .as_secs()
 }
 
@@ -985,7 +988,10 @@ fn wal_write_line(g: &mut WalInner, path: &Path, line: &str) -> Result<(), Strin
             .map_err(|e| format!("wal open {}: {e}", path.display()))?;
         g.file = Some(f);
     }
-    let f = g.file.as_mut().unwrap();
+    let f = g.file.as_mut().unwrap_or_else(|| {
+        eprintln!("vidid-genesis: wal write: internal invariant (handle set above)");
+        std::process::exit(2);
+    });
     f.write_all(line.as_bytes())
         .map_err(|e| format!("wal write: {e}"))?;
     f.sync_all().map_err(|e| format!("wal fsync: {e}"))?;
@@ -1314,7 +1320,15 @@ fn convert_ledger(target: &Path) -> Result<(), String> {
     };
     // pass 3: the final check — replay the temp bytes through the SAME
     // record path boot uses and require the two chains to agree exactly
-    let tmp_bytes = std::fs::read(&tmp_ledger).expect("read back temp ledger");
+    let tmp_bytes = match std::fs::read(&tmp_ledger) {
+        Ok(b) => b,
+        Err(e) => {
+            cleanup();
+            return Err(format!(
+                "read back temp ledger: {e} — temp files removed, old ledger untouched"
+            ));
+        }
+    };
     let mut new_chain = fresh_replay_chain();
     let mut noff = 0usize;
     let mut record_count = 0usize;
@@ -1406,7 +1420,10 @@ fn load_chain(data: &Path, mode: Mode) -> Chain {
     // (kill mid-append); ANY other decode failure (bad magic, checksum
     // mismatch — tampering, not tearing) is real corruption and panics
     // immediately, fail-closed, wherever it sits.
-    let raw = std::fs::read(&path).unwrap();
+    let raw = std::fs::read(&path).unwrap_or_else(|e| {
+        eprintln!("vidid-genesis: load chain: read {}: {e}", path.display());
+        std::process::exit(2);
+    });
     let mut idx_offsets: Vec<u64> = Vec::new();
     let mut records: Vec<tnet_core::ledger_vldg::LedgerRecord> = Vec::new();
     let mut torn_tail: Option<(u64, String)> = None;
@@ -1470,21 +1487,39 @@ fn load_chain(data: &Path, mode: Mode) -> Chain {
                 .create(true)
                 .append(true)
                 .open(&corrupt)
-                .unwrap_or_else(|e| panic!("quarantine open {}: {e}", corrupt.display()));
+                .unwrap_or_else(|e| {
+                    eprintln!("vidid-genesis: quarantine open {}: {e}", corrupt.display());
+                    std::process::exit(2);
+                });
             f.write_all(&raw[qoff as usize..])
-                .unwrap_or_else(|e| panic!("quarantine write: {e}"));
+                .unwrap_or_else(|e| {
+                    eprintln!("vidid-genesis: quarantine write: {e}");
+                    std::process::exit(2);
+                });
             f.sync_all()
-                .unwrap_or_else(|e| panic!("quarantine sync: {e}"));
+                .unwrap_or_else(|e| {
+                    eprintln!("vidid-genesis: quarantine sync: {e}");
+                    std::process::exit(2);
+                });
         }
         {
             let f = std::fs::OpenOptions::new()
                 .write(true)
                 .open(&path)
-                .unwrap_or_else(|e| panic!("ledger truncate open: {e}"));
+                .unwrap_or_else(|e| {
+                    eprintln!("vidid-genesis: ledger truncate open: {e}");
+                    std::process::exit(2);
+                });
             f.set_len(qoff)
-                .unwrap_or_else(|e| panic!("ledger truncate to {qoff}: {e}"));
+                .unwrap_or_else(|e| {
+                    eprintln!("vidid-genesis: ledger truncate to {qoff}: {e}");
+                    std::process::exit(2);
+                });
             f.sync_all()
-                .unwrap_or_else(|e| panic!("ledger truncate sync: {e}"));
+                .unwrap_or_else(|e| {
+                    eprintln!("vidid-genesis: ledger truncate sync: {e}");
+                    std::process::exit(2);
+                });
         }
         println!(
             "LEDGER TAIL QUARANTINE: final record failed ({reason}); raw bytes preserved in {} and the ledger truncated to {} good bytes — crash-window recovery, not silent loss",
@@ -1493,17 +1528,21 @@ fn load_chain(data: &Path, mode: Mode) -> Chain {
         );
     }
     rebuild_ledger_index(data, &idx_offsets)
-        .unwrap_or_else(|e| panic!("ledger index rebuild: {e}"));
+        .unwrap_or_else(|e| {
+            eprintln!("vidid-genesis: ledger index rebuild: {e}");
+            std::process::exit(2);
+        });
     println!(
         "genesis ledger replay: {} blocks ok (tip={})",
         c.rows.len(),
         c.tip_height()
     );
-    // 34z-10: the window invariant is compile-time pinned; re-assert at
-    // boot so a future constant drift cannot boot silently under-sized.
-    debug_assert!(
-        TAIL_WINDOW >= tnet_core::v03::VOUCH_WINDOW + 2 && TAIL_WINDOW >= SYNC_WINDOW
-    );
+    // 34z-10: the window invariant is compile-time pinned; the const assert
+    // below turns any future constant drift into a compile error instead of
+    // a silent under-sized boot.
+    const {
+        assert!(TAIL_WINDOW >= tnet_core::v03::VOUCH_WINDOW + 2 && TAIL_WINDOW >= SYNC_WINDOW);
+    }
     sweep_snapshot_marker_tmp(data);
     if snapshot_marker_path(data).exists() {
         panic!(
@@ -1563,11 +1602,20 @@ fn check_ledger_index(data: &Path, idx_offsets: &[u64]) {
     }
     let mut ib = Vec::new();
     std::fs::File::open(&idx_path)
-        .unwrap_or_else(|e| panic!("ledger index open: {e}"))
+        .unwrap_or_else(|e| {
+            eprintln!("vidid-genesis: ledger index open: {e}");
+            std::process::exit(2);
+        })
         .read_to_end(&mut ib)
-        .unwrap_or_else(|e| panic!("ledger index read: {e}"));
+        .unwrap_or_else(|e| {
+            eprintln!("vidid-genesis: ledger index read: {e}");
+            std::process::exit(2);
+        });
     for (k, off) in idx_offsets.iter().enumerate() {
-        let got = u64::from_le_bytes(ib[k * 8..k * 8 + 8].try_into().expect("idx entry is 8B"));
+        let got = u64::from_le_bytes(ib[k * 8..k * 8 + 8].try_into().unwrap_or_else(|_| {
+            eprintln!("vidid-genesis: ledger index entry is not 8B — internal invariant");
+            std::process::exit(2);
+        }));
         if got != *off {
             panic!(
                 "ledger index entry {k} names offset {got} but the ledger's record {k} sits at {off} — stale or corrupted index — refusing to boot; delete the .idx and reboot to regenerate it"
@@ -1624,11 +1672,18 @@ fn load_chain_pruned(data: &Path, path: &Path) -> Chain {
         eprintln!("{}", pruned_boot_refusal_text(&marker_path));
         std::process::exit(2);
     }
-    let raw_marker = std::fs::read_to_string(&marker_path)
-        .unwrap_or_else(|e| panic!("snapshot marker read: {e}"));
-    let v: serde_json::Value = serde_json::from_str(&raw_marker)
-        .unwrap_or_else(|e| panic!("snapshot marker parse: {e}"));
-    let raw = std::fs::read(path).unwrap();
+    let raw_marker = std::fs::read_to_string(&marker_path).unwrap_or_else(|e| {
+        eprintln!("vidid-genesis: snapshot marker read: {e}");
+        std::process::exit(2);
+    });
+    let v: serde_json::Value = serde_json::from_str(&raw_marker).unwrap_or_else(|e| {
+        eprintln!("vidid-genesis: snapshot marker parse: {e}");
+        std::process::exit(2);
+    });
+    let raw = std::fs::read(path).unwrap_or_else(|e| {
+        eprintln!("vidid-genesis: read pruned ledger {}: {e}", path.display());
+        std::process::exit(2);
+    });
     let (c, offsets, quarantine) = match pruned_boot_build(&raw, &v) {
         Ok(x) => x,
         Err(e) => panic!("pruned boot failed: {e}"),
@@ -1649,21 +1704,39 @@ fn load_chain_pruned(data: &Path, path: &Path) -> Chain {
                 .create(true)
                 .append(true)
                 .open(&corrupt)
-                .unwrap_or_else(|e| panic!("quarantine open {}: {e}", corrupt.display()));
+                .unwrap_or_else(|e| {
+                    eprintln!("vidid-genesis: quarantine open {}: {e}", corrupt.display());
+                    std::process::exit(2);
+                });
             f.write_all(&raw[qoff as usize..])
-                .unwrap_or_else(|e| panic!("quarantine write: {e}"));
+                .unwrap_or_else(|e| {
+                    eprintln!("vidid-genesis: quarantine write: {e}");
+                    std::process::exit(2);
+                });
             f.sync_all()
-                .unwrap_or_else(|e| panic!("quarantine sync: {e}"));
+                .unwrap_or_else(|e| {
+                    eprintln!("vidid-genesis: quarantine sync: {e}");
+                    std::process::exit(2);
+                });
         }
         {
             let f = std::fs::OpenOptions::new()
                 .write(true)
                 .open(path)
-                .unwrap_or_else(|e| panic!("ledger truncate open: {e}"));
+                .unwrap_or_else(|e| {
+                    eprintln!("vidid-genesis: ledger truncate open: {e}");
+                    std::process::exit(2);
+                });
             f.set_len(qoff)
-                .unwrap_or_else(|e| panic!("ledger truncate to {qoff}: {e}"));
+                .unwrap_or_else(|e| {
+                    eprintln!("vidid-genesis: ledger truncate to {qoff}: {e}");
+                    std::process::exit(2);
+                });
             f.sync_all()
-                .unwrap_or_else(|e| panic!("ledger truncate sync: {e}"));
+                .unwrap_or_else(|e| {
+                    eprintln!("vidid-genesis: ledger truncate sync: {e}");
+                    std::process::exit(2);
+                });
         }
         good_offsets = offsets
             .iter()
@@ -1677,7 +1750,10 @@ fn load_chain_pruned(data: &Path, path: &Path) -> Chain {
         );
     }
     rebuild_ledger_index(data, &good_offsets)
-        .unwrap_or_else(|e| panic!("ledger index rebuild: {e}"));
+        .unwrap_or_else(|e| {
+            eprintln!("vidid-genesis: ledger index rebuild: {e}");
+            std::process::exit(2);
+        });
     println!(
         "pruned ledger boot: snapshot h={} (tip={}, {} ledger record(s), earliest full record h={}, prunable {}B)",
         c.snapshot_at.unwrap_or(0),
@@ -1746,10 +1822,15 @@ fn first_record_height(
 ///    the checkpoint-root assertion riding every tail checkpoint: the
 ///    envelope + replay must reproduce every checkpoint commitment up to the
 ///    tip.
+///
+/// pruned boot build outcome: the rebuilt chain, the walked ledger offsets,
+/// and the FINAL-record quarantine (offset + reason), if any.
+type PrunedBootBuild = Result<(Chain, Vec<u64>, Option<(u64, String)>), String>;
+
 fn pruned_boot_build(
     raw: &[u8],
     marker: &serde_json::Value,
-) -> Result<(Chain, Vec<u64>, Option<(u64, String)>), String> {
+) -> PrunedBootBuild {
     // ---- pass 1: the structural walk ----
     let mut offsets: Vec<u64> = Vec::new();
     let mut records: Vec<tnet_core::ledger_vldg::LedgerRecord> = Vec::new();
@@ -2148,54 +2229,80 @@ fn sweep_snapshot_marker_tmp(data: &Path) {
 fn install_snapshot_marker(data: &Path) -> Chain {
     sweep_snapshot_marker_tmp(data);
     let path = snapshot_marker_path(data);
-    let raw =
-        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("snapshot marker read: {e}"));
-    let v: serde_json::Value =
-        serde_json::from_str(&raw).unwrap_or_else(|e| panic!("snapshot marker parse: {e}"));
-    let height = v["height"]
-        .as_u64()
-        .unwrap_or_else(|| panic!("snapshot marker: missing height"));
-    let root_hex = v["root"]
-        .as_str()
-        .unwrap_or_else(|| panic!("snapshot marker: missing root"));
-    let env_hex = v["envelope"]
-        .as_str()
-        .unwrap_or_else(|| panic!("snapshot marker: missing envelope"));
-    let env = unhex(env_hex).unwrap_or_else(|e| panic!("snapshot marker envelope hex: {e}"));
-    let root_raw = unhex(root_hex).unwrap_or_else(|e| panic!("snapshot marker root hex: {e}"));
-    let root: [u8; 32] = root_raw
-        .try_into()
-        .unwrap_or_else(|_| panic!("snapshot marker root not 32B"));
+    let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        eprintln!("vidid-genesis: snapshot marker read: {e}");
+        std::process::exit(2);
+    });
+    let v: serde_json::Value = serde_json::from_str(&raw).unwrap_or_else(|e| {
+        eprintln!("vidid-genesis: snapshot marker parse: {e}");
+        std::process::exit(2);
+    });
+    let height = v["height"].as_u64().unwrap_or_else(|| {
+        eprintln!("vidid-genesis: snapshot marker: missing height");
+        std::process::exit(2);
+    });
+    let root_hex = v["root"].as_str().unwrap_or_else(|| {
+        eprintln!("vidid-genesis: snapshot marker: missing root");
+        std::process::exit(2);
+    });
+    let env_hex = v["envelope"].as_str().unwrap_or_else(|| {
+        eprintln!("vidid-genesis: snapshot marker: missing envelope");
+        std::process::exit(2);
+    });
+    let env = unhex(env_hex).unwrap_or_else(|e| {
+        eprintln!("vidid-genesis: snapshot marker envelope hex: {e}");
+        std::process::exit(2);
+    });
+    let root_raw = unhex(root_hex).unwrap_or_else(|e| {
+        eprintln!("vidid-genesis: snapshot marker root hex: {e}");
+        std::process::exit(2);
+    });
+    let root: [u8; 32] = root_raw.try_into().unwrap_or_else(|_| {
+        eprintln!("vidid-genesis: snapshot marker root not 32B");
+        std::process::exit(2);
+    });
     // D4: the pinned checkpoint header facts bind the tail catch-up. Required
     // since the catch-up landed: without them the tail's first block has no
     // parent to bind to and the retarget schedule has no carry-in.
     let anchor_v = &v["anchor"];
-    let anchor_hash_hex = anchor_v["hash"]
-        .as_str()
-        .unwrap_or_else(|| panic!("snapshot marker: missing anchor.hash (checkpoint header hash)"));
-    let anchor_ts = anchor_v["ts"]
-        .as_u64()
-        .unwrap_or_else(|| panic!("snapshot marker: missing anchor.ts (checkpoint header ts)"));
-    let anchor_bits = anchor_v["bits"]
-        .as_u64()
-        .unwrap_or_else(|| panic!("snapshot marker: missing anchor.bits (checkpoint header bits)"))
-        as u8;
-    let anchor_hash_raw =
-        unhex(anchor_hash_hex).unwrap_or_else(|e| panic!("snapshot marker anchor hash hex: {e}"));
-    let anchor_hash: [u8; 32] = anchor_hash_raw
-        .try_into()
-        .unwrap_or_else(|_| panic!("snapshot marker anchor hash not 32B"));
+    let anchor_hash_hex = anchor_v["hash"].as_str().unwrap_or_else(|| {
+        eprintln!("vidid-genesis: snapshot marker: missing anchor.hash (checkpoint header hash)");
+        std::process::exit(2);
+    });
+    let anchor_ts = anchor_v["ts"].as_u64().unwrap_or_else(|| {
+        eprintln!("vidid-genesis: snapshot marker: missing anchor.ts (checkpoint header ts)");
+        std::process::exit(2);
+    });
+    let anchor_bits = anchor_v["bits"].as_u64().unwrap_or_else(|| {
+        eprintln!("vidid-genesis: snapshot marker: missing anchor.bits (checkpoint header bits)");
+        std::process::exit(2);
+    }) as u8;
+    let anchor_hash_raw = unhex(anchor_hash_hex).unwrap_or_else(|e| {
+        eprintln!("vidid-genesis: snapshot marker anchor hash hex: {e}");
+        std::process::exit(2);
+    });
+    let anchor_hash: [u8; 32] = anchor_hash_raw.try_into().unwrap_or_else(|_| {
+        eprintln!("vidid-genesis: snapshot marker anchor hash not 32B");
+        std::process::exit(2);
+    });
     // the face is the authority: re-derive hash/ts/bits from it and require
     // the stored triple to agree (tampered marker fields fail loudly here)
-    let a_face_hex = anchor_v["face"]
-        .as_str()
-        .unwrap_or_else(|| panic!("snapshot marker: missing anchor.face"));
-    let a_face_raw =
-        unhex(a_face_hex).unwrap_or_else(|e| panic!("snapshot marker anchor face hex: {e}"));
-    let carrier = decode_block_v03(&a_face_raw)
-        .unwrap_or_else(|e| panic!("snapshot marker anchor face decode: {e}"));
-    let face_hash =
-        block_hash_v03(&carrier).unwrap_or_else(|e| panic!("snapshot marker anchor face hash: {e}"));
+    let a_face_hex = anchor_v["face"].as_str().unwrap_or_else(|| {
+        eprintln!("vidid-genesis: snapshot marker: missing anchor.face");
+        std::process::exit(2);
+    });
+    let a_face_raw = unhex(a_face_hex).unwrap_or_else(|e| {
+        eprintln!("vidid-genesis: snapshot marker anchor face hex: {e}");
+        std::process::exit(2);
+    });
+    let carrier = decode_block_v03(&a_face_raw).unwrap_or_else(|e| {
+        eprintln!("vidid-genesis: snapshot marker anchor face decode: {e}");
+        std::process::exit(2);
+    });
+    let face_hash = block_hash_v03(&carrier).unwrap_or_else(|e| {
+        eprintln!("vidid-genesis: snapshot marker anchor face hash: internal invariant ({e})");
+        std::process::exit(2);
+    });
     if face_hash != anchor_hash
         || carrier.header.ts != anchor_ts
         || carrier.header.bits != anchor_bits
@@ -2367,6 +2474,9 @@ fn pruned_compact_if_due(
     if cut == 0 {
         return false; // nothing below the retention window yet
     }
+    // the zero-denominator face is "unbounded" (u64::MAX), not a div-by-zero
+    // guard — checked_div's Option shape does not map onto it
+    #[allow(clippy::manual_checked_ops)]
     let frac_bytes = if frac_den == 0 {
         u64::MAX
     } else {
@@ -3415,6 +3525,7 @@ fn replay_binding_audit_note_boot() {
 }
 
 /// Test/ops face for the report-only counters.
+#[cfg(test)]
 fn replay_binding_audit_counts() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     (
@@ -3777,6 +3888,9 @@ fn commit_row(
 /// the lock, the state transition without it, GPU recompute LAST (contract §6 —
 /// the most expensive gate runs only after every cheap rejection has passed),
 /// and the commit under the lock again.
+// the signature mirrors the node's real inputs (rpc/gossip/wal/metrics faces);
+// regrouping would churn every consensus call site for no behavioral gain
+#[allow(clippy::too_many_arguments)]
 fn accept_block(
     b: &BlockV03,
     chain: &Arc<Mutex<Chain>>,
@@ -3888,6 +4002,7 @@ fn skip_gpu_env() -> bool {
 ///   [`Chain::pack_reports`] — extraction is read-only and NEVER alters the
 ///   verdict path: an absent or unverifiable claim is a silent skip (the
 ///   observation face is not the enforcement face).
+///
 /// 34zV2 (V4): the typed gpu_recompute outcome — this boundary is never
 /// string-matched downstream.
 /// - [`VerifyOutcome::FinalReject`] carries the pinned legacy text of an
@@ -3904,6 +4019,9 @@ enum VerifyOutcome {
     Pending(String),
 }
 
+// the committee face's full input surface; regrouping would churn the verify
+// call sites for no behavioral gain
+#[allow(clippy::too_many_arguments)]
 fn gpu_recompute(
     b: &BlockV03,
     miner_rpc: &str,
@@ -4138,6 +4256,7 @@ fn gpu_recompute(
 /// - `Reject(err)`: signature verified AND ok=false — a final, attributable
 ///   rejection carrying the pinned legacy text.
 /// - `Unsigned`: no `sig` on the response — no vote in committee mode.
+///
 /// A signature that fails to verify (or a pk that does not bind to the hit's
 /// miner) is a typed FINAL reject, not a missing vote: an endpoint that
 /// claims a key must stand behind its verdict.
@@ -4513,6 +4632,7 @@ fn fold_pack_reports(c: &mut Chain, obs: Vec<PackObservation>, h: u64) {
 /// V2-3 endpoint chain (pure, unit-tested): hit-carried primary, the
 /// configured fallback, then the pool extras — deduped in first-occurrence
 /// order (an endpoint that is both primary and fallback gets tried once).
+#[cfg(test)]
 fn verify_endpoints(
     hit_verify_rpc: Option<&str>,
     miner_rpc: &str,
@@ -4679,7 +4799,10 @@ fn rpc_call_verify(addr: &str, req: &serde_json::Value) -> Result<serde_json::Va
     let s = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
     s.set_read_timeout(Some(Duration::from_secs(quiet)))
         .map_err(|e| format!("rpc {addr}: set read timeout: {e}"))?;
-    let line = serde_json::to_string(req).unwrap();
+    let line = serde_json::to_string(req).unwrap_or_else(|e| {
+        eprintln!("vidid-genesis: verify rpc: serialize request: internal invariant ({e})");
+        std::process::exit(2);
+    });
     let mut w = &s;
     writeln!(w, "{line}").map_err(|e| format!("rpc send: {e}"))?;
     let mut r = BufReader::new(s);
@@ -4721,6 +4844,10 @@ fn rpc_call_verify(addr: &str, req: &serde_json::Value) -> Result<serde_json::Va
 }
 
 // ---------------- gossip transport (framed) ----------------
+
+/// Ordering-side fan table: (peer addr, writer) for every live gossip
+/// connection — shared by [`GossipCtx`] and [`FanGuard`].
+type FanTable = Arc<Mutex<Vec<(SocketAddr, Arc<Mutex<TcpStream>>)>>>;
 
 /// Shared node context for the rpc surface and both gossip sides. Writes are
 /// always serialized through the per-connection writer mutexes so frames can
@@ -4767,7 +4894,7 @@ struct GossipCtx {
     /// follower side: the single ordering uplink writer
     uplink: Arc<Mutex<Option<Arc<Mutex<TcpStream>>>>>,
     /// ordering side: (peer addr, writer) for every live gossip connection
-    fans: Arc<Mutex<Vec<(SocketAddr, Arc<Mutex<TcpStream>>)>>>,
+    fans: FanTable,
     /// E5 {"status"} only: the gossip bind address when this mode binds one
     /// (solo/follower never do -> None). Read-only projection, never mutated.
     gossip_addr: Option<String>,
@@ -4794,7 +4921,7 @@ struct GossipCtx {
 /// RAII fan registration (GEN-8): the slot exists exactly as long as the
 /// connection thread — clean exit and panic unwind both release it.
 struct FanGuard {
-    fans: Arc<Mutex<Vec<(SocketAddr, Arc<Mutex<TcpStream>>)>>>,
+    fans: FanTable,
     peer: SocketAddr,
 }
 
@@ -4867,7 +4994,10 @@ fn read_face_at_offset(data: &Path, offset: u64) -> Result<Vec<u8>, String> {
     if pre[0..4] != tnet_core::ledger_vldg::LEDGER_MAGIC {
         return Err(format!("ledger record magic mismatch at offset {offset}"));
     }
-    let face_len = u64::from_le_bytes(pre[6..14].try_into().expect("len is 8B")) as usize;
+    let face_len = u64::from_le_bytes(pre[6..14].try_into().unwrap_or_else(|_| {
+        eprintln!("vidid-genesis: ledger prefix len is not 8B — internal invariant");
+        std::process::exit(2);
+    })) as usize;
     let rest_len = tnet_core::ledger_vldg::RECORD_FIXED + face_len - 14;
     let mut rest = vec![0u8; rest_len];
     f.read_exact(&mut rest)
@@ -4904,10 +5034,12 @@ fn push_body_cache(c: &mut Chain, height: u64, face: Vec<u8>) {
     }
     c.body_cache.push_back((height, face));
     while c.body_cache.len() as u64 > TAIL_WINDOW {
-        let (ph, popped) = c
-            .body_cache
-            .pop_front()
-            .expect("cache holds TAIL_WINDOW+1 faces at the pop");
+        let (ph, popped) = c.body_cache.pop_front().unwrap_or_else(|| {
+            eprintln!(
+                "vidid-genesis: body cache pop: internal invariant (TAIL_WINDOW+1 faces held)"
+            );
+            std::process::exit(2);
+        });
         // 34z-24: do NOT count this record now — the cache holds exactly
         // TAIL_WINDOW faces, so the popped record sits exactly AT the cut
         // (h == tip − 128) and the boot predicate `h < cut` excludes it.
@@ -5845,8 +5977,8 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
                         Err(_) => (None, None),
                     };
                 let mut doomed: Vec<[u8; 32]> = Vec::new();
-                for j in lo..prefix.len() {
-                    keep.push(prefix[j].clone());
+                for tx in prefix.iter().skip(lo) {
+                    keep.push(tx.clone());
                     match template_transition(
                         &c, &view, h, prev, bits as u8, miner, &keep, &seals, &vouches,
                     ) {
@@ -5864,7 +5996,7 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
                             // an operator-visible rope (the submission-side
                             // loud face lands in admit_tx_locked, 刀-B).
                             println!("template: doomed h={h}: {e}");
-                            if let Ok(id) = tx_id_v03(&prefix[j]) {
+                            if let Ok(id) = tx_id_v03(tx) {
                                 doomed.push(id);
                             }
                         }
@@ -6709,7 +6841,15 @@ fn catchup_apply(ctx: &GossipCtx, blocks: &[BlockV03]) {
             eprintln!(
                 "gossip: catch-up window h={}..={} rejected by header relay: {error:?} — refusing (fail-closed)",
                 blocks[0].header.height,
-                blocks.last().unwrap().header.height
+                blocks
+                    .last()
+                    .unwrap_or_else(|| {
+                        eprintln!(
+                            "vidid-genesis: catch-up batch: internal invariant (non-empty batch)"
+                        );
+                        std::process::exit(2);
+                    })
+                    .header.height
             );
             send_tip(ctx);
             return;
@@ -6727,7 +6867,15 @@ fn catchup_apply(ctx: &GossipCtx, blocks: &[BlockV03]) {
              observability blind spot); falling back to seeded replay with \
              intrinsic header checks + checkpoint-root assertions",
             blocks[0].header.height,
-            blocks.last().unwrap().header.height
+            blocks
+                .last()
+                .unwrap_or_else(|| {
+                    eprintln!(
+                        "vidid-genesis: catch-up batch: internal invariant (non-empty batch)"
+                    );
+                    std::process::exit(2);
+                })
+                .header.height
         );
     }
     if !gated {
@@ -6928,9 +7076,7 @@ fn follower_on_tip(ctx: &GossipCtx, p_h: u64, p_hash: [u8; 32]) {
     };
     if p_h > my_h {
         send_get(ctx, my_h + 1);
-    } else if p_h == my_h && p_hash != my_hash {
-        send_get(ctx, 1);
-    } else if p_h < my_h {
+    } else if (p_h == my_h && p_hash != my_hash) || p_h < my_h {
         send_get(ctx, 1);
     }
 }
@@ -6978,11 +7124,29 @@ fn follower_on_blks(ctx: &GossipCtx, blocks: Vec<BlockV03>) {
                          one-epoch observability blind spot); falling back to full \
                          acceptance",
                         blocks[0].header.height,
-                        blocks.last().unwrap().header.height
+                        blocks
+                            .last()
+                            .unwrap_or_else(|| {
+                                eprintln!(
+                                    "vidid-genesis: header gate: internal invariant (non-empty batch)"
+                                );
+                                std::process::exit(2);
+                            })
+                            .header.height
                     );
                 } else {
                     eprintln!("gossip: header-first gate rejected batch h={}..={}: {e:?} — refusing (fail-closed)",
-                        blocks[0].header.height, blocks.last().unwrap().header.height);
+                        blocks[0].header.height,
+                        blocks
+                            .last()
+                            .unwrap_or_else(|| {
+                                eprintln!(
+                                    "vidid-genesis: header gate: internal invariant (non-empty batch)"
+                                );
+                                std::process::exit(2);
+                            })
+                            .header.height
+                    );
                     // E4: the gate's typed refusal carries the fault class;
                     // E5 books the batch under "other" (it never entered the
                     // per-block accept path, so no per-block reason exists).
@@ -7054,7 +7218,17 @@ fn follower_on_blks(ctx: &GossipCtx, blocks: Vec<BlockV03>) {
     }
     let outcome = {
         let c = lock_ok(&ctx.chain);
-        let common_top = c.tip_height().min(blocks.last().unwrap().header.height);
+        let common_top = c.tip_height().min(
+            blocks
+                .last()
+                .unwrap_or_else(|| {
+                    eprintln!(
+                        "vidid-genesis: fork resolution: internal invariant (non-empty batch)"
+                    );
+                    std::process::exit(2);
+                })
+                .header.height,
+        );
         let mut fork: u64 = 0;
         for k in (1..=common_top).rev() {
             let mine = c.hashes[(k - 1) as usize];
@@ -7118,7 +7292,15 @@ fn follower_on_blks(ctx: &GossipCtx, blocks: Vec<BlockV03>) {
                         local_tail,
                         ordering_tail,
                         local_h,
-                        blocks.last().unwrap().header.height,
+                        blocks
+                            .last()
+                            .unwrap_or_else(|| {
+                                eprintln!(
+                                    "vidid-genesis: fork plan: internal invariant (non-empty batch)"
+                                );
+                                std::process::exit(2);
+                            })
+                            .header.height,
                     )
                 }
                 Err(PlanError::TooDeep { depth }) => Outcome::Keep(format!(
@@ -10087,14 +10269,37 @@ fn main() {
     let mut args = raw_args.into_iter();
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--data" => data = PathBuf::from(args.next().unwrap()),
-            "--peer" => peers.push(args.next().unwrap()),
-            "--rpc" => rpc_addr = args.next().unwrap(),
+            "--data" => {
+                data = PathBuf::from(args.next().unwrap_or_else(|| {
+                    eprintln!("vidid-genesis: --data requires a value");
+                    std::process::exit(2);
+                }))
+            }
+            "--peer" => {
+                peers.push(args.next().unwrap_or_else(|| {
+                    eprintln!("vidid-genesis: --peer requires a value");
+                    std::process::exit(2);
+                }))
+            }
+            "--rpc" => {
+                rpc_addr = args.next().unwrap_or_else(|| {
+                    eprintln!("vidid-genesis: --rpc requires a value");
+                    std::process::exit(2);
+                })
+            }
             "--gossip" => {
-                gossip_addr = args.next().unwrap();
+                gossip_addr = args.next().unwrap_or_else(|| {
+                    eprintln!("vidid-genesis: --gossip requires a value");
+                    std::process::exit(2);
+                });
                 gossip_given = true;
             }
-            "--miner-rpc" => miner_rpc = args.next().unwrap(),
+            "--miner-rpc" => {
+                miner_rpc = args.next().unwrap_or_else(|| {
+                    eprintln!("vidid-genesis: --miner-rpc requires a value");
+                    std::process::exit(2);
+                })
+            }
             // V2-3: extra verify endpoints, comma-separated, walked in order
             // after the primary/--miner-rpc on transport failures. Optional —
             // absent means today's two-endpoint behavior (wire compat).
@@ -10235,22 +10440,32 @@ fn main() {
                 }
                 std::process::exit(0);
             }
-            x => panic!("unknown arg {x}"),
+            x => {
+                eprintln!("vidid-genesis: unknown arg {x}");
+                std::process::exit(2);
+            }
         }
     }
-    let mode = mode
-        .unwrap_or_else(|| panic!("--mode is mandatory: ordering|follower|solo|archive|pruned"));
+    let mode = mode.unwrap_or_else(|| {
+        eprintln!("vidid-genesis: --mode is mandatory: ordering|follower|solo|archive|pruned");
+        std::process::exit(2);
+    });
     if selftest {
         run_selftest();
         return;
     }
     if mode == Mode::Follower && peers.len() != 1 {
-        panic!("follower mode requires exactly one --peer (the ordering point)");
+        eprintln!("vidid-genesis: follower mode requires exactly one --peer (the ordering point)");
+        std::process::exit(2);
     }
     if mode == Mode::Solo && !peers.is_empty() {
-        panic!("solo mode refuses --peer (single-machine ordering point)");
+        eprintln!("vidid-genesis: solo mode refuses --peer (single-machine ordering point)");
+        std::process::exit(2);
     }
-    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&data).unwrap_or_else(|e| {
+        eprintln!("vidid-genesis: create data dir {}: {e}", data.display());
+        std::process::exit(2);
+    });
     let skip_gpu = skip_gpu_env();
     if skip_gpu {
         eprintln!(
@@ -10416,7 +10631,10 @@ fn main() {
 }
 
 fn run_selftest() {
-    let anchor = genesis_anchor().unwrap();
+    let anchor = genesis_anchor().unwrap_or_else(|e| {
+        eprintln!("vidid-genesis: selftest: genesis anchor build failed: {e}");
+        std::process::exit(2);
+    });
     assert_eq!(
         hexs(&anchor),
         // 34j-B2: the state tree gained the three GovParams leaves, so the

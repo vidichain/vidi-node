@@ -256,6 +256,8 @@ fn wire_to_state(w: StateWire) -> Result<StateV03, String> {
             .collect::<Result<std::collections::BTreeMap<[u8; 33], u64>, String>>()
             .map_err(|e: String| format!("{what}: {e}"))
     }
+    // field-by-field reconstruction: each map33 is its own fail-closed face
+    #[allow(clippy::field_reassign_with_default)]
     let mut st = StateV03::default();
     st.balances = map33(w.balances, "balances")?;
     st.locked = map33(w.locked, "locked")?;
@@ -474,10 +476,14 @@ pub fn decode_snapshot(
 /// (last piece short) plus the per-chunk sha256 manifest in index order.
 /// Pure: no cap checks (count/size are the verbs' job); degenerate inputs
 /// are typed errors.
+///
+/// The split face: (chunks, per-chunk sha256 ids).
+pub type ChunkedEnvelope = (Vec<Vec<u8>>, Vec<[u8; 32]>);
+
 pub fn chunk_envelope(
     env: &[u8],
     chunk_size: usize,
-) -> Result<(Vec<Vec<u8>>, Vec<[u8; 32]>), String> {
+) -> Result<ChunkedEnvelope, String> {
     if chunk_size == 0 {
         return Err("chunk size 0".into());
     }

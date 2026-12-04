@@ -301,8 +301,8 @@ pub fn state_leaves(st: &StateV03) -> Vec<[u8; 32]> {
 }
 
 /// The PRE-P2 leaf sequence: zero-value BALANCES leaves INCLUDED. Audit-only
-/// mirror of [`state_root_v03_legacy`] — the root-equality test pins the
-/// mirror against it. Never change its inputs.
+/// mirror of [`tnet_core::state_v03::state_root_v03_legacy`] — the
+/// root-equality test pins the mirror against it. Never change its inputs.
 pub fn state_leaves_legacy(st: &StateV03) -> Vec<[u8; 32]> {
     let mut leaves: Vec<[u8; 32]> = Vec::new();
     for (addr, bal) in &st.balances {

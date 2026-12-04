@@ -33,8 +33,9 @@
 //! > real traffic ever demands a reshape.
 //!
 //! REJECT VOCABULARY: variant names mirror the node's acceptance path in
-//! order of checking (`accept_phase1` + `state_transition` + `gpu_recompute`
-//! + commit continuity re-check, and the tx pool / template faces). `Other`
+//! order of checking (`accept_phase1` + `state_transition` +
+//! `gpu_recompute` + commit continuity re-check, and the tx pool /
+//! template faces). `Other`
 //! exists on both enums so the wiring can count an unforeseen reason instead
 //! of dropping it — every rejection should land in SOME bucket.
 //!

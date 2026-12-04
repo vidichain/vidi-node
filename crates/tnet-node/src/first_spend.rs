@@ -23,6 +23,7 @@
 //! - `first_pk` absent: resolve via the in-block overlay first, then the
 //!   caller's pre-block registry; neither hit fails closed (SPEC-3), the same
 //!   verdict `apply_tx` reaches for the same block shape.
+//!
 //! Reverse order (the no-pk spend BEFORE the registering tx) is rejected here
 //! exactly like `advance_block_v03` rejects it — order fidelity is the fix.
 
@@ -81,9 +82,8 @@ pub fn verify_block_tx_signatures(
     let threads = std::thread::available_parallelism()
         .map(std::num::NonZero::get)
         .unwrap_or(1)
-        .min(8)
-        .max(1)
-        .min(resolved.len().max(1));
+        .min(resolved.len().max(1))
+        .clamp(1, 8);
     // div_ceil with a floor of 1: an empty block yields one empty chunk and
     // an Ok verdict without ever calling chunks() with zero.
     let chunk_size = resolved.len().div_ceil(threads).max(1);

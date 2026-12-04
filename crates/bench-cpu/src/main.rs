@@ -784,8 +784,7 @@ fn sc_sig_verify_32() -> Stats {
     let threads = std::thread::available_parallelism()
         .map(std::num::NonZero::get)
         .unwrap_or(1)
-        .min(8)
-        .max(1);
+        .clamp(1, 8);
     let registered: BTreeMap<[u8; 33], Vec<u8>> = BTreeMap::new();
     let samples = run_iters(20, 300, || {
         black_box(verify_block_tx_signatures(&registered, &txs).is_ok());
