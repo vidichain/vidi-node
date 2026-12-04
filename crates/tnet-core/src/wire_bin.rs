@@ -132,7 +132,7 @@ impl<'a> Reader<'a> {
         crate::tx::addr_valid(&s).map_err(BinError)?;
         Ok(s)
     }
-    pub(crate) fn to_field(&mut self) -> R<String> {
+    pub(crate) fn read_to_field(&mut self) -> R<String> {
         match self.u8("to flag")? {
             0x00 => Ok(String::new()),
             0x01 => self.addr("to"),
@@ -225,7 +225,7 @@ pub fn decode_tx(buf: &[u8]) -> R<Tx> {
         v => return Err(BinError(format!("bad tx kind {v}"))),
     };
     let from = r.pk()?;
-    let to = r.to_field()?;
+    let to = r.read_to_field()?;
     let amount = r.varint("amount")?;
     let nonce = r.varint("nonce")?;
     let sig = r.sig()?;

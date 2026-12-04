@@ -14,7 +14,7 @@
 //! - block hash = sha256(canonical KV-LF) (lib.rs)
 //! - tx_id = sha256(canonical_with_sig) (tx.rs)
 //! - signatures = canonical_preimage bytes (tx.rs, scheme-bound; see keys::scheme_lens)
-//! so changing the wire encoding changes no hash, signature, or chain continuity.
+//!   so changing the wire encoding changes no hash, signature, or chain continuity.
 //!
 //! Dual-read migration: deserialization accepts hex (legacy ledgers, old nodes) or
 //! base64 (new wire format), always normalized to hex internally. Discriminator:

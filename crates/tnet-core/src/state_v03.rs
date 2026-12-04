@@ -736,6 +736,7 @@ impl StateV03 {
     /// really applied — has never executed against the shipped constant,
     /// and launch day must not be its first run. Not a relaxation:
     /// `gov_active = false` refuses with the exact production text.
+    #[allow(dead_code)] // launch-day rehearsal face: must compile today, runs when gov activates (see doc)
     fn apply_tx_with_gov_verdict(
         &mut self,
         h: u64,

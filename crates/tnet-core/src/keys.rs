@@ -161,6 +161,7 @@ pub fn sk_load(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
 /// - Linux/macOS: any group/other rwx bit set
 /// - Windows: the ACL grants access to a group wider than the owner
 ///   (Everyone / BUILTIN Users / Authenticated Users)
+///
 /// A world-readable ML-DSA secret key must refuse to load - fail-closed.
 pub fn sk_permissions_ok(path: &std::path::Path) -> Result<(), String> {
     #[cfg(unix)]
@@ -231,6 +232,7 @@ pub fn seed_random() -> Vec<u8> {
 }
 
 pub fn addr_of_sk(sk: &[u8]) -> Result<(String, Vec<u8>), String> {
+    reject_all_zero(sk).map_err(|e| e.to_string())?;
     let arr = Zeroizing::new(
         <[u8; SK_LEN]>::try_from(sk)
             .map_err(|_| SignError::BadSecretKey("byte length is not SK_LEN"))?,
@@ -269,11 +271,24 @@ impl From<SignError> for String {
     }
 }
 
+/// fips204 PANICS (an internal assert, not a typed error) on an all-zero
+/// key inside `PrivateKey::try_from_bytes` — the guard refuses that shape
+/// first so the typed error path stays reachable for EVERY hostile key
+/// shape (34zP95; found by the P92 all-zero keyfile pin).
+fn reject_all_zero(sk: &[u8]) -> Result<(), SignError> {
+    if sk.iter().all(|&b| b == 0) {
+        Err(SignError::BadSecretKey("all-zero secret key refused"))
+    } else {
+        Ok(())
+    }
+}
+
 /// Deterministic ML-DSA signing (FIPS 204 Algorithm 2 with rnd = 0^32): the
 /// same secret key and message always produce the same signature bytes, so
 /// block hashes are cross-machine reproducible. No RNG, no randomness reuse.
 /// Signs under the NETWORK-derived v0.3 context — see [`CTX_V03`].
 pub fn sign(sk: &[u8], msg: &[u8]) -> Result<Vec<u8>, String> {
+    reject_all_zero(sk).map_err(|e| e.to_string())?;
     let arr = Zeroizing::new(
         <[u8; SK_LEN]>::try_from(sk)
             .map_err(|_| SignError::BadSecretKey("byte length is not SK_LEN"))?,
@@ -291,6 +306,7 @@ pub fn sign(sk: &[u8], msg: &[u8]) -> Result<Vec<u8>, String> {
 /// (vidi-index / vidi-sdk legacy builders / the v0.2 test fixtures). Never
 /// use it for anything the v0.3 network accepts.
 pub fn sign_v02(sk: &[u8], msg: &[u8]) -> Result<Vec<u8>, String> {
+    reject_all_zero(sk).map_err(|e| e.to_string())?;
     let arr = Zeroizing::new(
         <[u8; SK_LEN]>::try_from(sk)
             .map_err(|_| SignError::BadSecretKey("byte length is not SK_LEN"))?,
@@ -308,6 +324,7 @@ pub fn sign_v02(sk: &[u8], msg: &[u8]) -> Result<Vec<u8>, String> {
 /// producing blocks, the wallet exits non-zero. `pk` is passed in (the caller
 /// already holds it) — never re-derived here.
 pub fn sign_checked(sk: &[u8], pk: &[u8], msg: &[u8]) -> Result<Vec<u8>, SignError> {
+    reject_all_zero(sk)?;
     let arr = Zeroizing::new(
         <[u8; SK_LEN]>::try_from(sk)
             .map_err(|_| SignError::BadSecretKey("byte length is not SK_LEN"))?,
@@ -1206,5 +1223,34 @@ mod verify_receipt_tests {
         assert!(p.starts_with(DOM_VERIFY_RECEIPT_V1));
         assert!(!p.starts_with(DOM_VR_SIG_V1));
         assert!(!p.starts_with(DOM_PACK_REPORT_V1));
+    }
+}
+
+#[cfg(test)]
+mod all_zero_key_tests {
+    use super::*;
+
+    /// 34zP95 — the all-zero secret-key shape must be refused TYPED by
+    /// every entry face: fips204 panics on it inside try_from_bytes, so
+    /// without the guard the typed error path was unreachable for this
+    /// hostile shape (found by the P92 wallet pin, exit 101 → typed).
+    #[test]
+    fn all_zero_secret_key_is_refused_typed_everywhere() {
+        let zero = vec![0u8; SK_LEN];
+        let e = addr_of_sk(&zero).unwrap_err();
+        assert!(e.contains("all-zero"), "addr_of_sk: {e}");
+        let e = sign(&zero, b"msg").unwrap_err();
+        assert!(e.contains("all-zero"), "sign: {e}");
+        let e = sign_v02(&zero, b"msg").unwrap_err();
+        assert!(e.contains("all-zero"), "sign_v02: {e}");
+        let e = sign_checked(&zero, &[0x01u8; 33], b"msg").unwrap_err();
+        match e {
+            SignError::BadSecretKey(m) => assert!(m.contains("all-zero"), "{m}"),
+            other => panic!("expected BadSecretKey, got {other:?}"),
+        }
+        // a NON-zero key of the right length must still load (the guard is
+        // shape-only, not a new restriction on honest keys)
+        let (sk, _pk) = keypair_from_seed(&[7u8; 32]);
+        assert!(addr_of_sk(&sk).is_ok(), "an honest key still loads");
     }
 }

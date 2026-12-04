@@ -343,6 +343,7 @@ pub enum BatchOp {
 /// PROPOSE names the target parameter (a [`crate::gov`] id) and its new
 /// value; VOTE names the proposal (= the PROPOSE tx_id) and the direction.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)] // the wire/audit face is a fixed layout; boxing the evidence variant would move bytes
 pub enum GovOp {
     Propose { param_id: u8, new_value: u16 },
     Vote { proposal_id: [u8; 32], yes: bool },
@@ -1371,6 +1372,7 @@ pub fn verify_vouch(v: &VouchV03, pk: &[u8]) -> Result<bool, String> {
 /// 4. every target hash equals the chain's hash at carrying_height - d for
 ///    some d in 1..=[`VOUCH_WINDOW`] (`vouch target not within the window`);
 /// 5. no signer vouches twice (`duplicate vouch signer`).
+///
 /// [`assemble_block`] does NOT run this — it has no registry and no chain;
 /// it only gates on the activation height.
 pub fn check_vouch_set(
@@ -2052,6 +2054,7 @@ pub fn sign_seal(sk: &[u8], pk: &[u8], s: &mut SealV03) -> Result<(), String> {
 }
 
 /// Canonical-chain + registry context (fork-choice boundary, charter §4.4).
+#[allow(clippy::type_complexity)] // the dyn-Fn fields ARE the fork-choice boundary API; aliases would hide the shapes
 pub struct SealCtx<'a> {
     pub current_height: u64,
     /// header hash of the canonical block at height h, None = not on chain
@@ -2113,6 +2116,7 @@ pub struct SealRelease {
 /// Full aggregation-seal validation (§4.2 acceptance table). Any failure rejects
 /// the seal SINGLY except the double-seal case, which returns the evidence for
 /// slashing AND rejects the seal.
+#[allow(clippy::large_enum_variant)] // acceptance-table verdict layout is fixed; boxing would move the evidence bytes
 pub enum SealVerdict {
     Valid(SealRelease),
     Reject(String),
