@@ -41,6 +41,23 @@ re-runnable — it is not trustless.
 
 ## Operating the node (vidid-genesis)
 
+### Quickstart: a scratch node in one minute
+
+```sh
+cargo build -p tnet-node --bin vidid-genesis
+# CPU-only test gate — a solo chain with no GPU verifier attached:
+TN_TEST_SKIP_GPU=1 vidid-genesis --mode solo --data <dir> --rpc 127.0.0.1:9211
+```
+
+The banner announces the network identity, the genesis anchor
+(`anchor=7b222f342bdc5cef`), and the RPC listen line — that last line is the
+liveness check. `--selftest --mode solo` runs the boot-time self-test
+(`anchor OK`) and exits. For a multi-node mesh, boot an ordering node and
+join followers to it with `--peer` (see `--gossip` below) — the same boot
+line the [`vidi-wallet/`](../vidi-wallet/) and [`vidi-sdk/`](../vidi-sdk/)
+quickstarts use. The flag and environment tables below are the full
+operating surface.
+
 Boot flags (each takes a value unless noted):
 
 | flag | meaning |
@@ -78,7 +95,8 @@ Datadir layout (relative to `--data`):
 The RPC is the same newline-JSON protocol the SDK speaks — `tip` / `acct`
 / `pool` / `submit` / `template` / `status` plus the miner-facing `hit`
 accept verb; see [`vidi-sdk/`](../vidi-sdk/) for a client walkthrough.
-`--help` prints the flag table.
+There is no `--help` flag: an unknown argument is a loud startup panic
+(exit 101) — the flag table above is the authoritative surface.
 
 ## Build and test
 
