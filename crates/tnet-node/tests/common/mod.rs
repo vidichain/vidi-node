@@ -26,6 +26,13 @@
 //! disjoint port spaces; FleetLock arbitrates across processes only and
 //! passes through re-entrant acquires from the holding process.
 
+// This module is #[path]-shared across test targets (tnet-node's own fleet
+// drills, vidi-light's reorg_drill, ...). Each target compiles the WHOLE
+// file but consumes only its own subset, so per-item dead_code here is
+// inclusion noise, not dead weight — every item is exercised by at least
+// one including target. Allow, don't trim.
+#![allow(dead_code)]
+
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::net::TcpListener;
