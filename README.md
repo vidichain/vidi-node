@@ -95,8 +95,11 @@ Datadir layout (relative to `--data`):
 The RPC is the same newline-JSON protocol the SDK speaks — `tip` / `acct`
 / `pool` / `submit` / `template` / `status` plus the miner-facing `hit`
 accept verb; see [`vidi-sdk/`](../vidi-sdk/) for a client walkthrough.
-There is no `--help` flag: an unknown argument is a loud startup panic
-(exit 101) — the flag table above is the authoritative surface.
+There is no `--help` flag: an unknown argument is refused loudly by name
+(`vidid-genesis: unknown arg …`, exit 2) — the flag table above is the
+authoritative surface. (34zP133/P133b correction: the panic face was real
+from Nov 17 until 8cabfbc converted it to this typed refusal; the 34zP125
+rerun that recorded "panic (exit 101)" ran a pre-P95 binary.)
 
 ## Build and test
 
