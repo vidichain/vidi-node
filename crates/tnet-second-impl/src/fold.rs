@@ -86,7 +86,7 @@
 //! outstanding unlocking — driven by send / lock / unlock / batch txs through
 //! `fold_block`, plus the two global faces pool and fee_burned_total.
 //!
-//! OUT (TODO): escrow entries + burn sweep + SPEC-2 conservation identity (the
+//! OUT (tracked): escrow entries + burn sweep + SPEC-2 conservation identity (the
 //! miner coinbase share never touches balances, so the account projection is
 //! unaffected); seal releases / sealed ranges / C3 first-seal registration;
 //! double-seal confiscation and slashing; vouches; dynamic fees

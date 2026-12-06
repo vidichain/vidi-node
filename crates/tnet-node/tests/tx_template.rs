@@ -75,6 +75,8 @@ const GOSSIP_B: &str = "127.0.0.1:19523";
 
 struct NodeProc {
     child: Child,
+    // Log paths stay alive for post-mortem forensics: a failed drill's output
+    // must remain readable after the node is reaped; nothing reads them in-code.
     #[allow(dead_code)]
     stdout_path: PathBuf,
     #[allow(dead_code)]

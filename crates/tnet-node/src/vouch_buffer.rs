@@ -66,11 +66,14 @@ impl VouchBuffer {
     }
 
     /// Buffered count (the `{"vouch"}` response's `buffered` field).
+    // dead_code in the bin target only, same posture as `with_limits` above:
+    // the unit tests consume it; nothing on the bin path reads it yet.
     #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
+    // dead_code in the bin target only, same posture as `with_limits` above.
     #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()

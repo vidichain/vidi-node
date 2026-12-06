@@ -122,6 +122,9 @@ impl Kids {
     fn stdout_of(&self, i: usize) -> String {
         read_file_to_string(&self.nodes[i].stdout_path)
     }
+    // Kept for post-mortem reads of a failed node's stderr: the assertions
+    // in this file only consume `stdout_of`, so this reader stays allow-ed
+    // until a drill needs it.
     #[allow(dead_code)]
     fn stderr_of(&self, i: usize) -> String {
         read_file_to_string(&self.nodes[i].stderr_path)

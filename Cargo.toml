@@ -5,8 +5,8 @@ members = ["crates/tnet-core", "crates/tnet-node", "crates/f1-diff", "crates/ben
 [profile.release]
 opt-level = 3
 
-# vidi-node — node/consensus workspace (vidid-test node + tnet-core consensus
-# library). The wallet CLI lives in the sibling vidi-wallet workspace since
+# vidi-node — node/consensus workspace (vidid-genesis node in tnet-node + the
+# tnet-core consensus library). The wallet CLI lives in the sibling vidi-wallet workspace since
 # 2026-11-16. pow2-pcg64 stays in vidi-kernels and is referenced via a
 # cross-sibling path dependency (valid within this monorepo).
 # vectors/tnet-core KAT (check_target_v2_kat.txt, compile-time include_str!)

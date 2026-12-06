@@ -33,7 +33,7 @@
 //! (pro-rata over `STAKE_PER_BLOCK`) — everything observable in the per-account
 //! balance/nonce/registered projection.
 //!
-//! OUT (TODO, tracked in the repo's F1 progress doc): escrow face (miner coinbase
+//! OUT (tracked in the repo's F1 progress doc): escrow face (miner coinbase
 //! share, burn sweep, SPEC-2 conservation), seal releases / sealed ranges / C3
 //! first-seal registration, double-seal confiscation and slashing, vouches,
 //! signature verification (both sides treat txs as pre-verified — that is the
