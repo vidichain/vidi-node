@@ -17,7 +17,7 @@
 //! the same committee, on every machine, forever. All arithmetic is integer
 //! (u128 accumulation for the total weight — stake sums can exceed u64::MAX
 //! long before a committee is interesting); NO floating point anywhere
-//! (consensus-adjacent integer discipline, CLAUDE.md §2).
+//! (consensus-adjacent integer discipline).
 //!
 //! Algorithm (weight-proportional sampling WITHOUT replacement):
 //! 1. filter `locked >= min_stake`; the BTreeMap already gives address

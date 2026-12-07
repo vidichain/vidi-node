@@ -12,7 +12,7 @@ always agree.
 | # | ledger | sha256 |
 |---|---|---|
 | 1 | run5 `genesis_ledger.vldg` | `6c828d89b676ffc41638989f829e636aab4c0b98913a8e4e9534b17b8509e807` |
-| 2 | G4 replica `genesis_ledger.vldg` (`.local/技术验证/34z50-g4/replica-data/`, 125,584B) | `64c9e70404a18d8845829ecf972c56b836d110d28a7479ab3415ad3c913f4889` |
+| 2 | G4 replica `genesis_ledger.vldg` (replica-node capture, 125,584B) | `64c9e70404a18d8845829ecf972c56b836d110d28a7479ab3415ad3c913f4889` |
 
 Row→source mapping follows chain reach: heights above 44 (the replica
 chain's tip) are run5 rows; the 6/25/27/44 rows match the replica chain;
