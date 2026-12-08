@@ -51,9 +51,9 @@ const RS_EXPECTED: &[(&str, usize)] = &[
     ),
     (
         "vidi-mine/crates/vidi-mine/src/bin/mine_8b_net.rs",
-        13,
+        14,
     ),
-    ("vidi-mine/tools/mine_8b_net_tail.rs", 13),
+    ("vidi-mine/tools/mine_8b_net_tail.rs", 14),
     ("vidi-models/crates/vidi-models/src/main.rs", 1),
     ("vidi-node/crates/tnet-core/src/committee.rs", 1),
     ("vidi-node/crates/tnet-core/src/gov.rs", 1),
@@ -92,7 +92,12 @@ const RS_EXPECTED: &[(&str, usize)] = &[
 /// (8538b55) admits genesis.rs +1 and transport_tls.rs +7 (Q1 policy faces).
 /// E6 RPC TLS (this commit) admits genesis.rs +2, faucet main.rs +1,
 /// vidi-light lib.rs +1, rpc_tls_tests.rs +3 (client-face comparison sites).
-const TOTALS: (usize, usize, usize, usize, usize, usize) = (96, 98, 20, 102, 109, 25);
+/// E6 miner TLS dial (this commit) admits mine_8b_net.rs +1 and
+/// mine_8b_net_tail.rs +1 (the tail's dial_node TLS face reuses the node's
+/// own client_face with the testnet policy — the generated product inherits
+/// the same line from the tail; both files are tracked .rs, so the rs face
+/// gains 2 lines and 2 occurrences in total).
+const TOTALS: (usize, usize, usize, usize, usize, usize) = (98, 100, 20, 104, 111, 25);
 
 fn git(root: &std::path::Path, args: &[&str]) -> String {
     let out = Command::new("git")

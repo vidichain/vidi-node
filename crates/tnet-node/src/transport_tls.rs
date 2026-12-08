@@ -518,7 +518,7 @@ mod tests {
         // client with the RIGHT pin: handshake completes
         let right = client_face(&[server.fingerprint.clone()], "vidi/test").expect("client face");
         let csock = std::net::TcpStream::connect(addr).unwrap();
-        let mut cstream = client_handshake(csock, &right.config).expect("right pin handshakes");
+        let cstream = client_handshake(csock, &right.config).expect("right pin handshakes");
         assert!(!cstream.conn.is_handshaking(), "handshake complete");
 
         // client with a WRONG pin: typed refusal, no session
