@@ -53,6 +53,9 @@ mod snapshot;
 mod cone;
 #[path = "../header_relay.rs"]
 mod header_relay;
+// E6 wave1 (34zW35): gossip-plane TLS 1.3 + pinned peers
+#[path = "../transport_tls.rs"]
+mod transport_tls;
 #[path = "../vouch_buffer.rs"]
 mod vouch_buffer;
 #[path = "../limits.rs"]
@@ -4847,7 +4850,8 @@ fn rpc_call_verify(addr: &str, req: &serde_json::Value) -> Result<serde_json::Va
 
 /// Ordering-side fan table: (peer addr, writer) for every live gossip
 /// connection — shared by [`GossipCtx`] and [`FanGuard`].
-type FanTable = Arc<Mutex<Vec<(SocketAddr, Arc<Mutex<TcpStream>>)>>>;
+type FanWriter = Arc<Mutex<transport_tls::GossipWriter>>;
+type FanTable = Arc<Mutex<Vec<(SocketAddr, FanWriter)>>>;
 
 /// Shared node context for the rpc surface and both gossip sides. Writes are
 /// always serialized through the per-connection writer mutexes so frames can
@@ -4892,7 +4896,12 @@ struct GossipCtx {
     /// startup replay restores the pool (see MempoolWal).
     wal: Arc<MempoolWal>,
     /// follower side: the single ordering uplink writer
-    uplink: Arc<Mutex<Option<Arc<Mutex<TcpStream>>>>>,
+    uplink: Arc<Mutex<Option<Arc<Mutex<transport_tls::GossipWriter>>>>>,
+    /// E6 wave1: gossip-plane TLS server face (None = plaintext mode, the
+    /// testnet default until --tls / the mainnet flip)
+    tls_server: Option<Arc<rustls::ServerConfig>>,
+    /// E6 wave1: client face for outbound dials (None when TLS is off)
+    tls_client: Option<Arc<transport_tls::TlsClientFace>>,
     /// ordering side: (peer addr, writer) for every live gossip connection
     fans: FanTable,
     /// E5 {"status"} only: the gossip bind address when this mode binds one
@@ -4929,7 +4938,7 @@ impl FanGuard {
     fn register(
         ctx: &GossipCtx,
         peer: SocketAddr,
-        writer: Arc<Mutex<TcpStream>>,
+        writer: Arc<Mutex<transport_tls::GossipWriter>>,
     ) -> Self {
         lock_ok(&ctx.fans).push((peer, writer));
         Self {
@@ -5310,13 +5319,13 @@ fn block_face_response(data: &Path, c: &Chain, h: u64) -> serde_json::Value {
     }
 }
 
-fn send_frame(w: &mut TcpStream, mtype: u8, payload: &[u8]) -> Result<(), String> {
+fn send_frame<W: Write>(w: &mut W, mtype: u8, payload: &[u8]) -> Result<(), String> {
     let f = frame(mtype, payload);
     w.write_all(&f).map_err(|e| format!("frame send: {e}"))
 }
 
 /// Read exactly one frame. `Ok(None)` = read timeout (idle), not an error.
-fn recv_frame(r: &mut BufReader<TcpStream>) -> Result<Option<(u8, Vec<u8>)>, String> {
+fn recv_frame<R: Read>(r: &mut BufReader<R>) -> Result<Option<(u8, Vec<u8>)>, String> {
     let mut lenb = [0u8; 4];
     match r.read_exact(&mut lenb) {
         Ok(()) => {}
@@ -5354,16 +5363,16 @@ fn recv_frame(r: &mut BufReader<TcpStream>) -> Result<Option<(u8, Vec<u8>)>, Str
 /// pipelined frame survives; a locally-dropped BufReader would silently
 /// swallow it (the batch-6 handshake-pipelining fix, regression-tested).
 fn gossip_handshake(
-    sock: &mut TcpStream,
+    mut io: transport_tls::GossipLink,
     my_role: u8,
-) -> Result<(BufReader<TcpStream>, u64, u8, u8), String> {
+) -> Result<(BufReader<transport_tls::GossipLink>, u64, u8, u8), String> {
     send_frame(
-        sock,
+        &mut io,
         MSG_HELLO,
         &hello_encode(CHAIN_ID_TESTNET, PROTOCOL_VERSION, my_role),
     )?;
-    let _ = sock.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
-    let mut r = BufReader::new(sock.try_clone().map_err(|e| format!("clone: {e}"))?);
+    let _ = io.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+    let mut r = BufReader::new(io);
     let (mtype, payload) =
         recv_frame(&mut r)?.ok_or_else(|| "hello handshake timed out".to_string())?;
     if mtype != MSG_HELLO {
@@ -6102,7 +6111,11 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
 /// HIT -> full acceptance (then Blk broadcast on success, NAK on failure);
 /// everything else ignored loudly. Followers never process Hits and never
 /// originate Blocks — Hit/Blk separation is the h=15 fork root-cause fix.
-fn ordering_conn_loop(mut r: BufReader<TcpStream>, peer: SocketAddr, ctx: GossipCtx) {
+fn ordering_conn_loop(
+    mut r: BufReader<transport_tls::GossipLink>,
+    peer: SocketAddr,
+    ctx: GossipCtx,
+) {
     // The reader arrives from gossip_handshake (batch-6 pipelining fix: it may
     // already hold frames sent inside the handshake's TCP segment). The idle
     // timeout lives on the socket both faces share.
@@ -6128,7 +6141,7 @@ fn ordering_conn_loop(mut r: BufReader<TcpStream>, peer: SocketAddr, ctx: Gossip
                     tip_payload(&c)
                 };
                 let mut w = lock_ok(&my_writer);
-                let _ = send_frame(&mut w, MSG_TIP, &p);
+                let _ = send_frame(&mut *w, MSG_TIP, &p);
             }
             MSG_GET => {
                 let from = read_varint(&payload, &mut 0usize, "GET height").unwrap_or(0);
@@ -6186,11 +6199,11 @@ fn ordering_conn_loop(mut r: BufReader<TcpStream>, peer: SocketAddr, ctx: Gossip
                 let mut w = lock_ok(&my_writer);
                 match answer {
                     Some(p) => {
-                        let _ = send_frame(&mut w, MSG_BLKS, &p);
+                        let _ = send_frame(&mut *w, MSG_BLKS, &p);
                     }
                     None => {
                         let _ = send_frame(
-                            &mut w,
+                            &mut *w,
                             MSG_NAK,
                             nak_reason.unwrap_or(b"height beyond tip"),
                         );
@@ -6213,7 +6226,7 @@ fn ordering_conn_loop(mut r: BufReader<TcpStream>, peer: SocketAddr, ctx: Gossip
                             println!("hit relay rejected h={} err={e}", b.header.height);
                             let mut w = lock_ok(&my_writer);
                             let _ = send_frame(
-                                &mut w,
+                                &mut *w,
                                 MSG_NAK,
                                 format!("accept failed: {e}").as_bytes(),
                             );
@@ -6236,7 +6249,7 @@ fn ordering_conn_loop(mut r: BufReader<TcpStream>, peer: SocketAddr, ctx: Gossip
                         },
                     );
                     let mut w = lock_ok(&my_writer);
-                    let _ = send_frame(&mut w, MSG_NAK, format!("decode failed: {e}").as_bytes());
+                    let _ = send_frame(&mut *w, MSG_NAK, format!("decode failed: {e}").as_bytes());
                 }
             },
             MSG_BLOCK => {
@@ -6258,7 +6271,7 @@ fn ordering_conn_loop(mut r: BufReader<TcpStream>, peer: SocketAddr, ctx: Gossip
                     {
                         let mut w = lock_ok(&my_writer);
                         let _ = send_frame(
-                            &mut w,
+                            &mut *w,
                             MSG_NAK,
                             b"tx rate limited: over 120 MSG_TXS/min per peer ip",
                         );
@@ -6292,7 +6305,7 @@ fn ordering_conn_loop(mut r: BufReader<TcpStream>, peer: SocketAddr, ctx: Gossip
                     {
                         let mut w = lock_ok(&my_writer);
                         let _ = send_frame(
-                            &mut w,
+                            &mut *w,
                             MSG_NAK,
                             b"vouch rate limited: over 120 MSG_VOUCH/min per peer ip",
                         );
@@ -6347,7 +6360,7 @@ fn run_gossip_listener(ctx: GossipCtx, listener: TcpListener) {
             Ok(a) => a,
             Err(_) => continue,
         };
-        let mut sock = sock;
+        let sock = sock;
         // E4: a currently-banned peer is refused at accept, before any
         // handshake work. The ban is per-IP, so a fresh source port does not
         // re-admit; unknown peers are neutral (Accept) and pass.
@@ -6403,26 +6416,40 @@ fn run_gossip_listener(ctx: GossipCtx, listener: TcpListener) {
             ip: Some(ip),
         };
         let ctx = ctx.clone();
-        match gossip_handshake(&mut sock, ctx.mode.role()) {
+        // E6 wave1: TLS mode wraps the accepted socket BEFORE the hello
+        // handshake (transport first, protocol gate unchanged). A TLS
+        // failure drops the connection — there is no plaintext fallback
+        // (S7/D-e1); the conn_guard below returns the slot on either path.
+        let link = match ctx.tls_server.as_ref() {
+            Some(cfg) => match transport_tls::server_handshake(sock, cfg) {
+                Ok(s) => transport_tls::GossipLink::Server(Arc::new(Mutex::new(s))),
+                Err(e) => {
+                    eprintln!("gossip: {e}");
+                    continue;
+                }
+            },
+            None => transport_tls::GossipLink::Plain(sock),
+        };
+        // the fan writer rides the same session (TLS cannot try_clone — the
+        // handle shares the Arc<Mutex> with the reader loop)
+        let writer = match link.writer_handle() {
+            Ok(w) => Arc::new(Mutex::new(w)),
+            Err(e) => {
+                eprintln!("gossip: peer {peer} dropped: fan writer handle failed: {e}");
+                continue;
+            }
+        };
+        match gossip_handshake(link, ctx.mode.role()) {
             Err(e) => {
                 eprintln!("gossip: {e}");
                 continue; // conn_guard drops here — the slot is returned
             }
             Ok((r, _, _, peer_role)) => {
                 println!("gossip: peer {peer} connected role={peer_role}");
-                // P2-5 (batch 13, B lane): a failed writer clone must not take
-                // the listener down. The old expect() panicked the ACCEPT LOOP
-                // on the first clone failure — the thread dies, the node goes
-                // permanently deaf (the bind succeeded, so nothing restarts
-                // it). Fail loud for this one peer and keep accepting; the
-                // conn_guard drops on the continue and the slot is returned.
-                let writer = match sock.try_clone() {
-                    Ok(w) => Arc::new(Mutex::new(w)),
-                    Err(e) => {
-                        eprintln!("gossip: peer {peer} dropped: fan writer clone failed: {e}");
-                        continue;
-                    }
-                };
+                // P2-5 note (batch 13): a failed writer handle must not take
+                // the listener down — the handle is extracted BEFORE the
+                // handshake above and a failure `continue`s there, so this
+                // arm only runs with a live writer in hand.
                 // GEN-8: registration rides a RAII guard owned by the
                 // connection thread — a panic in the loop (or anywhere below)
                 // unwinds through the guard and the fan slot is released.
@@ -6447,7 +6474,7 @@ fn uplink_send(ctx: &GossipCtx, mtype: u8, payload: &[u8]) -> bool {
     match up {
         Some(w) => {
             let mut w = lock_ok(&w);
-            send_frame(&mut w, mtype, payload).is_ok()
+            send_frame(&mut *w, mtype, payload).is_ok()
         }
         None => false,
     }
@@ -7522,7 +7549,7 @@ fn execute_reorg(
 
 /// Follower gossip read loop: immediate TIP after handshake, then TIP on every
 /// idle timeout (cadence + keepalive), plus frame handling per contract §4.1.
-fn follower_conn_loop(mut r: BufReader<TcpStream>, ctx: GossipCtx) -> String {
+fn follower_conn_loop(mut r: BufReader<transport_tls::GossipLink>, ctx: GossipCtx) -> String {
     // Same handshake-carried reader as the ordering loop (pipelining fix);
     // the TIP cadence timeout lives on the shared socket.
     let _ = r
@@ -7737,26 +7764,76 @@ fn run_follower_connector(ctx: GossipCtx, peer: String) {
                 continue;
             }
         }
-        match TcpStream::connect(&peer) {
-            Err(_) => std::thread::sleep(Duration::from_secs(RECONNECT_BACKOFF_S)),
-            Ok(sock) => {
-                let mut sock = sock;
-                match gossip_handshake(&mut sock, ctx.mode.role()) {
+        // E6 wave1: TLS dials wrap the socket before the hello handshake.
+        // Q1 gate rides the client face: a TLS-only (non-test) network with
+        // no --pin refuses to dial at all (fail-closed); the testnet
+        // transition window warns once and proceeds; pins enforce.
+        let link = if let Some(face) = ctx.tls_client.as_ref() {
+            match face.enforcement {
+                transport_tls::PinEnforcement::RefuseDial => {
+                    eprintln!(
+                        "gossip: tls: no --pin configured on a TLS-only network ({}) — refusing to dial {peer} (fail-closed)",
+                        tnet_core::keys::NETWORK
+                    );
+                    std::thread::sleep(Duration::from_secs(RECONNECT_BACKOFF_S));
+                    continue;
+                }
+                transport_tls::PinEnforcement::WarnAllow => {
+                    let mut warned = face.warned.lock().expect("tls warned flag");
+                    if !*warned {
+                        *warned = true;
+                        eprintln!(
+                            "gossip: tls: no --pin configured — testnet transition window: peer certs accepted without pinning (warn-once)"
+                        );
+                    }
+                }
+                transport_tls::PinEnforcement::Enforce => {}
+            }
+            match TcpStream::connect(&peer) {
+                Err(_) => {
+                    std::thread::sleep(Duration::from_secs(RECONNECT_BACKOFF_S));
+                    continue;
+                }
+                Ok(sock) => match transport_tls::client_handshake(sock, &face.config) {
                     Err(e) => {
                         eprintln!("gossip: {e}");
                         std::thread::sleep(Duration::from_secs(RECONNECT_BACKOFF_S));
+                        continue;
                     }
-                    Ok((r, _, _, role)) => {
-                        println!("gossip: connected to ordering {peer} role={role}");
-                        *lock_ok(&ctx.uplink_peer) = uplink_id;
-                        let writer = sock.try_clone().ok().map(|w| Arc::new(Mutex::new(w)));
-                        *lock_ok(&ctx.uplink) = writer.clone();
-                        let err = follower_conn_loop(r, ctx.clone());
-                        *lock_ok(&ctx.uplink) = None;
-                        *lock_ok(&ctx.uplink_peer) = None;
-                        eprintln!("gossip: ordering link lost ({err}); retrying in {RECONNECT_BACKOFF_S}s");
-                    }
+                    Ok(s) => transport_tls::GossipLink::Client(Arc::new(Mutex::new(s))),
+                },
+            }
+        } else {
+            match TcpStream::connect(&peer) {
+                Err(_) => {
+                    std::thread::sleep(Duration::from_secs(RECONNECT_BACKOFF_S));
+                    continue;
                 }
+                Ok(sock) => transport_tls::GossipLink::Plain(sock),
+            }
+        };
+        // the uplink writer rides the same session (TLS has no try_clone)
+        let writer = match link.writer_handle() {
+            Ok(w) => Some(Arc::new(Mutex::new(w))),
+            Err(e) => {
+                eprintln!("gossip: uplink writer handle failed: {e}");
+                std::thread::sleep(Duration::from_secs(RECONNECT_BACKOFF_S));
+                continue;
+            }
+        };
+        match gossip_handshake(link, ctx.mode.role()) {
+            Err(e) => {
+                eprintln!("gossip: {e}");
+                std::thread::sleep(Duration::from_secs(RECONNECT_BACKOFF_S));
+            }
+            Ok((r, _, _, role)) => {
+                println!("gossip: connected to ordering {peer} role={role}");
+                *lock_ok(&ctx.uplink_peer) = uplink_id;
+                *lock_ok(&ctx.uplink) = writer.clone();
+                let err = follower_conn_loop(r, ctx.clone());
+                *lock_ok(&ctx.uplink) = None;
+                *lock_ok(&ctx.uplink_peer) = None;
+                eprintln!("gossip: ordering link lost ({err}); retrying in {RECONNECT_BACKOFF_S}s");
             }
         }
         std::thread::sleep(Duration::from_secs(RECONNECT_BACKOFF_S));
@@ -8384,7 +8461,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
                                             Some(w) => {
                                                 let sent = {
                                                     let mut w = lock_ok(&w);
-                                                    send_frame(&mut w, MSG_HIT, &face).is_ok()
+                                                    send_frame(&mut *w, MSG_HIT, &face).is_ok()
                                                 };
                                                 if sent {
                                                     println!(
@@ -10254,6 +10331,12 @@ fn main() {
     let mut verify_map: std::collections::HashMap<[u8; 33], VerifyMapEntry> = Default::default();
     let mut verify_committee: usize = 1;
     let mut peers: Vec<String> = vec![];
+    // E6 wave1: --tls forces the gossip plane onto TLS on the testnet (the
+    // transition-window switch); non-test networks are TLS-on by default
+    // (S7 — the flip enables TLS at the same commit). --pin <host>=<sha16>
+    // repeats; only the fingerprint half reaches the verifier.
+    let mut tls_flag = false;
+    let mut pins: Vec<String> = vec![];
     let mut mode: Option<Mode> = None;
     let mut selftest = false;
     // G11: build provenance. The release pipeline injects VIDI_BUILD_ID at
@@ -10280,6 +10363,29 @@ fn main() {
                     eprintln!("vidid-genesis: --peer requires a value");
                     std::process::exit(2);
                 }))
+            }
+            "--tls" => {
+                tls_flag = true;
+            }
+            "--pin" => {
+                let pin = args.next().unwrap_or_else(|| {
+                    eprintln!("vidid-genesis: --pin requires a value");
+                    std::process::exit(2);
+                });
+                // shape gate: <host>=<16 hex> — a malformed pin is a boot
+                // error, not a runtime surprise (fail-closed at parse)
+                let (host, fp) = pin.split_once('=').unwrap_or_else(|| {
+                    eprintln!("vidid-genesis: --pin wants <host>=<sha16>, got {pin:?}");
+                    std::process::exit(2);
+                });
+                if host.is_empty()
+                    || fp.len() != 16
+                    || !fp.chars().all(|c| c.is_ascii_hexdigit())
+                {
+                    eprintln!("vidid-genesis: --pin wants <host>=<sha16>, got {pin:?}");
+                    std::process::exit(2);
+                }
+                pins.push(fp.to_string());
             }
             "--rpc" => {
                 rpc_addr = args.next().unwrap_or_else(|| {
@@ -10543,6 +10649,32 @@ fn main() {
         verify_allow_hosts.len(),
         skip_gpu,
     );
+    // E6 wave1: TLS faces. Non-test networks are TLS-on by default (S7 —
+    // the mainnet flip enables TLS at the same commit); testnet opts in via
+    // --tls. A TLS face failure is a boot error (exit 2), never a degraded
+    // plaintext start.
+    let tls_enabled = tls_flag || tnet_core::keys::NETWORK != "vidi/test";
+    let (tls_server, tls_client) = if tls_enabled {
+        let server = transport_tls::server_face(&data).unwrap_or_else(|e| {
+            eprintln!("vidid-genesis: {e}");
+            std::process::exit(2);
+        });
+        let client = transport_tls::client_face(&pins, tnet_core::keys::NETWORK).unwrap_or_else(
+            |e| {
+                eprintln!("vidid-genesis: {e}");
+                std::process::exit(2);
+            },
+        );
+        println!(
+            "tls: gossip plane TLS 1.3 fingerprint={} pins={} enforcement={:?}",
+            server.fingerprint,
+            pins.len(),
+            client.enforcement
+        );
+        (Some(server.config), Some(Arc::new(client)))
+    } else {
+        (None, None)
+    };
     let mut ctx = GossipCtx {
         chain: chain.clone(),
         data: data.clone(),
@@ -10555,6 +10687,8 @@ fn main() {
         wal,
         uplink: Arc::new(Mutex::new(None)),
         fans: Arc::new(Mutex::new(Vec::new())),
+        tls_server,
+        tls_client,
         gossip_addr: mode.binds_gossip().then(|| gossip_addr.clone()),
         scores: Arc::new(Mutex::new(peer_score::PeerScore::new())),
         metrics: Arc::new(Mutex::new(metrics::NodeMetrics::new())),
@@ -14357,7 +14491,12 @@ mod vouch_gossip_tests {
             verify_committee: 1,
             wal: Arc::new(MempoolWal::new(dir.join("wal.jsonl"))),
             uplink: Arc::new(Mutex::new(None)),
-            fans: Arc::new(Mutex::new(vec![(fan_addr, Arc::new(Mutex::new(server)))])),
+            fans: Arc::new(Mutex::new(vec![(
+                fan_addr,
+                Arc::new(Mutex::new(transport_tls::GossipWriter::Plain(server))),
+            )])),
+            tls_server: None,
+            tls_client: None,
             gossip_addr: None,
             scores: Arc::new(Mutex::new(peer_score::PeerScore::new())),
             metrics: Arc::new(Mutex::new(metrics::NodeMetrics::new())),

@@ -31,6 +31,12 @@ tnet-core = { path = "../tnet-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+# E6 wave1 (34zW35 design; frozen pack §3.1/§3.4, user-signed 2026-12-08):
+# TLS 1.3-only gossip plane, per-node self-signed certs, hand-pinned peers.
+# ring provider — no aws-lc build surface (cmake/NASM); pure-Rust stack per
+# D-e1. Versions pinned exact after first resolve (publish-list discipline).
+rustls = { version = "=0.23.48", default-features = false, features = ["ring", "std", "logging"] }
+rcgen = { version = "=0.13.2", default-features = false, features = ["crypto", "pem", "ring"] }
 
 # 34zP13: serde IS used (snapshot.rs:46 `use serde::{Deserialize, Serialize}`)
 # — cargo-machete's grouped-`use` heuristic misses it. Documented false
