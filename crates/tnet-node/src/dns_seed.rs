@@ -11,9 +11,11 @@
 //!
 //! Record form (S6, three hard gates — every gate rejects typed):
 //!   `vidi-<network>-seed-v1 <ip[:port]> <anchor16>`
-//!   1. prefix embeds the network name (the slash becomes a dash:
-//!      vidi/test -> vidi-test-seed-v1, vidi/mainnet -> vidi-mainnet-seed-v1)
-//!      — a record from ANOTHER network refuses here (cross-chain guard);
+//!   1. prefix embeds the network name (the slash becomes a dash and the
+//!      network name IS the leading segment — the demo network maps to
+//!      vidi-demo-seed-v1; the frozen testnet and mainnet forms follow the
+//!      same rule) — a record from ANOTHER network refuses here (cross-chain
+//!      guard);
 //!   2. anchor16 must equal this build's genesis anchor prefix — a record
 //!      pointing at a different chain refuses here (poison guard);
 //!   3. ip[:port] — explicit port wins (D-e7: TXT beats defaults), bare IP
@@ -47,8 +49,8 @@ pub const SEED_LOOKUP_TIMEOUT: u64 = 10;
 pub const DEFAULT_SEED_DOMAINS: &[&str] = &["dnsseed.vidichain.com"];
 
 /// The seed record prefix for a network: the slash becomes a dash and the
-/// network name IS the leading "vidi-*" segment (S6: vidi/mainnet ->
-/// vidi-mainnet-seed-v1, vidi/test -> vidi-test-seed-v1).
+/// network name IS the leading segment (S6 — demo network maps to
+/// vidi-demo-seed-v1; the frozen testnet and mainnet follow the same rule).
 pub fn seed_prefix(network: &str) -> String {
     format!("{}-seed-v1", network.replace('/', "-"))
 }
