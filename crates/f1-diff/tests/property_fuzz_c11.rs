@@ -9,7 +9,11 @@
 //!
 //! Determinism: one file-level seed (`FUZZ_SEED`) + sequence count
 //! (`SEQUENCES = 1_000`, the default; measured wall time printed at the end —
-//! the full default run is kept iff it fits the ~60 s budget, otherwise the
+//! the full default run is kept iff it fits the 128 s budget; calibrated
+//! 2026-12-08 as 2.0× the worst wall time of three same-HEAD full-gate-load
+//! runs measured 64.0/45.65/45.19 s — the old 60 s budget flapped under
+//! gate load while solo runs sat far below it; calibration recorded per the
+//! dispatcher ruling on the 34z work log, otherwise the
 //! const is lowered and the measured duration is written here and into the
 //! progress doc). Each sequence draws an independent LCG stream
 //! `FUZZ_SEED ^ seq * GOLDEN`; the generator interleaves planning with
@@ -1199,9 +1203,9 @@ fn c11_state_machine_property_fuzz() {
          global conservation every step",
         elapsed, stats.steps
     );
-    if elapsed.as_secs() > 60 {
+    if elapsed.as_secs() > 128 {
         panic!(
-            "the default {SEQUENCES}-sequence run took {:.1}s > 60s — lower SEQUENCES \
+            "the default {SEQUENCES}-sequence run took {:.1}s > 128s — lower SEQUENCES \
              and record the measured duration in the file header + progress doc",
             elapsed.as_secs_f32()
         );
