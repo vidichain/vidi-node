@@ -915,6 +915,46 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Windows face of the same gate — the icacls scan branch has no Unix
+    /// counterpart, so without this test it ran with zero coverage on every
+    /// platform (the mode-bit pins above are all #[cfg(unix)]). Both faces:
+    /// a user-profile temp file (no wide ACL) passes; a file granted to
+    /// Everyone must be refused with the ACL line named in the verdict.
+    /// The GRANT uses the *SID form (*S-1-1-0 = Everyone) so it is
+    /// locale-independent; the SCAN reads icacls's output lowercased by
+    /// design (34zW33-B1).
+    #[test]
+    #[cfg(windows)]
+    fn sk_permissions_ok_windows_acl_faces() {
+        let dir = std::env::temp_dir().join(format!("vidi-keys-perm-win-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok_key = dir.join("ok.key");
+        std::fs::write(&ok_key, vec![0u8; 32]).unwrap();
+        assert!(
+            sk_permissions_ok(&ok_key).is_ok(),
+            "a user-profile temp file (no wide ACL) must pass the gate"
+        );
+
+        let bad_key = dir.join("bad.key");
+        std::fs::write(&bad_key, vec![0u8; 32]).unwrap();
+        let grant = std::process::Command::new("icacls")
+            .arg(&bad_key)
+            .args(["/grant", "*S-1-1-0:(R)"]) // Everyone, by SID — locale-neutral grant
+            .output()
+            .expect("run icacls");
+        assert!(
+            grant.status.success(),
+            "icacls grant Everyone failed: {}",
+            String::from_utf8_lossy(&grant.stdout)
+        );
+        let err = sk_permissions_ok(&bad_key).unwrap_err();
+        assert!(
+            err.to_lowercase().contains("everyone"),
+            "the refusal must name the wide ACL line (err: {err})"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// M1 gate: deterministic keygen, exact -87 sizes, sign/verify roundtrip,
     /// SerDes roundtrip, negative cases (tampered / truncated sig, wrong-length pk).
     /// Frozen deterministic-signing KAT (v0.2, rnd=0). If any fips204 upgrade

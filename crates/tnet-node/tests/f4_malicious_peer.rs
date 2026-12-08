@@ -8,7 +8,9 @@
 //!     line, bad face hex, undecodable face bytes, unknown verb, empty
 //!     object, plus a semantically-decodable face that fails acceptance.
 //!   - gossip port (length-framed): a zero-length frame (handshake poison),
-//!     a Hello with a wrong chain_id, and — after a LEGITIMATE handshake — a
+//!     a Hello with a wrong chain_id, a Hello with a wrong wire_version
+//!     (chain_id correct — the other half of the hello gate), and — after
+//!     a LEGITIMATE handshake — a
 //!     malformed varint GET (must NAK, not die) and an out-of-range frame
 //!     length (must drop the connection, not the process).
 //!     Contract under test: no byte sequence on either port may panic or wedge
@@ -494,6 +496,27 @@ fn f4_malicious_peers_cannot_disrupt_a_live_node() {
     }
     node.assert_alive("gossip wrong chain_id hello");
     println!("f4mp: gossip face 6 ok (wrong chain_id dropped)");
+
+    // -- face 6b: Hello with a wrong WIRE VERSION, chain_id CORRECT. Face 6
+    //    pins the chain half of the hello gate; this pins the version half
+    //    (genesis.rs: hello mismatch "their chain_id=.. wire_version=.."):
+    //    a peer speaking stale wire must be dropped identically — never a
+    //    silent downgrade, never a crash (34zW33-A1).
+    {
+        let mut s = TcpStream::connect(&gossip).expect("f4mp: gossip connect");
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (mtype, payload) = read_frame(&mut s).expect("f4mp: read node hello");
+        assert_eq!(mtype, MSG_HELLO, "f4mp: first gossip frame must be Hello");
+        let (cid, ver, _role) = hello_decode(&payload).expect("f4mp: node hello payload");
+        assert_eq!(cid, CHAIN_ID_TESTNET, "f4mp: node hello chain_id");
+        assert_eq!(ver, PROTOCOL_VERSION, "f4mp: node hello wire version");
+        // right chain, stale wire version: the version half of the gate fires
+        let evil_hello = frame(MSG_HELLO, &hello_encode(CHAIN_ID_TESTNET, 99, ROLE_FOLLOWER));
+        s.write_all(&evil_hello).expect("f4mp: send stale wire-version hello");
+        wait_eof(s, "a wrong wire_version Hello", 10);
+    }
+    node.assert_alive("gossip wrong wire_version hello");
+    println!("f4mp: gossip face 6b ok (wrong wire_version dropped)");
 
     // -- face 7 + 8: an HONEST handshake, then hostility INSIDE the session:
     //    a GET whose varint is garbage (must answer NAK, keep the session)
