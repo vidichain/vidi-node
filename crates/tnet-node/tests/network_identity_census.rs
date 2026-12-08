@@ -167,7 +167,7 @@ fn network_identity_literal_census() {
     );
     assert_eq!(
         (self_lines, self_occ),
-        (4, 4),
+        (3, 3),
         "the census file's own literal face drifted — change it only through \
          an explicit, reviewed edit, then update this pin in the same commit \
          (self-watch)"
