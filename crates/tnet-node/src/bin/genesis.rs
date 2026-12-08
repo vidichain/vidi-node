@@ -56,6 +56,9 @@ mod header_relay;
 // E6 wave1 (34zW35): gossip-plane TLS 1.3 + pinned peers
 #[path = "../transport_tls.rs"]
 mod transport_tls;
+// E6 wave2 (34zW35 §2.2): DNS seed TXT bootstrap + eclipse defenses
+#[path = "../dns_seed.rs"]
+mod dns_seed;
 #[path = "../vouch_buffer.rs"]
 mod vouch_buffer;
 #[path = "../limits.rs"]
@@ -6467,6 +6470,40 @@ fn run_gossip_listener(ctx: GossipCtx, listener: TcpListener) {
     }
 }
 
+/// E6 wave2 layer 2 probe: dial one candidate (TLS per the client face),
+/// run the hello handshake, read the FIRST post-hello frame — the ordering
+/// side announces its tip there (frame_shape pin) — then close. The probe
+/// trusts nothing: its (height, hash) only feeds the reconciliation group.
+fn probe_candidate_tip(
+    addr: &str,
+    tls: Option<&Arc<transport_tls::TlsClientFace>>,
+) -> Result<(u64, String), String> {
+    let sock = TcpStream::connect(addr).map_err(|e| format!("connect: {e}"))?;
+    let link = match tls {
+        Some(face) => {
+            if face.enforcement == transport_tls::PinEnforcement::RefuseDial {
+                return Err("no --pin on a TLS-only network (Q1 fail-closed)".to_string());
+            }
+            let s = transport_tls::client_handshake(sock, &face.config)?;
+            transport_tls::GossipLink::Client(Arc::new(Mutex::new(s)))
+        }
+        None => transport_tls::GossipLink::Plain(sock),
+    };
+    let (mut r, _, _, _) = gossip_handshake(link, ROLE_FOLLOWER)?;
+    let _ = r.get_ref().set_read_timeout(Some(Duration::from_secs(5)));
+    let (mtype, payload) = recv_frame(&mut r)?
+        .ok_or_else(|| "tip announce timed out".to_string())?;
+    if mtype != MSG_TIP {
+        return Err(format!("first post-hello frame was mtype {mtype}, want TIP"));
+    }
+    let mut pos = 0usize;
+    let height = read_varint(&payload, &mut pos, "TIP height")?;
+    if payload.len() < pos + 32 {
+        return Err("tip announce truncated".to_string());
+    }
+    Ok((height, hexs(&payload[pos..pos + 32])))
+}
+
 /// Follower-side: all writes go through the uplink writer mutex (shared with
 /// the rpc hit-forwarding path) so frames never tear.
 fn uplink_send(ctx: &GossipCtx, mtype: u8, payload: &[u8]) -> bool {
@@ -10337,6 +10374,10 @@ fn main() {
     // repeats; only the fingerprint half reaches the verifier.
     let mut tls_flag = false;
     let mut pins: Vec<String> = vec![];
+    // E6 wave2: --dns-seed overrides the built-in seed domain list (S6 TXT
+    // form); DNS bootstrap runs only when NO --peer is given (additive —
+    // static peers are never replaced)
+    let mut dns_seeds: Vec<String> = vec![];
     let mut mode: Option<Mode> = None;
     let mut selftest = false;
     // G11: build provenance. The release pipeline injects VIDI_BUILD_ID at
@@ -10386,6 +10427,12 @@ fn main() {
                     std::process::exit(2);
                 }
                 pins.push(fp.to_string());
+            }
+            "--dns-seed" => {
+                dns_seeds.push(args.next().unwrap_or_else(|| {
+                    eprintln!("vidid-genesis: --dns-seed requires a value");
+                    std::process::exit(2);
+                }))
             }
             "--rpc" => {
                 rpc_addr = args.next().unwrap_or_else(|| {
@@ -10730,6 +10777,78 @@ fn main() {
         std::thread::spawn(move || run_gossip_listener(ctx2, listener));
     }
     if mode == Mode::Follower {
+        let mut peers = peers.clone();
+        if peers.is_empty() {
+            // E6 wave2: DNS seed bootstrap. ADDITIVE only — static --peer is
+            // never replaced and the fallback chain is never deleted; this
+            // path runs exactly when no manual peer was given.
+            let anchor16 = {
+                let c = lock_ok(&chain);
+                hexs(&c.anchor())[..16].to_string()
+            };
+            let prefix = dns_seed::seed_prefix(tnet_core::keys::NETWORK);
+            let seeds: Vec<String> = if dns_seeds.is_empty() {
+                dns_seed::DEFAULT_SEED_DOMAINS.iter().map(|s| s.to_string()).collect()
+            } else {
+                dns_seeds.clone()
+            };
+            println!(
+                "dns_seed: bootstrapping from {} seed(s), prefix={} anchor16={anchor16}",
+                seeds.len(),
+                prefix
+            );
+            let out = dns_seed::bootstrap_candidates(
+                &seeds,
+                &prefix,
+                &anchor16,
+                dns_seed::DEFAULT_GOSSIP_PORT,
+                &dns_seed::fetch_seed_txt,
+            );
+            for (seed, why) in &out.skipped {
+                eprintln!("dns_seed: seed {seed} skipped: {why}");
+            }
+            println!(
+                "dns_seed: layer1 merged candidates={} used_seeds={} single_source={}",
+                out.candidates.len(),
+                out.used_seeds.len(),
+                out.single_source
+            );
+            if out.single_source {
+                eprintln!(
+                    "dns_seed: layer3 — every candidate came from one seed ({:?}); refusing auto-connect, provide --peer manually (eclipse defense)",
+                    out.used_seeds
+                );
+            } else {
+                // layer 2: probe every candidate, reconcile tips
+                let mut probes = Vec::new();
+                for cand in &out.candidates {
+                    match probe_candidate_tip(cand, ctx.tls_client.as_ref()) {
+                        Ok((h, hash)) => probes.push(dns_seed::TipProbe {
+                            addr: cand.clone(),
+                            height: h,
+                            hash,
+                        }),
+                        Err(e) => eprintln!("dns_seed: probe {cand}: {e}"),
+                    }
+                }
+                let (winners, rejected) = dns_seed::consistent_highest_group(&probes);
+                for (addr, why) in &rejected {
+                    eprintln!("dns_seed: layer2 refusing {addr}: {why}");
+                }
+                println!(
+                    "dns_seed: layer2 winners={} rejected={}",
+                    winners.len(),
+                    rejected.len()
+                );
+                peers = winners;
+            }
+        }
+        if peers.is_empty() {
+            eprintln!(
+                "follower: no --peer and the DNS bootstrap produced no usable candidates — refusing follower start (exit 2); provide --peer manually (eclipse defense layer 3)"
+            );
+            std::process::exit(2);
+        }
         let ctx2 = ctx.clone();
         let peer = peers[0].clone();
         std::thread::spawn(move || run_follower_connector(ctx2, peer));
