@@ -11,8 +11,7 @@
 //!
 //! * `RULES` — the registry of corpus-coverable rules. Each id is
 //!   `R-<AREA>-<BEHAVIOR>`; the one-line description states what the attacker
-//!   does and what must stop them (full attacker/stop/evidence table lives in
-//!   `.local/运营/fuzz语料分栏-2026-11-20.md`).
+//!   does and what must stop them.
 //! * `SCRIPTED_TESTS` — every scripted corpus test (deterministic literal
 //!   inputs, per-case pinned outcomes), each carrying ≥1 rule id.
 //! * `SCRIPTED_LABELS` — the per-case labels exactly as they appear in the
