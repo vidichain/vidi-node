@@ -61,6 +61,12 @@ const RS_EXPECTED: &[(&str, usize)] = &[
     ("vidi-node/crates/tnet-core/src/lib.rs", 6),
     ("vidi-node/crates/tnet-core/src/tx.rs", 6),
     ("vidi-node/crates/tnet-core/src/v03.rs", 9),
+    // E6 wave1 (8538b55): genesis.rs carries the TLS-on default's single
+    // network-literal comparison (S7: non-test networks boot TLS-on); the
+    // TLS module carries the Q1 policy + its unit tests (pin_enforcement).
+    // (needle kept out of this comment: the self-face pin must not move)
+    ("vidi-node/crates/tnet-node/src/bin/genesis.rs", 1),
+    ("vidi-node/crates/tnet-node/src/transport_tls.rs", 7),
     ("vidi-node/crates/tnet-node/tests/fuzz_c8_live.rs", 2),
     (
         "vidi-node/crates/tnet-node/tests/verify_allow_host_tests.rs",
@@ -71,8 +77,9 @@ const RS_EXPECTED: &[(&str, usize)] = &[
 ];
 
 /// Pinned totals: (rs line, rs occurrence, rs file, all-tracked line,
-/// all-tracked occurrence, all-tracked file). Land 2026-12-08.
-const TOTALS: (usize, usize, usize, usize, usize, usize) = (81, 83, 15, 87, 94, 20);
+/// all-tracked occurrence, all-tracked file). Land 2026-12-08; E6 wave1
+/// (8538b55) admits genesis.rs +1 and transport_tls.rs +7 (Q1 policy faces).
+const TOTALS: (usize, usize, usize, usize, usize, usize) = (89, 91, 17, 95, 102, 22);
 
 fn git(root: &std::path::Path, args: &[&str]) -> String {
     let out = Command::new("git")
