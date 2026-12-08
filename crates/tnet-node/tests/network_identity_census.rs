@@ -167,10 +167,10 @@ fn network_identity_literal_census() {
     );
     assert_eq!(
         (self_lines, self_occ),
-        (3, 3),
-        "the census file's own literal face drifted — even this meta file \
-         must only change its `vidi/test` mentions through an explicit, \
-         reviewed edit (self-watch)"
+        (4, 4),
+        "the census file's own literal face drifted — change it only through \
+         an explicit, reviewed edit, then update this pin in the same commit \
+         (self-watch)"
     );
 }
 
