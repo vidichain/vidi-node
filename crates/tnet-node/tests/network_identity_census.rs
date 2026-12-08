@@ -61,25 +61,38 @@ const RS_EXPECTED: &[(&str, usize)] = &[
     ("vidi-node/crates/tnet-core/src/lib.rs", 6),
     ("vidi-node/crates/tnet-core/src/tx.rs", 6),
     ("vidi-node/crates/tnet-core/src/v03.rs", 9),
-    // E6 wave1 (8538b55): genesis.rs carries the TLS-on default's single
-    // network-literal comparison (S7: non-test networks boot TLS-on); the
-    // TLS module carries the Q1 policy + its unit tests (pin_enforcement).
+    // E6 wave1 (8538b55): genesis.rs carries the TLS-on default's network-
+    // literal comparison (S7: non-test networks boot TLS-on); the TLS module
+    // carries the Q1 policy + its unit tests (pin_enforcement).
+    // E6 RPC TLS (this commit): genesis.rs +2 — the --rpc-tls validation and
+    // the mainnet single-listener gate (both comparison faces of the same
+    // S7 family: the literal names the testnet identity the check against
+    // NETWORK resolves). The consumers dial with the testnet policy face:
+    // faucet main.rs +1 (FA_NODE_TLS client face — the faucet serves the
+    // testnet only), vidi-light lib.rs +1 (tls@ RPC addresses — same
+    // testnet-only service face), and the e2e suite rpc_tls_tests.rs +3
+    // (client_face calls in the seven faces). Needles stay out of comments.
     // (needle kept out of this comment: the self-face pin must not move)
-    ("vidi-node/crates/tnet-node/src/bin/genesis.rs", 1),
+    ("vidi-node/crates/tnet-node/src/bin/genesis.rs", 3),
     ("vidi-node/crates/tnet-node/src/transport_tls.rs", 7),
     ("vidi-node/crates/tnet-node/tests/fuzz_c8_live.rs", 2),
+    ("vidi-node/crates/tnet-node/tests/rpc_tls_tests.rs", 3),
     (
         "vidi-node/crates/tnet-node/tests/verify_allow_host_tests.rs",
         2,
     ),
     ("vidi-node/crates/tnet-node/tests/verify_delegation.rs", 3),
     ("vidi-verify/crates/vidi-verify/src/main.rs", 4),
+    ("vidi-faucet/crates/vidi-faucet/src/main.rs", 1),
+    ("vidi-light/crates/vidi-light/src/lib.rs", 1),
 ];
 
 /// Pinned totals: (rs line, rs occurrence, rs file, all-tracked line,
 /// all-tracked occurrence, all-tracked file). Land 2026-12-08; E6 wave1
 /// (8538b55) admits genesis.rs +1 and transport_tls.rs +7 (Q1 policy faces).
-const TOTALS: (usize, usize, usize, usize, usize, usize) = (89, 91, 17, 95, 102, 22);
+/// E6 RPC TLS (this commit) admits genesis.rs +2, faucet main.rs +1,
+/// vidi-light lib.rs +1, rpc_tls_tests.rs +3 (client-face comparison sites).
+const TOTALS: (usize, usize, usize, usize, usize, usize) = (96, 98, 20, 102, 109, 25);
 
 fn git(root: &std::path::Path, args: &[&str]) -> String {
     let out = Command::new("git")

@@ -386,6 +386,21 @@ impl Write for GossipWriter {
     }
 }
 
+impl GossipWriter {
+    /// Second writer handle for the same connection. Plain sockets clone the
+    /// descriptor; TLS handles share the session (Arc clone) — writers from
+    /// different threads then serialize on the session mutex, so a write is
+    /// atomic at the whole-call granularity and lines never interleave
+    /// mid-frame (E6 RPC TLS: the hit-heartbeat thread needs this face).
+    pub fn try_clone(&self) -> io::Result<GossipWriter> {
+        match self {
+            GossipWriter::Plain(s) => s.try_clone().map(GossipWriter::Plain),
+            GossipWriter::Server(a) => Ok(GossipWriter::Server(Arc::clone(a))),
+            GossipWriter::Client(a) => Ok(GossipWriter::Client(Arc::clone(a))),
+        }
+    }
+}
+
 impl GossipLink {
     /// Writer handle for the fan table / uplink slot. Plain sockets clone
     /// as before; TLS handles share the session (serialized by the mutex).

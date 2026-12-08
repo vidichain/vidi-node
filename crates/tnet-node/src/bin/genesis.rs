@@ -8206,7 +8206,11 @@ fn status_snapshot(i: &StatusInputs<'_>) -> serde_json::Value {
 /// only degrades to a local acceptance when the uplink is dead.
 /// Node RPC accept loop. The listener is bound by main BEFORE this call
 /// (batch 15 M2, same fail-fast face as the gossip listener).
-fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
+/// `rpc_tls` selects the face: false = plaintext as always; true = every
+/// accepted connection TLS-handshakes first (E6 RPC TLS) — fail-closed, no
+/// plaintext fallback (D-e1). The config rides ctx.tls_server (same cert as
+/// gossip, C2).
+fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls: bool) {
     let addr = listener
         .local_addr()
         .map(|a| a.to_string())
@@ -8288,11 +8292,35 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
             }
             let _g = G(conns, peer_ip, per_conns);
             let _ = s.set_read_timeout(Some(CONN_READ_TIMEOUT));
-            let mut w = match s.try_clone() {
+            // E6 RPC TLS (C1-B/C3): the TLS face handshakes HERE, per
+            // connection, fail-closed — a refused handshake drops the conn
+            // and never falls back to plaintext. GossipLink/GossipWriter
+            // replace try_clone on the TLS side (a rustls session cannot be
+            // split): reader and writer share the session through one
+            // Arc<Mutex>; this loop is single-threaded, so the lock never
+            // contends. The plaintext path is byte-identical to before.
+            let link = match (rpc_tls, ctx.tls_server.clone()) {
+                (true, Some(cfg)) => match transport_tls::server_handshake(s, &cfg) {
+                    Ok(st) => transport_tls::GossipLink::Server(Arc::new(Mutex::new(st))),
+                    Err(e) => {
+                        eprintln!("rpc: tls handshake refused ({e})");
+                        return;
+                    }
+                },
+                (true, None) => {
+                    eprintln!("rpc: tls face without a tls config — dropping (boot invariant broken)");
+                    return;
+                }
+                (false, _) => transport_tls::GossipLink::Plain(s),
+            };
+            // server_handshake left its own 10s handshake timeout on the
+            // socket; restore the conn-loop cadence timeout either way.
+            let _ = link.set_read_timeout(Some(CONN_READ_TIMEOUT));
+            let mut w = match link.writer_handle() {
                 Ok(w) => w,
                 Err(_) => return,
             };
-            let mut r = BufReader::new(s);
+            let mut r = BufReader::new(link);
             loop {
                 let mut line = String::new();
                 // Batch 13 M2: the peer-controlled line is bounded WHILE
@@ -10358,6 +10386,13 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant) {
 fn main() {
     let mut data = PathBuf::from(".");
     let mut rpc_addr = "127.0.0.1:9211".to_string();
+    // E6 RPC TLS (34zW35 Q2/Q3, dispatcher-ruled C1-B): the testnet
+    // transition port — plaintext 9211 stays for the existing consumers
+    // while the TLS face rides 9213 until T3 cuts the plaintext one.
+    // Opt-in per node: the face binds only when --rpc-tls is given.
+    // Mainnet has no transition face: RPC is TLS-only on --rpc itself.
+    let mut rpc_tls_addr = "127.0.0.1:9213".to_string();
+    let mut rpc_tls_given = false;
     let mut gossip_addr = "127.0.0.1:9212".to_string();
     let mut gossip_given = false;
     let mut miner_rpc = "127.0.0.1:9222".to_string();
@@ -10439,6 +10474,15 @@ fn main() {
                     eprintln!("vidid-genesis: --rpc requires a value");
                     std::process::exit(2);
                 })
+            }
+            // E6 RPC TLS (C1-B): address of the TLS RPC face on the testnet
+            // transition window. Refused below unless TLS is actually on.
+            "--rpc-tls" => {
+                rpc_tls_addr = args.next().unwrap_or_else(|| {
+                    eprintln!("vidid-genesis: --rpc-tls requires a value");
+                    std::process::exit(2);
+                });
+                rpc_tls_given = true;
             }
             "--gossip" => {
                 gossip_addr = args.next().unwrap_or_else(|| {
@@ -10705,7 +10749,25 @@ fn main() {
     // --tls. A TLS face failure is a boot error (exit 2), never a degraded
     // plaintext start.
     let tls_enabled = tls_flag || tnet_core::keys::NETWORK != "vidi/test";
-    let (tls_server, tls_client) = if tls_enabled {
+    // E6 RPC TLS: --rpc-tls is the testnet transition face only. It needs TLS
+    // actually on, and on a TLS-only network the standard --rpc port IS the
+    // TLS face already (Q3: mainnet has no transition face) — so the flag is
+    // refused there rather than silently ignored.
+    if rpc_tls_given {
+        if !tls_enabled {
+            eprintln!(
+                "vidid-genesis: --rpc-tls needs TLS on — pass --tls on the testnet (non-test networks are TLS-on already)"
+            );
+            std::process::exit(2);
+        }
+        if tnet_core::keys::NETWORK != "vidi/test" {
+            eprintln!(
+                "vidid-genesis: --rpc-tls is the testnet transition face; on a TLS-only network the standard --rpc port is already TLS-only"
+            );
+            std::process::exit(2);
+        }
+    }
+    let (tls_server, tls_client, tls_fingerprint) = if tls_enabled {
         let server = transport_tls::server_face(&data).unwrap_or_else(|e| {
             eprintln!("vidid-genesis: {e}");
             std::process::exit(2);
@@ -10722,9 +10784,10 @@ fn main() {
             pins.len(),
             client.enforcement
         );
-        (Some(server.config), Some(Arc::new(client)))
+        let fp = server.fingerprint.clone();
+        (Some(server.config), Some(Arc::new(client)), Some(fp))
     } else {
-        (None, None)
+        (None, None, None)
     };
     let mut ctx = GossipCtx {
         chain: chain.clone(),
@@ -10884,7 +10947,45 @@ fn main() {
             std::process::exit(2);
         }
     };
-    run_node_rpc(rpc_listener, ctx, started);
+    // E6 RPC TLS (34zW35 Q2/Q3, dispatcher-ruled C1-B/C2/C3): the TLS RPC
+    // face shares the gossip cert/config (C2 — one fingerprint covers both
+    // planes) and requires TLS on (C3 — validated above). The transition
+    // listener is OPT-IN per node: `--rpc-tls` binds it (fail-fast on an
+    // occupied port), without the flag no TLS rpc face exists. A default-on
+    // fixed 9213 collided between nodes on one host (caught by the parallel
+    // spawn suites) — the window stays operator-timed: the T2 runbook adds
+    // the flag fleet-wide, plaintext 9211 keeps serving until T3. Mainnet
+    // is TLS-only on the standard port with no transition face at all (S7).
+    if rpc_tls_given {
+        let tls_rpc_listener = match TcpListener::bind(&rpc_tls_addr) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!(
+                    "node rpc tls: bind {rpc_tls_addr} failed: {e} — refusing to start deaf (exit 2)"
+                );
+                std::process::exit(2);
+            }
+        };
+        // the receipt names the BOUND addresses (a `:0` request resolves to
+        // the real port here — the line is the readiness signal)
+        let plain_bound = rpc_listener
+            .local_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|_| rpc_addr.clone());
+        let tls_bound = tls_rpc_listener
+            .local_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|_| rpc_tls_addr.clone());
+        println!(
+            "tls: rpc plane TLS 1.3 fingerprint={} pins={} enforcement={:?} (transition window: plaintext {plain_bound} + TLS {tls_bound})",
+            tls_fingerprint.as_deref().unwrap_or("unknown"),
+            pins.len(),
+            transport_tls::pin_enforcement(!pins.is_empty(), tnet_core::keys::NETWORK),
+        );
+        run_node_rpc(tls_rpc_listener, ctx.clone(), started, true);
+    }
+    let rpc_tls_mainnet = tls_enabled && tnet_core::keys::NETWORK != "vidi/test";
+    run_node_rpc(rpc_listener, ctx, started, rpc_tls_mainnet);
 }
 
 fn run_selftest() {
