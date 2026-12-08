@@ -1,0 +1,168 @@
+// Copyright 2026 The VIDI Project Authors
+// SPDX-License-Identifier: Apache-2.0
+// Licensed under the Apache License, Version 2.0 — see the LICENSE file
+// shipped alongside this crate. You may not use this file except in
+// compliance with the License.
+//! Network-identity literal census (W32-4, 2026-12-08).
+//!
+//! The mainnet flip rewrites the network identity in a canonical, enumerated
+//! set of sites (SOP §1.6 flip sites + the domain-face enumeration it
+//! references). This census is the tripwire that keeps that enumeration
+//! exhaustive: it pins, per counting discipline, how many tracked files and
+//! lines carry the current-network literal `vidi/test`, and pins the
+//! per-file line counts of every file in the classified enumeration.
+//!
+//! Counting disciplines (all three pinned — a census that does not define
+//! its own counting rules becomes the next false-positive source):
+//!   * line count      — lines containing at least one occurrence
+//!   * occurrence count— total occurrences (a line can carry several)
+//!   * file count      — files with at least one occurrence
+//! Scope: `git ls-files` output only (tracked files; build dirs, local
+//! dirs and ignored files are structurally excluded), split into the
+//! `*.rs` face and the full tracked face.
+//!
+//! If this test goes red, a literal appeared, moved or disappeared outside
+//! the classified enumeration — reclassify it first (A: flips with the
+//! network / A-mirror: flips in lockstep via the generator chain / B:
+//! frozen specimen, must never flip / sentinel: re-pinned at the flip
+//! window), then update the pinned numbers in the same commit that carries
+//! the classification decision.
+
+use std::collections::BTreeMap;
+use std::process::Command;
+
+/// `vidi/test` — the current testnet identity literal being censused.
+const NEEDLE: &str = "vidi/test";
+
+/// Per-file line counts for every tracked `*.rs` file carrying the needle
+/// (classification lives in the runbook 差异清单; this table is its face).
+const RS_EXPECTED: &[(&str, usize)] = &[
+    (
+        "vidi-kernels/crates/pow2-pcg64/src/prims.rs",
+        3,
+    ),
+    (
+        "vidi-kernels/crates/vidi-kernels-ref/src/digest.rs",
+        3,
+    ),
+    (
+        "vidi-mine/crates/vidi-mine/src/bin/mine_8b_net.rs",
+        13,
+    ),
+    ("vidi-mine/tools/mine_8b_net_tail.rs", 13),
+    ("vidi-models/crates/vidi-models/src/main.rs", 1),
+    ("vidi-node/crates/tnet-core/src/committee.rs", 1),
+    ("vidi-node/crates/tnet-core/src/gov.rs", 1),
+    ("vidi-node/crates/tnet-core/src/keys.rs", 14),
+    ("vidi-node/crates/tnet-core/src/lib.rs", 6),
+    ("vidi-node/crates/tnet-core/src/tx.rs", 6),
+    ("vidi-node/crates/tnet-core/src/v03.rs", 9),
+    ("vidi-node/crates/tnet-node/tests/fuzz_c8_live.rs", 2),
+    (
+        "vidi-node/crates/tnet-node/tests/verify_allow_host_tests.rs",
+        2,
+    ),
+    ("vidi-node/crates/tnet-node/tests/verify_delegation.rs", 3),
+    ("vidi-verify/crates/vidi-verify/src/main.rs", 4),
+];
+
+/// Pinned totals: (rs line, rs occurrence, rs file, all-tracked line,
+/// all-tracked occurrence, all-tracked file). Land 2026-12-08.
+const TOTALS: (usize, usize, usize, usize, usize, usize) = (81, 83, 15, 87, 94, 20);
+
+fn git(root: &std::path::Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .output()
+        .expect("git must be available to run this census");
+    assert!(
+        out.status.success(),
+        "git {} failed — run this test inside a checkout",
+        args.join(" ")
+    );
+    String::from_utf8(out.stdout)
+        .expect("git output is utf-8")
+        .trim_end()
+        .to_string()
+}
+
+/// Tracked files as REPO-ROOT-RELATIVE paths (git ls-files without
+/// `--full-name` prints paths relative to the current directory, which
+/// silently shrinks the census to the test crate's subtree).
+fn tracked_files() -> (std::path::PathBuf, Vec<String>) {
+    let root = std::path::PathBuf::from(git(
+        &std::path::Path::new("."),
+        ["rev-parse", "--show-toplevel"].as_slice(),
+    ));
+    let files = git(&root, &["ls-files", "--full-name"])
+        .lines()
+        .map(str::to_string)
+        .collect();
+    (root, files)
+}
+
+#[test]
+fn network_identity_literal_census() {
+    let (root, files) = tracked_files();
+
+    let mut rs_lines: BTreeMap<String, usize> = BTreeMap::new();
+    let mut all_lines = 0usize;
+    let mut all_occ = 0usize;
+    let mut all_files = 0usize;
+    let mut rs_occ = 0usize;
+
+    for f in &files {
+        let path = root.join(&f);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue; // binary artifacts are not census faces
+        };
+        let lines = text
+            .lines()
+            .filter(|l| l.contains(NEEDLE))
+            .count();
+        let occ = text.matches(NEEDLE).count();
+        if lines > 0 {
+            all_files += 1;
+            all_lines += lines;
+            all_occ += occ;
+            if f.ends_with(".rs") {
+                rs_occ += occ;
+                rs_lines.insert(f.clone(), lines);
+            }
+        }
+    }
+
+    let mut expected: BTreeMap<String, usize> = BTreeMap::new();
+    for (f, n) in RS_EXPECTED {
+        expected.insert((*f).to_string(), *n);
+    }
+    assert_eq!(
+        rs_lines, expected,
+        "per-file census drifted — reclassify the changed literal(s) first, \
+         then update this table in the same commit"
+    );
+    assert_eq!(
+        (rs_lines.values().sum::<usize>(), rs_occ, rs_lines.len()),
+        (TOTALS.0, TOTALS.1, TOTALS.2),
+        "rs-face totals drifted (line/occurrence/file) — reclassify, then pin"
+    );
+    assert_eq!(
+        (all_lines, all_occ, all_files),
+        (TOTALS.3, TOTALS.4, TOTALS.5),
+        "full-tree totals drifted (line/occurrence/file) — reclassify, then pin"
+    );
+}
+
+/// The chain-id the v0.3 preimage face carries is a DERIVED alias of the
+/// single identity constant — the flip moves it without a second edit site.
+/// This pin keeps the alias derivation visible to the census.
+#[test]
+fn chain_id_testnet_alias_is_derived() {
+    assert_eq!(
+        tnet_core::v03::CHAIN_ID_TESTNET,
+        tnet_core::keys::CHAIN_ID,
+        "CHAIN_ID_TESTNET must stay a derived alias of keys::CHAIN_ID — \
+         a literal here would be an unregistered flip site"
+    );
+}
