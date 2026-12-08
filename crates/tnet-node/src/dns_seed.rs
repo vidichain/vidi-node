@@ -43,10 +43,15 @@ use hickory_resolver::Resolver;
 
 pub const DEFAULT_GOSSIP_PORT: &str = "9212";
 pub const SEED_LOOKUP_TIMEOUT: u64 = 10;
-/// Built-in operational seed domains (Q6: the testnet TXT records themselves
-/// are a user dashboard action — until they exist, every lookup simply finds
-/// nothing and the static --peer fallback rules; --dns-seed overrides).
-pub const DEFAULT_SEED_DOMAINS: &[&str] = &["dnsseed.vidichain.com"];
+/// Built-in operational seed domains (C2 ruled 2026-12-08: one domain per
+/// seed — dnsseed0/dnsseed1 — so the layer-1 merge sees two independent
+/// resolution paths and the layer-3 single-source gate stays honest; a
+/// single TXT domain carrying both records WOULD trip it, by design). The
+/// testnet TXT records themselves are a user dashboard action (Q6) — until
+/// they exist, every lookup simply finds nothing and the static --peer
+/// fallback rules; --dns-seed overrides.
+pub const DEFAULT_SEED_DOMAINS: &[&str] =
+    &["dnsseed0.vidichain.com", "dnsseed1.vidichain.com"];
 
 /// The seed record prefix for a network: the slash becomes a dash and the
 /// network name IS the leading segment (S6 — demo network maps to

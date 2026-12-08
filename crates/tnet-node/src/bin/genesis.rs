@@ -10607,8 +10607,12 @@ fn main() {
         run_selftest();
         return;
     }
-    if mode == Mode::Follower && peers.len() != 1 {
-        eprintln!("vidid-genesis: follower mode requires exactly one --peer (the ordering point)");
+    // E6 wave2/wave3: zero --peer is LEGAL for a follower now — the DNS seed
+    // bootstrap runs first, and a bootstrap that produces nothing refuses
+    // typed at the spawn block below (eclipse defense layer 3). Two or more
+    // manual peers stay ambiguous (one ordering point per follower) — refuse.
+    if mode == Mode::Follower && peers.len() > 1 {
+        eprintln!("vidid-genesis: follower mode takes at most one --peer (the ordering point)");
         std::process::exit(2);
     }
     if mode == Mode::Solo && !peers.is_empty() {

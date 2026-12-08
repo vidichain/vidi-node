@@ -245,6 +245,73 @@ fn tls_plaintext_downgrade_drops_typed() {
     node.assert_alive("after second downgrade attempt");
 }
 
+/// E6 wave3 integration face: a follower with NO --peer runs the DNS seed
+/// bootstrap; with the Q6 TXT records not yet published the lookups find
+/// nothing, zero candidates survive, and the start refuses TYPED — eclipse
+/// defense layer 3 manifest (exit 2, the verdict names the manual --peer
+/// face). This is the first e2e touch of the genesis.rs bootstrap path.
+#[test]
+fn follower_without_peer_types_the_eclipse_exit() {
+    let _fleet = common::FleetLock::acquire("gossiptls_nopeer");
+    let dir = unique_temp_dir("nopeer");
+    let args = vec![
+        "--mode".into(),
+        "follower".into(),
+        "--data".into(),
+        dir.to_string_lossy().into_owned(),
+        "--rpc".into(),
+        "127.0.0.1:0".into(),
+        "--gossip".into(),
+        "127.0.0.1:0".into(),
+        "--tls".into(),
+        // no --peer; the seeds point at the RFC-reserved .invalid TLD —
+        // guaranteed fast NXDOMAIN on any resolver, so the bootstrap's
+        // empty-candidate face is deterministic on every box (the built-in
+        // dual-domain default stays live-DNS territory: Q6 pending, this
+        // box's resolver path runs through a DNS-intercepting proxy)
+        "--dns-seed".into(),
+        "seed-a.invalid".into(),
+        "--dns-seed".into(),
+        "seed-b.invalid".into(),
+    ];
+    let stdout_log = dir.join("f-stdout.log");
+    let stderr_log = dir.join("f-stderr.log");
+    let mut follower = spawn_node(&args, &dir, "f");
+    // the bootstrap face: the "bootstrapping" line is STDOUT (printed
+    // before the lookups); seed-skip/verdict lines land in stderr after
+    wait_for_line(&stdout_log, "dns_seed: bootstrapping from", 60, "bootstrap started");
+    wait_for_line(
+        &stderr_log,
+        "dns_seed: seed seed-a.invalid skipped",
+        60,
+        "first seed typed skip",
+    );
+    let verdict = wait_for_line(
+        &stderr_log,
+        "eclipse defense layer 3",
+        120,
+        "layer-3 typed verdict",
+    );
+    assert!(
+        verdict.contains("no --peer"),
+        "the verdict names the manual peer face: {verdict}"
+    );
+    // typed exit: the process must be GONE with exit code 2
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let code = loop {
+        match follower.child.try_wait().expect("gossiptls: try_wait") {
+            Some(st) => break st.code(),
+            None => {
+                if Instant::now() >= deadline {
+                    panic!("gossiptls: follower must exit after the layer-3 verdict");
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    };
+    assert_eq!(code, Some(2), "typed exit 2 (eclipse defense layer 3)");
+}
+
 /// Faces 3+4: a follower's dial is pinned — wrong fingerprint refuses typed
 /// (uplink never comes up), right fingerprint connects.
 #[test]
