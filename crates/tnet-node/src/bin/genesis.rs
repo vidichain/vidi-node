@@ -6489,7 +6489,17 @@ fn probe_candidate_tip(
         }
         None => transport_tls::GossipLink::Plain(sock),
     };
+    // The write side is a separate GossipWriter handle (obtained before the
+    // handshake consumes the link).
+    let mut writer = link.writer_handle().map_err(|e| format!("writer handle: {e}"))?;
     let (mut r, _, _, _) = gossip_handshake(link, ROLE_FOLLOWER)?;
+    // The ordering side is recv-first (its conn loop waits for the peer's
+    // frames), so a passive probe deadlocks with it. Protocol-consistent
+    // fix: the probe is a follower and followers announce tips — send a
+    // zero-tip announce to draw the ordering's real TIP reply.
+    let mut zero_tip = vec![0u8]; // height 0 (varint)
+    zero_tip.extend_from_slice(&[0u8; 32]); // zero hash
+    send_frame(&mut writer, MSG_TIP, &zero_tip)?;
     let _ = r.get_ref().set_read_timeout(Some(Duration::from_secs(5)));
     let (mtype, payload) = recv_frame(&mut r)?
         .ok_or_else(|| "tip announce timed out".to_string())?;
