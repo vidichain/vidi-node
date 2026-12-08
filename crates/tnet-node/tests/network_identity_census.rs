@@ -34,6 +34,10 @@ use std::process::Command;
 /// `vidi/test` — the current testnet identity literal being censused.
 const NEEDLE: &str = "vidi/test";
 
+/// This file's own repo-relative path: excluded from the totals (meta face,
+/// not a flip site) but watched separately — see the self-face pin below.
+const SELF_PATH: &str = "vidi-node/crates/tnet-node/tests/network_identity_census.rs";
+
 /// Per-file line counts for every tracked `*.rs` file carrying the needle
 /// (classification lives in the runbook 差异清单; this table is its face).
 const RS_EXPECTED: &[(&str, usize)] = &[
@@ -111,12 +115,21 @@ fn network_identity_literal_census() {
     let mut all_occ = 0usize;
     let mut all_files = 0usize;
     let mut rs_occ = 0usize;
+    let mut self_lines = 0usize;
+    let mut self_occ = 0usize;
 
     for f in &files {
         let path = root.join(&f);
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue; // binary artifacts are not census faces
         };
+        if f == SELF_PATH {
+            // The census never counts itself into the totals (a meta face is
+            // not a flip site), but its own literal face is still watched:
+            self_lines = text.lines().filter(|l| l.contains(NEEDLE)).count();
+            self_occ = text.matches(NEEDLE).count();
+            continue;
+        }
         let lines = text
             .lines()
             .filter(|l| l.contains(NEEDLE))
@@ -151,6 +164,13 @@ fn network_identity_literal_census() {
         (all_lines, all_occ, all_files),
         (TOTALS.3, TOTALS.4, TOTALS.5),
         "full-tree totals drifted (line/occurrence/file) — reclassify, then pin"
+    );
+    assert_eq!(
+        (self_lines, self_occ),
+        (3, 3),
+        "the census file's own literal face drifted — even this meta file \
+         must only change its `vidi/test` mentions through an explicit, \
+         reviewed edit (self-watch)"
     );
 }
 
