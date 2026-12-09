@@ -328,7 +328,7 @@ fn fees_live_wallet_pays_per_status_and_the_ledger_replays() {
         status.pointer("/status/base_fee").and_then(serde_json::Value::as_u64).unwrap_or(0) > 0,
         "fees must be ACTIVE on this chain (the whole point of the drill)"
     );
-    // funded ≈ 81M atoms (~0.081 tVIDI — the v0.3 ramp starts small): the
+    // funded from the flat hold (block 1 already pays full R0): the
     // spend must fit the released escrow with room for its own fee
     let amount: u64 = 40_000_000; // 0.04 tVIDI, exact in atoms
     assert!(amount < funded, "the spend must fit the released escrow");

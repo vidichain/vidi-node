@@ -2328,23 +2328,25 @@ pub fn double_seal_conflict(a: &SealV03, b: &SealV03) -> bool {
 
 // ---------------- coinbase derivation ----------------
 
-// ---------------- emission (user option D, 2026-11-17; spec §6.1) ----------------
+// ---------------- emission (user option E, 2026-12-09; spec 修订以白皮书 v1.1 为准) ----------------
 
 pub const REWARD_R0: u64 = 500_000_000_000;
 pub const REWARD_TAIL: u64 = 50_000_000_000;
-pub const REWARD_RAMP: u64 = 43_200; // 30 days @ 60s nominal (schedule, not a clock)
-pub const REWARD_DECAY: u64 = 6_832_800; // 13 years @ 60s nominal
+pub const REWARD_HOLD: u64 = 129_600; // 90 days @ 60s nominal (schedule, not a clock)
+pub const REWARD_DECAY: u64 = 6_962_400; // HOLD + 13 years @ 60s nominal
 
-/// Emission option D: linear ramp 0->R0 over RAMP blocks, linear decay
-/// R0->R_TAIL over (DECAY-RAMP), R_TAIL forever. Pure integers, floor direction
-/// pinned. Height 0 (genesis) has no coinbase; reward_at is consulted for h >= 1.
-/// Milestones are BLOCK HEIGHTS, never dates (red line 6; 60s is a nominal
-/// retarget assumption only).
+/// Emission option E: flat R0 hold over HOLD blocks (90 days nominal), linear
+/// decay R0 -> R_TAIL over (DECAY-HOLD) (13 years nominal), R_TAIL forever.
+/// Pure integers, floor direction pinned. Height 0 (genesis) has no coinbase;
+/// reward_at is consulted for h >= 1. Milestones are BLOCK HEIGHTS, never
+/// dates (red line 6; 60s is a nominal retarget assumption only).
 pub fn reward_at(h: u64) -> u64 {
-    if h < REWARD_RAMP {
-        REWARD_R0 * h / REWARD_RAMP // floor; < 2^64 (5e11 * 4.32e4)
+    if h == 0 {
+        0 // genesis: no coinbase
+    } else if h < REWARD_HOLD {
+        REWARD_R0
     } else if h < REWARD_DECAY {
-        let drop = (REWARD_R0 - REWARD_TAIL) * (h - REWARD_RAMP) / (REWARD_DECAY - REWARD_RAMP);
+        let drop = (REWARD_R0 - REWARD_TAIL) * (h - REWARD_HOLD) / (REWARD_DECAY - REWARD_HOLD);
         if REWARD_R0 - drop > REWARD_TAIL {
             REWARD_R0 - drop
         } else {
@@ -4087,34 +4089,36 @@ mod tests {
     /// Coinbase derivation matches the frozen split over the emission schedule.
     #[test]
     fn coinbase_derivation_matches_frozen_split() {
-        for h in [1u64, 2, 3, 4, 49, 50, 99, 100, REWARD_RAMP, REWARD_DECAY] {
+        for h in [1u64, 2, 3, 4, 49, 50, 99, 100, REWARD_HOLD, REWARD_DECAY] {
             let (m, s) = coinbase_for(h);
             assert_eq!(m + s, reward_at(h));
             assert_eq!((m, s), crate::coinbase_split(reward_at(h), h));
         }
     }
 
-    /// Batch 32b reverse-verification: the emission constants must keep
-    /// expressing the documented calendar — a 30-day ramp and a 13-year decay
-    /// at a 365-day year, both in blocks of TARGET_BLOCK_S. If any schedule
-    /// constant, the block-time target, or the calendar reading drifts, this
-    /// trips before the code and the spec/public pages diverge again
-    /// (the 2026-11-20 site incident was exactly this divergence class).
+    /// Batch 32b reverse-verification (option E update, 2026-12-09): the
+    /// emission constants must keep expressing the documented calendar — a
+    /// 90-day flat hold and a 13-year decay at a 365-day year, both in blocks
+    /// of TARGET_BLOCK_S. If any schedule constant, the block-time target, or
+    /// the calendar reading drifts, this trips before the code and the
+    /// spec/public pages diverge again (the 2026-11-20 site incident was
+    /// exactly this divergence class).
     #[test]
     fn emission_constants_express_the_documented_calendar() {
-        assert_eq!(REWARD_RAMP, 30 * 86400 / crate::TARGET_BLOCK_S);
-        assert_eq!(REWARD_DECAY, 13 * 365 * 86400 / crate::TARGET_BLOCK_S);
+        assert_eq!(REWARD_HOLD, 90 * 86400 / crate::TARGET_BLOCK_S);
+        assert_eq!(REWARD_DECAY, (90 + 13 * 365) * 86400 / crate::TARGET_BLOCK_S);
         assert_eq!(
-            REWARD_DECAY - REWARD_RAMP,
-            (13 * 365 - 30) * 86400 / crate::TARGET_BLOCK_S
+            REWARD_DECAY - REWARD_HOLD,
+            13 * 365 * 86400 / crate::TARGET_BLOCK_S
         );
         // the tail's annual issuance quoted by the public pages: 50 * 1440 * 365
         assert_eq!(
             REWARD_TAIL * (86400 / crate::TARGET_BLOCK_S) * 365,
             26_280_000_000_000_000
         );
-        // the ramp reaches exactly R0 at RAMP (continuity into the decay line)
-        assert_eq!(reward_at(REWARD_RAMP), REWARD_R0);
+        // the hold ends flat at R0 and the decay line starts exactly there
+        assert_eq!(reward_at(REWARD_HOLD - 1), REWARD_R0);
+        assert_eq!(reward_at(REWARD_HOLD), REWARD_R0);
     }
 
     /// Batch 32b: the escrow burn window is DEFINED as W = 2B (SEAL_RUN_MAX's
@@ -4259,27 +4263,33 @@ mod tests {
         assert!(TX_MAX_BYTES * 10 >= w.out.len() * 17);
     }
 
-    /// EM-1..EM-6: emission KATs (values precomputed by the dispatch, bit-exact).
+    /// EM-1..EM-6: emission KATs (option E, 2026-12-09; values exact integers,
+    /// cross-checked against the dispatch replica table). Supply sums run
+    /// h >= 1 — the h=0 slot pays nothing (EM-6), so every schedule-slot
+    /// total that counts h=0 at R0 sits exactly R0 above the supply sums
+    /// pinned here.
     #[test]
     fn emission_kat() {
         // EM-1 point KATs
-        assert_eq!(reward_at(1), 11_574_074);
-        assert_eq!(reward_at(REWARD_RAMP), 500_000_000_000);
-        assert_eq!(reward_at(REWARD_RAMP + 1), 499_999_933_723);
-        assert_eq!(reward_at(REWARD_DECAY - 1), 50_000_066_278);
+        assert_eq!(reward_at(1), 500_000_000_000);
+        assert_eq!(reward_at(REWARD_HOLD), 500_000_000_000);
+        assert_eq!(reward_at(REWARD_HOLD + 1), 499_999_934_142);
+        assert_eq!(reward_at(REWARD_DECAY - 1), 50_000_065_859);
         assert_eq!(reward_at(REWARD_DECAY), 50_000_000_000);
         // EM-6: genesis h=0 has no coinbase
         assert_eq!(reward_at(0), 0);
-        // EM-1 cumulative KATs (atoms; reviewer-confirmed floor sums, exact —
-        // display in tVIDI rounded figures is what caused the earlier delta scare)
+        // EM-1 cumulative KATs (atoms; supply sums h>=1, exact — display in
+        // tVIDI rounded figures is what caused the earlier delta scare)
         let cum = |to: u64| -> u64 { (1..=to).map(reward_at).sum() };
-        assert_eq!(cum(43_200), 10_800_249_999_979_200);
-        assert_eq!(cum(525_600), 244_288_484_279_117_281);
-        assert_eq!(cum(5_256_000), 1_716_706_842_897_598_744);
-        assert_eq!(cum(REWARD_DECAY), 1_877_940_025_003_370_400);
-        assert_eq!(cum(52_560_000), 4_164_300_025_003_370_400);
+        assert_eq!(cum(REWARD_HOLD - 1), 64_799_500_000_000_000);
+        assert_eq!(cum(43_200), 21_600_000_000_000_000);
+        assert_eq!(cum(525_600), 257_636_130_268_901_694);
+        assert_eq!(cum(5_256_000), 1_762_615_974_502_033_633);
+        assert_eq!(cum(REWARD_DECAY - 1), 1_943_819_725_003_412_800);
+        assert_eq!(cum(REWARD_DECAY), 1_943_819_775_003_412_800);
+        assert_eq!(cum(52_560_000), 4_223_699_775_003_412_800);
         // EM-2 boundary monotonicity / continuity
-        assert!(reward_at(REWARD_RAMP) >= reward_at(REWARD_RAMP + 1));
+        assert!(reward_at(REWARD_HOLD) >= reward_at(REWARD_HOLD + 1));
         assert!(reward_at(REWARD_DECAY - 1) >= reward_at(REWARD_DECAY));
         assert_eq!(reward_at(REWARD_DECAY + 1), REWARD_TAIL);
         // EM-3 split conserves R(h)
@@ -4287,9 +4297,9 @@ mod tests {
             1u64,
             2,
             3,
-            REWARD_RAMP - 1,
-            REWARD_RAMP,
-            REWARD_RAMP + 1,
+            REWARD_HOLD - 1,
+            REWARD_HOLD,
+            REWARD_HOLD + 1,
             REWARD_DECAY,
             REWARD_DECAY + 1,
         ] {
@@ -4299,7 +4309,7 @@ mod tests {
         // EM-4 u64 headroom (100y total + single-block max)
         let total_100y: u64 = (1..=52_560_000).map(reward_at).sum();
         assert!(total_100y < u64::MAX);
-        assert!(reward_at(REWARD_RAMP) < u64::MAX);
+        assert!(reward_at(REWARD_HOLD) < u64::MAX);
         // EM-5: pure-integer floor is structural (no floats in reward_at) and
         // pinned by the point KATs above.
     }

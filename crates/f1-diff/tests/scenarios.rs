@@ -175,14 +175,16 @@ fn rel(miner: [u8; 33], first: u64, last: u64, root: u64, pk: Option<Vec<u8>>) -
 #[test]
 fn s0_model_kat() {
     assert_eq!(f1_diff::reward_at(0), 0);
-    assert_eq!(f1_diff::reward_at(1), 11_574_074);
+    assert_eq!(f1_diff::reward_at(1), 500_000_000_000);
     assert_eq!(f1_diff::reward_at(43_200), 500_000_000_000);
-    assert_eq!(f1_diff::reward_at(43_201), 499_999_933_723);
-    assert_eq!(f1_diff::reward_at(6_832_799), 50_000_066_278);
-    assert_eq!(f1_diff::reward_at(6_832_800), 50_000_000_000);
-    // split with the parity remainder clause: r=1 at these heights
-    assert_eq!(coinbase_for(1), (8_101_851, 3_472_223), "odd height -> staking");
-    assert_eq!(coinbase_for(2), (16_203_704, 6_944_444), "even height -> miner");
+    assert_eq!(f1_diff::reward_at(129_600), 500_000_000_000);
+    assert_eq!(f1_diff::reward_at(129_601), 499_999_934_142);
+    assert_eq!(f1_diff::reward_at(6_832_800), 58_535_300_317);
+    assert_eq!(f1_diff::reward_at(6_962_399), 50_000_065_859);
+    assert_eq!(f1_diff::reward_at(6_962_400), 50_000_000_000);
+    // split at the flat R0: 70/30 lands exact, so the parity remainder is idle
+    assert_eq!(coinbase_for(1), (350_000_000_000, 150_000_000_000), "70/30 exact at R0");
+    assert_eq!(coinbase_for(2), (350_000_000_000, 150_000_000_000), "70/30 exact at R0");
     assert_eq!(
         coinbase_for(1).0 + coinbase_for(1).1,
         f1_diff::reward_at(1),

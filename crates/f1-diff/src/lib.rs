@@ -68,17 +68,20 @@ pub const ESCROW_WINDOW: u64 = 64;
 
 const REWARD_R0: u64 = 500_000_000_000;
 const REWARD_TAIL: u64 = 50_000_000_000;
-const REWARD_RAMP: u64 = 43_200;
-const REWARD_DECAY: u64 = 6_832_800;
+const REWARD_HOLD: u64 = 129_600;
+const REWARD_DECAY: u64 = 6_962_400;
 
-/// Independent re-derivation of the emission schedule (option D): linear ramp
-/// 0 -> R0 over RAMP, linear decay R0 -> R_TAIL over DECAY-RAMP, R_TAIL after.
-/// Floor direction everywhere, integers only.
+/// Independent re-derivation of the emission schedule (option E, 2026-12-09):
+/// flat R0 hold over HOLD, linear decay R0 -> R_TAIL over DECAY-HOLD, R_TAIL
+/// after. Floor direction everywhere, integers only. Height 0 pays nothing
+/// (genesis has no coinbase).
 pub fn reward_at(h: u64) -> u64 {
-    if h < REWARD_RAMP {
-        REWARD_R0 * h / REWARD_RAMP
+    if h == 0 {
+        0
+    } else if h < REWARD_HOLD {
+        REWARD_R0
     } else if h < REWARD_DECAY {
-        let drop = (REWARD_R0 - REWARD_TAIL) * (h - REWARD_RAMP) / (REWARD_DECAY - REWARD_RAMP);
+        let drop = (REWARD_R0 - REWARD_TAIL) * (h - REWARD_HOLD) / (REWARD_DECAY - REWARD_HOLD);
         if REWARD_R0 - drop > REWARD_TAIL {
             REWARD_R0 - drop
         } else {
