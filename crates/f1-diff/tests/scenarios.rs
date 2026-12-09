@@ -585,7 +585,7 @@ fn s4_batch_failure_atomicity() {
         alice,
         2,
         None,
-        vec![op_send(dave, 10), op_send(eve, 10_000_000)],
+        vec![op_send(dave, 10), op_send(eve, u64::MAX)],
     );
     let err = hz
         .advance(3, miner, &[ok_send, bad_batch], &[], "s4")
@@ -755,23 +755,23 @@ fn s6_per_block_coinbase_stake_budget() {
     assert_eq!(hz.actual.pool, s1, "carry 0: paid == budget");
 
     // h=3: bob locks 300; the post-tx basis is 1000, both earn THIS block.
-    // Exact floor split: alice 7_291_666, bob 3_125_000, carry 1 -> pool.
+    // 70/30 lands exact at the flat R0: alice 105e9, bob 45e9, carry 0.
     let lock_b = lock_tx(bob, 0, 300, Some(pk_bo.clone()));
     hz.advance(3, miner, &[lock_b], &[], "s6").unwrap();
     let (m3, s3) = coinbase_for(3);
-    assert_eq!(s3, 10_416_667, "the pinned h=3 stake budget");
-    assert_eq!(7_291_666 + 3_125_000 + 1, s3, "paid + carry == budget, atom-exact");
-    assert_eq!(hz.actual.balances.get(&alice), Some(&(4_300 + s2 + 7_291_666)));
-    assert_eq!(hz.actual.balances.get(&bob), Some(&(1_700 + 3_125_000)));
-    assert_eq!(hz.actual.pool, s1 + 1);
+    assert_eq!(s3, 150_000_000_000, "the pinned h=3 stake budget");
+    assert_eq!(105_000_000_000 + 45_000_000_000 + 0, s3, "paid + carry == budget, atom-exact");
+    assert_eq!(hz.actual.balances.get(&alice), Some(&(4_300 + s2 + 105_000_000_000)));
+    assert_eq!(hz.actual.balances.get(&bob), Some(&(1_700 + 45_000_000_000)));
+    assert_eq!(hz.actual.pool, s1);
     assert_eq!(hz.actual.escrow.get(&miner).unwrap(), &vec![(1, m1), (2, m2), (3, m3)]);
     assert_eq!(hz.actual.coinbase_miner_total, m1 + m2 + m3);
     assert_eq!(hz.actual.coinbase_stake_total, s1 + s2 + s3);
 
     // h=4..=10: no txs; per-block budget identity block by block, exact
-    let mut exp_alice = 4_300 + s2 + 7_291_666;
-    let mut exp_bob = 1_700 + 3_125_000;
-    let mut exp_pool = s1 + 1;
+    let mut exp_alice = 4_300 + s2 + 105_000_000_000;
+    let mut exp_bob = 1_700 + 45_000_000_000;
+    let mut exp_pool = s1;
     for h in 4..=10 {
         let (_, sh) = coinbase_for(h);
         let a_share = ((sh as u128) * 700 / 1_000) as u64;
