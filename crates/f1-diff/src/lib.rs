@@ -66,8 +66,8 @@ pub const MATURITY: u64 = 10;
 /// Escrow burn window W (independent copy; burn when age > W).
 pub const ESCROW_WINDOW: u64 = 64;
 
-const REWARD_R0: u64 = 500_000_000_000;
-const REWARD_TAIL: u64 = 50_000_000_000;
+const REWARD_R0: u64 = 50_000_000_000;
+const REWARD_TAIL: u64 = 5_000_000_000;
 const REWARD_HOLD: u64 = 129_600;
 const REWARD_DECAY: u64 = 6_962_400;
 

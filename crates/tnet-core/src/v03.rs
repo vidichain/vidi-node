@@ -2330,8 +2330,8 @@ pub fn double_seal_conflict(a: &SealV03, b: &SealV03) -> bool {
 
 // ---------------- emission (user option E, 2026-12-09; spec 修订以白皮书 v1.1 为准) ----------------
 
-pub const REWARD_R0: u64 = 500_000_000_000;
-pub const REWARD_TAIL: u64 = 50_000_000_000;
+pub const REWARD_R0: u64 = 50_000_000_000;
+pub const REWARD_TAIL: u64 = 5_000_000_000;
 pub const REWARD_HOLD: u64 = 129_600; // 90 days @ 60s nominal (schedule, not a clock)
 pub const REWARD_DECAY: u64 = 6_962_400; // HOLD + 13 years @ 60s nominal
 
@@ -4114,7 +4114,7 @@ mod tests {
         // the tail's annual issuance quoted by the public pages: 50 * 1440 * 365
         assert_eq!(
             REWARD_TAIL * (86400 / crate::TARGET_BLOCK_S) * 365,
-            26_280_000_000_000_000
+            2_628_000_000_000_000
         );
         // the hold ends flat at R0 and the decay line starts exactly there
         assert_eq!(reward_at(REWARD_HOLD - 1), REWARD_R0);
@@ -4271,23 +4271,23 @@ mod tests {
     #[test]
     fn emission_kat() {
         // EM-1 point KATs
-        assert_eq!(reward_at(1), 500_000_000_000);
-        assert_eq!(reward_at(REWARD_HOLD), 500_000_000_000);
-        assert_eq!(reward_at(REWARD_HOLD + 1), 499_999_934_142);
-        assert_eq!(reward_at(REWARD_DECAY - 1), 50_000_065_859);
-        assert_eq!(reward_at(REWARD_DECAY), 50_000_000_000);
+        assert_eq!(reward_at(1), 50_000_000_000);
+        assert_eq!(reward_at(REWARD_HOLD), 50_000_000_000);
+        assert_eq!(reward_at(REWARD_HOLD + 1), 49_999_993_415);
+        assert_eq!(reward_at(REWARD_DECAY - 1), 5_000_006_586);
+        assert_eq!(reward_at(REWARD_DECAY), 5_000_000_000);
         // EM-6: genesis h=0 has no coinbase
         assert_eq!(reward_at(0), 0);
         // EM-1 cumulative KATs (atoms; supply sums h>=1, exact — display in
         // tVIDI rounded figures is what caused the earlier delta scare)
         let cum = |to: u64| -> u64 { (1..=to).map(reward_at).sum() };
-        assert_eq!(cum(REWARD_HOLD - 1), 64_799_500_000_000_000);
-        assert_eq!(cum(43_200), 21_600_000_000_000_000);
-        assert_eq!(cum(525_600), 257_636_130_268_901_694);
-        assert_eq!(cum(5_256_000), 1_762_615_974_502_033_633);
-        assert_eq!(cum(REWARD_DECAY - 1), 1_943_819_725_003_412_800);
-        assert_eq!(cum(REWARD_DECAY), 1_943_819_775_003_412_800);
-        assert_eq!(cum(52_560_000), 4_223_699_775_003_412_800);
+        assert_eq!(cum(REWARD_HOLD - 1), 6_479_950_000_000_000);
+        assert_eq!(cum(43_200), 2_160_000_000_000_000);
+        assert_eq!(cum(525_600), 25_763_613_027_068_182);
+        assert_eq!(cum(5_256_000), 176_261_597_452_507_814);
+        assert_eq!(cum(REWARD_DECAY - 1), 194_381_972_503_412_800);
+        assert_eq!(cum(REWARD_DECAY), 194_381_977_503_412_800);
+        assert_eq!(cum(52_560_000), 422_369_977_503_412_800);
         // EM-2 boundary monotonicity / continuity
         assert!(reward_at(REWARD_HOLD) >= reward_at(REWARD_HOLD + 1));
         assert!(reward_at(REWARD_DECAY - 1) >= reward_at(REWARD_DECAY));

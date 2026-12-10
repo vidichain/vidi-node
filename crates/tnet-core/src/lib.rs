@@ -42,7 +42,7 @@ pub const BITS_MIN: u32 = 2;
 pub const BITS_MAX: u32 = 24;
 pub const EPOCH_BLOCKS: u64 = 10;
 pub const TARGET_BLOCK_S: u64 = 60;
-pub const REWARD_ATOMS: u64 = 500_000_000_000; // 500 tVIDI (1 tVIDI = 10^9 atoms)
+pub const REWARD_ATOMS: u64 = 500_000_000_000; // 500 tVIDI (1 tVIDI = 10^9 atoms) — FROZEN v0.2 audit path
 pub const VOCAB: u64 = 151936;
 pub const SEQ: usize = 384;
 pub const N_NEW: usize = 4;

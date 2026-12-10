@@ -175,16 +175,16 @@ fn rel(miner: [u8; 33], first: u64, last: u64, root: u64, pk: Option<Vec<u8>>) -
 #[test]
 fn s0_model_kat() {
     assert_eq!(f1_diff::reward_at(0), 0);
-    assert_eq!(f1_diff::reward_at(1), 500_000_000_000);
-    assert_eq!(f1_diff::reward_at(43_200), 500_000_000_000);
-    assert_eq!(f1_diff::reward_at(129_600), 500_000_000_000);
-    assert_eq!(f1_diff::reward_at(129_601), 499_999_934_142);
-    assert_eq!(f1_diff::reward_at(6_832_800), 58_535_300_317);
-    assert_eq!(f1_diff::reward_at(6_962_399), 50_000_065_859);
-    assert_eq!(f1_diff::reward_at(6_962_400), 50_000_000_000);
+    assert_eq!(f1_diff::reward_at(1), 50_000_000_000);
+    assert_eq!(f1_diff::reward_at(43_200), 50_000_000_000);
+    assert_eq!(f1_diff::reward_at(129_600), 50_000_000_000);
+    assert_eq!(f1_diff::reward_at(129_601), 49_999_993_415);
+    assert_eq!(f1_diff::reward_at(6_832_800), 5_853_530_032);
+    assert_eq!(f1_diff::reward_at(6_962_399), 5_000_006_586);
+    assert_eq!(f1_diff::reward_at(6_962_400), 5_000_000_000);
     // split at the flat R0: 70/30 lands exact, so the parity remainder is idle
-    assert_eq!(coinbase_for(1), (350_000_000_000, 150_000_000_000), "70/30 exact at R0");
-    assert_eq!(coinbase_for(2), (350_000_000_000, 150_000_000_000), "70/30 exact at R0");
+    assert_eq!(coinbase_for(1), (35_000_000_000, 15_000_000_000), "70/30 exact at R0");
+    assert_eq!(coinbase_for(2), (35_000_000_000, 15_000_000_000), "70/30 exact at R0");
     assert_eq!(
         coinbase_for(1).0 + coinbase_for(1).1,
         f1_diff::reward_at(1),
@@ -759,18 +759,18 @@ fn s6_per_block_coinbase_stake_budget() {
     let lock_b = lock_tx(bob, 0, 300, Some(pk_bo.clone()));
     hz.advance(3, miner, &[lock_b], &[], "s6").unwrap();
     let (m3, s3) = coinbase_for(3);
-    assert_eq!(s3, 150_000_000_000, "the pinned h=3 stake budget");
-    assert_eq!(105_000_000_000 + 45_000_000_000 + 0, s3, "paid + carry == budget, atom-exact");
-    assert_eq!(hz.actual.balances.get(&alice), Some(&(4_300 + s2 + 105_000_000_000)));
-    assert_eq!(hz.actual.balances.get(&bob), Some(&(1_700 + 45_000_000_000)));
+    assert_eq!(s3, 15_000_000_000, "the pinned h=3 stake budget");
+    assert_eq!(10_500_000_000 + 4_500_000_000 + 0, s3, "paid + carry == budget, atom-exact");
+    assert_eq!(hz.actual.balances.get(&alice), Some(&(4_300 + s2 + 10_500_000_000)));
+    assert_eq!(hz.actual.balances.get(&bob), Some(&(1_700 + 4_500_000_000)));
     assert_eq!(hz.actual.pool, s1);
     assert_eq!(hz.actual.escrow.get(&miner).unwrap(), &vec![(1, m1), (2, m2), (3, m3)]);
     assert_eq!(hz.actual.coinbase_miner_total, m1 + m2 + m3);
     assert_eq!(hz.actual.coinbase_stake_total, s1 + s2 + s3);
 
     // h=4..=10: no txs; per-block budget identity block by block, exact
-    let mut exp_alice = 4_300 + s2 + 105_000_000_000;
-    let mut exp_bob = 1_700 + 45_000_000_000;
+    let mut exp_alice = 4_300 + s2 + 10_500_000_000;
+    let mut exp_bob = 1_700 + 4_500_000_000;
     let mut exp_pool = s1;
     for h in 4..=10 {
         let (_, sh) = coinbase_for(h);
