@@ -131,6 +131,7 @@ fn batch(from: &Kp, ops: Vec<BatchOp>, nonce: u64) -> TxV03 {
             to: ZERO_ADDR,
             amount: 0,
             ops,
+            gov: None,
             first_pk: None,
             sig: vec![],
         },
@@ -486,8 +487,10 @@ fn fee_wiring_base_fee_projection_parity() {
 
     let mut rf = StateV03::default();
     let mut fd = FoldState::default();
-    rf.balances.insert(alice.addr, 1_000);
-    fd.fund(alice.addr, 1_000);
+    // BUG-2 mirror (2026-12-10): the sender pays the fee, so the fund must
+    // cover both 50,000 fees plus the transfer amounts comfortably
+    rf.balances.insert(alice.addr, 1_000_000);
+    fd.fund(alice.addr, 1_000_000);
 
     let blocks: Vec<BlockSpec> = vec![
         // S1: first spend with a generous fee -> base charge burns, tip lands

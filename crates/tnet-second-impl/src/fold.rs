@@ -257,6 +257,15 @@ fn apply_tx(st: &mut FoldState, h: u64, t: &TxV03, base_fee: u64) -> Result<u64,
     }
     // atomic application on the projection
     let mut proj = st.clone();
+    // fee payable + debit (F1 BUG-2 mirror, 2026-12-10): the sender PAYS the
+    // fee (base burn + miner tip) on top of the transfer amounts. Sufficiency
+    // is fail-closed; the ops' own checks below see the post-fee balance.
+    // Basis: tnet-core state_v03 apply_tx ("BUG-2 fix" block).
+    let bal = proj.accounts.get(&t.from).map(|a| a.balance).unwrap_or(0);
+    if bal < t.fee {
+        return Err(format!("insufficient balance for fee: {bal} < {}", t.fee));
+    }
+    proj.accounts.entry(t.from).or_default().balance -= t.fee;
     // registry first-spend: BEFORE the ops (rule 2; self-funding first spend works)
     if let Some(pk) = &t.first_pk {
         let acct = proj.accounts.entry(t.from).or_default();
@@ -649,8 +658,6 @@ mod tests {
     fn fee_below_charge_rejects() {
         let (_sk, pk, alice) = kp(0xf1);
         let miner = kp(0xf2).2;
-        let mut st = FoldState::default();
-        st.fund(alice, 1_000);
         let mk = |fee: u64, nonce: u64| TxV03 {
             htlc: None,
             kind: TX_KIND_SEND,
@@ -664,6 +671,16 @@ mod tests {
             first_pk: Some(pk.clone()),
             sig: vec![1u8; keys::SIG_LEN],
         };
+        // fee payable (BUG-2 mirror, 2026-12-10): a fee the balance cannot
+        // cover rejects and leaves the state untouched — the sender pays the
+        // fee on top of the transfer, the ops see the post-fee balance
+        let mut poor = FoldState::default();
+        poor.fund(alice, 1_000);
+        let before_poor = poor.clone();
+        assert!(fold_block(&mut poor, 1, miner, &[mk(50_000, 0)], 7).is_err());
+        assert_eq!(poor, before_poor);
+        let mut st = FoldState::default();
+        st.fund(alice, 1_000_000);
         let probe = mk(0, 0);
         // weight is body-length derived: a bigger fee widens the fee varint, so
         // expected charges are computed on the FINAL tx, never on a probe
@@ -682,6 +699,7 @@ mod tests {
             st.accounts.get(&miner).unwrap().balance,
             1 + (50_000 - charge)
         );
-        assert_eq!(st.accounts.get(&alice).unwrap().balance, 999);
+        // the sender paid fee + amount on top of each other (BUG-2 mirror)
+        assert_eq!(st.accounts.get(&alice).unwrap().balance, 1_000_000 - 50_000 - 1);
     }
 }
