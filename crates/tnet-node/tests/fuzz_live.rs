@@ -3,7 +3,7 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! Batch-8 C lane, part 2: black-box fuzz over the batch-6/7 bin-private
+//! Black-box fuzz over the bin-private
 //! wire faces of `vidid-genesis` — real processes, real sockets, deterministic
 //! scripted corpora.
 //!
@@ -61,7 +61,7 @@ impl Kid {
     /// (cheap CPU-only acceptance); `gpu_active = true` REMOVES it (the
     /// verify delegation chain runs for real — no GPU work happens, the
     /// recompute is delegated to the scripted endpoints).
-    /// batch 34n 2b-ii: rpc always rides `:0` (the caller learns the real
+    /// rpc always rides `:0` (the caller learns the real
     /// address off the returned stdout path); gossip None rides `:0`
     /// directly (no consumer anywhere in this file).
     fn spawn(
@@ -86,18 +86,18 @@ impl Kid {
         if let Some(g) = gossip {
             cmd.arg("--gossip").arg(g);
         } else {
-            // batch 15 M2 follow-up: a node without --gossip would bind the
+            // a node without --gossip would bind the
             // hardcoded 127.0.0.1:9212 default, and two coexisting nodes race
             // it (the loser now exits 2, fail-fast listeners).
-            // batch 34n 2b-ii: the no-consumer case rides `:0` directly.
+            // the no-consumer case rides `:0` directly.
             cmd.arg("--gossip").arg("127.0.0.1:0");
         }
         if let Some(m) = miner_rpc {
             cmd.arg("--miner-rpc").arg(m);
         }
-        // 34zA2 R-1 default flip: these drills pin the SINGLE-endpoint serial
+        // these drills pin the SINGLE-endpoint serial
         // delegation, so they opt into the explicit legacy spelling (the
-        // production default is now committee=2).
+        // production default is committee=2).
         cmd.arg("--verify-committee").arg("1");
         cmd.args(extra);
         if gpu_active {
@@ -160,10 +160,10 @@ fn rpc_call(addr: &str, body: &str, read_timeout: Duration) -> Value {
     reader
         .read_line(&mut line)
         .unwrap_or_else(|e| panic!("rpc read {addr} for {body}: {e}"));
-    // 34m: drain to EOF before dropping - the node then closes first, so
+    // drain to EOF before dropping - the node then closes first, so
     // this client never lands in TIME_WAIT on its ephemeral port (Windows
     // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; 34l-fix doctrine).
+    // port -> WSAEADDRINUSE under connection churn).
     {
         use std::io::Read as _;
         loop {
@@ -202,7 +202,7 @@ fn hex32(s: &str) -> [u8; 32] {
 
 fn fresh_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_nanos();
-    let d = std::env::temp_dir().join(format!("c8f_{label}_{}", nanos));
+    let d = std::env::temp_dir().join(format!("fz_{label}_{}", nanos));
     std::fs::create_dir_all(&d).expect("temp data dir");
     d
 }
@@ -213,7 +213,7 @@ fn fresh_dir(label: &str) -> PathBuf {
 /// the A/B drill: a deliberately-dead upstream the node must survive). This
 /// is a semantic dead address, not a spawn port — the release race is the
 /// feature, so it is implemented locally instead of via the fleet reserve
-/// helper (batch 34n 2b-ii).
+/// helper.
 fn dead_port() -> String {
     let l = TcpListener::bind("127.0.0.1:0").expect("dead-port bind");
     let addr = l.local_addr().expect("dead-port addr").to_string();
@@ -261,9 +261,8 @@ impl Drop for EpHandle {
 }
 
 /// Direct-bind a free `:0` port and serve the scripted answers until the
-/// guard drops. batch 34n 2b-ii: the reserve->drop->bind handoff is gone —
-/// the bound socket IS the address (an in-process fake endpoint, nothing
-/// to race).
+/// guard drops — the bound socket IS the address (an in-process fake
+/// endpoint, nothing to race; the old reserve->drop->bind handoff is gone).
 fn spawn_endpoint(cfg: EpCfg) -> EpHandle {
     let listener =
         TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("ep bind: {e}"));
@@ -302,7 +301,7 @@ fn spawn_endpoint(cfg: EpCfg) -> EpHandle {
             if let Some(cell) = &cfg.honest {
                 let a = cell.lock().expect("answer lock").clone();
                 if let Some(a) = a {
-                    // 34zA2 R-1: an unsigned ok is now a typed refusal, so the
+                    // an unsigned ok is now a typed refusal, so the
                     // honest endpoint signs with the drill-key keypair.
                     let (sk, pk) = drill_keypair();
                     let resp = signed_vr(&req, &a.toks, &a.ld, &a.ps, true, &sk, &pk);
@@ -344,7 +343,7 @@ fn giant_json_line(mib: usize) -> Vec<u8> {
 
 // ---------------- honest block builder (verify-delegated shape) ----------------
 
-/// 34zA2 R-1: the honest fake must SIGN its verdict (committee=1 refuses
+/// The honest fake must SIGN its verdict (committee=1 refuses
 /// unsigned answers now), so the drill miner is a real keypair — the block's
 /// miner field is that key's address and the response carries its pk/sig.
 fn drill_keypair() -> (Vec<u8>, Vec<u8>) {
@@ -371,7 +370,7 @@ fn pow_digest_of(ld_hex: &str, toks: &[i64]) -> String {
     to_hex(&h.finalize())
 }
 
-/// A signed `{"vr":…}` verdict over the request's block fields (34zA2 R-1).
+/// A signed `{"vr":…}` verdict over the request's block fields.
 fn signed_vr(
     req: &Value,
     toks: &[i64],
@@ -440,7 +439,7 @@ fn build_hit_block(
         bits: START_BITS as u8,
         miner,
         state_root: None,
-        // batch 34i M2b: the header's fee face follows the same schedule the
+        // the header's fee face follows the same schedule the
         // node's accept path demands (0 in the legacy era); an empty body
         // burns nothing
         base_fee: common::drill_block_base_fee(height),
@@ -451,8 +450,8 @@ fn build_hit_block(
         assemble_block(&params, &body).unwrap_or_else(|e| panic!("assemble h{height}: {e}"));
     block.header.unit.seed = pow_seed_v03(&block.header, block.header.unit.nonce)
         .unwrap_or_else(|e| panic!("seed h{height}: {e}"));
-    // batch 13 M1: the unit's prompt_sha is bound to the seed — the fixture
-    // DERIVES it and puts it in the unit (pre-M1 it echoed the zero field).
+    // the unit's prompt_sha is bound to the seed — the fixture
+    // DERIVES it and puts it in the unit (earlier it echoed the zero field).
     let ps_bytes: [u8; 32] = {
         let v = tnet_core::validate::prompt_sha_of(&to_hex(&block.header.unit.seed))
             .unwrap_or_else(|e| panic!("prompt_sha_of h{height}: {e}"));
@@ -465,7 +464,7 @@ fn build_hit_block(
     let ps_hex = to_hex(&ps_bytes);
     // logits_digest derives from a salted hash so the pow digest can be
     // re-mined cheaply until it meets START_BITS
-    let ld_base = format!("c8-ld-{height}");
+    let ld_base = format!("fz-ld-{height}");
     let toks_vec = toks.to_vec();
     let (ld_hex, pd_hex) = {
         let mut salt: u32 = 0;
@@ -510,7 +509,7 @@ fn get_tip(addr: &str) -> (u64, String) {
 /// every spawned ordering.
 const QUIET: Duration = Duration::from_secs(2);
 
-/// batch 34n 2b-ii: the verify node rides `:0` on rpc and `:0` on gossip
+/// the verify node rides `:0` on rpc and `:0` on gossip
 /// (no gossip consumer); the caller learns the rpc address off the
 /// returned (stdout, stderr) pair — the learn IS the readiness gate.
 fn spawn_verify_node(kid: &mut Kid, miner_rpc: &str, extra: &[String]) -> (PathBuf, PathBuf) {
@@ -537,8 +536,8 @@ fn spawn_verify_node(kid: &mut Kid, miner_rpc: &str, extra: &[String]) -> (PathB
 /// accepted via the honest tail, and the total wall time is bounded by the
 /// quiet budget (nothing hangs toward the legacy 600 s wedge).
 #[test]
-fn c8_verify_chain_walks_hostile_endpoints_to_honest_tail() {
-    let _fleet = common::FleetLock::acquire("c8_verify_chain_walks_hostile_endpoints_to_honest_tail");
+fn verify_chain_walks_hostile_endpoints_to_honest_tail() {
+    let _fleet = common::FleetLock::acquire("verify_chain_walks_hostile_endpoints_to_honest_tail");
 
     // hostile primary: accepts, reads, never answers
     let ep_silent = spawn_endpoint(EpCfg {
@@ -574,7 +573,7 @@ fn c8_verify_chain_walks_hostile_endpoints_to_honest_tail() {
 
     let pool = format!("{},{}", ep_giant.addr, ep_honest.addr);
     let mut kid = Kid { node: None };
-    // batch 34n 2b-ii: rpc rides `:0` — the learn IS the readiness gate;
+    // rpc rides `:0` — the learn IS the readiness gate;
     // gossip has no consumer and rides `:0` inside the spawn.
     let (stdout_log, stderr_log) = {
         let m = ep_garbage.addr.clone(); // chain: silent -> garbage -> pool
@@ -634,8 +633,8 @@ fn c8_verify_chain_walks_hostile_endpoints_to_honest_tail() {
 /// silence after the flood is cut by the deadline and the chain walks to the
 /// honest fallback. Two-sided wall-time bound pins both semantics.
 #[test]
-fn c8_verify_heartbeat_flood_rearms_then_quiet_cuts() {
-    let _fleet = common::FleetLock::acquire("c8_verify_heartbeat_flood_rearms_then_quiet_cuts");
+fn verify_heartbeat_flood_rearms_then_quiet_cuts() {
+    let _fleet = common::FleetLock::acquire("verify_heartbeat_flood_rearms_then_quiet_cuts");
 
     let flood_lines: Vec<Vec<u8>> = (0..20)
         .map(|i| l(&format!("{{\"vrb\":{{\"phase\":\"spin\",\"i\":{i}}}}}")))
@@ -653,7 +652,7 @@ fn c8_verify_heartbeat_flood_rearms_then_quiet_cuts() {
     });
 
     let mut kid = Kid { node: None };
-    // batch 34n 2b-ii: rpc rides `:0` — the learn IS the readiness gate;
+    // rpc rides `:0` — the learn IS the readiness gate;
     // gossip has no consumer and rides `:0` inside the spawn.
     let (stdout_log, stderr_log) = {
         let m = ep_honest.addr.clone(); // chain: flood (primary) -> honest
@@ -710,8 +709,8 @@ fn c8_verify_heartbeat_flood_rearms_then_quiet_cuts() {
 /// the typed delegation-failure error, nothing panics, the node stays alive,
 /// and the wall time respects 4 hops x quiet budget.
 #[test]
-fn c8_verify_all_hostile_chain_rejects_typed() {
-    let _fleet = common::FleetLock::acquire("c8_verify_all_hostile_chain_rejects_typed");
+fn verify_all_hostile_chain_rejects_typed() {
+    let _fleet = common::FleetLock::acquire("verify_all_hostile_chain_rejects_typed");
 
     // invalid UTF-8: read_line errors immediately (fast transport error)
     let ep_utf8 = spawn_endpoint(EpCfg {
@@ -737,7 +736,7 @@ fn c8_verify_all_hostile_chain_rejects_typed() {
 
     let pool = format!("{},{}", ep_silent.addr, ep_giant.addr);
     let mut kid = Kid { node: None };
-    // batch 34n 2b-ii: rpc rides `:0` — the learn IS the readiness gate;
+    // rpc rides `:0` — the learn IS the readiness gate;
     // gossip has no consumer and rides `:0` inside the spawn.
     let (stdout_log, stderr_log) = {
         let m = ep_junk.addr.clone(); // chain: utf8 -> junk -> silent -> giant
@@ -788,8 +787,8 @@ fn c8_verify_all_hostile_chain_rejects_typed() {
 /// that same primary with NO fallback. The garbage must not kill the line
 /// loop; the answer must still land.
 #[test]
-fn c8_verify_garbage_lines_then_honest_answer_accepted() {
-    let _fleet = common::FleetLock::acquire("c8_verify_garbage_lines_then_honest_answer_accepted");
+fn verify_garbage_lines_then_honest_answer_accepted() {
+    let _fleet = common::FleetLock::acquire("verify_garbage_lines_then_honest_answer_accepted");
 
     let honest_cell: AnswerCell = Arc::new(Mutex::new(None));
     let ep_mixed = spawn_endpoint(EpCfg {
@@ -805,7 +804,7 @@ fn c8_verify_garbage_lines_then_honest_answer_accepted() {
     });
 
     let mut kid = Kid { node: None };
-    // batch 34n 2b-ii: rpc rides `:0` — the learn IS the readiness gate;
+    // rpc rides `:0` — the learn IS the readiness gate;
     // gossip has no consumer and rides `:0` inside the spawn.
     let (stdout_log, stderr_log) = {
         let d = dead_port(); // the fallback must NEVER be contacted
@@ -888,8 +887,8 @@ fn assemble_from_template(tpl: &Value, ts: u64) -> String {
 /// shape, collapse bad proofs to `verified: false` (never a panic — including
 /// the usize::MAX merkle index), and the honest controls must all pass.
 #[test]
-fn c8_snapshot_and_cone_verb_corpus() {
-    let _fleet = common::FleetLock::acquire("c8_snapshot_and_cone_verb_corpus");
+fn snapshot_and_cone_verb_corpus() {
+    let _fleet = common::FleetLock::acquire("snapshot_and_cone_verb_corpus");
 
     let mut miner = [0u8; 33];
     miner[0] = 0x01;
@@ -897,10 +896,10 @@ fn c8_snapshot_and_cone_verb_corpus() {
     let miner_hex = to_hex(&miner);
 
     // ---- node A: mine to the h=50 checkpoint -----------------------------
-    // batch 34n 2b-ii: rpc rides `:0` — the learn IS the readiness gate;
+    // rpc rides `:0` — the learn IS the readiness gate;
     // gossip rides `:0` (no consumer); --miner-rpc is the deliberately-dead
     // address (dead_port's whole point).
-    let dir_a = fresh_dir("c8a");
+    let dir_a = fresh_dir("node_a");
     let mut a = Kid { node: None };
     let (stdout_a, stderr_a) = (
         a.spawn(
@@ -1175,8 +1174,8 @@ fn c8_snapshot_and_cone_verb_corpus() {
     assert_alive(&mut a, &addr_a, "after the snapshot/cone corpus");
 
     // ---- node B: fresh replica; apply corpus BEFORE any legal install ------
-    // batch 34n 2b-ii: same `:0` + learn as node A.
-    let dir_b = fresh_dir("c8b");
+    // same `:0` + learn as node A.
+    let dir_b = fresh_dir("node_b");
     let marker = dir_b.join("snapshot_state.json");
     let mut b = Kid { node: None };
     let (stdout_b, stderr_b) = (
@@ -1315,7 +1314,7 @@ fn c8_snapshot_and_cone_verb_corpus() {
         );
     }
     {
-        // 34zA2 R-2 (swap-root): a fully self-consistent anchor triple whose
+        // swap-root probe: a fully self-consistent anchor triple whose
         // HEADER commits a different state_root must refuse — the envelope
         // root is not what the anchor header promises.
         let mut swapped = legal_anchor.clone();
@@ -1381,7 +1380,7 @@ fn c8_snapshot_and_cone_verb_corpus() {
     assert_alive(&mut b, &addr_b, "after the apply corpus and legal install");
 
     println!(
-        "==== C8 FUZZ REPORT [snapshot-cone-verbs] snap_refusals={snap_refusals} \
+        "==== FUZZ REPORT [snapshot-cone-verbs] snap_refusals={snap_refusals} \
          cone_refusals={cone_refusals} bad_proofs_false={verified_false} \
          apply_refusals={apply_refusals} installs=1 reapply_refused=1 panics=0 ===="
     );
@@ -1392,7 +1391,7 @@ fn c8_snapshot_and_cone_verb_corpus() {
 }
 
 // ===========================================================================
-// Batch 25: hostile nominee corpus over the self-nomination allowlist gate
+// Hostile nominee corpus over the self-nomination allowlist gate
 // ===========================================================================
 
 /// Every corpus hit is honestly buildable and the configured fallback is
@@ -1401,15 +1400,15 @@ fn c8_snapshot_and_cone_verb_corpus() {
 /// allowlist DROPS (one `verify nominee dropped:` line + one drop-counter
 /// bump) for foreign hosts — exact-string comparison catches case, padding
 /// and oversize — and `hit: malformed verify_rpc` lines + one malformed-
-/// counter bump for shape failures (batch 27 split: `nominee_dropped_total`
+/// counter bump for shape failures (counter split: `nominee_dropped_total`
 /// counts allowlist drops, `nominee_malformed_total` counts shape failures,
 /// each never the other). Every hit must still be accepted via the
 /// fallback, the fallback serves every verify, and the node never panics or
 /// hangs (liveness re-asserted mid-corpus and at the end).
 #[test]
-fn c8_nominee_allowlist_gate_hostile_corpus_never_kills_the_hit() {
+fn nominee_allowlist_gate_hostile_corpus_never_kills_the_hit() {
     let _fleet = common::FleetLock::acquire(
-        "c8_nominee_allowlist_gate_hostile_corpus_never_kills_the_hit",
+        "nominee_allowlist_gate_hostile_corpus_never_kills_the_hit",
     );
 
     // the honest configured fallback: adjudicates every corpus hit
@@ -1421,7 +1420,7 @@ fn c8_nominee_allowlist_gate_hostile_corpus_never_kills_the_hit() {
     });
 
     let mut kid = Kid { node: None };
-    // batch 34n 2b-ii: rpc rides `:0` — the learn IS the readiness gate;
+    // rpc rides `:0` — the learn IS the readiness gate;
     // gossip has no consumer and rides `:0` inside the spawn.
     let (stdout_log, stderr_log) = {
         let m = ep_honest.addr.clone(); // allow set = {127.0.0.1}

@@ -3,7 +3,7 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! G8: pinned v0.3 wire vectors from real testnet ledgers.
+//! Pinned v0.3 wire vectors from real testnet ledgers.
 //!
 //! Every row is a block face captured from a public testnet ledger (source
 //! hashes in the vector file header). The test asserts the frozen wire is
@@ -56,9 +56,9 @@ fn v03_wire_vectors_roundtrip_byte_for_byte() {
     assert!(checked >= 8, "the vector matrix must keep its coverage ({checked})");
 }
 
-/// G8-B tool face (#[ignore]): walk a VLDG ledger and print its tx-kind
+/// Census tool face (#[ignore]): walk a VLDG ledger and print its tx-kind
 /// census — total histogram plus every height that carries transactions —
-/// for golden-row extraction planning (34zP8b ruling B). Chain data only;
+/// for golden-row extraction planning. Chain data only;
 /// writes nothing. Run:
 ///
 ///   G8_CENSUS_LEDGER=<path.vldg> cargo test -p tnet-core \
@@ -103,7 +103,7 @@ fn ledger_tx_kind_census() {
     }
 }
 
-/// G8-B tool face (#[ignore], ruling 乙 2026-12-02): synthesize wire-golden
+/// Synthesis tool face (#[ignore]; added 2026-12-02): synthesize wire-golden
 /// rows for the tx kinds no testnet ledger carries (lock 0 / unlock 1 /
 /// gov 4-6 / vouch-bearing — census-proven absent in both sources).
 ///
@@ -115,7 +115,7 @@ fn ledger_tx_kind_census() {
 /// signing face (`tx_sign_msg` + `sign_checked`, the exact wire the SDK
 /// builders emit); they are wire-shaped, NOT state-validated (the signers
 /// hold no on-chain balances). The vouch row rides
-/// `assemble_block_with_vouch_verdict` (the 34v seam) with verdict=true —
+/// `assemble_block_with_vouch_verdict` (the vouch-verdict seam) with verdict=true —
 /// its vouch sig is SIG_LEN-shaped dummy bytes, not a real ML-DSA-87
 /// signature. What these rows pin is ENCODER truth, exactly like the rest
 /// of the matrix; they are provenance-labeled `synth` and never passed off
@@ -200,7 +200,7 @@ fn synthesize_wire_golden_rows() {
         };
         let b = if vouch {
             assemble_block_with_vouch_verdict(&params, body, true)
-                .expect("assemble (34v seam, verdict=true)")
+                .expect("assemble (vouch-verdict seam, verdict=true)")
         } else {
             assemble_block(&params, body).expect("assemble")
         };
@@ -271,7 +271,7 @@ fn synthesize_wire_golden_rows() {
     };
     rows.push_str(&format!("synth-gov-ch-{height}\t{height}\t1\t0\t6-synth\t{}\t{}\n", digest(&face), hexs(&face)));
 
-    // h+5 vouch-bearing block (empty txs + one vouch; 34v seam verdict=true)
+    // h+5 vouch-bearing block (empty txs + one vouch; vouch-verdict seam verdict=true)
     height += 1;
     let v = vouch(block_hash_v03(&decode_block_v03(&eh2).expect("decode")).expect("hash"));
     let face = assemble(height, prev, &BodyV03 { txs: vec![], seals: vec![], vouches: vec![v] }, true);

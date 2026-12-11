@@ -3,13 +3,13 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! Batch-8 C lane, part 1: deterministic fuzz over the batch-6/7 module
+//! Deterministic fuzz over the module
 //! decision cores — the header-first relay validator (`header_relay.rs`) and
-//! the E4 peer scoring table (`peer_score.rs`). Pure std-only faces: no
+//! the peer scoring table (`peer_score.rs`). Pure std-only faces: no
 //! sockets, no files, no clock reads; every number is derived from fixed LCG
 //! seeds written below, so failures replay bit-for-bit.
 //!
-//! Assertion discipline (batch 6/7 just hardened both modules — panics are
+//! Assertion discipline (both modules are hardened — panics are
 //! never pinned): every hostile input must yield ONE typed verdict — a
 //! `RelayVerdict::Reject { error: RelayError }` or a
 //! `Result<Verdict, ScoreError>` — never a panic, never an untyped path.
@@ -66,14 +66,15 @@ fn unit_placeholder() -> UnitV03 {
     }
 }
 
-/// Fill the unit to full replay-audit consistency (34zA4 follow-through,
-/// 34zP13): the seed derives from the envelope — which covers NO unit
-/// fields, so there is no circularity; prompt_sha recomputes from the seed;
+/// Fill the unit to full replay-audit consistency: the seed derives from the
+/// envelope — which covers NO unit fields, so there is no circularity;
+/// prompt_sha recomputes from the seed;
 /// and (toks, logits_digest) are ground until pow_digest both matches the
 /// formula and clears the carried target. These are exactly the three faces
-/// the replay binding audit enforces since 59e001b, in the fleet-drill
+/// the replay binding audit enforces (history: the fleet-drill audit added
+/// them), in the drill
 /// synthetic shape (the live test-mode accept skips them; the boot and
-/// reorg-rebuild replay paths do not — 34zP13 finding).
+/// reorg-rebuild replay paths do not).
 fn fill_honest_unit(h: &mut HeaderV03) {
     let hx = |b: &[u8]| -> String { b.iter().map(|x| format!("{x:02x}")).collect() };
     let hex32 = |s: &str| -> [u8; 32] {
@@ -177,7 +178,7 @@ fn expect_valid(verdict: RelayVerdict, what: &str) -> ([u8; 32], u64) {
 /// verbatim — while an honest peer serving the ORACLE's adjusted bits at
 /// that same boundary is exactly the tolerated BitsMismatch shape.
 #[test]
-fn c8_relay_honest_windows_and_blind_spot() {
+fn relay_honest_windows_and_blind_spot() {
     // genesis-anchored: every length validates and matches the oracle
     for len in [1usize, 2, 3, 7, 30, 31, 40] {
         let (anchor, headers) = honest_window(0, len, 1);
@@ -282,7 +283,7 @@ fn c8_relay_honest_windows_and_blind_spot() {
 /// AND its key fields are asserted, and every one of them carries
 /// `fallback_required == true` (FetchFailed is asserted false separately).
 #[test]
-fn c8_relay_error_families_exact() {
+fn relay_error_families_exact() {
     let checks = Checks::default();
 
     // -- anchor binding (step 2) ------------------------------------------
@@ -441,7 +442,7 @@ fn c8_relay_error_families_exact() {
     // -- well-formedness (step 1) ------------------------------------------
     type MutCase = (&'static str, fn(&mut HeaderV03));
     let table: [MutCase; 6] = [
-        ("tx_count over", |h: &mut HeaderV03| h.tx_count = MAX_TXS as u32 + 1), // cap+1: 33 is legal since 34t (MAX_TXS=44)
+        ("tx_count over", |h: &mut HeaderV03| h.tx_count = MAX_TXS as u32 + 1), // cap+1: 33 is legal under the current cap (MAX_TXS=44)
         ("seals_count over", |h: &mut HeaderV03| h.seals_count = 5),
         ("vouches_count over", |h: &mut HeaderV03| h.vouches_count = 65),
         ("toks short", |h: &mut HeaderV03| h.unit.toks = vec![0, 0, 0]),
@@ -711,7 +712,7 @@ fn apply_family(fam: Fam, headers: &mut [HeaderV03], idx: usize, prev_ts: u64, n
         Fam::TsFuture => h.ts = now_s + 601,
         Fam::ToksShort => h.unit.toks = vec![7, 7, 7],
         Fam::ToksLong => h.unit.toks = vec![7; 5],
-        Fam::TxCountOver => h.tx_count = MAX_TXS as u32 + 1, // cap+1: 33 is legal since 34t (MAX_TXS=44)
+        Fam::TxCountOver => h.tx_count = MAX_TXS as u32 + 1, // cap+1: 33 is legal under the current cap (MAX_TXS=44)
         Fam::SeedXor => h.unit.seed[0] ^= 0x01,
         Fam::PowZero => h.unit.pow_digest = [0; 32],
         Fam::PowFF => h.unit.pow_digest = [0xff; 32],
@@ -723,7 +724,7 @@ fn apply_family(fam: Fam, headers: &mut [HeaderV03], idx: usize, prev_ts: u64, n
 /// fields), must never be Valid, must never panic, and must always carry
 /// fallback semantics. Honest controls every 9th case must stay Valid.
 #[test]
-fn c8_relay_mutation_families_lcg() {
+fn relay_mutation_families_lcg() {
     let checks = Checks::default();
     let mut rng: u64 = 0x00c8_0001u64; // fixed seed, written
     let (mut cases, mut rejected, mut controls, panics) = (0u64, 0u64, 0u64, 0u64);
@@ -840,7 +841,7 @@ fn c8_relay_mutation_families_lcg() {
     }
     assert_eq!(panics, 0, "panic class must be zero");
     println!(
-        "==== C8 FUZZ REPORT [relay-mutation-lcg] cases={cases} rejected={rejected} \
+        "==== FUZZ REPORT [relay-mutation-lcg] cases={cases} rejected={rejected} \
          valid_controls={controls} PANICS={panics} ===="
     );
     assert!(cases >= 500, "sweep must actually run: {cases}");
@@ -856,7 +857,7 @@ fn c8_relay_mutation_families_lcg() {
 /// doctrine; nothing panics. Every 8th case is a fully honest control that
 /// must be Valid — the good man passes through the same validator.
 #[test]
-fn c8_relay_garbage_fields_lcg() {
+fn relay_garbage_fields_lcg() {
     let checks = Checks::default();
     let mut rng: u64 = 0x00c8_0002u64; // fixed seed, written
     let (mut cases, mut rejected, mut controls, panics) = (0u64, 0u64, 0u64, 0u64);
@@ -889,7 +890,7 @@ fn c8_relay_garbage_fields_lcg() {
                     1 => pick(
                         &mut h.tx_count,
                         &mut rng,
-                        // hostile-only since 34t: the cap is MAX_TXS=44, so
+                        // hostile-only: the cap is MAX_TXS=44, so
                         // 33/34 are legal counts now — over-cap means cap+n.
                         &[
                             MAX_TXS as u32 + 1,
@@ -934,7 +935,7 @@ fn c8_relay_garbage_fields_lcg() {
     assert_eq!(panics, 0, "panic class must be zero");
     assert_eq!(cases, rejected + controls, "every case is Valid or typed-Reject");
     println!(
-        "==== C8 FUZZ REPORT [relay-garbage-lcg] cases={cases} rejected={rejected} \
+        "==== FUZZ REPORT [relay-garbage-lcg] cases={cases} rejected={rejected} \
          valid_controls={controls} PANICS={panics} ===="
     );
     assert!(controls >= 45, "honest controls must run: {controls}");
@@ -997,7 +998,7 @@ fn c8_relay_garbage_fields_lcg() {
         }
     }
     println!(
-        "==== C8 FUZZ REPORT [plan-window-lcg] planned={planned} refused={refused} panics=0 ===="
+        "==== FUZZ REPORT [plan-window-lcg] planned={planned} refused={refused} panics=0 ===="
     );
     assert!(planned > 0 && refused > 0, "both classes must occur");
 }
@@ -1020,7 +1021,7 @@ fn lcg_bytes(rng: &mut u64) -> [u8; 32] {
 /// blind-spot anchors (1..=30) must carry the anchor bits verbatim across
 /// the h=31 boundary while genesis carries the adjusted oracle bits there.
 #[test]
-fn c8_relay_schedule_oracle_differential() {
+fn relay_schedule_oracle_differential() {
     let mut rng: u64 = 0x00c8_0004u64; // fixed seed, written
     for seq in 0..40u64 {
         let step = 1 + lcg(&mut rng) % 4000;
@@ -1084,7 +1085,7 @@ fn c8_relay_schedule_oracle_differential() {
         }
     }
     println!(
-        "==== C8 FUZZ REPORT [schedule-oracle-differential] seqs=40 windows=90+30x40 panics=0 ===="
+        "==== FUZZ REPORT [schedule-oracle-differential] seqs=40 windows=90+30x40 panics=0 ===="
     );
 }
 
@@ -1129,7 +1130,7 @@ fn verdict_consistent(ps: &PeerScore, policy: &Policy, p: PeerId, now: u64, got:
 /// and ban expiries must only ever move forward. A control peer receives
 /// only GoodBlocks and must stay Accept at every step.
 #[test]
-fn c8_score_peer_boundaries_flood() {
+fn score_peer_boundaries_flood() {
     let policy = Policy::default();
     let mut ps = PeerScore::with_policy(policy);
     let peers = [
@@ -1203,7 +1204,7 @@ fn c8_score_peer_boundaries_flood() {
     assert_eq!(big.score_at(p, 5_000), Some(policy.score_ceil));
     assert_eq!(big.verdict_at(p, 5_000), Verdict::Accept);
     println!(
-        "==== C8 FUZZ REPORT [score-boundaries-flood] iters=2000 peers=5+control panics=0 ===="
+        "==== FUZZ REPORT [score-boundaries-flood] iters=2000 peers=5+control panics=0 ===="
     );
 }
 
@@ -1212,7 +1213,7 @@ fn c8_score_peer_boundaries_flood() {
 /// its expiry stamp (until > now), and a clock regression (now < last
 /// update) behaves as zero decay. All typed, no panics.
 #[test]
-fn c8_score_u64_max_stamps_and_decay_extremes() {
+fn score_u64_max_stamps_and_decay_extremes() {
     let policy = Policy::default();
     // decay at an infinite horizon folds any clamped score to 0
     let mut ps = PeerScore::with_policy(policy);
@@ -1277,7 +1278,7 @@ fn c8_score_u64_max_stamps_and_decay_extremes() {
 /// lifts the ban; a further banning fault while banned EXTENDS to the
 /// longer expiry.
 #[test]
-fn c8_score_clamp_and_ban_bounds_exact() {
+fn score_clamp_and_ban_bounds_exact() {
     let policy = Policy::default();
     let mut ps = PeerScore::with_policy(Policy { half_life_s: 0, ..policy });
     let p = PeerId(100);
@@ -1328,14 +1329,14 @@ fn c8_score_clamp_and_ban_bounds_exact() {
         "ban extension keeps the longer expiry"
     );
     assert!(until1 >= until0, "bans never shorten");
-    println!("==== C8 FUZZ REPORT [clamp-ban-bounds] steps=6+40+4 panics=0 ====");
+    println!("==== FUZZ REPORT [clamp-ban-bounds] steps=6+40+4 panics=0 ====");
 }
 
 /// Table saturation and eviction: banned entries are never evicted (a new
 /// peer is refused typed), expiry re-opens eviction LRU-oldest-first with
 /// the lowest-id tie-break, and event memory is an exact bounded ring.
 #[test]
-fn c8_score_saturation_eviction_and_ring() {
+fn score_saturation_eviction_and_ring() {
     let policy = Policy { half_life_s: 0, max_peers: 3, event_memory: 3, ..Policy::default() };
     let mut ps = PeerScore::with_policy(policy);
     let (a, b, c) = (PeerId(1), PeerId(2), PeerId(3));
@@ -1389,11 +1390,11 @@ fn c8_score_saturation_eviction_and_ring() {
         ]
     );
     println!(
-        "==== C8 FUZZ REPORT [saturation-eviction-ring] refusals=1 evictions=3 ring=3 panics=0 ===="
+        "==== FUZZ REPORT [saturation-eviction-ring] refusals=1 evictions=3 ring=3 panics=0 ===="
     );
 }
 
-/// Batch 9 M3: a header whose predecessor already sits at height u64::MAX has
+/// A header whose predecessor already sits at height u64::MAX has
 /// NO valid successor — the window monotonicity check must answer a typed
 /// HeightDiscontinuity instead of overflowing (`prev_height + 1` panicked in
 /// debug builds and wrapped in release). The honest window topping out AT

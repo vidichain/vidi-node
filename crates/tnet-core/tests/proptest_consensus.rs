@@ -3,7 +3,7 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! G10: property tests over the consensus pure functions.
+//! Property tests over the consensus pure functions.
 //!
 //! Each property is a mathematical identity or bound, not a sampled golden
 //! value: the emission schedule's shape, the 70/30/0 split's conservation,
@@ -100,8 +100,8 @@ proptest! {
         }
     }
 
-    /// 34zP8b-D (ruling 2026-12-02): difficulty ladder transition
-    /// continuity. Exactly ONE disturbed epoch timestamp moves the ladder
+    /// Difficulty ladder transition continuity: exactly ONE disturbed epoch
+    /// timestamp moves the ladder
     /// by exactly one bit at that boundary, holds it through the disturbed
     /// epoch window, and steps it back at the next boundary (a fast window
     /// is followed by the mirror-slow one — one bit up, one bit down, no

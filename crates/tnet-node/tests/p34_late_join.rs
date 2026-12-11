@@ -207,7 +207,7 @@ fn build_block(height: u64, tip_hash: &str) -> (String, String) {
 }
 
 #[test]
-fn p34_late_follower_backfills_then_follows() {
+fn late_follower_backfills_then_follows() {
     let _fleet = common::FleetLock::acquire("p34");
     let exe = env!("CARGO_BIN_EXE_vidid-genesis");
 

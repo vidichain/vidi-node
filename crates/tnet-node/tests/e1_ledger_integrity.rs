@@ -237,7 +237,7 @@ fn record_count(bytes: &[u8]) -> usize {
 }
 
 #[test]
-fn e1_ledger_torn_tail_index_refusal_and_self_heal() {
+fn ledger_torn_tail_index_refusal_and_self_heal() {
     let _fleet = common::FleetLock::acquire("e1");
     let exe = env!("CARGO_BIN_EXE_vidid-genesis");
 

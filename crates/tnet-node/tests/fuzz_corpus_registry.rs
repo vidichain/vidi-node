@@ -3,7 +3,7 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! The fuzz-corpus registry (batch 32d, 2026-11-20).
+//! The fuzz-corpus registry (2026-11-20).
 //!
 //! The Orien lesson: random fuzzing finds crashes, scripted attacks find
 //! MISSING RULES. This file is the machine-checked ledger that separates the
@@ -84,13 +84,13 @@ const RULES: &[(&str, &str)] = &[
 
 /// Rules with NO scripted corpus coverage. Registered as gaps: the honest
 /// ledger records what is NOT pinned by a scripted case. R-DEC-NOPANIC /
-/// R-WIRE-NOPANIC / R-SEAL-HORIZON were promoted to RULES in batch 33b
-/// (hostile_scripted_shapes.rs) — the promotion check below would have
+/// R-WIRE-NOPANIC / R-SEAL-HORIZON were promoted to RULES when
+/// hostile_scripted_shapes.rs landed — the promotion check below would have
 /// forced that move the moment they gained a scripted case.
 const GAP_RULES: &[(&str, &str)] = &[
     (
         "R-DUP-TX-BLOCK",
-        "duplicate tx_id inside one block rejects the whole block — pinned by tnet-core unit tests (spec1_edges_and_fail_closed); deliberately kept a gap in batch 33b: a black-box case needs a full mined-block harness while the unit pin already covers the rule, so the corpus case buys no new assurance",
+        "duplicate tx_id inside one block rejects the whole block — pinned by tnet-core unit tests (spec1_edges_and_fail_closed); deliberately kept a gap: a black-box case needs a full mined-block harness while the unit pin already covers the rule, so the corpus case buys no new assurance",
     ),
 ];
 
@@ -141,61 +141,61 @@ const SCRIPTED_TESTS: &[(&str, &str, &[&str])] = &[
         "f4_partition_follower_cut_ordering_unaffected_rejoin_catches_up",
         &["R-PARTITION-SERVE", "R-CATCHUP-REJOIN", "R-NO-MEMPOOL-CATCHUP"],
     ),
-    // ---- fuzz_c8_live.rs: black-box scripted corpora ----
+    // ---- fuzz_live.rs: black-box scripted corpora ----
     (
-        "fuzz_c8_live.rs",
-        "c8_verify_chain_walks_hostile_endpoints_to_honest_tail",
+        "fuzz_live.rs",
+        "verify_chain_walks_hostile_endpoints_to_honest_tail",
         &["R-VERIFY-WALK", "R-DOS-LIVENESS"],
     ),
     (
-        "fuzz_c8_live.rs",
-        "c8_verify_heartbeat_flood_rearms_then_quiet_cuts",
+        "fuzz_live.rs",
+        "verify_heartbeat_flood_rearms_then_quiet_cuts",
         &["R-VERIFY-QUIET"],
     ),
     (
-        "fuzz_c8_live.rs",
-        "c8_verify_all_hostile_chain_rejects_typed",
+        "fuzz_live.rs",
+        "verify_all_hostile_chain_rejects_typed",
         &["R-VERIFY-EXHAUST"],
     ),
     (
-        "fuzz_c8_live.rs",
-        "c8_verify_garbage_lines_then_honest_answer_accepted",
+        "fuzz_live.rs",
+        "verify_garbage_lines_then_honest_answer_accepted",
         &["R-VERIFY-TOLERANT"],
     ),
     (
-        "fuzz_c8_live.rs",
-        "c8_snapshot_and_cone_verb_corpus",
+        "fuzz_live.rs",
+        "snapshot_and_cone_verb_corpus",
         &["R-SNAPSHOT-SHAPE", "R-CONE-SHAPE", "R-PROOF-FOLD", "R-SNAPSHOT-APPLY-REFUSE", "R-SNAPSHOT-SINGLE"],
     ),
     (
-        "fuzz_c8_live.rs",
-        "c8_nominee_allowlist_gate_hostile_corpus_never_kills_the_hit",
+        "fuzz_live.rs",
+        "nominee_allowlist_gate_hostile_corpus_never_kills_the_hit",
         &["R-VAH-ALLOW", "R-VAH-SHAPE"],
     ),
     // ---- fuzz_c8_wire.rs: scripted decision-core corpora ----
     (
         "fuzz_c8_wire.rs",
-        "c8_relay_honest_windows_and_blind_spot",
+        "relay_honest_windows_and_blind_spot",
         &["R-SCHEDULE-ORACLE", "R-RELAY-BOUNDARY"],
     ),
     (
         "fuzz_c8_wire.rs",
-        "c8_relay_error_families_exact",
+        "relay_error_families_exact",
         &["R-RELAY-TYPED", "R-RELAY-BOUNDARY"],
     ),
     (
         "fuzz_c8_wire.rs",
-        "c8_score_u64_max_stamps_and_decay_extremes",
+        "score_u64_max_stamps_and_decay_extremes",
         &["R-SCORE-TYPED"],
     ),
     (
         "fuzz_c8_wire.rs",
-        "c8_score_clamp_and_ban_bounds_exact",
+        "score_clamp_and_ban_bounds_exact",
         &["R-SCORE-TYPED"],
     ),
     (
         "fuzz_c8_wire.rs",
-        "c8_score_saturation_eviction_and_ring",
+        "score_saturation_eviction_and_ring",
         &["R-SCORE-TABLE"],
     ),
     (
@@ -203,7 +203,7 @@ const SCRIPTED_TESTS: &[(&str, &str, &[&str])] = &[
         "u64_max_height_predecessor_yields_typed_discontinuity_never_overflow",
         &["R-RELAY-BOUNDARY"],
     ),
-    // ---- batch 25 pure-function corpus (genesis.rs cfg(test)) ----
+    // ---- pure-function corpus (genesis.rs cfg(test)) ----
     (
         "../src/bin/genesis.rs",
         "host_of_endpoint_strips_port_and_brackets",
@@ -234,7 +234,7 @@ const SCRIPTED_TESTS: &[(&str, &str, &[&str])] = &[
         "build_verify_allow_hosts_order_dedup_and_bracket_strip",
         &["R-VAH-ALLOW", "R-VAH-SHAPE"],
     ),
-    // ---- batch 31a scripted sequences ----
+    // ---- scripted sequences ----
     (
         "tx_pool.rs",
         "duplicate_submit_sequence_never_mutates_the_pool",
@@ -250,7 +250,7 @@ const SCRIPTED_TESTS: &[(&str, &str, &[&str])] = &[
         "snapshot_sync_replica_drill",
         &["R-SNAPSHOT-SINGLE"],
     ),
-    // ---- batch 33b: the three promoted gap rules, now scripted ----
+    // ---- the three promoted gap rules, now scripted ----
     (
         "../../tnet-core/tests/hostile_scripted_shapes.rs",
         "decoder_hostile_shapes_are_typed",
@@ -320,29 +320,29 @@ const SCRIPTED_LABELS: &[(&str, &str, &[&str])] = &[
     ("frame_shape_tests.rs", "T7 honest h=1 batch", &["R-SYNC-APPLY"]),
     ("frame_shape_tests.rs", "T8 agreeing announcement", &["R-SYNC-PULL"]),
     ("frame_shape_tests.rs", "T9 one-ahead announcement on a grown tip", &["R-SYNC-PULL"]),
-    // fuzz_c8_live: the named case lists (labels and typed-error needles)
-    ("fuzz_c8_live.rs", "a foreign host", &["R-VAH-ALLOW"]),
-    ("fuzz_c8_live.rs", "b uppercase host", &["R-VAH-ALLOW"]),
-    ("fuzz_c8_live.rs", "c leading space", &["R-VAH-ALLOW"]),
-    ("fuzz_c8_live.rs", "d second colon", &["R-VAH-SHAPE"]),
-    ("fuzz_c8_live.rs", "e missing port", &["R-VAH-SHAPE"]),
-    ("fuzz_c8_live.rs", "f empty host", &["R-VAH-SHAPE"]),
-    ("fuzz_c8_live.rs", "g port overflow", &["R-VAH-SHAPE"]),
-    ("fuzz_c8_live.rs", "h ipv6 bracket", &["R-VAH-SHAPE"]),
-    ("fuzz_c8_live.rs", "i 4096-char host", &["R-VAH-ALLOW"]),
-    ("fuzz_c8_live.rs", "missing height", &["R-SNAPSHOT-SHAPE"]),
-    ("fuzz_c8_live.rs", "not a checkpoint", &["R-SNAPSHOT-SHAPE"]),
-    ("fuzz_c8_live.rs", "not servable", &["R-SNAPSHOT-SHAPE"]),
-    ("fuzz_c8_live.rs", "missing op", &["R-CONE-SHAPE"]),
-    ("fuzz_c8_live.rs", "unknown cone op", &["R-CONE-SHAPE"]),
-    ("fuzz_c8_live.rs", "missing queries array", &["R-CONE-SHAPE"]),
-    ("fuzz_c8_live.rs", "unknown cone claim kind", &["R-CONE-SHAPE"]),
-    ("fuzz_c8_live.rs", "missing proofs array", &["R-CONE-SHAPE"]),
-    ("fuzz_c8_live.rs", "zero path", &["R-PROOF-FOLD"]),
-    ("fuzz_c8_live.rs", "parity lie", &["R-PROOF-FOLD"]),
-    ("fuzz_c8_live.rs", "missing envelope", &["R-SNAPSHOT-APPLY-REFUSE"]),
-    ("fuzz_c8_live.rs", "anchor height lie", &["R-SNAPSHOT-APPLY-REFUSE"]),
-    ("fuzz_c8_live.rs", "anchor bits lie", &["R-SNAPSHOT-APPLY-REFUSE"]),
+    // fuzz_live: the named case lists (labels and typed-error needles)
+    ("fuzz_live.rs", "a foreign host", &["R-VAH-ALLOW"]),
+    ("fuzz_live.rs", "b uppercase host", &["R-VAH-ALLOW"]),
+    ("fuzz_live.rs", "c leading space", &["R-VAH-ALLOW"]),
+    ("fuzz_live.rs", "d second colon", &["R-VAH-SHAPE"]),
+    ("fuzz_live.rs", "e missing port", &["R-VAH-SHAPE"]),
+    ("fuzz_live.rs", "f empty host", &["R-VAH-SHAPE"]),
+    ("fuzz_live.rs", "g port overflow", &["R-VAH-SHAPE"]),
+    ("fuzz_live.rs", "h ipv6 bracket", &["R-VAH-SHAPE"]),
+    ("fuzz_live.rs", "i 4096-char host", &["R-VAH-ALLOW"]),
+    ("fuzz_live.rs", "missing height", &["R-SNAPSHOT-SHAPE"]),
+    ("fuzz_live.rs", "not a checkpoint", &["R-SNAPSHOT-SHAPE"]),
+    ("fuzz_live.rs", "not servable", &["R-SNAPSHOT-SHAPE"]),
+    ("fuzz_live.rs", "missing op", &["R-CONE-SHAPE"]),
+    ("fuzz_live.rs", "unknown cone op", &["R-CONE-SHAPE"]),
+    ("fuzz_live.rs", "missing queries array", &["R-CONE-SHAPE"]),
+    ("fuzz_live.rs", "unknown cone claim kind", &["R-CONE-SHAPE"]),
+    ("fuzz_live.rs", "missing proofs array", &["R-CONE-SHAPE"]),
+    ("fuzz_live.rs", "zero path", &["R-PROOF-FOLD"]),
+    ("fuzz_live.rs", "parity lie", &["R-PROOF-FOLD"]),
+    ("fuzz_live.rs", "missing envelope", &["R-SNAPSHOT-APPLY-REFUSE"]),
+    ("fuzz_live.rs", "anchor height lie", &["R-SNAPSHOT-APPLY-REFUSE"]),
+    ("fuzz_live.rs", "anchor bits lie", &["R-SNAPSHOT-APPLY-REFUSE"]),
     // f4 drills: phase/face markers
     ("f4_malicious_peer.rs", "face 1a", &["R-RPC-TYPED"]),
     ("f4_malicious_peer.rs", "face 1b", &["R-RPC-TYPED"]),
@@ -359,7 +359,7 @@ const SCRIPTED_LABELS: &[(&str, &str, &[&str])] = &[
     ("f4_chaos.rs", "the commit must fail loudly under write refusal", &["R-LEDGER-ATOMIC"]),
     ("f4_wal_refusal.rs", "phase 2 submit rejected loudly", &["R-WAL-REFUSAL"]),
     ("f4_partition.rs", "phase 4 ordering unaffected", &["R-PARTITION-SERVE"]),
-    // ---- batch 33b: hostile_scripted_shapes.rs case names (81) ----
+    // ---- hostile_scripted_shapes.rs case names (81) ----
     // decode_tx_v03
     ("../../tnet-core/tests/hostile_scripted_shapes.rs", "tx empty buf", &["R-DEC-NOPANIC"]),
     ("../../tnet-core/tests/hostile_scripted_shapes.rs", "tx 1B body_len=0 truncated kind", &["R-DEC-NOPANIC"]),
@@ -458,10 +458,10 @@ const RANDOM_TESTS: &[(&str, &str)] = &[
     ("s1_fuzz_v03_decoders.rs", "s1_fuzz_decode_block_v03"),
     ("s1_fuzz_wire.rs", "s1_fuzz_wire_frame"),
     ("s1_fuzz_wire.rs", "s1_fuzz_wire_hello"),
-    ("fuzz_c8_wire.rs", "c8_relay_mutation_families_lcg"),
-    ("fuzz_c8_wire.rs", "c8_relay_garbage_fields_lcg"),
-    ("fuzz_c8_wire.rs", "c8_relay_schedule_oracle_differential"),
-    ("fuzz_c8_wire.rs", "c8_score_peer_boundaries_flood"),
+    ("fuzz_c8_wire.rs", "relay_mutation_families_lcg"),
+    ("fuzz_c8_wire.rs", "relay_garbage_fields_lcg"),
+    ("fuzz_c8_wire.rs", "relay_schedule_oracle_differential"),
+    ("fuzz_c8_wire.rs", "score_peer_boundaries_flood"),
     ("../../tnet-core/src/v03.rs", "c10_seal_horizon_edge_fuzz"),
 ];
 
@@ -474,7 +474,7 @@ fn rule_ids() -> Vec<&'static str> {
 fn file_source(name: &str) -> &'static str {
     match name {
         "frame_shape_tests.rs" => include_str!("frame_shape_tests.rs"),
-        "fuzz_c8_live.rs" => include_str!("fuzz_c8_live.rs"),
+        "fuzz_live.rs" => include_str!("fuzz_live.rs"),
         "fuzz_c8_wire.rs" => include_str!("fuzz_c8_wire.rs"),
         "s1_fuzz_v03_decoders.rs" => include_str!("s1_fuzz_v03_decoders.rs"),
         "s1_fuzz_wire.rs" => include_str!("s1_fuzz_wire.rs"),
