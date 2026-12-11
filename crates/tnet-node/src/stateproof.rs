@@ -373,11 +373,24 @@ pub fn state_leaves_legacy(st: &StateV03) -> Vec<[u8; 32]> {
 /// Inclusion proof for one canonical leaf: the leaf itself, its index in the
 /// canonical sequence, and the bottom-up sibling path (`v03::merkle_proof`
 /// output order).
+///
+/// 34zA2 B-2: the proof also carries the leaf's PREIMAGE inputs — the
+/// component tag, the exact leaf KEY bytes (33B address, or the composite
+/// addr‖mature / addr‖credited key for entry leaves) and the u64 value — so a
+/// consumer can recompute `account_leaf(comp, key, value)` and refuse a
+/// genuine leaf of a DIFFERENT account (a peer used to be able to serve any
+/// account's true leaf + true path; the Merkle check alone cannot tell).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountProof {
     pub leaf: [u8; 32],
     pub index: usize,
     pub path: Vec<[u8; 32]>,
+    /// `StateLeafComp` tag of the proven leaf
+    pub comp: u8,
+    /// exact canonical leaf key bytes
+    pub key: Vec<u8>,
+    /// u64 leaf value
+    pub value: u64,
 }
 
 /// Build an inclusion proof for leaf `idx` of the canonical sequence.
@@ -402,6 +415,10 @@ pub fn account_proof(leaves: &[[u8; 32]], idx: usize) -> Result<AccountProof, St
         leaf: leaves[idx],
         index: idx,
         path,
+        // filled by the field/entry provers that know the preimage inputs
+        comp: 0,
+        key: Vec::new(),
+        value: 0,
     })
 }
 
@@ -537,7 +554,41 @@ pub fn prove_account(st: &StateV03, field: AccountField, addr: &[u8; 33]) -> Res
             hexs(addr)
         )
     })?;
-    account_proof(&leaves, idx)
+    let mut p = account_proof(&leaves, idx)?;
+    // 34zA2 B-2: expose the leaf preimage inputs with the proof.
+    let (comp, value) = match field {
+        AccountField::Balance => (
+            StateLeafComp::Balances,
+            *st.balances.get(addr).ok_or_else(|| {
+                format!("stateproof: missing balance entry for {}", hexs(addr))
+            })?,
+        ),
+        AccountField::Locked => (
+            StateLeafComp::Locked,
+            *st.locked.get(addr).ok_or_else(|| {
+                format!("stateproof: missing locked entry for {}", hexs(addr))
+            })?,
+        ),
+        AccountField::Nonce => (
+            StateLeafComp::Nonces,
+            *st.nonces.get(addr).ok_or_else(|| {
+                format!("stateproof: missing nonce entry for {}", hexs(addr))
+            })?,
+        ),
+        AccountField::Pubkey => {
+            let pk = st.pubkeys.get(addr).ok_or_else(|| {
+                format!("stateproof: missing pubkey entry for {}", hexs(addr))
+            })?;
+            let d = sha(pk);
+            let mut v = [0u8; 8];
+            v.copy_from_slice(&d[..8]);
+            (StateLeafComp::Pubkeys, u64::from_le_bytes(v))
+        }
+    };
+    p.comp = comp as u8;
+    p.key = addr.to_vec();
+    p.value = value;
+    Ok(p)
 }
 
 /// Prove an unlocking entry identified by `(addr, mature)`. Missing -> `Err`.
@@ -549,7 +600,22 @@ pub fn prove_unlocking_entry(st: &StateV03, addr: &[u8; 33], mature: u64) -> Res
             hexs(addr)
         )
     })?;
-    account_proof(&leaves, idx)
+    let amount = st
+        .unlocking
+        .iter()
+        .find(|(a, _, m)| a == addr && *m == mature)
+        .map(|(_, amt, _)| *amt)
+        .ok_or_else(|| {
+            format!(
+                "stateproof: missing unlocking amount for {} at mature={mature}",
+                hexs(addr)
+            )
+        })?;
+    let mut p = account_proof(&leaves, idx)?;
+    p.comp = StateLeafComp::Unlocking as u8;
+    p.key = addr.iter().copied().chain(mature.to_le_bytes()).collect();
+    p.value = amount;
+    Ok(p)
 }
 
 /// Prove an escrow entry identified by `(addr, credited_height)`. Missing -> `Err`.
@@ -561,7 +627,21 @@ pub fn prove_escrow_entry(st: &StateV03, addr: &[u8; 33], credited_h: u64) -> Re
             hexs(addr)
         )
     })?;
-    account_proof(&leaves, idx)
+    let amount = st
+        .escrow
+        .get(addr)
+        .and_then(|v| v.iter().find(|(eh, _)| *eh == credited_h).map(|(_, amt)| *amt))
+        .ok_or_else(|| {
+            format!(
+                "stateproof: missing escrow amount for {} at credited_height={credited_h}",
+                hexs(addr)
+            )
+        })?;
+    let mut p = account_proof(&leaves, idx)?;
+    p.comp = StateLeafComp::Escrow as u8;
+    p.key = addr.iter().copied().chain(credited_h.to_le_bytes()).collect();
+    p.value = amount;
+    Ok(p)
 }
 
 // ---------------- wiring notes (BY THE MAIN SESSION — not wired here) ----------------

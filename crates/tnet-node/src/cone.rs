@@ -56,7 +56,7 @@
 
 use crate::stateproof::{
     account_leaf_index, account_proof, escrow_leaf_index, state_leaves, unlocking_leaf_index,
-    verify_proof, AccountField, AccountProof,
+    verify_account_proof, AccountField,
 };
 use crate::stateproof::{
     balance_leaf, escrow_leaf, locked_leaf, nonce_leaf, pubkey_leaf, unlocking_leaf,
@@ -315,12 +315,9 @@ pub fn verify_cone(cp: &ConeCheckpoint, query: &ConeQuery, proof: &ConeProof) ->
     if leaf != proof.leaf {
         return false; // revealed data does not match the committed leaf
     }
-    let ap = AccountProof {
-        leaf: proof.leaf,
-        index: proof.index,
-        path: proof.path.clone(),
-    };
-    verify_proof(&cp.state_root, &ap)
+    // the cone recomputes the leaf from the CLAIM, so the raw Merkle form is
+    // the right check here (no preimage inputs needed)
+    verify_account_proof(&cp.state_root, &proof.leaf, proof.index, &proof.path)
 }
 
 // ---------------- multi-field cone (batch) ----------------

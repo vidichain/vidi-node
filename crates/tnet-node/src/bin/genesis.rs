@@ -9110,6 +9110,13 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                     "leaf": hexs(&p.leaf),
                                     "index": p.index,
                                     "path": p.path.iter().map(|x| hexs(x)).collect::<Vec<_>>(),
+                                    // 34zA2 B-2: the leaf preimage inputs — the
+                                    // client recomputes account_leaf(comp,key,value)
+                                    // and refuses a genuine leaf of another account.
+                                    "addr": hexs(&a),
+                                    "comp": p.comp,
+                                    "key": hexs(&p.key),
+                                    "value": p.value,
                                 }})),
                                 Err(e) => Err(serde_json::json!({"stateproof": {"ok": false, "err": e}})),
                             }
