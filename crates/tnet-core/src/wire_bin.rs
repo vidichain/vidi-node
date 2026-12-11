@@ -1,8 +1,8 @@
 //! wire::bin — binary wire codec for blocks, transactions and gossip frames
-//! (L1, 2026-11-17). Consensus-irrelevant by construction: encode/decode only
+//! (2026-11-17). Consensus-irrelevant by construction: encode/decode only
 //! converts between the internal representation (hex-string fields) and
 //! compact binary; block hashes, tx ids and signatures are byte-for-byte
-//! unchanged (BIN-2 gate).
+//! unchanged.
 //!
 //! Field encodings (fail-closed lengths on decode):
 //!   hash32   = 32B (hex64 fields, sha256 digests)
@@ -39,8 +39,8 @@ impl std::fmt::Display for BinError {
 
 // ---------------- primitives ----------------
 // pub(crate): the v0.3 block face (v03.rs) reuses the exact same LEB128/zigzag
-// implementations so the two codec faces cannot drift apart. SPEC-1 (genesis Step 1)
-// additionally demands zigzag survive i64::MIN, which the old `(v << 1) ^ (v >> 63)`
+// implementations so the two codec faces cannot drift apart. The v0.3 genesis
+// format additionally demands zigzag survive i64::MIN, which the old `(v << 1) ^ (v >> 63)`
 // only satisfied in release builds (debug: shift-left overflow panic). The rewrite
 // below produces byte-identical output for every input.
 pub(crate) type R<T> = Result<T, BinError>;
@@ -87,7 +87,7 @@ impl<'a> Reader<'a> {
             }
             v |= ((b & 0x7f) as u64) << shift;
             if b & 0x80 == 0 {
-                // canonical (genesis SPEC-14): reject non-shortest encodings, e.g.
+                // canonical: reject non-shortest encodings, e.g.
                 // 0x80 0x00 for 0 — two encodings of one value would mean two hashes.
                 // Safe for the live v0.2 ledger: every stored line was written by the
                 // same Writer, which only emits shortest form.
@@ -387,15 +387,15 @@ pub const MSG_HELLO: u8 = 1;
 pub const MSG_TIP: u8 = 2;
 pub const MSG_BLOCK: u8 = 3;
 pub const MSG_TXS: u8 = 4;
-/// v0.3 genesis gossip message types (A3b): a miner hit relayed by a follower,
+/// v0.3 genesis gossip message types: a miner hit relayed by a follower,
 /// a negative-acknowledgement with a utf8 reason, a branch pull request, and a
-/// contiguous block window answer. TXS (4) is reserved in A3b — txs travel in
+/// contiguous block window answer. TXS (4) is reserved — txs travel in
 /// block bodies only.
 pub const MSG_HIT: u8 = 5;
 pub const MSG_NAK: u8 = 6;
 pub const MSG_GET: u8 = 7;
 pub const MSG_BLKS: u8 = 8;
-/// One standalone vouch face (batch 34u-2b-i): the exact bytes of
+/// One standalone vouch face: the exact bytes of
 /// [`crate::v03::encode_vouch_v03`] (fixed 4,692 B). Relayed node-to-node
 /// after a `{"vouch"}` RPC verifies and buffers it; receivers re-verify
 /// through the same criteria set before their own buffer takes it.
@@ -484,7 +484,7 @@ mod tests {
         }
     }
 
-    /// BIN-1: encode -> decode round-trips every field, incl. boundaries
+    /// Round-trip: encode -> decode round-trips every field, incl. boundaries
     /// (empty txs, send/lock kinds, negative+large tokens, max-u64 nonce).
     #[test]
     fn bin1_roundtrip_kat() {
@@ -510,13 +510,13 @@ mod tests {
         }
     }
 
-    #[allow(dead_code)] // needs-ruling 候裁: 删/留两可(agentA 判词清单),34zP123
+    #[allow(dead_code)] // intentionally kept, though unused in this suite
     fn sk_of(_t: &Tx) -> Vec<u8> {
         let seed: [u8; 32] = std::array::from_fn(|i| i as u8);
         crate::keys::keypair_from_seed(&seed).0
     }
 
-    /// BIN-2: the binary codec never touches the consensus surface — decode
+    /// The binary codec never touches the consensus surface — decode
     /// (binary) -> re-encode (JSON) keeps block_hash/tx_id byte-identical with
     /// the values computed from the internal representation.
     #[test]
@@ -536,7 +536,7 @@ mod tests {
         assert_eq!(j, jback);
     }
 
-    /// BIN-3: size table on a realistic full block (32 sends) — the codec must
+    /// Size table on a realistic full block (32 sends) — the codec must
     /// beat the JSON wire format substantially (pk+sig dominate either way).
     #[test]
     fn bin3_size_table() {
@@ -562,7 +562,7 @@ mod tests {
         assert_eq!(unframe(&f).unwrap().2, bin.as_slice());
     }
 
-    /// BIN-5: truncated frames, oversized declarations, bad version, bad
+    /// Truncated frames, oversized declarations, bad version, bad
     /// varints, trailing bytes — all fail closed, none panic.
     #[test]
     fn bin5_negatives_fail_closed() {
@@ -597,7 +597,7 @@ mod tests {
         assert!(decode_tx(&enc2).is_err());
     }
 
-    /// BIN-6: the v0.3 gossip constants and the Hello codec — round-trip KAT for
+    /// The v0.3 gossip constants and the Hello codec — round-trip KAT for
     /// every role, canonical-varint chain_id, trailing-byte and empty-payload
     /// rejection, and the new message-type numbering (5..=8 after 1..=4).
     #[test]

@@ -4,12 +4,12 @@
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
 
-//! E6 wave2: DNS seed TXT resolution (34zW35 design §2.2; S6 signed form,
-//! frozen pack §3.2 user-signed 2026-12-08; Q4 ruled = hickory 0.24 sync
+//! DNS seed TXT resolution. The signed record form was frozen
+//! user-signed 2026-12-08; the resolver is the hickory 0.24 sync
 //! Resolver — it runs its own background runtime thread, so this sync-threads
-//! node carries no async face).
+//! node carries no async face.
 //!
-//! Record form (S6, three hard gates — every gate rejects typed):
+//! Record form (three hard gates — every gate rejects typed):
 //!   `vidi-<network>-seed-v1 <ip[:port]> <anchor16>`
 //!   1. prefix embeds the network name (the slash becomes a dash and the
 //!      network name IS the leading segment — the demo network maps to
@@ -18,7 +18,7 @@
 //!      guard);
 //!   2. anchor16 must equal this build's genesis anchor prefix — a record
 //!      pointing at a different chain refuses here (poison guard);
-//!   3. ip[:port] — explicit port wins (D-e7: TXT beats defaults), bare IP
+//!   3. ip[:port] — explicit port wins (TXT beats defaults), bare IP
 //!      falls back to the gossip default port.
 //!
 //! Bootstrap (the seed set is ADDITIVE — static --peer peers are never
@@ -28,7 +28,7 @@
 //!      probed (TLS + hello + first TIP frame), only the consistent-highest
 //!      tip group survives, a divergent group is refused with the reasons
 //!      logged; same-height-different-hash = ambiguity = ALL refused
-//!      (conservative reading, receipted);
+//!      (conservative reading);
 //!   3. single-source distrust — if every candidate came from ONE seed, the
 //!      bootstrap refuses to auto-connect and demands a manual --peer
 //!      (typed exit at startup).
@@ -43,18 +43,18 @@ use hickory_resolver::Resolver;
 
 pub const DEFAULT_GOSSIP_PORT: &str = "9212";
 pub const SEED_LOOKUP_TIMEOUT: u64 = 10;
-/// Built-in operational seed domains (C2 ruled 2026-12-08: one domain per
+/// Built-in operational seed domains (2026-12-08: one domain per
 /// seed — dnsseed0/dnsseed1 — so the layer-1 merge sees two independent
 /// resolution paths and the layer-3 single-source gate stays honest; a
 /// single TXT domain carrying both records WOULD trip it, by design). The
-/// testnet TXT records themselves are a user dashboard action (Q6) — until
-/// they exist, every lookup simply finds nothing and the static --peer
+/// testnet TXT records themselves are set through the registrar's dashboard —
+/// until they exist, every lookup simply finds nothing and the static --peer
 /// fallback rules; --dns-seed overrides.
 pub const DEFAULT_SEED_DOMAINS: &[&str] =
     &["dnsseed0.vidichain.com", "dnsseed1.vidichain.com"];
 
 /// The seed record prefix for a network: the slash becomes a dash and the
-/// network name IS the leading segment (S6 — demo network maps to
+/// network name IS the leading segment (the demo network maps to
 /// vidi-demo-seed-v1; the frozen testnet and mainnet follow the same rule).
 pub fn seed_prefix(network: &str) -> String {
     format!("{}-seed-v1", network.replace('/', "-"))
@@ -184,7 +184,7 @@ pub struct TipProbe {
 
 /// Layer 2: only the consistent-highest tip group survives. Two groups at
 /// the same maximum height with different hashes = ambiguity = ALL refused
-/// (conservative reading of "一致且最高的群才进" — receipted 2026-12-08).
+/// (the conservative reading — decided 2026-12-08).
 /// Returns (winner addrs, rejected (addr, reason)).
 pub fn consistent_highest_group(probes: &[TipProbe]) -> (Vec<String>, Vec<(String, String)>) {
     if probes.is_empty() {

@@ -3,30 +3,30 @@
 //! D4-lite retarget / ledger rows).
 //! Domain strings and decision semantics = pow2-pcg64::prims (ported from mine_8b.rs);
 //! this crate only orchestrates the chain, with zero new cryptographic semantics.
-//! Pre-registered charter §1 (kept in the internal operations archive).
+//! The pre-registered design charter this crate was built against is not part of this repository.
 
 // Copyright 2026 The VIDI Project Authors
 // SPDX-License-Identifier: Apache-2.0
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-/// Fork choice (charter stage 2): sum-of-work selection, reorg planning, tx requeue.
+/// Fork choice: sum-of-work selection, reorg planning, tx requeue.
 pub mod fork_choice;
 pub mod keys;
 pub mod ledger_vldg;
 pub mod stake;
-/// Committee SELECTION for the vouch confidence policy (34u-3): a pure
+/// Committee SELECTION for the vouch confidence policy: a pure
 /// client/relay strategy — never a consensus rule; see the module docs.
 pub mod committee;
-/// On-chain governance of the C1 economic parameters (34j-A): pure functions,
+/// On-chain governance of the economic parameters: pure functions,
 /// activation-gated dead code until a height is set; see the module docs for
 /// the red-line-1 governable-set statement.
 pub mod gov;
-/// v0.3 native consensus state (A2): bytes-native state machine + native state root.
+/// v0.3 native consensus state: bytes-native state machine + native state root.
 pub mod state_v03;
 pub mod tx;
-/// Block v0.3 genesis face (Step 1 DRAFT — byte face NOT frozen; awaiting the
-/// revised spec table. The state machine (escrow/seal logic) is the durable part.)
+/// Block v0.3 genesis face (DRAFT — the byte face is NOT frozen; the
+/// state machine (escrow/seal logic) is the durable part.)
 pub mod v03;
 pub mod wire;
 pub mod wire_bin;
@@ -81,11 +81,11 @@ pub struct Block {
     pub sig: String, // internal hex, 4627B miner signature (base64 on the wire, see wire)
 }
 
-/// Result-based hex decoding (2026-11-16 retro §2.2: invalid hex on peer input is
+/// Result-based hex decoding (hardened 2026-11-16: invalid hex on peer input is
 /// always fail-closed, never a panic — in-block prev/miner/seed/pk/sig all go through
 /// this path).
 fn hex_to_bytes(s: &str) -> Result<Vec<u8>, String> {
-    // Same C7 hardening as tx::hex_to_bytes: even-BYTE multibyte input
+    // Same hardening as tx::hex_to_bytes: even-BYTE multibyte input
     // panicked at the byte slice below ("byte index 2 is not a char
     // boundary") — and every in-block prev/miner/seed/pk/sig goes through
     // this path. ASCII precheck first, then per-digit validation over raw
@@ -116,7 +116,7 @@ fn bytes_hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// Canonical KV-LF serialization (S-BC-2b line-based semantics; block hash =
+/// Canonical KV-LF serialization (line-based semantics; block hash =
 /// sha256 of this string's UTF-8 bytes).
 /// Field order defines hash coverage — coinbase and unit contents are all included.
 pub fn canonical_block_string_inner(b: &Block, include_sig: bool) -> String {
@@ -195,7 +195,7 @@ pub fn block_hash_hex(b: &Block) -> String {
     bytes_hex(&block_hash(b))
 }
 
-/// coinbase 70/30 (red line 1; integer atoms). D3 remainder clause: if the 7/10 split
+/// coinbase 70/30 (never to developers — protocol invariant; integer atoms). D3 remainder clause: if the 7/10 split
 /// leaves a remainder r > 0, it is assigned alternately by block-height parity
 /// (even height -> miner, odd height -> staking). With v0's fixed 500e9 reward r = 0,
 /// so the clause stays dormant; it is implemented and publicly computable.
@@ -212,24 +212,25 @@ pub fn coinbase_split(total: u64, height: u64) -> (u64, u64) {
     }
 }
 
-/// D4-lite retarget (charter §1): every 10 blocks, an all-integer three-way ±4-bit
+/// D4-lite retarget: every 10 blocks, an all-integer three-way ±4-bit
 /// adjustment against the measured block span versus 600s, clamped to [2, BITS_MAX].
 /// `ts_of` = on-chain lookup of historical block timestamps (no block exists at
 /// genesis; epoch 1 starts from 0). Returns **the bits to use at block height h**
 /// (applied one by one at epoch completion boundaries e*10 < h).
 ///
-/// v2 (2026-11-16 retro §1.1, height-gated at h >= RETARGET2_HEIGHT):
+/// v2 (2026-11-16, height-gated at h >= RETARGET2_HEIGHT):
 /// measured pathologies = (1) a ±4-bit step spans a 16x hashrate equivalent -> sawtooth;
 /// (2) the 10-block window is always in-band -> never adjusts;
 /// (3) at hex granularity, bits < 4 has hit probability 1 -> floor attractor (block time
-/// degenerates to a deterministic single-unit value; measured on G4: bits=2 pinned
-/// 20/20 blocks at 33.0-34.0s). The simulation sim_retarget_v2.py (internal engineering
-/// archive), across three scenarios (221 solo / 221+5070 / 4090), settled on:
+/// degenerates to a deterministic single-unit value; measured on reference hardware:
+/// bits=2 pinned 20/20 blocks at 33.0-34.0s). A simulation of the rule
+/// (sim_retarget_v2.py — the generator script is not part of this repository),
+/// across three hardware scenarios (a 12 GB GPU solo, two 12 GB GPUs, a 24 GB GPU), settled on:
 /// bit-granularity target + 30-block window + ±1 bit + thresholds [0.75, 1.5]x ideal
 /// (1800s) + clamp [1, BITS_MAX] — all converge to a 40-66s median, no floor, no sawtooth;
 /// the same simulation reproduces every measured v1 pathology (self-check).
 /// Bit-granularity semantics: see [`validate::check_target_v2`]; prims::check_target is
-/// frozen untouched (G2 KAT).
+/// frozen untouched (covered by its own KAT).
 pub const RETARGET2_HEIGHT: u64 = 1000;
 pub const EPOCH2_BLOCKS: u64 = 30;
 pub const EPOCH2_IDEAL_S: u64 = EPOCH2_BLOCKS * TARGET_BLOCK_S; // 1800
@@ -278,7 +279,8 @@ pub fn bits_for_height<F: Fn(u64) -> u64>(h: u64, ts_of: F) -> u32 {
 /// Input expected_bits = bits_for_height(height, chain).
 /// Depends on pow2 (PCG64 prompt recompute) and prims (pow_seed/fx_digest/check_target).
 ///
-/// FROZEN AUDIT SURFACE (batch 34c): the v0.2 dev node was retired; this
+/// FROZEN AUDIT SURFACE (v0.2 dev-binary retirement, 2026-11-20): the
+/// v0.2 dev node was retired; this
 /// module (with `stake` and the flat v0.2 constants) stays for the frozen
 /// v0.2 chain tooling — vidi-verify replays ledgers through `cheap`,
 /// vidi-scan audits the 70/30 constants, and vidi-mine's decision ring uses
@@ -326,8 +328,8 @@ pub mod validate {
     /// count >= target_bits.
     /// Each bit = 2x difficulty (hex rule = x16 per 4 bits -> 16x jumps and a guaranteed
     /// floor at bits < 4, retro §1.1).
-    /// KAT: vectors/tnet-core/check_target_v2_kat.txt (generator verify_check_target_v2_gen.py,
-    /// kept in the internal engineering archive).
+    /// KAT: vectors/tnet-core/check_target_v2_kat.txt (committed; the
+    /// generator script is not part of this repository).
     pub fn check_target_v2(digest_hex: &str, target_bits: usize) -> bool {
         let mut remaining = target_bits as i32;
         for c in digest_hex.chars() {
@@ -348,7 +350,7 @@ pub mod validate {
         remaining <= 0
     }
 
-    /// Hex decoding (peer input never panics — 2026-11-16 retro §2.2: everything goes
+    /// Hex decoding (peer input never panics — hardened 2026-11-16: everything goes
     /// through Result fail-closed).
     fn unhex_res(s: &str) -> Result<Vec<u8>, String> {
         hex_to_bytes(s)
@@ -440,7 +442,7 @@ pub mod validate {
         }
         // 4. target (height-gated: h >= RETARGET2_HEIGHT uses the bit-granularity v2 rule,
         //    otherwise the historical hex rule; both branches share origin and gate with the
-        //    miner hit check — retro §1.1)
+        //    miner hit check)
         let hit = if b.height >= RETARGET2_HEIGHT {
             check_target_v2(&b.unit.pow_digest, b.bits as usize)
         } else {
@@ -461,7 +463,7 @@ pub mod validate {
         //    over the canonical no-sig string (which carries the `scheme` binding line);
         //    miner field = sha256(pk)[..32] hex (pow_seed identity),
         //    balance accounting uses addr(pk) (vidi1 address v2).
-        //    P1.3: expected pk/sig lengths derive from the preimage's scheme line —
+        //    Expected pk/sig lengths derive from the preimage's scheme line —
         //    fail-closed on unknown scheme before the crypto layer.
         let pk_bytes = unhex_res(&b.miner_pk)?;
         let scheme = crate::keys::scheme_of(&canonical_block_without_sig(b))?;
@@ -487,8 +489,8 @@ pub mod validate {
             return Err("miner field != sha256(miner_pk)[..32] (identity binding mismatch)".into());
         }
         let miner_balance_addr = keys::addr_of_pk(&pk_bytes);
-        // frozen v0.2 block signatures verify under the FROZEN context
-        // (batch 34d): this whole cheap-layer path replays the paused chain.
+        // frozen v0.2 block signatures verify under the FROZEN context:
+        // this whole cheap-layer path replays the paused chain.
         if !keys::verify_v02(
             &pk_bytes,
             canonical_block_without_sig(b).as_bytes(),
@@ -496,7 +498,7 @@ pub mod validate {
         ) {
             return Err("miner signature verification failed".into());
         }
-        // 7. tx_root consistency. NC-7: the acceptance path uses the CHECKED
+        // 7. tx_root consistency. The acceptance path uses the CHECKED
         // tx id — a malformed sig hex is a typed refusal here, never a
         // silently empty-sig id feeding the root comparison.
         let ids: Vec<String> = b
@@ -525,10 +527,10 @@ pub mod validate {
     }
 }
 
-// Batch 34c (v0.2 dev-node retirement, 2026-11-20): `LedgerRow`, `GossipMsg`,
+// v0.2 dev-node retirement (2026-11-20): `LedgerRow`, `GossipMsg`,
 // `NodeRpcReq`, `NodeRpcResp`, `MinerVerifyReq` and `MinerVerifyResp` were
 // removed — their only consumer in the whole tree was the retired
-// `vidid-test` dev binary (vidi-node/src/main.rs, full-repo grep evidence).
+// `vidid-test` dev binary.
 // The v0.2 faces that FROZEN-CHAIN tooling still replays stay untouched:
 // `Block` (vidi-index, vidi-verify), `tx` (canonical_preimage — vidi-index,
 // vidi-sdk, wire.rs; the `vidi/test/v0.1/tx/v1` domain string is a frozen
@@ -541,18 +543,17 @@ mod tests {
     use super::{SEQ, VOCAB};
     use sha2::{Digest, Sha256};
 
-    /// Batch 32b: the v0.2 flat-reward constants must keep expressing the
+    /// The v0.2 flat-reward constants must keep expressing the
     /// 70/30 split across their two files — lib.rs carries the flat reward,
     /// stake.rs carries the staker share, and the pair is only coherent as
-    /// 70/30. A one-sided retune of either value trips here (the v0.2 binary
-    /// still mines with these; see the duplicate-definitions row of the
-    /// constants audit, 2026-11-20).
+    /// 70/30. A one-sided retune of either value trips here (these constants
+    /// replay on the paused v0.2 chain).
     #[test]
     fn flat_v02_reward_constants_still_split_7030() {
         assert_eq!(crate::stake::STAKE_PER_BLOCK * 10, super::REWARD_ATOMS * 3);
     }
 
-    /// Batch 13 M1 alignment pin: the NODE-side cheap-layer derivations
+    /// Alignment pin: the NODE-side cheap-layer derivations
     /// (`prompt_sha_of`, `pow_digest_of`) must be BYTE-IDENTICAL to the
     /// MINER's v0.3 construction face (mine_8b_net.rs fills the unit with
     /// prompt_from_seed(seed, 151936, 384) -> sha256(toks LE) for
@@ -561,7 +562,7 @@ mod tests {
     /// || toks_le || ";" for pow_digest). The acceptance-path bindings are
     /// only sound if these agree — this test is the alignment evidence.
     #[test]
-    fn m1_derivations_align_with_the_miner_construction_face() {
+    fn node_derivations_align_with_the_miner_construction_face() {
         let seed_hex = "11".repeat(32);
         // prompt_sha: both sides hash the SAME prompt tokens (prompt_from_seed
         // with the pinned VOCAB=151936 / SEQ=384) as little-endian i64s.
@@ -605,9 +606,8 @@ mod tests {
         );
     }
 
-    /// Bit-granularity target KAT (990 lines; generator verify_check_target_v2_gen.py,
-    /// kept in the internal engineering archive; fingerprint sha16=d7ca03ea8492c3ad pinned
-    /// to the generator; any change fails reconciliation).
+    /// Bit-granularity target KAT (990 lines; the generator script is not
+    /// part of this repository; any change to the committed file fails this reconciliation).
     #[test]
     fn check_target_v2_kat() {
         let kat = include_str!("../../../vectors/tnet-core/check_target_v2_kat.txt");

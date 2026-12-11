@@ -3,7 +3,7 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! C11 batch, A lane: randomized legal-sequence property fuzz on the F1
+//! Randomized legal-sequence property fuzz on the F1
 //! differential base (real `StateV03::advance_block_v03` vs the independent
 //! [`f1_diff::ShadowLedger`]).
 //!
@@ -12,10 +12,9 @@
 //! the full default run is kept iff it fits the 128 s budget; calibrated
 //! 2026-12-08 as 2.0× the worst wall time of three same-HEAD full-gate-load
 //! runs measured 64.0/45.65/45.19 s — the old 60 s budget flapped under
-//! gate load while solo runs sat far below it; calibration recorded per the
-//! dispatcher ruling on the 34z work log, otherwise the
-//! const is lowered and the measured duration is written here and into the
-//! progress doc). Each sequence draws an independent LCG stream
+//! gate load while solo runs sat far below it; if a future default run
+//! exceeds the budget, the
+//! const is lowered and the measured duration is written back here). Each sequence draws an independent LCG stream
 //! `FUZZ_SEED ^ seq * GOLDEN`; the generator interleaves planning with
 //! execution and steers legality by OBSERVABLE state (balances / locked /
 //! nonces / pubkeys / escrow / sealed ranges), so a violation's printed op
@@ -62,16 +61,17 @@
 //! Surface: the genesis fee surface (base_fee == 0, every tx fee == 0). The
 //! fee-active surface is deliberately EXCLUDED: tips aggregate block-wide and
 //! credit only after the whole tx loop succeeds, so an aborted fee block
-//! destroys the committed tip — the documented dormant Finding C (crate docs,
-//! s12). Invariant I would RED on every aborted fee block as the KNOWN
+//! destroys the committed tip — the documented dormant finding in the crate
+//! docs. The conservation invariant would go RED on every aborted fee block
+//! as the KNOWN
 //! defect, not a new finding; fee-active fuzzing waits for that fix.
 //!
 //! Attack shapes covered by the generator:
 //! - in-block double-seal evidence (two overlapping different-root releases
-//!   from one miner in one block -> confiscation at step 0, s2 shape);
+//!   from one miner in one block -> confiscation at step 0);
 //! - cross-block double-seal through the REAL acceptance path: a fully valid
 //!   overlapping seal with a different merkle root -> DoubleSeal verdict ->
-//!   offender slashed BEFORE the advance, evidence seal dropped (s2b shape);
+//!   offender slashed BEFORE the advance, evidence seal dropped;
 //! - duplicate seal resubmission (stored face replayed -> Reject);
 //! - first-seal pk registration (carries_pk on an unregistered miner);
 //! - first-spend registration semantics (inline pk on first spend, including
@@ -82,18 +82,18 @@
 //! - randomized multi-staker locked sets so the 30% pro-rata floor split and
 //!   the pool carry run for real every block.
 //!
-//! Mirror gaps / documented non-mirrors (no src changes made):
-//! - G1: shadow escrow is a BTreeMap keyed by credited height; the real state
+//! Mirror gaps / documented non-mirrors:
+//! - Gap 1: shadow escrow is a BTreeMap keyed by credited height; the real state
 //!   is a Vec that could hold duplicate (miner, height) entries. The machine
 //!   pushes one entry per (miner, height) and this fuzz never re-advances a
 //!   height, so no observable difference; a future duplicate push would be
 //!   invisible to the shadow (insert dedups). Latent, not exercised.
-//! - G2: GEN-5 checked-add overflow paths return typed Errs on the real
+//! - Gap 2: checked-add overflow paths return typed Errs on the real
 //!   machine; the shadow adds plainly. All generated scales stay <= ~1e15
 //!   (HUGE attack amounts) so u64 overflow is unreachable here; not exercised.
-//! - G3: `slashed` (equivocation) map is never written by v0.3 transitions on
+//! - Gap 3: `slashed` (equivocation) map is never written by v0.3 transitions on
 //!   either side; asserted empty at every sequence end.
-//! - G4: seal validation + ML-DSA signing live OUTSIDE both ledger
+//! - Gap 4: seal validation + ML-DSA signing live OUTSIDE both ledger
 //!   implementations by design (the shadow consumes the same verdicts); the
 //!   real crypto path is exercised via the verdict-path seals.
 //!
@@ -124,14 +124,15 @@ use tnet_core::v03::{
 
 /// Master seed. The per-sequence stream is `FUZZ_SEED ^ seq * GOLDEN`.
 const FUZZ_SEED: u64 = 0xC11C_1119_2026_0001;
-/// Default sequence count (scheduling order: 1e3; kept iff wall time <= ~60s).
+/// Default sequence count (1e3; kept iff wall time <= the 128 s budget
+/// enforced at the end of the run).
 const SEQUENCES: u64 = 1_000;
 const MIN_STEPS: u64 = 6;
 const MAX_STEPS: u64 = 24;
 /// Identities: 6 real keypairs + 2 synthetic registered addresses.
 const NIDENTS: usize = 8;
-/// Amounts are bounded away from u64 overflow on purpose: the GEN-5
-/// checked-add typed-Err paths stay out of scope (see header, gap G2).
+/// Amounts are bounded away from u64 overflow on purpose: the
+/// checked-add typed-Err paths stay out of scope (see header, gap 2).
 const AMOUNT_CEIL: u64 = 1_000_000_000;
 /// A "huge" amount reliably exceeds any reachable balance in this fuzz
 /// (injections <= ~6e9; released escrow <= ~24 blocks * 3.6e11 per sequence).
@@ -602,9 +603,9 @@ enum SealForm {
 
 // ---------------- the property fuzz ----------------
 
-/// The gate: `cargo test -p f1-diff --test property_fuzz_c11 -- --nocapture`.
+/// The gate: `cargo test -p f1-diff --test property_fuzz -- --nocapture`.
 #[test]
-fn c11_state_machine_property_fuzz() {
+fn state_machine_property_fuzz() {
     // the two model-side constant copies must stay in lockstep with tnet-core
     // before any differential run means anything
     assert_eq!(
@@ -698,7 +699,7 @@ fn c11_state_machine_property_fuzz() {
         for step in 0..steps {
             let h = step + 1;
 
-            // (a) optional cross-block offender slash (s2b ordering: verdict
+            // (a) optional cross-block offender slash (acceptance ordering: verdict
             // first, offender slashed BEFORE the advance)
             if rng.chance(4) {
                 let cand: Vec<usize> = (0..NIDENTS)
@@ -708,7 +709,7 @@ fn c11_state_machine_property_fuzz() {
                     let who = cand[rng.below(cand.len() as u64) as usize];
                     let addr = run.tab[who].addr;
                     let take = gate(&repro, "offender-slash", step, || {
-                        let t1 = run.hz.slash_offender(&addr, h, "c11");
+                        let t1 = run.hz.slash_offender(&addr, h, "fuzz");
                         let t2 = run
                             .replay
                             .slash_double_seal(&addr, h)
@@ -895,7 +896,7 @@ fn c11_state_machine_property_fuzz() {
                                 stats.seal_double_seal += 1;
                                 let offender = addr;
                                 gate(&repro, "doubleseal-offender-slash", step, || {
-                                    let t1 = run.hz.slash_offender(&offender, h, "c11");
+                                    let t1 = run.hz.slash_offender(&offender, h, "fuzz");
                                     let t2 = run
                                         .replay
                                         .slash_double_seal(&offender, h)
@@ -955,7 +956,7 @@ fn c11_state_machine_property_fuzz() {
                     added_rels += 1;
                     let mut line =
                         format!("h={h} rel who={mi} [{a}..={b}] root=#{rid} pk={}", if reg { "none" } else { "inline" });
-                    // in-block double-seal evidence pair (s2 shape): same
+                    // in-block double-seal evidence pair: same
                     // miner, overlapping range, different root
                     if rng.chance(30) {
                         let rid2 = run.root_ctr;
@@ -988,7 +989,7 @@ fn c11_state_machine_property_fuzz() {
             let pool_before = run.hz.actual.pool;
             let mt_before = run.hz.actual.coinbase_miner_total;
             let st_before = run.hz.actual.coinbase_stake_total;
-            let label = format!("c11 seq={seq} step={step} h={h}");
+            let label = format!("fuzz seq={seq} step={step} h={h}");
             let vr = gate(&repro, "advance-main+shadow", step, || {
                 run.hz.advance(h, miner_addr, &txs, &rels, &label)
             });
@@ -1095,7 +1096,7 @@ fn c11_state_machine_property_fuzz() {
                     let total_locked: u128 =
                         st.locked.values().map(|&v| v as u128).sum();
                     let mut paid: u128 = 0;
-                    #[allow(clippy::manual_checked_ops)] // keep: 分配循环前置守卫非单点除零护栏,34zP123
+                    #[allow(clippy::manual_checked_ops)] // keep: precondition guard for the distribution loop, not a bare divide-by-zero rail
                     if total_locked > 0 {
                         for &amt in st.locked.values() {
                             paid += budget * amt as u128 / total_locked;
@@ -1174,14 +1175,14 @@ fn c11_state_machine_property_fuzz() {
                 st.slashed.is_empty(),
                 "v0.3 transitions never write the equivocation map"
             );
-            run.hz.reconcile("c11 final");
-            run.hz.check_conservation("c11 final");
+            run.hz.reconcile("fuzz final");
+            run.hz.check_conservation("fuzz final");
         });
         stats.seqs += 1;
 
         if (seq + 1) % 100 == 0 {
             println!(
-                "[c11 fuzz] seq {}/{} elapsed {:.1}s (steps {} ok {} err {})",
+                "[fuzz] seq {}/{} elapsed {:.1}s (steps {} ok {} err {})",
                 seq + 1,
                 SEQUENCES,
                 start.elapsed().as_secs_f32(),
@@ -1195,15 +1196,15 @@ fn c11_state_machine_property_fuzz() {
     // ---- run summary ----
     let elapsed = start.elapsed();
     println!(
-        "[c11 fuzz] DONE: sequences={} steps={} ok_blocks={} err_blocks={} txs={} rels_fed={} offender_slashes={} inblock_pairs={}",
+        "[fuzz] DONE: sequences={} steps={} ok_blocks={} err_blocks={} txs={} rels_fed={} offender_slashes={} inblock_pairs={}",
         stats.seqs, stats.steps, stats.ok_blocks, stats.err_blocks, stats.txs, stats.rels, stats.offender_slashes, stats.inblock_pairs
     );
     println!(
-        "[c11 fuzz] verdict-path seals: Valid(fed)={} Reject(dropped)={} DoubleSeal(offender slashed)={} ; real ML-DSA signatures made (memo)={}",
+        "[fuzz] verdict-path seals: Valid(fed)={} Reject(dropped)={} DoubleSeal(offender slashed)={} ; real ML-DSA signatures made (memo)={}",
         stats.seal_valid, stats.seal_reject, stats.seal_double_seal, memo.len()
     );
     println!(
-        "[c11 fuzz] wall time {:.1?} for {SEQUENCES} sequences ({} steps) — invariants asserted every step: \
+        "[fuzz] wall time {:.1?} for {SEQUENCES} sequences ({} steps) — invariants asserted every step: \
          IV1 70/30 atom conservation (running counters + per-block split budget + escrow entry pin), \
          IV2 escrow identity, IV3 root == from-zero replay, IV4 shadow reconcile; \
          global conservation every step",
@@ -1212,7 +1213,7 @@ fn c11_state_machine_property_fuzz() {
     if elapsed.as_secs() > 128 {
         panic!(
             "the default {SEQUENCES}-sequence run took {:.1}s > 128s — lower SEQUENCES \
-             and record the measured duration in the file header + progress doc",
+             and record the measured duration in the file header",
             elapsed.as_secs_f32()
         );
     }

@@ -3,7 +3,7 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! The v0.3 binary ledger record codec (VLDG, batch 34z-9) — ONE
+//! The v0.3 binary ledger record codec (VLDG) — ONE
 //! implementation shared by the node (write + boot replay + conversion),
 //! the independent auditor (`vidi-verify`), and the tests. The ledger is
 //! append-only audit evidence: every historical block must stay
@@ -19,7 +19,7 @@
 //! `flags` bit 0 = the honest gpu flag; every other bit must be zero
 //! (fail-closed against future silent semantics). The checksum covers the
 //! whole record prefix — a flipped bit anywhere dies at decode. The
-//! legacy pre-binary A3 row face (`{"hash":"..","face":"..","gpu":..}`
+//! legacy pre-binary row face (`{"hash":"..","face":"..","gpu":..}`
 //! JSONL) is ALSO decoded here ([`decode_v03_jsonl_row`]): historical
 //! archives must stay verifiable forever, and one format must have one
 //! parser (the node itself never reads JSONL — conversion is one-time).
@@ -37,7 +37,7 @@ pub const RECORD_FIXED: usize = 4 + 1 + 1 + 8 + 32 + 32;
 
 /// One decoded ledger record: the block hash, the honest gpu flag, and the
 /// face bytes. Full records carry the canonical `encode_block_v03` face
-/// (audit evidence, byte-retrievable); HEAD-ONLY records (34z-18, flag
+/// (audit evidence, byte-retrievable); HEAD-ONLY records (flag
 /// bit 1) carry the standalone `encode_header_v03` face instead — the body
 /// bytes were pruned, and the header is the block's full commitment (block
 /// hash = sha256(header)), which makes the record self-verifying:
@@ -47,7 +47,7 @@ pub struct LedgerRecord {
     pub hash: [u8; 32],
     pub gpu: bool,
     pub face: Vec<u8>,
-    /// 34z-18: flag bit 1 — the face is a bare header (body pruned), not a
+    /// HEAD-ONLY flag (bit 1): the face is a bare header (body pruned), not a
     /// block face. Old binaries refuse the bit outright (fail-closed).
     pub head_only: bool,
 }
@@ -67,7 +67,7 @@ pub fn encode_record(hash: &[u8; 32], gpu: bool, face: &[u8]) -> Vec<u8> {
     b
 }
 
-/// Encode one HEAD-ONLY ledger record (34z-18): flag bit 1 set, the face is
+/// Encode one HEAD-ONLY ledger record: flag bit 1 set, the face is
 /// the standalone header face (`encode_header_v03` bytes — no varint
 /// prefix, no body_id). The caller passes the block hash; the codec stores
 /// it verbatim and `decode_record` re-verifies sha256(face) == hash on
@@ -115,7 +115,7 @@ pub fn decode_record(buf: &[u8]) -> Result<(LedgerRecord, usize), String> {
         return Err(format!("unknown ledger record flag bits: {:#04x}", buf[5]));
     }
     let face_len_raw = u64::from_le_bytes(buf[6..14].try_into().expect("len is 8 bytes"));
-    // 34zA2 S-4 / NC-1: bound the face before ANY arithmetic. A record's face
+    // Bound the face before ANY arithmetic. A record's face
     // cannot be larger than the buffer it arrived in. Without this single
     // gate a forged face_len wraps three ways — the `RECORD_FIXED + face_len`
     // total, the `total - 32` checksum subtraction, and the `46 + face_len`
@@ -149,7 +149,7 @@ pub fn decode_record(buf: &[u8]) -> Result<(LedgerRecord, usize), String> {
         .to_vec();
     let head_only = buf[5] & 2 == 2;
     if head_only {
-        // 34z-18 head-only self-verification: the face is the bare header and
+        // Head-only self-verification: the face is the bare header and
         // the hash field IS sha256(face) (block hash = sha256(header)) — the
         // strongest integrity check the format offers, done on every read.
         let got = Sha256::digest(&face);
@@ -173,7 +173,7 @@ pub fn decode_record(buf: &[u8]) -> Result<(LedgerRecord, usize), String> {
 /// Encode a record back into the node's native JSONL line — the exact
 /// inverse of [`decode_v03_jsonl_row`]: `{"face","gpu","hash"}` (serde_json
 /// sorts object keys, so the byte face is canonical and stable). NOTE: the
-/// historical master-relay S0 rows (height/ts/unit/coinbase/miner_pk/sig)
+/// historical master-relay rows (height/ts/unit/coinbase/miner_pk/sig)
 /// are a DIFFERENT archive schema that carried no `face`; they are
 /// reconstructed from a decoded block, not inverted from this encoder.
 pub fn encode_v03_jsonl_row(rec: &LedgerRecord) -> String {
@@ -185,7 +185,7 @@ pub fn encode_v03_jsonl_row(rec: &LedgerRecord) -> String {
     .expect("ledger row serializes")
 }
 
-/// Decode the legacy A3 JSONL row (`{"hash":"<hex64>","face":"<hex>",
+/// Decode the legacy pre-binary JSONL row (`{"hash":"<hex64>","face":"<hex>",
 /// "gpu":<bool-optional>}`) into the same record shape. The auditor reads
 /// pre-binary historical archives through this face forever; the node's
 /// boot path never calls it (conversion is one-time, dual-read stays off
@@ -213,7 +213,7 @@ pub fn decode_v03_jsonl_row(line: &str) -> Result<LedgerRecord, String> {
 /// Decode a record's face into a block and verify the record hash is the
 /// block's own hash — the integrity check every ledger reader owes every
 /// record (the codec alone proves the record is intact; this proves the
-/// record is what it claims to be). A HEAD-ONLY record (34z-18) has no body
+/// record is what it claims to be). A HEAD-ONLY record has no body
 /// to decode: typed refusal, never a confusing parse failure.
 pub fn decode_record_block(
     rec: &LedgerRecord,
@@ -260,7 +260,7 @@ mod tests {
         let b2 = encode_record(&rec.hash, false, &rec.face);
         assert_eq!(b2[5], 0);
          
-         // keep: 失败值打印自证面,34zP123
+         // keep: on failure the assert prints the offending value — its own evidence
         assert!(!decode_record(&b2).unwrap().0.gpu);
     }
 
@@ -299,12 +299,12 @@ mod tests {
 
     #[test]
     fn forged_face_len_is_typed_not_a_panic() {
-        // 34zA2 S-4 / NC-1: a checksum-valid record whose length field claims
+        // A checksum-valid record whose length field claims
         // more than the buffer holds. The old code wrapped the total
         // (RECORD_FIXED + face_len), the total-32 subtraction and the
         // 46+face_len slice — three panic paths after the checksum gate had
         // already passed. The single face_len bound must turn every one into
-        // a typed refusal. u64::MAX-76 is the NC-1 value (total wraps to 1).
+        // a typed refusal. u64::MAX-76 is the wrap case (total wraps to 1).
         for len in [
             u64::MAX,
             u64::MAX - 76,
@@ -351,7 +351,7 @@ mod tests {
         assert_eq!(off, file.len(), "records tile the file exactly");
     }
 
-    // ---------------- 34z-18: head-only records ----------------
+    // ---------------- head-only records ----------------
 
     /// Roundtrip: encode_record_head_only -> decode_record is byte-exact,
     /// head_only=true, the gpu bit rides bit 0 beside the head-only bit 1,
@@ -373,7 +373,7 @@ mod tests {
         let b2 = encode_record_head_only(&hash, false, &face);
         assert_eq!(b2[5], 0b10);
          
-         // keep: 失败值打印自证面,34zP123
+         // keep: on failure the assert prints the offending value — its own evidence
         assert!(!decode_record(&b2).unwrap().0.gpu);
     }
 

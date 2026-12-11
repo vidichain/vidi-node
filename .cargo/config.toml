@@ -1,13 +1,13 @@
 # vidi-node workspace cargo env.
 #
-# TN_REPLAY_ENFORCE=0 here scopes the 34zA4 replay-binding-audit escape
+# TN_REPLAY_ENFORCE=0 here scopes the replay-binding-audit escape
 # hatch to TEST/DEV cargo processes only: the 171-test suite replays
 # synthetic fixture blocks whose units are placeholder-shaped (they test
 # seal/gov/vouch/pruning logic, not unit bindings), and the default-on
 # flip would reject every one of them at replay_row. Production binaries
 # are built by cold builds and RUN under systemd with a clean environment
-# — nothing reads this file there — so the ruled default (enforce, see
-# 59e001b) is untouched in production. The real-ledger test still asserts
+# — nothing reads this file there — so the default (enforce) is untouched
+# in production. The real-ledger test still asserts
 # zero violations through the counters, which is the load-bearing check.
 [env]
 TN_REPLAY_ENFORCE = "0"

@@ -3,21 +3,21 @@
 Every row of `wire_golden_v03.tsv` is a real block face captured from a
 public testnet ledger. This file is the audit trail: where each source
 ledger came from, its content hash, and how the rows were extracted.
-Formalized 2026-12-02 (34zP8b ruling C) — the hashes below were already
-pinned as TSV header comments since the capture batch; the two faces must
+Formalized 2026-12-02 — the hashes below were already
+pinned as TSV header comments since the capture; the two faces must
 always agree.
 
-## Sources (captured 2026-11-29, batch G8 @ 41cce16)
+## Sources (captured 2026-11-29)
 
 | # | ledger | sha256 |
 |---|---|---|
-| 1 | run5 `genesis_ledger.vldg` | `6c828d89b676ffc41638989f829e636aab4c0b98913a8e4e9534b17b8509e807` |
-| 2 | G4 replica `genesis_ledger.vldg` (replica-node capture, 125,584B) | `64c9e70404a18d8845829ecf972c56b836d110d28a7479ab3415ad3c913f4889` |
+| 1 | primary chain `genesis_ledger.vldg` (long-run capture) | `6c828d89b676ffc41638989f829e636aab4c0b98913a8e4e9534b17b8509e807` |
+| 2 | replica node `genesis_ledger.vldg` (replica-node capture, 125,584B) | `64c9e70404a18d8845829ecf972c56b836d110d28a7479ab3415ad3c913f4889` |
 
 Row→source mapping follows chain reach: heights above 44 (the replica
-chain's tip) are run5 rows; the 6/25/27/44 rows match the replica chain;
+chain's tip) are primary-chain rows; the 6/25/27/44 rows match the replica chain;
 the `replica-tip-44` row closes source 2. `empty-first` (h=1) is recorded
-from the run5 side per the extraction batch.
+from the primary-chain side.
 
 ## Extraction
 
@@ -26,7 +26,7 @@ records through tnet-core's shared codec) and recorded as
 `label, height, tx count, seal count, tx kinds, face_sha256, face_hex`.
 The consumer test (`tests/wire_golden.rs`) asserts the sha and the
 decode→encode byte identity on every build — the wire is frozen from
-these faces onward. 34zP8b ruling B may append further rows (tx kinds
+these faces onward. Further rows may be appended (tx kinds
 lock/unlock/gov/vouch); locally synthesized rows would be labeled
 `synthesized` in the kinds provenance column — synthetic rows pin the
 ENCODER truth, never historical blocks, and this file gains a matching
@@ -39,12 +39,12 @@ section the day that happens.
 `ten-sends-301`(h301), `tip-312`(h312), `replica-tip-44`(h44) — the nine
 chain rows; plus the five synthesized rows of the next section.
 
-## Synthesized rows (2026-12-02, 34zP8b-B ruling 乙)
+## Synthesized rows (2026-12-02)
 
 The tx-kind census (a tool face in `tests/wire_golden.rs`,
 `G8_CENSUS_LEDGER` env) proved **lock (0), unlock (1), gov propose/vote/
 challenge (4/5/6) and vouch-bearing blocks exist in NEITHER source
-ledger** (replica: send×5 + batch×1; run5: send×120) — so those rows are
+ledger** (replica: send×5 + batch×1; primary chain: send×120) — so those rows are
 synthesized in-process by the `synthesize_wire_golden_rows` tool face
 (`G8_CENSUS_LEDGER` + `G8_SYNTH_OUT` env; rows are file-written, never
 hand-copied). Honest deltas, all preimage-level:
@@ -61,11 +61,10 @@ hand-copied). Honest deltas, all preimage-level:
   seeds through the core's own `tx_sign_msg` + `sign_checked` (the exact
   tail the SDK builders run), but the signers hold no on-chain balances —
   rows pin WIRE SHAPE, not state validity.
-- **The vouch row** rides `assemble_block_with_vouch_verdict` (the 34v
-  seam, verdict=true); its vouch sig is SIG_LEN-shaped (4627B) dummy
+- **The vouch row** rides `assemble_block_with_vouch_verdict` (the
+  vouch-verdict seam, verdict=true); its vouch sig is SIG_LEN-shaped (4627B) dummy
   bytes, **not** a real ML-DSA-87 signature — the segment-shape gate is
-  what is exercised, per the 46 ruling on stating preimage deltas
-  plainly.
+  what is exercised; preimage deltas are stated plainly.
 - **PoW units are zeroed** (assemble = the pre-mining template face);
   the golden test does not consume PoW, and these rows are never passed
   off as mined blocks.

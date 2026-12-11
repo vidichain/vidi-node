@@ -22,12 +22,12 @@
 //! v0.1; replaying the archived v0.1 ledger with v0.2 code is not supported (chain
 //! resets at the v0.2 deployment window).
 //!
-//! FROZEN AUDIT SPECIMEN (batch 34c, 2026-11-20): the v0.2 NODE face
+//! FROZEN AUDIT SPECIMEN (v0.2 dev-binary retirement, 2026-11-20): the v0.2 NODE face
 //! (`vidid-test`) was retired; this library face stays ONLY as bit-exact
 //! replay material for the paused v0.2 chain — vidi-index / vidi-sdk /
 //! wire.rs sign and verify against the `vidi/test/v0.1/tx/v1` domain string
 //! byte-exactly. The string must never change and is NOT part of the v0.3
-//! network identity (batch 34d's NETWORK constant does not derive it).
+//! network identity (the v0.3 NETWORK constant does not derive it).
 
 // Copyright 2026 The VIDI Project Authors
 // SPDX-License-Identifier: Apache-2.0
@@ -73,10 +73,10 @@ pub fn addr_valid(a: &str) -> Result<(), String> {
             "bad address format (vidi1 + ver + 64 hex, {want} chars): {head}…"
         ));
     }
-    // C7 hardening: the byte-length + prefix gate above does NOT imply char
+    // Hardening: the byte-length + prefix gate above does NOT imply char
     // boundaries — a 71-BYTE multibyte string passes it and the byte slices
     // below panicked (a remote panic on the faucet /drip and vault propose
-    // faces, found by the C6 audit). ASCII precheck before any slicing:
+    // faces, found by audit). ASCII precheck before any slicing:
     // multibyte input is a typed Err, never a panic. Canonical addresses
     // are pure ASCII, so acceptance is unchanged.
     if !a.is_ascii() {
@@ -132,7 +132,7 @@ pub fn tx_id(tx: &Tx) -> String {
     hex(&h.finalize())
 }
 
-/// NC-7: the checked twin of [`tx_id`]. The v0.2 face is FROZEN — `tx_id`
+/// The checked twin of [`tx_id`]. The v0.2 face is FROZEN — `tx_id`
 /// keeps hashing a malformed sig hex as empty bytes (its shape is part of
 /// the historical audit surface) — but every ACCEPTANCE/VERIFY path uses
 /// this function: a tx whose sig is not hex is a typed refusal, never a
@@ -148,7 +148,7 @@ pub fn tx_id_checked(tx: &Tx) -> Result<String, String> {
 pub fn verify_tx_sig(tx: &Tx) -> Result<(), String> {
     let pk = hex_to_bytes(&tx.from)?;
     let sig = hex_to_bytes(&tx.sig)?;
-    // P1.3: expected pk/sig lengths are derived from the scheme field carried in the
+    // Expected pk/sig lengths are derived from the scheme field carried in the
     // preimage — fail-closed on any unknown scheme before touching the crypto layer.
     let scheme = crate::keys::scheme_of(&canonical_preimage(tx))?;
     let (want_pk, want_sig) = crate::keys::scheme_lens(&scheme)?;
@@ -181,7 +181,7 @@ pub fn hex(b: &[u8]) -> String {
 const HEX_MAX_INPUT: usize = 1_048_576;
 
 pub fn hex_to_bytes(s: &str) -> Result<Vec<u8>, String> {
-    // C7 hardening (C6 audit): the byte-indexed slicing below panicked on
+    // Hardening (audit finding): the byte-indexed slicing below panicked on
     // even-BYTE multibyte input (e.g. "\u{4E2D}\u{4E2D}" — byte index 2 is not a char
     // boundary), a remote panic reachable from unauthenticated faces (vault
     // approve, wallet args, payroll roster, invoice acta fields). ASCII
@@ -223,7 +223,7 @@ mod tests {
 
     #[test]
     fn addr_valid_rejects_multibyte_with_typed_err_never_panics() {
-        // the C6 remote shape: exactly ADDR_LEN bytes, vidi1 prefix, the
+        // the remote panic shape: exactly ADDR_LEN bytes, vidi1 prefix, the
         // rest multibyte — used to panic at the &a[5..7] byte slice
         let a = format!("vidi1{}", "中".repeat(22));
         assert_eq!(a.len(), crate::keys::ADDR_LEN, "the trigger must pass the byte-length gate");
@@ -337,7 +337,7 @@ mod tests {
         assert!(verify_tx_sig(&tx).is_err());
     }
 
-    /// M3 gate: a signature made over a preimage with a different scheme byte never
+    /// Gate: a signature made over a preimage with a different scheme byte never
     /// verifies — the binding line is signed material (type-confusion guard).
     #[test]
     fn scheme_byte_is_signed() {
@@ -385,7 +385,7 @@ mod tests {
         assert!(addr_valid("").is_err());
     }
 
-    /// NC-7: the frozen `tx_id` keeps its shape, but the checked twin used
+    /// The frozen `tx_id` keeps its shape, but the checked twin used
     /// by acceptance refuses a malformed sig hex typed instead of hashing
     /// empty bytes. For a well-formed sig the two agree byte for byte.
     #[test]
@@ -414,6 +414,6 @@ mod tests {
                 hex(&h.finalize())
             });
         }
-        println!("==== 单18 REPORT [nc-7-tx-id] checked twin typed, frozen face intact ====");
+        println!("==== REPORT [tx-id] checked twin typed, frozen face intact ====");
     }
 }

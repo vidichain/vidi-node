@@ -3,8 +3,7 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! Committee SELECTION for the vouch confidence policy (spec §6.4 /
-//! C1 design 模式A §2; batch 34u-3) — a PURE function with no node types.
+//! Committee SELECTION for the vouch confidence policy — a PURE function with no node types.
 //!
 //! **This is a CLIENT/RELAY confidence strategy, not a consensus rule.** The
 //! consensus layer only ever reads `check_vouch_set` (signature, registry,
@@ -36,10 +35,10 @@
 //! 6. output sorted by address — the committee is a SET; order carries no
 //!    semantics.
 
-/// Per-block draw domain (C1 design §2: seed = sha256(domain || prev_hash || h)).
+/// Per-block draw domain: seed = sha256(domain || prev_hash || h).
 pub const COMMITTEE_DOMAIN: &str = "vidi/test/v0.3/committee/v1";
 /// Confidence threshold k: how many committee vouches a wallet/relay counts
-/// as "backed" (C1 decision card: testnet 2 / mainnet early 3). A POLICY
+/// as "backed" (testnet 2 / mainnet early 3). A POLICY
 /// dial — never a consensus rejection rule.
 pub const VOUCH_K_TESTNET: usize = 2;
 /// Mainnet-early k (see [`VOUCH_K_TESTNET`]).
@@ -97,7 +96,7 @@ pub fn select_committee(
     let mut out: Vec<[u8; 33]> = Vec::with_capacity(k);
     for _ in 0..k {
         let total: u128 = alive.iter().map(|(_, w)| w).sum();
-        // NC-6: min_stake = 0 with an all-zero weight table makes `total`
+        // A zero-weight edge: min_stake = 0 with an all-zero weight table makes `total`
         // zero — the old `r % total` panicked. A zero-modulus draw is a
         // typed refusal, never a panic.
         if total == 0 {
@@ -277,7 +276,7 @@ mod tests {
         }
     }
 
-    /// NC-6: min_stake = 0 with an ALL-ZERO weight table made the draw's
+    /// Zero-weight regression: min_stake = 0 with an ALL-ZERO weight table made the draw's
     /// `r % total` a division by zero (panic). It is now a typed refusal;
     /// the k>=n whole-table face still answers (no draw), and a mixed table
     /// still draws (zero-weight members are simply unreachable).
@@ -299,6 +298,6 @@ mod tests {
             let c = select_committee(&mixed, &[0x0Cu8; 32], h, 1, 0).expect("draw");
             assert_eq!(c, vec![addr(2)], "only the weighted member is drawable");
         }
-        println!("==== 单18 REPORT [nc-6-zero-weights] typed refusal, no panic ====");
+        println!("==== REPORT [zero-weights] typed refusal, no panic ====");
     }
 }

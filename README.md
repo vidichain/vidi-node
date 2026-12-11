@@ -2,16 +2,16 @@
 
 The node side of the VIDI fair-launch project: the `vidid-genesis`
 v0.3 testnet node and the `tnet-core` consensus library. The retired v0.2
-dev node (`vidid-test`) was removed in batch 34c (2026-11-20); the paused
-v0.2 chain keeps being audited by [`vidi-verify/`](../vidi-verify/) through
+dev node (`vidid-test`) was removed on 2026-11-20; the paused
+v0.2 chain keeps being audited by [`vidi-verify`](https://github.com/vidichain/vidi-verify) through
 the frozen `tnet-core` library faces. The wallet CLI lives
-in the sibling [`vidi-wallet/`](../vidi-wallet/) repo; the kernel/GPU stack
-lives in [`vidi-kernels/`](../vidi-kernels/).
+in the sibling [`vidi-wallet`](https://github.com/vidichain/vidi-wallet) repo; the kernel/GPU stack
+lives in [`vidi-kernels`](https://github.com/vidichain/vidi-kernels).
 
 Proven on the live public testnet (v0.3 is the current chain; the earlier
-v0.2 fleet is paused): multi-peer gossip relay, submit-confirm
+v0.2 chain is paused): multi-peer gossip relay, submit-confirm
 block settlement (miners never commit locally; race losers are dropped
-naturally), light client sync (v0.2 fleet: cheap-layer batches anchored by
+naturally), light client sync (v0.2 chain: cheap-layer batches anchored by
 the block hash chain; v0.3 serves light clients through state proofs and the
 verification cone), per-request panic isolation, poisoned-lock recovery,
 binary build fingerprints, and a bit-granular difficulty retarget (v2,
@@ -36,7 +36,7 @@ re-runnable — it is not trustless.
 | path | contents |
 |---|---|
 | `crates/tnet-core/` | block format + canonical KV-LF serialization + cheap validation + coinbase (70/30 staking split) + staking state machine (lock/unlock/slashing) + difficulty retarget v1/v2 + text KATs (`vectors/tnet-core/`, compile-time `include_str!` dependencies) |
-| `crates/tnet-node/` | `vidid-genesis` (the v0.3 testnet node: gossip / ledger / RPC / miner GPU-verify service / snapshot & state-proof serving). The retired v0.2 dev binary (`vidid-test`) was removed in batch 34c; the frozen v0.2 faces stay in `tnet-core` for chain-audit replay |
+| `crates/tnet-node/` | `vidid-genesis` (the v0.3 testnet node: gossip / ledger / RPC / miner GPU-verify service / snapshot & state-proof serving). The retired v0.2 dev binary (`vidid-test`) was removed on 2026-11-20; the frozen v0.2 faces stay in `tnet-core` for chain-audit replay |
 | `crates/tnet-second-impl/` | independent second implementation of the state folds — a published audit asset, differentially cross-checked against `tnet-core` |
 
 ## Operating the node (vidid-genesis)
@@ -54,7 +54,7 @@ The banner announces the network identity, the genesis anchor
 liveness check. `--selftest --mode solo` runs the boot-time self-test
 (`anchor OK`) and exits. For a multi-node mesh, boot an ordering node and
 join followers to it with `--peer` (see `--gossip` below) — the same boot
-line the [`vidi-wallet/`](../vidi-wallet/) and [`vidi-sdk/`](../vidi-sdk/)
+line the [`vidi-wallet`](https://github.com/vidichain/vidi-wallet) and [`vidi-sdk`](https://github.com/vidichain/vidi-sdk)
 quickstarts use. The flag and environment tables below are the full
 operating surface.
 
@@ -62,12 +62,12 @@ Boot flags (each takes a value unless noted):
 
 | flag | meaning |
 |---|---|
-| `--mode` | **mandatory** — `ordering` \| `follower` \| `solo` \| `archive` \| `pruned` (34z-26 pruned face; 34z-28 snapshot catch-up upgrades archive/pruned joins) |
+| `--mode` | **mandatory** — `ordering` \| `follower` \| `solo` \| `archive` \| `pruned` (the pruned face; snapshot catch-up upgrades archive/pruned joins) |
 | `--data` | datadir (created if missing; WAL + ledger live here) |
 | `--rpc` | newline-JSON RPC listen address (default `127.0.0.1:9211`) |
 | `--gossip` | gossip listen address; repeat `--peer <addr>` to join existing peers |
 | `--miner-rpc` | GPU-verify service endpoint the node queries |
-| `--verify-pool` / `--verify-allow-host` / `--verify-map` / `--verify-committee` | verifier-endpoint pool, allowed hosts, per-height map, and the committee size N (an acceptance requires N distinct endpoints' signed PASS votes; default 2 since the R-1 owner flip — `--verify-committee 1` explicitly keeps the legacy serial path, still requiring a signed verdict) |
+| `--verify-pool` / `--verify-allow-host` / `--verify-map` / `--verify-committee` | verifier-endpoint pool, allowed hosts, per-height map, and the committee size N (an acceptance requires N distinct endpoints' signed PASS votes; default 2 — `--verify-committee 1` explicitly keeps the legacy serial path, still requiring a signed verdict) |
 | `--selftest` | boot-time self-test face |
 | `--convert-ledger` | legacy ledger conversion face |
 | `--version` / `-V` | print the build version line |
@@ -77,7 +77,7 @@ Environment doors (all optional; unset = defaults):
 | variable | meaning |
 |---|---|
 | `TN_TEST_SKIP_GPU` | run the GPU-verify stack in its CPU-only test gate (replica drills and CI; production nodes never set this) |
-| `TN_REPLAY_ENFORCE` | replay binding enforcement — `0` is a **report-only escape hatch** (violations are logged, not rejected; the SOP for re-opening a test datadir on a restarted tree). Unset/other = enforced: a replayed row that violates its binding rejects the replay. The boot line announces the resolved face |
+| `TN_REPLAY_ENFORCE` | replay binding enforcement — `0` is a **report-only escape hatch** (violations are logged, not rejected; use it to re-open a test datadir on a restarted tree). Unset/other = enforced: a replayed row that violates its binding rejects the replay. The boot line announces the resolved face |
 | `TN_EXPECT_NETWORK` | expected network id — refuse to start (fail-closed) if the chain answers with a different one |
 | `TN_VERIFY_QUIET_SECS` | verifier-endpoint read timeout in seconds (the quiet window before an endpoint is judged dead) |
 | `TN_HIT_HEARTBEAT` | presence enables the hit-heartbeat thread (verify-recompute liveness line) |
@@ -94,12 +94,10 @@ Datadir layout (relative to `--data`):
 
 The RPC is the same newline-JSON protocol the SDK speaks — `tip` / `acct`
 / `pool` / `submit` / `template` / `status` plus the miner-facing `hit`
-accept verb; see [`vidi-sdk/`](../vidi-sdk/) for a client walkthrough.
+accept verb; see [`vidi-sdk`](https://github.com/vidichain/vidi-sdk) for a client walkthrough.
 There is no `--help` flag: an unknown argument is refused loudly by name
 (`vidid-genesis: unknown arg …`, exit 2) — the flag table above is the
-authoritative surface. (34zP133/P133b correction: the panic face was real
-from Nov 17 until 8cabfbc converted it to this typed refusal; the 34zP125
-rerun that recorded "panic (exit 101)" ran a pre-P95 binary.)
+authoritative surface.
 
 ## Build and test
 

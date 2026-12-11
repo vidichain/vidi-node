@@ -29,12 +29,12 @@
 //!
 //! Unlock degenerate paths are modeled too: zero-amount, no-locked-entry and
 //! over-unlock all reject with typed errors on BOTH implementations (the
-//! batch-3 findings A/B — unlock panic + fee never charged — were fixed in
-//! tnet-core commit 93bb049; this crate's second round covers the fixed
+//! unlock panic and the never-charged fee — both real findings — were fixed in
+//! tnet-core; this crate's second round covers the fixed
 //! semantics).
 //!
-//! Known fee-surface gaps OUTSIDE the state machine (C2 prerequisites,
-//! unreachable from this crate, reported not papered over):
+//! Known fee-surface gaps OUTSIDE the state machine
+//! (unreachable from this crate, reported, not papered over):
 //! `fee_burned_total` is not witnessed by the state root, and the header
 //! `fee_burned` field has no sum check against it.
 //!
@@ -246,7 +246,7 @@ impl ShadowLedger {
     }
 
     /// Double-seal confiscation: burns balances + locked + every in-flight
-    /// unlocking entry in full (34zA2 NC-4 mirror of the real state machine),
+    /// unlocking entry in full (mirror of the real state machine),
     /// records (total, height) under its own reason key. Nothing confiscated
     /// -> no record and no burn (early return), which is what makes
     /// same-height re-calls no-ops until new value arrives.
@@ -389,7 +389,7 @@ impl ShadowLedger {
                 }
             }
         }
-        // 5) coinbase + P0 stake split (basis = post-tx locked) + tips
+        // 5) coinbase + stake split (basis = post-tx locked) + tips
         let (m, s) = coinbase_for(h);
         if m > 0 {
             self.escrow.entry(miner).or_default().insert(h, m);
@@ -427,8 +427,8 @@ impl ShadowLedger {
     /// nonce, registry) are read-only, then everything (fee charge, base burn,
     /// registration, ops, nonce) happens on a projection committed as a
     /// whole; a rejected tx changes nothing and consumes no nonce. Returns
-    /// the miner tip, mirroring the real machine. Fee semantics (BUG-2 fix
-    /// coverage): the sender PAYS the fee on top of the transfer amounts;
+    /// the miner tip, mirroring the real machine. Fee semantics:
+    /// the sender PAYS the fee on top of the transfer amounts;
     /// sufficiency is fail-closed and the ops see the post-fee balance.
     fn apply_tx(&mut self, h: u64, t: &TxV03, base_fee: u64) -> Result<u64, String> {
         // pure pre-check order mirrors the real machine: weight, fee floor,
@@ -503,8 +503,8 @@ impl ShadowLedger {
     }
 
     /// One balance op, shadow side. The UNLOCK arm carries the same
-    /// fail-closed guards as the real machine, in the same order (BUG-1 fix
-    /// coverage): zero amount, no locked entry, over-unlock — typed rejects,
+    /// fail-closed guards as the real machine, in the same order:
+    /// zero amount, no locked entry, over-unlock — typed rejects,
     /// never a panic.
     fn apply_single(
         &mut self,

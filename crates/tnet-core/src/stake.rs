@@ -1,6 +1,6 @@
 //! stake — staking state machine (v0.1). Replayed block by block from genesis; deterministic.
 //!
-//! FROZEN AUDIT SURFACE (batch 34c): the v0.2 dev node was retired; this
+//! FROZEN AUDIT SURFACE: the v0.2 dev node was retired (2026-11-20); this
 //! module stays for frozen-chain tooling (vidi-verify replays it) — values
 //! never change (bit-exact replay).
 //!
@@ -10,7 +10,7 @@
 //!   3. staking split: 150e9 distributed pro rata to stakers over the end-of-previous-block
 //!      locked snapshot (a lock in the same block earns nothing that block;
 //!      the remainder goes to the pool; with no stakers the whole amount carries over
-//!      in the pool — red line 1: never to developers)
+//!      in the pool — never to developers, a protocol invariant)
 //!   4. txs applied in order (lock: balance -> locked; unlock: locked -> unlocking,
 //!      mature = height + 10; nonce must equal the address's used nonce)
 //!
@@ -201,7 +201,7 @@ pub fn hex(b: &[u8]) -> String {
 }
 
 pub fn hex_to_bytes(s: &str) -> Result<Vec<u8>, String> {
-    // Same C7 hardening as tx::hex_to_bytes: even-BYTE multibyte input
+    // Same hardening as tx::hex_to_bytes: even-BYTE multibyte input
     // panicked at the byte slice below. ASCII precheck, then per-digit
     // validation over raw bytes; acceptance of valid hex is unchanged.
     if !s.is_ascii() {
@@ -233,7 +233,7 @@ mod tests {
 
     const E9: u64 = 1_000_000_000;
 
-    /// C7: the stake decoder must share the multibyte hardening — even-BYTE
+    /// The stake decoder must share the multibyte hardening — even-BYTE
     /// multibyte input panicked at the byte slice before the fix.
     #[test]
     fn stake_hex_to_bytes_never_panics_on_multibyte() {

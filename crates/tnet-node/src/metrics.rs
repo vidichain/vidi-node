@@ -3,7 +3,7 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! E5: node metrics (module-first).
+//! Node metrics.
 //!
 //! Plain integer bookkeeping a node can hold behind its existing
 //! `Arc<Mutex<...>>` pattern: counters for block/tx accept and reject (rejects
@@ -306,36 +306,36 @@ pub struct NodeMetrics {
     block_rejects: [u64; BlockRejectReason::COUNT],
     tx_accept_total: u64,
     tx_rejects: [u64; TxRejectReason::COUNT],
-    /// Batch 23: hit-carried verify nominees dropped by the self-nomination
-    /// allowlist gate (V2-3b observability — status-readable, no stderr grep).
+    /// Hit-carried verify nominees dropped by the self-nomination
+    /// allowlist gate (status-readable, no stderr grep).
     verify_nominee_dropped_total: u64,
-    /// Batch 27 (E5b): hit-carried verify nominees refused by the SHAPE
+    /// Hit-carried verify nominees refused by the SHAPE
     /// check (malformed host:port) — kept distinct from allowlist drops so
     /// ops can tell broken shapes from foreign-endpoint nominations.
     verify_nominee_malformed_total: u64,
-    /// 34u-2b-i: inbound MSG_VOUCH frames dropped because the carrying
+    /// Inbound MSG_VOUCH frames dropped because the carrying
     /// height (tip+1) is not activated — dropped BEFORE any parse.
     vouch_rx_inactive_total: u64,
-    /// 34u-2b-i: inbound MSG_VOUCH frames that failed verify/resolve/decode
+    /// Inbound MSG_VOUCH frames that failed verify/resolve/decode
     /// (bad face, unknown/too-old target, unregistered signer, bad
     /// signature). Rate excess is a peer-score event, not counted here.
     vouch_rx_dropped_total: u64,
-    /// 34u-2b-i: inbound MSG_VOUCH frames verified INTO the buffer (duplicate
+    /// Inbound MSG_VOUCH frames verified INTO the buffer (duplicate
     /// re-delivery counts too — idempotent, so the count tracks frames, not
     /// entries; `buffered` in the RPC answer tracks entries).
     vouch_rx_buffered_total: u64,
-    /// 34z-61 (K8): delegated recomputes that arrived WITH a signed receipt
-    /// (additive observation; a pre-K8 endpoint omits the receipt and counts as
+    /// Delegated recomputes that arrived WITH a signed receipt
+    /// (additive observation; an older endpoint omits the receipt and counts as
     /// missing, never as an error).
     verify_receipt_received_total: u64,
-    /// 34z-61 (K8): delegated recomputes that arrived WITHOUT a receipt
+    /// Delegated recomputes that arrived WITHOUT a receipt
     /// (legacy endpoints; graceful, wire-compat — never an accept error).
     verify_receipt_missing_total: u64,
-    /// 34zV1 (V1③): committee runs where EVERY configured verifier endpoint
+    /// Committee runs where EVERY configured verifier endpoint
     /// was unreachable while the quorum was short — the loud degraded mode.
     /// A non-zero reading means no independent vote could arrive.
     verify_liveness_degraded_total: u64,
-    /// 34z-61 (K8): sha256(sig)[:16] of the most recent received receipt, for
+    /// sha256(sig)[:16] of the most recent received receipt, for
     /// the status face. None until the first receipt.
     verify_receipt_last_digest: Option<String>,
     verify: VerifyHistogram,
@@ -413,39 +413,39 @@ impl NodeMetrics {
     }
 
     /// One hit-carried verify nominee dropped by the self-nomination
-    /// allowlist gate (batch 23, V2-3b observability). Saturates like every
+    /// allowlist gate. Saturates like every
     /// counter here via `bump` — the policy is not bypassable at a call site.
     pub fn verify_nominee_dropped(&mut self) {
         bump(&mut self.verify_nominee_dropped_total);
     }
 
     /// One hit-carried verify nominee refused by the shape check — a
-    /// malformed host:port (batch 27, E5b). Saturates like every counter
+    /// malformed host:port. Saturates like every counter
     /// here via `bump` — the policy is not bypassable at a call site.
     pub fn verify_nominee_malformed(&mut self) {
         bump(&mut self.verify_nominee_malformed_total);
     }
 
     /// One inbound MSG_VOUCH frame dropped by the activation gate — before
-    /// any parse (34u-2b-i). Saturates like every counter here via `bump`.
+    /// any parse. Saturates like every counter here via `bump`.
     pub fn vouch_rx_inactive(&mut self) {
         bump(&mut self.vouch_rx_inactive_total);
     }
 
-    /// One inbound MSG_VOUCH frame that failed decode/resolve/verify
-    /// (34u-2b-i). Saturates like every counter here via `bump`.
+    /// One inbound MSG_VOUCH frame that failed decode/resolve/verify.
+    /// Saturates like every counter here via `bump`.
     pub fn vouch_rx_dropped(&mut self) {
         bump(&mut self.vouch_rx_dropped_total);
     }
 
-    /// One inbound MSG_VOUCH frame verified into the buffer (34u-2b-i;
-    /// idempotent re-delivery counts — frames, not entries). Saturates like
+    /// One inbound MSG_VOUCH frame verified into the buffer
+    /// (idempotent re-delivery counts — frames, not entries). Saturates like
     /// every counter here via `bump`.
     pub fn vouch_rx_buffered(&mut self) {
         bump(&mut self.vouch_rx_buffered_total);
     }
 
-    /// 34z-61 (K8): one delegated recompute that carried a signed receipt.
+    /// One delegated recompute that carried a signed receipt.
     /// `attested_digest` is the receipt's bound logits digest (64 hex) — the
     /// recompute output the receipt attests; kept as the status "last receipt"
     /// marker. Saturates like every counter here via `bump`.
@@ -454,13 +454,13 @@ impl NodeMetrics {
         self.verify_receipt_last_digest = Some(attested_digest);
     }
 
-    /// 34z-61 (K8): one delegated recompute that carried NO receipt (a legacy
+    /// One delegated recompute that carried NO receipt (a legacy
     /// endpoint; graceful, never an accept error). Saturates via `bump`.
     pub fn verify_receipt_missing(&mut self) {
         bump(&mut self.verify_receipt_missing_total);
     }
 
-    /// 34zV1 (V1③): a committee run ended quorum-short with every configured
+    /// A committee run ended quorum-short with every configured
     /// verifier endpoint unreachable — the loud degraded mode is now on the
     /// status face, not only in the log.
     pub fn verify_liveness_degraded(&mut self) {
@@ -507,14 +507,14 @@ impl NodeMetrics {
         self.tx_rejects[reason.index()]
     }
 
-    /// Total hit-carried verify nominees dropped by the allowlist gate
-    /// (batch 23). Zero is the healthy baseline.
+    /// Total hit-carried verify nominees dropped by the allowlist gate.
+    /// Zero is the healthy baseline.
     pub fn verify_nominee_dropped_total(&self) -> u64 {
         self.verify_nominee_dropped_total
     }
 
-    /// Total hit-carried verify nominees refused by the shape check
-    /// (batch 27). Zero is the healthy baseline.
+    /// Total hit-carried verify nominees refused by the shape check.
+    /// Zero is the healthy baseline.
     pub fn verify_nominee_malformed_total(&self) -> u64 {
         self.verify_nominee_malformed_total
     }
@@ -594,12 +594,12 @@ impl NodeMetrics {
     /// ```
     ///
     /// `reject_by_reason` always carries EVERY reason key (zeros included),
-    /// and the `verify_delegation` segment (batch 23) is ALWAYS present —
+    /// and the `verify_delegation` segment is ALWAYS present —
     /// zero rendered, never omitted — so consumers can diff reports without
     /// key-set churn. The segment exists at top level so future delegation
-    /// counters extend it in place without reshaping the report (batch 27
-    /// added `nominee_malformed_total` beside the drop counter; 34zV1 added
-    /// `liveness_degraded_total` — the all-configured-verifiers-down flag).
+    /// counters extend it in place without reshaping the report
+    /// (`nominee_malformed_total` sits beside the drop counter, and
+    /// `liveness_degraded_total` is the all-configured-verifiers-down flag).
     pub fn snapshot(&self) -> Value {
         let mut block_rejects = Map::new();
         for r in BlockRejectReason::ALL {
@@ -648,16 +648,16 @@ impl NodeMetrics {
                 "mempool_size": self.mempool_size,
                 "mempool_watermark": self.mempool_watermark,
             },
-            // Batch 23: always present, even at zero (zero = healthy
-            // baseline for the allowlist gate). Batch 27 (E5b) adds the
-            // shape-failure counter beside the drop counter.
+            // Always present, even at zero (zero = healthy
+            // baseline for the allowlist gate); the shape-failure counter
+            // sits beside the drop counter.
             "verify_delegation": {
                 "nominee_dropped_total": self.verify_nominee_dropped_total,
                 "nominee_malformed_total": self.verify_nominee_malformed_total,
-                // 34zV1 (V1③): loud degraded mode — all configured verifiers dead.
+                // Loud degraded mode — all configured verifiers dead.
                 "liveness_degraded_total": self.verify_liveness_degraded_total,
             },
-            // 34z-61 (K8): recompute-receipt coverage. Additive, always present
+            // Recompute-receipt coverage. Additive, always present
             // (zero/None rendered, never omitted). Pure observation.
             "verify_receipt": {
                 "received_total": self.verify_receipt_received_total,

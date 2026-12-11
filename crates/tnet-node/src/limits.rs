@@ -4,13 +4,13 @@
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
 
-//! E7: resource limits and clock-skew verdicts for the node faces.
+//! Resource limits and clock-skew verdicts for the node faces.
 //!
-//! WIRING STATUS (2026-11-18, second batch): wired — conn_admit (rpc accept),
+//! WIRING STATUS (2026-11-18): wired — conn_admit (rpc accept),
 //! size_admit (rpc line cap + tx face pre-gate), RateLimiter::admit (submit
 //! verb, per peer IP), clock_verdict (hit header ts observation). Remaining
-//! items are reference constants / introspection accessors kept for the next
-//! wiring slice (gossip frame cap shares wire_bin::MAX_FRAME's value today).
+//! items are reference constants / introspection accessors (the gossip frame
+//! cap shares wire_bin::MAX_FRAME's value today).
 
 #![allow(dead_code)]
 
@@ -19,10 +19,9 @@
 //! nothing here reads a clock, opens a socket, takes a lock or touches disk.
 //! `tnet-node` has no lib target, so the unit face compiles through
 //! `tests/limits_tests.rs` via `#[path = "../src/limits.rs"] mod limits;`;
-//! neither bin is touched. Wiring into `vidid-genesis` is deliberately left
-//! to the main session — each item below carries a "WIRING POINT" note with
-//! the exact insertion site in `src/bin/genesis.rs` (line numbers as of
-//! 2026-11-18; re-anchored to measured sites 2026-11-20, batch 34a).
+//! neither bin is touched. Wiring into `vidid-genesis` is documented —
+//! each item below carries a "WIRING POINT" note with
+//! the insertion site in `src/bin/genesis.rs`.
 //!
 //! Boundary conventions, chosen to be byte-compatible with the live faces:
 //! - connection caps and size caps use "at cap = refuse" (`current >= cap`),
@@ -58,15 +57,15 @@ pub const TX_MAX_BYTES: usize = 32 * 1024;
 /// accept loop (genesis.rs:2456). FACT.
 pub const DEFAULT_MAX_TOTAL_CONNECTIONS: usize = 16;
 
-/// per-address connection cap. WIRED (batch 8/E8 + the 2026-11-18 second
-/// batch): both accept faces run conn_admit with this cap (rpc
+/// per-address connection cap. WIRED: both accept faces run conn_admit with
+/// this cap (rpc
 /// genesis.rs:3864, gossip genesis.rs:2456 — per-address tables beside the
 /// totals). 4-of-16 leaves headroom for a legit peer holding a few sockets
 /// while capping a one-address flood.
 pub const DEFAULT_MAX_CONNECTIONS_PER_ADDR: usize = 4;
 
-/// clock-skew tolerance. PROPOSAL for the main session to ratify: the
-/// nominal retarget pace is 60s (tnet-core v03.rs:1296), so a 5s tolerance
+/// clock-skew tolerance. The nominal
+/// retarget pace is 60s (tnet-core v03.rs:1296), so a 5s tolerance
 /// is well under one block while absorbing coarse NTP corrections.
 pub const DEFAULT_MAX_SKEW_SECS: u64 = 5;
 
@@ -132,8 +131,7 @@ impl ConnectionLimits {
 /// `current < cap`. The total gate is evaluated first so the outer cap wins
 /// when both are saturated.
 ///
-/// WIRING STATUS: wired on BOTH faces (batch 8/E8 + the 2026-11-18 second
-/// batch) — rpc accept loop `genesis.rs:3864` with the per-connection Drop
+/// WIRING STATUS: wired on BOTH faces — rpc accept loop `genesis.rs:3864` with the per-connection Drop
 /// guard `G` (`genesis.rs:3891`); gossip accept loop `run_gossip_listener`
 /// (`genesis.rs:2412`) admits under one per-addr lock hold at
 /// `genesis.rs:2453-2469` with `GossipConnGuard` returning the slot
@@ -204,12 +202,12 @@ pub fn size_admit(len: usize, max_bytes: usize) -> Result<(), DenyReason> {
 /// sees unbounded distinct peers should pair this with a periodic sweep of
 /// `tracked_keys()` — that policy lives at the wiring, not here.
 ///
-/// WIRING POINT (wired by the main session): one shared
+/// WIRING POINT: one shared
 /// `Arc<Mutex<RateLimiter>>` consulted at the per-verb entry of the rpc
 /// match (genesis.rs:2124) — `hit` (genesis.rs:2134), `submit`, `template`
 /// (genesis.rs:2298) — keyed by the peer address bytes, with
 /// `now_s()` (genesis.rs:79) as the clock. Cheap verbs (`tip`, `status`)
-/// may stay ungated at the main session's discretion.
+/// may stay ungated.
 #[derive(Debug)]
 pub struct RateLimiter {
     max_events: usize,
@@ -312,14 +310,14 @@ impl Skew {
 /// (accepted); `max_skew_secs + 1` rejects. Unsigned-safe by construction —
 /// the difference is taken on the ordered branch, no wrap.
 ///
-/// WIRING POINT (wired by the main session): the cheap layers of hit
+/// WIRING POINT: the cheap layers of hit
 /// acceptance — the decoded face carries `header.ts` (stamped with
 /// `now_s()` at assemble, genesis.rs:1270 and genesis.rs:2814); compare it
 /// against the local `now_s()` (genesis.rs:79) BEFORE any verify delegation,
 /// so a badly skewed face is rejected without spending a recompute. The
 /// template face exposes `prev_ts` (genesis.rs:1429), giving the miner-side
-/// assertion the same gate at submission time. `DEFAULT_MAX_SKEW_SECS` is a
-/// proposal — the main session ratifies the wired value.
+/// assertion the same gate at submission time. `DEFAULT_MAX_SKEW_SECS` above
+/// is the wired value.
 pub fn clock_verdict(local_unix: u64, peer_unix: u64, max_skew_secs: u64) -> Skew {
     if peer_unix >= local_unix {
         let offset = peer_unix - local_unix;
@@ -339,37 +337,36 @@ pub fn clock_verdict(local_unix: u64, peer_unix: u64, max_skew_secs: u64) -> Ske
 }
 
 // ---------------------------------------------------------------------------
-// Snapshot chunking (batch 34a; user-approved 2026-11-20, batch 33d §5)
+// Snapshot chunking (user-approved 2026-11-20)
 // ---------------------------------------------------------------------------
 
-/// Transport-layer chunk size for snapshot envelopes (candidate A): one
+/// Transport-layer chunk size for snapshot envelopes: one
 /// chunk is at most this many BINARY bytes, so its hex encoding (2x) plus
 /// the JSON wrapper stays well inside the 1 MiB RPC line cap
-/// ([`RPC_LINE_MAX_BYTES`]). MEASURED (T0, 2026-11-20): 512 KiB is NOT
+/// ([`RPC_LINE_MAX_BYTES`]). MEASURED (2026-11-20): 512 KiB is NOT
 /// feasible — its hex is exactly 1,048,576 B, equal to the cap with zero
 /// wrapper room, so newline + JSON wrapper push every full-size chunk line
 /// over and the rpc drops it (genesis.rs:3929/:3937); the value is
-/// therefore the batch 33d §5 ALTERNATIVE, 256 KiB (dispatcher ruling,
-/// ~2x line-cap headroom). The line cap itself is NOT widened (batch 13
-/// DoS red line); chunking rides inside it. The VSNAP1 envelope format is
+/// therefore 256 KiB (~2x line-cap headroom). The line cap itself is NOT
+/// widened (DoS bound); chunking rides inside it. The VSNAP1 envelope format is
 /// untouched — chunking is transport-only; a reassembled transfer must
 /// byte-match the single-shot face (install path shared). Value
-/// USER-RATIFIED 2026-11-20.
+/// ratified 2026-11-20.
 pub const SNAPSHOT_CHUNK_MAX_BYTES: usize = 256 * 1024;
 
 /// Maximum chunk count one snapshot transfer may declare. Pure
 /// self-imposed cap: a lying manifest cannot inflate `total` past this
 /// (each declared chunk costs one staging slot, and staging is quota-bound
-/// below). USER-APPROVED value (1024).
+/// below). Approved value (1024).
 pub const SNAPSHOT_CHUNK_COUNT_MAX: usize = 1024;
 
 /// Replica-side chunk staging TTL: part files older than this are swept at
 /// boot and after each commit (lazy in-process sweep, no background
-/// thread). USER-APPROVED value (24h).
+/// thread). Approved value (24h).
 pub const SNAPSHOT_PARTS_TTL_SECS: u64 = 86_400;
 
 /// Replica-side staging quota across ALL chunk directories combined: an
 /// over-quota transfer is cleared and refused (typed). Sized as one
-/// ~10^6-leaf envelope (~64 MiB — batch 14C linear extrapolation,
-/// inferred) plus margin. USER-APPROVED value (128 MiB).
+/// ~10^6-leaf envelope (~64 MiB, linear extrapolation — inferred) plus
+/// margin. Approved value (128 MiB).
 pub const SNAPSHOT_PARTS_QUOTA_BYTES: u64 = 128 * 1024 * 1024;

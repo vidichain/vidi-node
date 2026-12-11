@@ -5,7 +5,7 @@
 //! a 2592B public key = 5184 -> 3456. 64-char hash fields (seed/prev/tx_root/...)
 //! do not use this layer.
 //!
-//! FROZEN AUDIT SURFACE (batch 34c): the v0.2 dev node was retired; this
+//! FROZEN AUDIT SURFACE: the v0.2 dev node was retired (2026-11-20); this
 //! encoding layer stays for frozen-chain tooling (vidi-index / vidi-sdk
 //! v0.2 builders) — byte format never changes (bit-exact replay).
 //!
