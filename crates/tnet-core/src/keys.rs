@@ -186,6 +186,17 @@ pub fn sk_permissions_ok(path: &std::path::Path) -> Result<(), String> {
             .arg(path)
             .output()
             .map_err(|e| format!("icacls: {e}"))?;
+        // the gate is fail-closed on the TOOL too: an icacls that spawns but
+        // exits non-zero yields empty stdout, which the scan below would
+        // read as "no wide ACLs" — a silent pass on a world-readable key
+        if !out.status.success() {
+            return Err(format!(
+                "key file {}: icacls exited with {} — the permission gate cannot \
+                 verify the ACL (fail-closed); fix the icacls invocation environment",
+                path.display(),
+                out.status
+            ));
+        }
         let text = String::from_utf8_lossy(&out.stdout);
         for line in text.lines() {
             let l = line.to_lowercase();

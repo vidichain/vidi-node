@@ -486,10 +486,22 @@ impl StateV03 {
                     }
                 }
             }
+            // quorum denominator = the stake that was ELIGIBLE to vote:
+            // locked with an establishment (locked_since) at or before the
+            // proposal height. The live total let a post-proposal whale lock
+            // (vote-ineligible: locked_since resets on a fresh lock) inflate
+            // the denominator for free and fail every proposal finalizing
+            // that tick (2026-12-12 audit).
             let total_locked = self
                 .locked
-                .values()
-                .try_fold(0u64, |acc, v| acc.checked_add(*v).ok_or("gov tally overflow"))?;
+                .iter()
+                .filter(|(a, _)| {
+                    self.locked_since
+                        .get(*a)
+                        .is_some_and(|since| *since <= p.proposed_at)
+                })
+                .map(|(_, v)| *v)
+                .try_fold(0u64, |acc, v| acc.checked_add(v).ok_or("gov tally overflow"))?;
             if proposal_passes(
                 GovTally {
                     yes_stake: yes,
@@ -981,24 +993,35 @@ impl StateV03 {
             if proj.slashed_vouch.contains_key(&(signer, height)) {
                 return Err("duplicate vouch challenge".into());
             }
-            // (3) the base is the signer's TOTAL holdings (the recorded decision,
-            //     2026-11-23): locked + balance — unlocking before the
-            //     challenge cannot shrink the crime below the balance line
+            // (3) the base is the signer's TOTAL holdings (owner ruling
+            //     2026-12-12, mirroring slash_double_seal's 2026-11-23 base):
+            //     balance + locked + EVERY in-flight unlocking entry at face
+            //     value — parking funds in the maturity window cannot shrink
+            //     the crime below the holdings line
             let locked_amt = proj.locked.get(&signer).copied().unwrap_or(0);
             let bal_amt = proj.balances.get(&signer).copied().unwrap_or(0);
+            let unl_amt = proj
+                .unlocking
+                .iter()
+                .filter(|(a, _, _)| a == &signer)
+                .map(|(_, amt, _)| *amt)
+                .try_fold(0u64, |acc, amt| {
+                    acc.checked_add(amt).ok_or_else(|| "gov slash base overflow".to_string())
+                })?;
             let base = locked_amt
                 .checked_add(bal_amt)
+                .and_then(|t| t.checked_add(unl_amt))
                 .ok_or_else(|| "gov slash base overflow".to_string())?;
             let slash = apply_bps(base, proj.gov_params.vouch_slash_bps);
-            // (4) locked first, balance makes up the rest (the recorded decision).
-            //     from_balance <= balance holds by construction
-            //     (slash <= base = locked + balance); the check is
-            //     defense in depth, never the intended path.
+            // (4) locked first, balance makes up the rest, unlocking entries
+            //     make up the remainder at face value (earliest entries
+            //     first — Vec order is append order, so the seizure is
+            //     deterministic). slash <= base holds by construction;
+            //     the exhaustion check below is defense in depth.
             let from_locked = locked_amt.min(slash);
-            let from_balance = slash - from_locked;
-            if from_balance > bal_amt {
-                return Err("insufficient holdings for vouch slash".into());
-            }
+            let mut from_unlocking = slash - from_locked;
+            let from_balance = from_unlocking.min(bal_amt);
+            from_unlocking -= from_balance;
             if from_locked > 0 {
                 *proj
                     .locked
@@ -1008,6 +1031,25 @@ impl StateV03 {
             }
             if from_balance > 0 {
                 *proj.balances.entry(signer).or_insert(0) -= from_balance;
+            }
+            if from_unlocking > 0 {
+                for e in proj.unlocking.iter_mut() {
+                    if from_unlocking == 0 {
+                        break;
+                    }
+                    if e.0 != signer {
+                        continue;
+                    }
+                    let take = e.1.min(from_unlocking);
+                    e.1 -= take;
+                    from_unlocking -= take;
+                }
+                if from_unlocking > 0 {
+                    return Err("insufficient holdings for vouch slash".into());
+                }
+                // zeroed entries leave the state (a 0-amt entry would mint
+                // an unlocking leaf on an empty seizure remainder)
+                proj.unlocking.retain(|e| !(e.0 == signer && e.1 == 0));
             }
             // emptied stake loses its establishment record (same rule as
             // slash_double_seal)
@@ -3967,8 +4009,9 @@ mod gov_lifecycle_tests {
     }
 
     /// The reason ruling C exists: unlocking EVERYTHING before the challenge
-    /// cannot escape — the base falls back to the balance and the whole
-    /// slash lands on it.
+    /// cannot escape — the base still counts the in-flight unlocking, so the
+    /// slash lands on the balance first and reaches the maturity-window
+    /// funds only when the balance cannot cover it.
     #[test]
     fn unlock_before_challenge_still_slashes_balance() {
         let challenger = fixed_addr(0x60);
@@ -3987,17 +4030,59 @@ mod gov_lifecycle_tests {
         assert_eq!(st.locked_since.get(&signer).copied(), None);
         st.apply_tx_with_gov_verdict(100, &tx, 0, &fixed_addr(0x10), true)
             .expect("challenge applies");
-        // base = 0 locked + 5000 balance -> slash = 500, ALL from balance
-        assert_eq!(st.slashed_vouch.get(&(signer, height)), Some(&500));
+        // base = 0 locked + 5000 balance + 1000 unlocking = 6000
+        // -> slash = 600, all from balance (the balance covers it)
+        assert_eq!(st.slashed_vouch.get(&(signer, height)), Some(&600));
         assert_eq!(st.locked.get(&signer).copied(), Some(0), "nothing to lock-take");
         assert_eq!(
             st.balances.get(&signer).copied(),
-            Some(4500),
+            Some(4400),
             "the full slash came off the balance"
         );
-        assert_eq!(st.balances.get(&challenger).copied(), Some(50));
-        assert_eq!(st.burned, 450);
+        assert_eq!(st.balances.get(&challenger).copied(), Some(60));
+        assert_eq!(st.burned, 540);
         assert_eq!(st.locked_since.get(&signer).copied(), None);
+    }
+
+    /// The maturity-window escape is closed: with the balance too small to
+    /// cover the slash, the seizure reaches into the in-flight unlocking
+    /// entry at face value (earliest entry first, partial reduction).
+    #[test]
+    fn vouch_slash_reaches_into_unlocking_when_balance_is_short() {
+        let challenger = fixed_addr(0x61);
+        let (tx, signer, height, _pk) = challenge_evidence(0xD4, challenger, 0);
+        let mut st = StateV03::default();
+        st.pubkeys.insert(challenger, Vec::new());
+        st.pubkeys.insert(signer, {
+            let (_s, p) = keys::keypair_from_seed(&[0xD4; 32]);
+            p
+        });
+        // balance 1050 locks 1000 into the maturity window, leaving only
+        // 50 spendable — the crime hides in unlocking
+        st.balances.insert(signer, 1050);
+        lock_at(&mut st, &signer, 0, 1000, 50);
+        unlock_at(&mut st, &signer, 1, 1000, 80);
+        assert_eq!(st.locked.get(&signer).copied(), Some(0));
+        st.apply_tx_with_gov_verdict(100, &tx, 0, &fixed_addr(0x10), true)
+            .expect("challenge applies");
+        // base = 0 locked + 50 balance + 1000 unlocking = 1050
+        // -> slash = 105 = 50 balance + 55 from the unlocking entry
+        assert_eq!(st.slashed_vouch.get(&(signer, height)), Some(&105));
+        assert_eq!(
+            st.balances.get(&signer).copied(),
+            Some(0),
+            "the balance is consumed first"
+        );
+        let unl: u64 = st
+            .unlocking
+            .iter()
+            .filter(|(a, _, _)| a == &signer)
+            .map(|(_, amt, _)| amt)
+            .sum();
+        assert_eq!(unl, 945, "55 seized from the maturity-window entry");
+        // reward = apply_bps(105, challenger_share_bps=1000) = 10; burn = 95
+        assert_eq!(st.balances.get(&challenger).copied(), Some(10));
+        assert_eq!(st.burned, 95);
     }
 
     /// One crime, one slash: resubmitting the same (signer, height)
