@@ -3,7 +3,7 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! E2E soak drill (batch 8, lane B): the full fleet lifecycle in ONE hermetic
+//! E2E soak drill: the full fleet lifecycle in ONE hermetic
 //! choreography — the last local rehearsal before the next deployment window.
 //! One ordering node + one fast-sync replica, real processes, real wire,
 //! `TN_TEST_SKIP_GPU=1`, ephemeral ports only, no live chain touched.

@@ -238,7 +238,7 @@ fn gossip_read_frame(s: &mut TcpStream) -> Result<(u8, Vec<u8>), String> {
     Ok((mtype, payload.to_vec()))
 }
 
-/// 34u-2b-i: the gossip face of the same fail-closed shape — a handshaked
+/// The gossip face of the same fail-closed shape — a handshaked
 /// peer sends ONE MSG_VOUCH frame while the activation height is None and
 /// the node must drop it SILENTLY (no NAK, no relay, no parse — the gate
 /// precedes decode on the wire face too), keep the connection healthy, and
@@ -297,7 +297,7 @@ fn vouch_gossip_frame_is_silently_dropped_while_inactive() {
     println!("vouchgossip: node alive after the drop; RPC untouched");
 }
 
-/// 34u-2b-ii: the template face carries the NEW `vouches_echo` field as a
+/// The template face carries the NEW `vouches_echo` field as a
 /// PRESENT, EMPTY array while vouches are inactive — additive and
 /// byte-compatible for pre-vouch miners (a missing field and an empty field
 /// mean the same thing on the miner side, but the field is always served).
