@@ -91,8 +91,8 @@
 //! unaffected); seal releases / sealed ranges / C3 first-seal registration;
 //! double-seal confiscation and slashing; vouches; dynamic fees
 //! (`FEES_ACTIVE = false`); signature verification (both sides treat txs as
-//! pre-verified — that is the node layer's job); HTLC faces (kinds 7/8/9,
-//! batch 34z-HTLC) — the shipped `HTLC_ACTIVATION_HEIGHT = None` keeps every
+//! pre-verified — that is the node layer's job); HTLC faces (kinds 7/8/9) —
+//! the shipped `HTLC_ACTIVATION_HEIGHT = None` keeps every
 //! htlc tx refused at the reference's apply AND admission faces, so no
 //! scenario can legally carry one and the fallthrough refusal here matches
 //! the inactive reference; the activation commit (Forks table) must extend
@@ -257,10 +257,10 @@ fn apply_tx(st: &mut FoldState, h: u64, t: &TxV03, base_fee: u64) -> Result<u64,
     }
     // atomic application on the projection
     let mut proj = st.clone();
-    // fee payable + debit (F1 BUG-2 mirror, 2026-12-10): the sender PAYS the
+    // fee payable + debit (mirror of the tnet-core fee fix, 2026-12-10): the sender PAYS the
     // fee (base burn + miner tip) on top of the transfer amounts. Sufficiency
     // is fail-closed; the ops' own checks below see the post-fee balance.
-    // Basis: tnet-core state_v03 apply_tx ("BUG-2 fix" block).
+    // Basis: tnet-core state_v03 apply_tx (the fee-charged-not-minted checks).
     let bal = proj.accounts.get(&t.from).map(|a| a.balance).unwrap_or(0);
     if bal < t.fee {
         return Err(format!("insufficient balance for fee: {bal} < {}", t.fee));
@@ -671,7 +671,7 @@ mod tests {
             first_pk: Some(pk.clone()),
             sig: vec![1u8; keys::SIG_LEN],
         };
-        // fee payable (BUG-2 mirror, 2026-12-10): a fee the balance cannot
+        // fee payable (mirror of the tnet-core fee fix, 2026-12-10): a fee the balance cannot
         // cover rejects and leaves the state untouched — the sender pays the
         // fee on top of the transfer, the ops see the post-fee balance
         let mut poor = FoldState::default();
@@ -699,7 +699,7 @@ mod tests {
             st.accounts.get(&miner).unwrap().balance,
             1 + (50_000 - charge)
         );
-        // the sender paid fee + amount on top of each other (BUG-2 mirror)
+        // the sender paid fee + amount on top of each other (the tnet-core fee fix face)
         assert_eq!(st.accounts.get(&alice).unwrap().balance, 1_000_000 - 50_000 - 1);
     }
 }

@@ -1,12 +1,12 @@
 # v0.3 wire golden vectors — captured from two testnet ledgers (public chain data).
 # source 1: run5 genesis_ledger.vldg sha256=6c828d89b676ffc41638989f829e636aab4c0b98913a8e4e9534b17b8509e807
 # source 2: replica genesis_ledger.vldg sha256=64c9e70404a18d8845829ecf972c56b836d110d28a7479ab3415ad3c913f4889
-# synth: rows `synth-*` (h45..49) are IN-PROCESS synthesized (2026-12-02, ruling 乙):
+# synth: rows `synth-*` (h45..49) are IN-PROCESS synthesized (2026-12-02):
 #   assembled on the REAL replica tip (prev = tip-44 hash 944dd58f82be4367742aabb353026c6f89e366a1014e1cc565bd3444e45a4f78),
 #   strictly below the next checkpoint (45..=49 — no state_root synthesized; the real
 #   checkpoint-50 row stays the chain's own), txs signed with deterministic test seeds
 #   through tx_sign_msg+sign_checked (wire-shaped, NOT state-validated), vouch row via
-#   the 34v seam (verdict=true) with SIG_LEN-shaped dummy sigs, PoW units zeroed.
+#   the vouch-verdict seam (verdict=true) with SIG_LEN-shaped dummy sigs, PoW units zeroed.
 #   They pin ENCODER truth only and are never historical blocks — method and honest
 #   deltas: tests/vectors/PROVENANCE.md §Synthesized.
 # label	height	txs	seals	kinds	face_sha256	face_hex

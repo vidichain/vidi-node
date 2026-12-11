@@ -140,10 +140,10 @@ fn rpc_call(addr: &str, body: &str) -> serde_json::Value {
     reader
         .read_line(&mut line)
         .expect("f4mp: rpc read");
-    // 34m: drain to EOF before dropping - the node then closes first, so
+    // drain to EOF before dropping - the node then closes first, so
     // this client never lands in TIME_WAIT on its ephemeral port (Windows
     // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; 34l-fix doctrine).
+    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
     {
         use std::io::Read as _;
         loop {
@@ -179,10 +179,10 @@ fn raw_line_then_read(addr: &str, line: &str, cap_secs: u64) -> Option<String> {
     let mut reader = BufReader::new(stream);
     let mut buf = String::new();
     let n = reader.read_line(&mut buf);
-    // 34m: drain to EOF before dropping - the node then closes first, so
+    // drain to EOF before dropping - the node then closes first, so
     // this client never lands in TIME_WAIT on its ephemeral port (Windows
     // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; 34l-fix doctrine).
+    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
     {
         use std::io::Read as _;
         loop {
@@ -379,7 +379,7 @@ fn f4_malicious_peers_cannot_disrupt_a_live_node() {
             Some(0),
             "f4mp: a garbage rpc line must not poison the session or the tip: {resp}"
         );
-        // 34m: bounded session done — shutdown + drain so the client never
+        // bounded session done — shutdown + drain so the client never
         // TIME_WAITs on its ephemeral port (same doctrine as the rpc_raw
         // helpers; the session-survival face above is unchanged).
         let _ = r.get_ref().shutdown(std::net::Shutdown::Write);

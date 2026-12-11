@@ -22,10 +22,10 @@
 //!   release-before-txs, coinbase-after-txs
 //! - `s6_per_block_coinbase_stake_budget` — the P0 semantics with exact per-block numbers
 //! - `s7_conservation_long_mixed_run` — every-height mixed run, all counters exact
-//! - `s8_unlock_failure_paths_fail_closed` — BUG-1 fix coverage: zero-amount /
+//! - `s8_unlock_failure_paths_fail_closed` — fix coverage for the unlock failure paths: zero-amount /
 //!   no-locked-entry / over-unlock all typed-Err on BOTH sides, state bitwise
 //!   unchanged, no nonce burn; the corrected unlock then goes through
-//! - `s9_fee_charged_not_minted` — BUG-2 fix coverage: the fee-active round
+//! - `s9_fee_charged_not_minted` — fee-fix coverage: the fee-active round
 //!   (sender pays amount+fee, base charge burns, tip is miner income, global
 //!   conservation; undercharged and unaffordable fees reject cleanly)
 //! - `s10_fee_makes_valid_send_fail` — fee+amount past the balance rejects,
@@ -899,9 +899,9 @@ fn s7_conservation_long_mixed_run() {
     assert_eq!(hz.actual.fee_burned_total, 0, "genesis fee surface burned nothing");
 }
 
-// ---------------- s8: unlock degenerate paths (BUG-1 fix coverage) ----------------
+// ---------------- s8: unlock degenerate paths ----------------
 
-/// The three unlock failure paths the batch-3 review flagged (zero amount,
+/// The three unlock failure paths (zero amount,
 /// no locked entry, over-unlock — two of them used to PANIC, one silently
 /// created a zero entry) must now reject with typed errors on the real
 /// machine, agree verdict-class with the shadow, leave the state bitwise
@@ -975,7 +975,7 @@ fn s8_unlock_failure_paths_fail_closed() {
     assert_eq!(hz.actual.locked.get(&alice), Some(&0), "fully unlocked");
 }
 
-// ---------------- s9: fee-active accounting round (BUG-2 fix coverage) ----------------
+// ---------------- s9: fee-active accounting round ----------------
 
 /// With a non-zero base fee the sender PAYS amount + fee: the base charge
 /// burns into fee_burned_total, the tip is the miner's balance income, and

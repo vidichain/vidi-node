@@ -147,8 +147,8 @@ pub enum ScoreEvent {
     Timeout,
     /// Peer issued contradicting announcements (collusion-flavored signal).
     ContradictedAnnouncements,
-    /// Peer exceeded the gossip MSG_TXS rate cap (per peer ip, per window;
-    /// P1-3, batch 13). Volume fault — see WEIGHT_TX_RATE_EXCESS.
+    /// Peer exceeded the gossip MSG_TXS rate cap (per peer ip, per window).
+    /// Volume fault — see WEIGHT_TX_RATE_EXCESS.
     TxRateExcess,
     /// Peer exceeded the gossip MSG_VOUCH rate cap (per peer ip, per window).
     /// Same volume-fault magnitude as the TXS backstop — see

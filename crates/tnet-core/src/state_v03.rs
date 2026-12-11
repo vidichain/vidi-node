@@ -981,7 +981,7 @@ impl StateV03 {
             if proj.slashed_vouch.contains_key(&(signer, height)) {
                 return Err("duplicate vouch challenge".into());
             }
-            // (3) the base is the signer's TOTAL holdings (user ruling C,
+            // (3) the base is the signer's TOTAL holdings (the recorded decision,
             //     2026-11-23): locked + balance — unlocking before the
             //     challenge cannot shrink the crime below the balance line
             let locked_amt = proj.locked.get(&signer).copied().unwrap_or(0);
@@ -990,7 +990,7 @@ impl StateV03 {
                 .checked_add(bal_amt)
                 .ok_or_else(|| "gov slash base overflow".to_string())?;
             let slash = apply_bps(base, proj.gov_params.vouch_slash_bps);
-            // (4) locked first, balance makes up the rest (user ruling C).
+            // (4) locked first, balance makes up the rest (the recorded decision).
             //     from_balance <= balance holds by construction
             //     (slash <= base = locked + balance); the check is
             //     defense in depth, never the intended path.

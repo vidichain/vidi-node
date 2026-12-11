@@ -395,7 +395,6 @@ fn tls_follower_pin_gates_the_dial() {
         gossip.clone(),
     ];
     let fstdout2 = fdir2.join("f2-stdout.log");
-    let fstderr2 = fdir2.join("f2-stderr.log");
     let mut follower2 = spawn_node(&fargs2, &fdir2, "f2");
     wait_for_line(
         &fstdout2,

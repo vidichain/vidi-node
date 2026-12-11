@@ -114,7 +114,7 @@ fn synthetic_state() -> StateV03 {
     st.slashed_double_seal.insert(a3, (5_000, 71));
     // counters are NOT in the root (see the fee_burned_total pin below)
     st.fee_burned_total = 3;
-    // tags 13/14 (34j-B2): one open proposal + one locked-since record
+    // tags 13/14: one open proposal + one locked-since record
     let mut voters = std::collections::BTreeMap::new();
     voters.insert(a2, true);
     st.proposals.insert(
@@ -128,9 +128,9 @@ fn synthetic_state() -> StateV03 {
         },
     );
     st.locked_since.insert(a1, 400);
-    // tag 15 (34j-B3): one scheduled timelock entry
+    // tag 15: one scheduled timelock entry
     st.scheduled.insert((900, 2), 4999);
-    // tag 16 (34j-C1b): one vouch-equivocation confiscation
+    // tag 16: one vouch-equivocation confiscation
     st.slashed_vouch.insert((a3, 300), 777);
     st
 }
@@ -150,7 +150,7 @@ fn empty_state_minimal_tree_and_root_bit_identical() {
     assert_eq!(leaves[0], pool_leaf(0));
     assert_eq!(leaves[1], burned_leaf(0));
     assert_eq!(leaves[2], fee_pool_leaf(0));
-    // 34j-B2: the genesis parameters are explicit leaves, in fixed-key order
+    // the genesis parameters are explicit leaves, in fixed-key order
     assert_eq!(leaves[3], gov_param_leaf(GOV_PARAM_KEYS[0], 1000));
     assert_eq!(leaves[4], gov_param_leaf(GOV_PARAM_KEYS[1], 1000));
     assert_eq!(leaves[5], gov_param_leaf(GOV_PARAM_KEYS[2], 0));
@@ -259,12 +259,12 @@ fn synthetic_state_root_bit_identical_and_leaves_match_encodings() {
     assert_eq!(leaves[20], slashed_leaf(0x02, &a3, 5_000, 71));
     // tag 11 fee_pool at 21
     assert_eq!(leaves[21], fee_pool_leaf(0));
-    // tag 12 GovParams at 22/23/24 (34j-B2): the synthetic state keeps the
+    // tag 12 GovParams at 22/23/24: the synthetic state keeps the
     // genesis parameter values — explicit leaves even at genesis
     assert_eq!(leaves[22], gov_param_leaf(GOV_PARAM_KEYS[0], 1000));
     assert_eq!(leaves[23], gov_param_leaf(GOV_PARAM_KEYS[1], 1000));
     assert_eq!(leaves[24], gov_param_leaf(GOV_PARAM_KEYS[2], 0));
-    // tags 13/14 at 25/26 (34j-B2): the proposal leaf carries the FULL 32B
+    // tags 13/14 at 25/26: the proposal leaf carries the FULL 32B
     // commitment recomputed from the stored proposal
     let prop = st.proposals.get(&[0x5Du8; 32]).unwrap();
     assert_eq!(
@@ -275,9 +275,9 @@ fn synthetic_state_root_bit_identical_and_leaves_match_encodings() {
         )
     );
     assert_eq!(leaves[26], locked_since_leaf(&fixed_addr(0xA1), 400));
-    // tag 15 at 27 (34j-B3): the scheduled timelock entry
+    // tag 15 at 27: the scheduled timelock entry
     assert_eq!(leaves[27], gov_scheduled_leaf(900, 2, 4999));
-    // tag 16 at 28 (34j-C1b): the confiscation leaf
+    // tag 16 at 28: the confiscation leaf
     assert_eq!(leaves[28], slashed_vouch_leaf(&fixed_addr(0xC3), 300, 777));
 }
 

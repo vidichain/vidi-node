@@ -97,10 +97,10 @@ fn rpc_raw(addr: &str, request: &str) -> Value {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).expect("read");
-    // 34m: drain to EOF before dropping - the node then closes first, so
+    // drain to EOF before dropping - the node then closes first, so
     // this client never lands in TIME_WAIT on its ephemeral port (Windows
     // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; 34l-fix doctrine).
+    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
     {
         use std::io::Read as _;
         loop {

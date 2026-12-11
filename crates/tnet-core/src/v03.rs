@@ -22,7 +22,7 @@
 //!    toks/logits_digest/pow_digest) changes the envelope → changes the seed → the
 //!    unit fails (prompt_sha mismatch).
 //! 2. The unit-derived set is bound by the cheap layer's local checks (wired into
-//!    node acceptance in batch 13): `prompt_sha` recomputes deterministically from
+//!    node acceptance): `prompt_sha` recomputes deterministically from
 //!    the seed (`prompt_from_seed`, VOCAB×SEQ), `pow_digest` matches the fx face
 //!    over (toks, logits_digest) — both byte-aligned with the miner's construction
 //!    face (pinned test) — and toks are four vocabulary-range token ids. These
@@ -53,7 +53,7 @@ pub const BLOCK_VERSION_V03: u8 = 3;
 /// The count cap never fights the byte cap in practice: the template
 /// builder truncates its pinned prefix BY BYTES (acceptance-transition
 /// binary search) and seals take priority — a block that cannot carry
-/// another tx simply carries fewer. A user ruling (2026-11-22;
+/// another tx simply carries fewer. A recorded decision (2026-11-22;
 /// PRE-launch: the chain is stopped, no historical block exists under the
 /// old cap; frozen at launch).
 pub const MAX_TXS: usize = 44;

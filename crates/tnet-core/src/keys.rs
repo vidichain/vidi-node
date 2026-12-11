@@ -361,7 +361,7 @@ pub fn verify_v02(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
 
 // ---------------- vr (verify-response) challenge signatures ----------------
 //
-// ONE-implementation contract (dispatcher ruling): the miner
+// ONE-implementation contract: the miner
 // SIGNS and the ordering VERIFIES through THESE functions — the preimage
 // builder is shared, never duplicated across the two binaries (a second
 // implementation would be a drift surface on the one byte string that

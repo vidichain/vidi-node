@@ -31,7 +31,7 @@ use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::time::Instant;
 
-// P-4 (batch 7, user ruling): measure THE node's parallel block-signature
+// Measures THE node's parallel block-signature
 // precheck — the same function the bin's state_transition calls — included
 // by path because tnet-node has no lib target (the module-first pattern its
 // own tests use; first_spend.rs depends only on tnet_core + std).
@@ -188,7 +188,7 @@ fn hex_decode_32(s: &str) -> [u8; 32] {
     out
 }
 
-// P-4 (batch 7): the local mirror of first_spend::verify_block_tx_signatures
+// The local mirror of first_spend::verify_block_tx_signatures
 // was replaced by the REAL node function, included by path above — the bench
 // now measures what the node actually runs (parallel, scoped threads), not a
 // serial re-implementation of it.
@@ -749,7 +749,7 @@ fn sc_block_verify(fx: &BvFixture) -> Stats {
 }
 
 fn sc_sig_verify_32() -> Stats {
-    eprintln!("[bench] running sig_verify_32 (the node's P-4 parallel path) ...");
+    eprintln!("[bench] running sig_verify_32 (the node's parallel precheck path) ...");
     // The node's REAL precheck shape: 32 distinct-key signed sends, each
     // carrying its first_pk (pk resolution is then trivial bookkeeping and
     // the wall clock is dominated by the parallel signature checks).
@@ -779,8 +779,8 @@ fn sc_sig_verify_32() -> Stats {
         t.sig = keys::sign(&sk, &msg).expect("fixture sign");
         txs.push(t);
     }
-    // The thread count is the node's own P-4 formula; reported so the
-    // budget is never read as a serial number (user ruling, batch 7).
+    // The thread count is the node's own parallelism formula; reported so the
+    // budget is never read as a serial number.
     let threads = std::thread::available_parallelism()
         .map(std::num::NonZero::get)
         .unwrap_or(1)
@@ -794,7 +794,7 @@ fn sc_sig_verify_32() -> Stats {
         Some(5_000),
         "<=5ms (parallel wall clock)",
         format!(
-            "the node's P-4 parallel block-signature precheck over 32 distinct-key signed sends; scoped threads at min(available_parallelism,8) = {threads} on this machine; includes the sequential pk-resolution preface"
+            "the node's parallel block-signature precheck over 32 distinct-key signed sends; scoped threads at min(available_parallelism,8) = {threads} on this machine; includes the sequential pk-resolution preface"
         ),
         samples,
     )
@@ -955,9 +955,9 @@ fn main() {
         eprintln!("\nverdict: at least one budget FAILED (see rows above)");
         std::process::exit(1);
     }
-    // Batch 15 M1: the success path must also carry a verdict line — the gate
-    // asserts its presence (batch 15 correction 2: an all-PASS bench printed
+    // The success path must also carry a verdict line — the gate
+    // asserts its presence (an all-PASS bench once printed
     // nothing matchable, so a gate artifact could not witness bench health,
-    // and the batch-6 FAIL was equally invisible).
+    // and a FAIL was equally invisible).
     println!("verdict: all budgets within budget");
 }

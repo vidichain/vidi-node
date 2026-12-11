@@ -36,7 +36,7 @@ use tnet_core::v03::{addr_bytes_of_pk, tx_sign_msg, TxV03};
 /// registrations applied in tx order. Pure: no state mutation, every failure
 /// path returns Err.
 ///
-/// P-4 (batch 7, user ruling): the work splits into two phases so the
+/// The work splits into two phases so the
 /// expensive part parallelizes without touching semantics.
 ///
 /// - **Phase 1 — pk resolution, sequential.** The in-block overlay is

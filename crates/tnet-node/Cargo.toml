@@ -11,16 +11,16 @@ categories = ["network-programming", "command-line-utilities"]
 # explicit bin targets only (autodiscovery would pick up stray src files)
 autobins = false
 
-# vidid-genesis — v0.3 genesis testnet node (A3b): five explicit modes,
+# vidid-genesis — v0.3 genesis testnet node: five explicit modes,
 # Hit/Blk separation, fork-choice convergence. The legacy v0.2 dev binary
-# (vidid-test) was RETIRED in batch 34c (2026-11-20); the frozen v0.2 chain
+# (vidid-test) was RETIRED (2026-11-20); the frozen v0.2 chain
 # keeps being audited by vidi-verify / vidi-scan / vidi-index against the
 # frozen tnet-core library faces (validate/stake/tx/wire).
 [[bin]]
 name = "vidid-genesis"
 path = "src/bin/genesis.rs"
 
-# 34zV1 (V1④): derive a miner's ML-DSA-87 public key from its key file and
+# Derive a miner's ML-DSA-87 public key from its key file and
 # emit the exact --verify-map registration line (committee independence).
 [[bin]]
 name = "vidid-export-verify-pk"
@@ -31,19 +31,19 @@ tnet-core = { path = "../tnet-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-# E6 wave1 (34zW35 design; frozen pack §3.1/§3.4, user-signed 2026-12-08):
+# TLS design (frozen pack §3.1/§3.4, user-signed 2026-12-08):
 # TLS 1.3-only gossip plane, per-node self-signed certs, hand-pinned peers.
-# ring provider — no aws-lc build surface (cmake/NASM); pure-Rust stack per
-# D-e1. Versions pinned exact after first resolve (publish-list discipline).
+# ring provider — no aws-lc build surface (cmake/NASM); pure-Rust stack.
+# Versions pinned exact after first resolve (publish-list discipline).
 rustls = { version = "=0.23.48", default-features = false, features = ["ring", "std", "logging"] }
 rcgen = { version = "=0.13.2", default-features = false, features = ["crypto", "pem", "ring"] }
-# E6 wave2 (34zW35 §2.2, Q4 ruled): DNS seed TXT resolution. The SYNC
+# DNS seed TXT resolution. The SYNC
 # Resolver (hickory 0.24) runs its own background runtime thread — no
 # external tokio face in this sync-threads node; system-config reads the OS
 # resolver on both platforms. Versions pinned exact after first resolve.
 hickory-resolver = { version = "=0.24.4", default-features = false, features = ["tokio-runtime", "system-config"] }
 
-# 34zP13: serde IS used (snapshot.rs:46 `use serde::{Deserialize, Serialize}`)
+# serde IS used (snapshot.rs:46 `use serde::{Deserialize, Serialize}`)
 # — cargo-machete's grouped-`use` heuristic misses it. Documented false
 # positive, not an unused dependency.
 [package.metadata.cargo-machete]

@@ -122,10 +122,10 @@ fn rpc_raw(addr: &str, request: &str) -> Value {
     reader
         .read_line(&mut line)
         .unwrap_or_else(|e| panic!("read rpc response for {request}: {e}"));
-    // 34m: drain to EOF before dropping - the node then closes first, so
+    // drain to EOF before dropping - the node then closes first, so
     // this client never lands in TIME_WAIT on its ephemeral port (Windows
     // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; 34l-fix doctrine).
+    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
     {
         use std::io::Read as _;
         loop {
@@ -440,7 +440,7 @@ fn tombstone_group_commit_drill() {
         "the seal release must fund M exactly (sum of miner coinbase shares)"
     );
 
-    // ---- phase 2: pool 32 sends (a MAX_TXS subset; cap is 44 since 34t) and mine them in one block ----
+    // ---- phase 2: pool 32 sends (a MAX_TXS subset; cap is 44) and mine them in one block ----
     let mut faces: Vec<String> = Vec::new();
     let mut ids: Vec<String> = Vec::new();
     for n in 0..32u64 {

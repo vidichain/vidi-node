@@ -13653,9 +13653,9 @@ mod mempool_wal_idempotency_tests {
 
 #[cfg(test)]
 mod snapshot_chunk_wire_tests {
-    // T2 hard gate (dispatcher ruling, 2026-11-20): a REAL serialized
+    // Hard gate (2026-11-20): a REAL serialized
     // full-size chunk put request line must ride the rpc line cap —
-    // measured, not estimated (the T0 self-check uses a 4 KiB wrapper
+    // measured, not estimated (the self-check uses a 4 KiB wrapper
     // estimate; these tests pin the true wire). If either goes red, the
     // chunk size or the request shape changed and the wire no longer
     // carries a full chunk — stop and re-adjudicate.

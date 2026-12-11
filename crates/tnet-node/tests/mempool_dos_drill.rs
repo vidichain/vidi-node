@@ -227,10 +227,10 @@ fn rpc_call(addr: &str, request: &str) -> Value {
     reader
         .read_line(&mut line)
         .unwrap_or_else(|e| panic!("read rpc response from {} for {}: {}", addr, request, e));
-    // 34m: drain to EOF before dropping - the node then closes first, so
+    // drain to EOF before dropping - the node then closes first, so
     // this client never lands in TIME_WAIT on its ephemeral port (Windows
     // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; 34l-fix doctrine).
+    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
     {
         use std::io::Read as _;
         loop {
@@ -546,7 +546,7 @@ fn mempool_template_dos_drill() {
         "[A13] poisoned template call 1: {} ms, evicted {} tx(s), template carries {} tx(s)",
         ms1, evicted_1, txs1
     );
-    // P1-3 core assert: the whole doomed head (PREFIX_CAP junk txs) leaves in
+    // core assert: the whole doomed head (PREFIX_CAP junk txs) leaves in
     // ONE template request. Pre-hardening this is exactly 1.
     assert_eq!(
         evicted_1, PREFIX_CAP,

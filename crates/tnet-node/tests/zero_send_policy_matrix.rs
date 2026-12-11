@@ -176,8 +176,8 @@ fn pin_zero_sends_commit_tx_effects_but_the_live_root_stops_witnessing_them() {
 
 // ---------------- the rejected candidate (ignored, decision record) ----------------
 
-/// REJECTED CANDIDATE: reject zero-amount sends. (**REJECTED by the user
-/// ruling of 2026-11-19** — kept verbatim as the decision record; the chosen
+/// REJECTED CANDIDATE: reject zero-amount sends. (**REJECTED
+/// 2026-11-19** — kept verbatim as the decision record; the chosen
 /// policy is below. Do not activate without a new ruling.)
 ///
 /// Expected behavior once it is adopted:
@@ -200,7 +200,7 @@ fn pin_zero_sends_commit_tx_effects_but_the_live_root_stops_witnessing_them() {
 ///    (`pin_current_zero_amount_send_mints_zero_balance_leaves`) must be
 ///    flipped in the same change; its first and third assertions will red.
 #[test]
-#[ignore = "policy candidate (reject zero-amount sends) - REJECTED by user ruling 2026-11-19; kept as the decision record"]
+#[ignore = "policy candidate (reject zero-amount sends) - REJECTED 2026-11-19; kept as the decision record"]
 fn policy_reject_zero_amount_sends() {
     let pk = keypair(0xB7);
     let from = addr_bytes_of_pk(&pk);
@@ -291,7 +291,7 @@ fn policy_reject_zero_amount_sends() {
 // ---------------- the chosen policy (ignored: landed, kept for the record) ----------------
 
 /// THE CHOSEN POLICY: accept zero-amount sends but keep zero-valued
-/// entries OUT of the state-root leaf set. (**SELECTED by the user ruling of
+/// entries OUT of the state-root leaf set. (**SELECTED
 /// 2026-11-19** — activation is DEFERRED until the fees/Forks table activates:
 /// the registration fee prices every tx, and this root-semantics change then
 /// stops the root from witnessing free zero entries. The test stays

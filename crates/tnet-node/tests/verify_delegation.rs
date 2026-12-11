@@ -167,10 +167,10 @@ fn rpc_call_to(addr: &str, body: &str, read_timeout: Duration) -> Result<Value, 
     let n = reader
         .read_line(&mut line)
         .map_err(|e| format!("rpc {addr}: read: {e}"))?;
-    // 34m: drain to EOF before dropping - the node then closes first, so
+    // drain to EOF before dropping - the node then closes first, so
     // this client never lands in TIME_WAIT on its ephemeral port (Windows
     // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; 34l-fix doctrine).
+    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
     {
         use std::io::Read as _;
         loop {

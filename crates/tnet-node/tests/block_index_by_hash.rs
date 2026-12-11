@@ -76,7 +76,7 @@ impl Kids {
     }
     fn spawn(&mut self, data_dir: &Path, rpc_addr: &str, tag: &str) -> usize {
         let stdout_path = data_dir.join(format!("node_{tag}.out.log"));
-        // 34k-fix F2: stderr lands in a FILE, not the null device — a node
+        // stderr lands in a FILE, not the null device — a node
         // that never comes up must leave its panic/bind error behind for
         // the readiness timeout to print (cross_tool stderr-tail pattern)
         let stderr_path = data_dir.join(format!("node_{tag}.err.log"));
@@ -152,10 +152,10 @@ fn rpc_call(addr: &str, request: &str) -> Value {
     reader
         .read_line(&mut line)
         .unwrap_or_else(|e| panic!("read rpc response from {} for {}: {}", addr, request, e));
-    // 34m: drain to EOF before dropping - the node then closes first, so
+    // drain to EOF before dropping - the node then closes first, so
     // this client never lands in TIME_WAIT on its ephemeral port (Windows
     // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; 34l-fix doctrine).
+    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
     {
         use std::io::Read as _;
         loop {

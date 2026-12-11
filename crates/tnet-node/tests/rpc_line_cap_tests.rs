@@ -95,10 +95,10 @@ fn rpc_raw(addr: &str, request: &str, label: &str) -> serde_json::Value {
     let mut line = String::new();
     r.read_line(&mut line)
         .unwrap_or_else(|e| panic!("{label}: read failed: {e}"));
-    // 34m: drain to EOF before dropping - the node then closes first, so
+    // drain to EOF before dropping - the node then closes first, so
     // this client never lands in TIME_WAIT on its ephemeral port (Windows
     // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; 34l-fix doctrine).
+    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
     {
         use std::io::Read as _;
         loop {
@@ -162,10 +162,10 @@ fn rpc_line_cap_bounds_the_read_and_keeps_the_boundary() {
     let mut r = BufReader::new(s);
     let mut reply = String::new();
     let n = r.read_line(&mut reply).expect("read over-cap reply");
-    // 34m: drain to EOF before dropping - the node then closes first, so
+    // drain to EOF before dropping - the node then closes first, so
     // this client never lands in TIME_WAIT on its ephemeral port (Windows
     // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; 34l-fix doctrine).
+    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
     {
         use std::io::Read as _;
         loop {
