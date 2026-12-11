@@ -3,12 +3,12 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! Batch 10 performance profile drill (numbers only — no optimization in
-//! scope; the dispatcher order is a distribution survey over the fleet
+//! Performance profile drill (numbers only — no optimization in
+//! scope; the order is a distribution survey over the fleet
 //! lifecycle phases, at chain level, release profile).
 //!
-//! Run it explicitly, on a quiet machine, in RELEASE (the batch-9 lesson: a
-//! dev-profile number is a different, meaningless number):
+//! Run it explicitly, on a quiet machine, in RELEASE (an earlier run's
+//! lesson: a dev-profile number is a different, meaningless number):
 //!
 //! ```text
 //! cargo test --release -p tnet-node --test perf_profile_drill -- --ignored --nocapture
@@ -55,7 +55,7 @@ struct Kid {
 }
 
 impl Kid {
-    /// batch 34n 2b-ii: rpc always rides `:0` and the caller learns the real
+    /// rpc always rides `:0` and the caller learns the real
     /// address off the returned stdout path (bind precedes the print — the
     /// learn IS the readiness); gossip None rides `:0` directly, Some passes
     /// the LEARNED ordering gossip through (it is rep-follow's peer target).
@@ -73,10 +73,10 @@ impl Kid {
         if let Some(g) = gossip {
             cmd.arg("--gossip").arg(g);
         } else {
-            // batch 15 M2 follow-up: a node without --gossip would bind the
+            // a node without --gossip would bind the
             // hardcoded 127.0.0.1:9212 default, and two coexisting nodes race
             // it (the loser now exits 2, fail-fast listeners).
-            // batch 34n 2b-ii: the no-consumer case rides `:0` directly.
+            // the no-consumer case rides `:0` directly.
             cmd.arg("--gossip").arg("127.0.0.1:0");
         }
         if let Some(p) = peer {
@@ -192,7 +192,7 @@ fn mine_one(rpc: &str, miner_hex: &str, prev: &mut [u8; 32], prev_ts: &mut u64, 
     .try_into()
     .expect("33B");
     let ts = *prev_ts + 1;
-    // batch 34i M2b: the template carries the schedule's demand and the
+    // the template carries the schedule's demand and the
     // header's fee_burned claim — echo both into the assembled header
     let params = AssembleParams {
         height: h,
@@ -267,7 +267,7 @@ fn perf_profile_fleet_lifecycle() {
         std::fs::create_dir_all(&dir_ord).expect("dir");
         std::fs::create_dir_all(&dir_rep).expect("dir");
 
-        // batch 34n 2b-ii: the ordering rides `:0` on both ports and BOTH
+        // the ordering rides `:0` on both ports and BOTH
         // addresses are learned off its own listening lines (bind precedes
         // the print — the learn IS the readiness); rep-follow's --peer
         // points at the learned gossip below.
@@ -314,7 +314,7 @@ fn perf_profile_fleet_lifecycle() {
         snap_all.push(t0.elapsed());
 
         // replica apply
-        // batch 34n 2b-ii: the replica's rpc rides `:0` and is learned; its
+        // the replica's rpc rides `:0` and is learned; its
         // gossip has no consumer and rides `:0` via None
         let (mut rep, stdout_ri) = Kid::spawn(&dir_rep, None, None, "rep-install");
         let rpc_r = common::wait_listening_port(
@@ -339,7 +339,7 @@ fn perf_profile_fleet_lifecycle() {
         // catch-up: follower respawn, wall from spawn to tip 60
         rep.kill();
         let t0 = Instant::now();
-        // batch 34n 2b-ii: second spawn on the same data dir — a fresh `:0`
+        // second spawn on the same data dir — a fresh `:0`
         // rpc, learned anew; --peer is the ordering's LEARNED gossip
         let (mut rep, stdout_rf) = Kid::spawn(&dir_rep, None, Some(&gossip), "rep-follow");
         let rpc_r = common::wait_listening_port(
@@ -370,7 +370,7 @@ fn perf_profile_fleet_lifecycle() {
         };
         ord.kill();
         let t0 = Instant::now();
-        // batch 34n 2b-ii: the boot-replay restart is the PLAIN class — rep
+        // the boot-replay restart is the PLAIN class — rep
         // is ALREADY DEAD here (killed after catch-up), so no gossip consumer
         // remains: fresh `:0` on both ports, rpc relearned (learning =
         // readiness), no same-port pin needed

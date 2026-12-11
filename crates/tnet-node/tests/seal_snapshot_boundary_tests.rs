@@ -3,9 +3,9 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! Seal×snapshot boundary drills (batch 9 M1, TDD per the scheduler order).
+//! Seal×snapshot boundary drills (TDD).
 //!
-//! Batch-8 headline (measured, see `e2e_soak_drill.rs` KNOWN EXCLUSION): a
+//! Measured headline (see `e2e_soak_drill.rs` KNOWN EXCLUSION): a
 //! fast-sync replica holds no ledger rows below its snapshot checkpoint, so a
 //! seal whose covered range dips below that horizon recounted to ZERO held
 //! blocks and the catch-up replay died fail-closed —
@@ -33,7 +33,7 @@
 //!            after, pinning that the horizon path never loosens what the
 //!            replica can verify from rows it holds.
 //!   test 3 — the seal-free control: a clean tail across the snapshot
-//!            boundary catches up exactly as it always has (the batch-8
+//!            boundary catches up exactly as it always has (the
 //!            fleet convention). Passes before AND after the repair — the
 //!            original behavior this work must not disturb.
 //!
@@ -70,7 +70,7 @@ const SEAL_LAST: u64 = 32;
 const SNAPSHOT_H: u64 = 50;
 /// The tip when the replica joins (strictly past the checkpoint).
 const JOIN_H: u64 = 52;
-/// The seal-carrying block height (the batch-8 killing block).
+/// The seal-carrying block height (the historical killing block).
 const SEAL_BLOCK_H: u64 = 53;
 
 // ---------------- node process handling (kill on every exit path) ----------------
@@ -111,16 +111,16 @@ impl Kid {
         if let Some(g) = gossip {
             cmd.arg("--gossip").arg(g);
         } else {
-            // batch 15 M2 follow-up: an ordering node without --gossip would
+            // an ordering node without --gossip would
             // bind the hardcoded 127.0.0.1:9212 default, and two coexisting
             // nodes race it — the loser now exits 2 (fail-fast listeners).
-            // batch 34n 2b-i: the no-consumer case rides `:0` directly.
+            // the no-consumer case rides `:0` directly.
             cmd.arg("--gossip").arg("127.0.0.1:0");
         }
         if let Some(p) = peer {
             cmd.arg("--peer").arg(p);
         }
-        // batch 34n 2b-i: the rpc side always rides `:0` — the caller learns
+        // the rpc side always rides `:0` — the caller learns
         // the real address off the node's own listening line (bind precedes
         // the print; the reserve->drop->spawn window is gone by construction)
         cmd.arg("--rpc").arg("127.0.0.1:0");
@@ -318,7 +318,7 @@ fn template_to_face(tpl: &Value, seals: Vec<SealV03>, ts: u64) -> (String, [u8; 
         .expect("miner hex")
         .try_into()
         .expect("miner 33B");
-    // batch 34i M2b: the template carries the schedule's demand and the
+    // the template carries the schedule's demand and the
     // header's fee_burned claim — echo both into the assembled header
     let base_fee = tpl.get("base_fee").and_then(Value::as_u64).unwrap_or(0);
     let fee_burned = tpl.get("fee_burned").and_then(Value::as_u64).unwrap_or(0);
@@ -341,10 +341,10 @@ fn template_to_face(tpl: &Value, seals: Vec<SealV03>, ts: u64) -> (String, [u8; 
         },
     )
     .unwrap_or_else(|e| panic!("assemble template block h{height}: {e}"));
-    // 34zP13 (34zA4 follow-through): the unit must be full replay-audit
+    // the unit must be full replay-audit
     // consistency — the boot/reorg-rebuild replay enforces the bindings and
     // the pow target even though the live test-mode accept skips them
-    // (34zP13 finding: a formula-only unit dead-locks the rebuild replay).
+    // (a formula-only unit dead-locks the rebuild replay).
     // Seed derives from the envelope (no unit fields — no circularity);
     // prompt_sha recomputes from the seed; (toks, logits_digest) ground
     // until pow_digest clears the carried target.
@@ -509,7 +509,7 @@ fn bring_up_fleet(lock_name: &str) -> Fleet {
     let mut hashes: BTreeMap<u64, [u8; 32]> = BTreeMap::new();
 
     // ---- ordering up, mine h=1..=50 with NO seal released ----
-    // batch 34n 2b-i: both ports ride `:0`; BOTH addresses are learned off
+    // both ports ride `:0`; BOTH addresses are learned off
     // the node's own listening lines (bind precedes the print — the learn IS
     // the readiness). the gossip address has a real consumer below (the
     // rep-follow `--peer`), so it must be learned, not guessed.
@@ -561,7 +561,7 @@ fn bring_up_fleet(lock_name: &str) -> Fleet {
         "ordering tip at fleet hand-off"
     );
 
-    // batch 34n 2b-i: the replica's rpc rides `:0` and is learned off its
+    // the replica's rpc rides `:0` and is learned off its
     // own listening line; its gossip listener has no consumer (None rides
     // `:0`)
     let mut rep = Kid::new();
@@ -634,7 +634,7 @@ fn acct_fields(f: &Fleet, label: &str) -> (u64, u64, u64) {
 /// Snapshot at h=50, seal over [1..=32] riding h=53. Every covered height sits
 /// below the replica's row horizon, and NONE was sealed before the snapshot —
 /// the anchored escrow in the snapshot state (50 entries, heights 1..=50) is
-/// the only recount basis. The batch-8 failure killed the replica here.
+/// the only recount basis. The original failure killed the replica here.
 #[test]
 fn seal_across_the_snapshot_boundary_catches_up() {
     let mut f = bring_up_fleet("seal_boundary_crossing");
@@ -649,7 +649,7 @@ fn seal_across_the_snapshot_boundary_catches_up() {
     );
     assert_eq!(entries, JOIN_H, "one escrow entry per mined height");
 
-    // the crossing seal: [1..=32] rides h=53 — the exact batch-8 killing shape
+    // the crossing seal: [1..=32] rides h=53 — the exact killing shape
     let seal_range: BTreeMap<u64, [u8; 32]> = f
         .hashes
         .range(1..=SEAL_LAST)
@@ -775,7 +775,7 @@ fn tail_seal_fully_above_the_horizon_is_verified_exactly() {
 // ---------------- test 3: the "no seal at the boundary" control ----------------
 
 /// The original-behavior control: a seal-free tail across the snapshot
-/// boundary must catch up exactly as it always has (the batch-8 convention
+/// boundary must catch up exactly as it always has (the convention
 /// every existing fleet drill relies on). This is the case the fix must NOT
 /// change; it runs red nowhere — it passes before and after the repair and
 /// pins that the horizon machinery adds no new refusal on clean tails.

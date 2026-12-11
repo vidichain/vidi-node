@@ -261,7 +261,7 @@ impl Drop for FakeMiner {
 }
 
 /// Direct-bind a free `:0` port and serve canned verify answers until the
-/// guard drops. batch 34n 2b-ii: the reserve->drop->bind handoff is gone —
+/// guard drops. The reserve->drop->bind handoff is gone —
 /// the bound socket IS the address (an in-process fake endpoint, nothing
 /// to race).
 fn spawn_fake_miner(cfg: Arc<Mutex<FakeCfg>>, park: bool) -> FakeMiner {
@@ -315,7 +315,7 @@ fn spawn_fake_miner_hb(
                 std::thread::sleep(Duration::from_millis(150));
             }
             let cfg = cfg_t.lock().expect("vdel: cfg lock").clone();
-            // 34zA2 R-1: the verdict must be attributable — sign it with the
+            // the verdict must be attributable — sign it with the
             // drill-key keypair (the block miner is that key's address).
             let (sk, pk) = drill_keypair();
             let resp = signed_vr(&req, &cfg, &sk, &pk);
@@ -336,7 +336,7 @@ fn spawn_fake_miner_hb(
 /// afterwards, and that is the point (the configured fallback the drills
 /// must never need). A semantic dead address, not a spawn port — the
 /// release race is the feature, implemented locally instead of via the
-/// fleet reserve helper (batch 34n 2b-ii). A would-be listener is still
+/// fleet reserve helper. A would-be listener is still
 /// caught by the request-count assertions.
 fn dead_port() -> String {
     let l = TcpListener::bind("127.0.0.1:0").expect("vdel: dead-port bind");
@@ -372,7 +372,7 @@ fn build_hit_block(
         bits: START_BITS as u8,
         miner,
         state_root: None,
-        // batch 34i M2b: the header's fee face follows the same schedule the
+        // the header's fee face follows the same schedule the
         // node's accept path demands (0 in the legacy era); an empty body
         // burns nothing
         base_fee: common::drill_block_base_fee(height),
@@ -388,8 +388,8 @@ fn build_hit_block(
     // honest envelope binding (unit fields do not feed the envelope hash)
     block.header.unit.seed = pow_seed_v03(&block.header, block.header.unit.nonce)
         .unwrap_or_else(|e| panic!("vdel: seed h{height}: {e}"));
-    // batch 13 M1: the unit's prompt_sha is bound to the seed — the fixture
-    // DERIVES it and puts it in the unit (pre-M1 it echoed the zero field).
+    // the unit's prompt_sha is bound to the seed — the fixture
+    // DERIVES it and puts it in the unit (earlier it echoed the zero field).
     let ps_bytes: [u8; 32] = {
         let v = tnet_core::validate::prompt_sha_of(&to_hex(&block.header.unit.seed))
             .unwrap_or_else(|e| panic!("vdel: prompt_sha_of h{height}: {e}"));
@@ -455,7 +455,7 @@ fn submit_hit(
 // the drills
 // ---------------------------------------------------------------------------
 
-/// 34zA2 R-1: committee=1 refuses unsigned verdicts now, so the drill miner
+/// Committee=1 refuses unsigned verdicts, so the drill miner
 /// is a real keypair — the block's miner field is that key's address and the
 /// honest fake signs the verdict with it.
 fn drill_keypair() -> (Vec<u8>, Vec<u8>) {
@@ -482,7 +482,7 @@ fn pow_digest_of(ld_hex: &str, toks: &[i64]) -> String {
     to_hex(&h.finalize())
 }
 
-/// A signed `{"vr":…}` verdict over the request's block fields (34zA2 R-1).
+/// A signed `{"vr":…}` verdict over the request's block fields.
 /// `ok=false` signs the zeroed verdict shape the node rebuilds for a reject.
 fn signed_vr(req: &Value, cfg: &FakeCfg, sk: &[u8], pk: &[u8]) -> Value {
     let v = &req["verify"];
@@ -541,7 +541,7 @@ fn rig(exe: &str, fallback: Option<&FakeMiner>) -> Rig {
 }
 
 /// Rig variant with extra CLI args (V2 drills: `--verify-pool`, env gates).
-/// batch 34n 2b-ii: rpc rides `:0` and the address is learned off the node's
+/// rpc rides `:0` and the address is learned off the node's
 /// own listening line (the learn IS the readiness); gossip has no consumer
 /// and rides `:0`.
 fn rig_with(exe: &str, fallback: Option<&FakeMiner>, extra: &[String]) -> Rig {
@@ -567,7 +567,7 @@ fn rig_with(exe: &str, fallback: Option<&FakeMiner>, extra: &[String]) -> Rig {
         }
     }
     args.extend_from_slice(extra);
-    // 34zA2 R-1 default flip: these drills pin the single-endpoint serial
+    // default flip: these drills pin the single-endpoint serial
     // delegation; the production default is committee=2, so opt into the
     // explicit legacy spelling.
     args.push("--verify-committee".to_string());
@@ -589,12 +589,12 @@ fn rig_with(exe: &str, fallback: Option<&FakeMiner>, extra: &[String]) -> Rig {
 }
 
 fn base_toks() -> [i64; 4] {
-    // batch 13 M1: toks are vocabulary-range token ids now (was [11, -22, 33, -44])
+    // toks are vocabulary-range token ids now (was [11, -22, 33, -44])
     [11, 22, 33, 44]
 }
 
 /// The same rig WITHOUT any --verify-committee flag: the node runs the
-/// production default (committee 2 since the 34zA2 R-1 owner flip).
+/// production default (committee 2 since the owner flip).
 fn rig_default_committee(
     exe: &str,
     fallback: Option<&FakeMiner>,
@@ -636,7 +636,7 @@ fn rig_default_committee(
     }
 }
 
-/// R-1 DEFAULT FLIP regression (owner ruling 2026-12-11): with NO
+/// DEFAULT-FLIP regression (owner decision 2026-12-11): with NO
 /// --verify-committee flag the production default is 2. One honest SIGNED
 /// endpoint is ONE signing key, never a quorum — the hit must stay unjudged
 /// with the typed incomplete-quorum text (independence by default), not be
@@ -868,7 +868,7 @@ fn vdel_t4_both_unreachable_rejects() {
         Some(false),
         "vdel t4: both-unreachable must reject (fail-closed): {hitr}"
     );
-    // 34zV2 (V4): transport exhaustion is the PENDING face — a distinct
+    // transport exhaustion is the PENDING face — a distinct
     // operator text (no attributable verdict; the block is left unjudged),
     // with the honest-stall reason preserved inside.
     let err = hitr["hitr"]["err"].as_str().unwrap_or("");

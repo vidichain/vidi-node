@@ -3,20 +3,20 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! GEN-7 policy matrix: zero-amount sends from addresses with no balance
+//! Zero-amount-send policy matrix: zero-amount sends from addresses with no balance
 //! entry (audit finding).
 //!
-//! USER RULING (2026-11-19, via dispatcher): **P2 SELECTED, P1 REJECTED.**
-//! Zero-amount sends stay accepted with today's tx-level effects (no state
-//! change this round); the P2 root-semantics change activates together with
+//! DECIDED (2026-11-19): **zero-amount sends stay accepted with today's
+//! tx-level effects; the reject-at-admission option was rejected.** There is
+//! no state change this round; the live-root semantics change activates together with
 //! the fees/Forks table — once a registration fee prices every tx, zero
 //! entries stop being free and the root formula stops witnessing them (a
-//! coordinated-release change, see P2's contract below). P1 stays as the
-//! decision record.
+//! coordinated-release change, see its contract below). The rejected option
+//! stays in this file as the decision record.
 //!
-//! FLIPPED (batch 34i M2b, 2026-11-21): the P2 root semantics landed in
-//! `state_root_v03` (batch 34i M2a) and `FEES_ACTIVE` is now true — the
-//! candidate-P2 test below is ACTIVE, and the former ACTIVE pin was flipped
+//! FLIPPED (2026-11-21): the live-root semantics landed in
+//! `state_root_v03` and `FEES_ACTIVE` is now true — the
+//! live-root test below is ACTIVE, and the former ACTIVE pin was flipped
 //! to `pin_zero_sends_commit_tx_effects_but_the_live_root_stops_witnessing_them`
 //! per the flip protocol.
 //!
@@ -40,18 +40,18 @@
 //!    pins today's behavior exactly (accepted, zero entries minted, root
 //!    moved by the zero entries' own leaves). The day a policy lands, this
 //!    test reds and is flipped DELIBERATELY in the same change.
-//! 2. `policy_p1_reject_zero_amount_sends` (#[ignore]) — candidate P1:
-//!    reject zero-amount sends at the entry point. Full expected-behavior
-//!    spec in its doc comment. The body builds the scenario, asserts only
-//!    TODAY's preconditions, then returns before the policy assertions,
-//!    which are written out and commented for activation.
-//! 3. `policy_p2_zero_entries_out_of_the_root_leaf_set` (#[ignore]) —
-//!    candidate P2: accept zero-amount sends but keep zero-valued entries
-//!    out of the state-root leaf set. A ROOT-SEMANTICS change (see its doc
-//!    comment for the coordinated-release obligations that implies). Same
-//!    ignored shape as P1.
+//! 2. `policy_reject_zero_amount_sends` (#[ignore]) — the rejected
+//!    candidate: reject zero-amount sends at the entry point. Full
+//!    expected-behavior spec in its doc comment. The body builds the
+//!    scenario, asserts only TODAY's preconditions, then returns before the
+//!    policy assertions, which are written out and commented for activation.
+//! 3. `policy_zero_entries_out_of_the_root_leaf_set` (#[ignore]) —
+//!    the chosen policy: accept zero-amount sends but keep zero-valued
+//!    entries out of the state-root leaf set. A ROOT-SEMANTICS change (see
+//!    its doc comment for the coordinated-release obligations that implies).
+//!    Same ignored shape as the rejected candidate.
 //!
-//! FLIP PROTOCOL when the ruling lands: activate the chosen candidate
+//! FLIP PROTOCOL when a ruling lands: activate the chosen candidate
 //! (drop the `#[ignore]`, delete the early return, uncomment its asserted
 //! block), flip the ACTIVE pin to the new behavior, and re-doc or remove the
 //! rejected candidate (keep it as the decision record if cheap). The pin is
@@ -76,7 +76,7 @@ fn plain_addr(tag: u8) -> [u8; 33] {
     a
 }
 
-/// The GEN-7 tx shape: a zero-amount send, exactly what a free signed tx
+/// The zero-amount tx shape: a zero-amount send, exactly what a free signed tx
 /// carries (first spend with inline pk from a fresh address).
 fn zero_send(from: [u8; 33], nonce: u64, to: [u8; 33], first_pk: Option<Vec<u8>>) -> TxV03 {
     TxV03 {
@@ -103,7 +103,7 @@ fn keypair(seed: u8) -> Vec<u8> {
 
 // ---------------- the ACTIVE pin (today's behavior) ----------------
 
-/// ACTIVE PIN of the GEN-7 finding, so the behavior cannot drift silently:
+/// ACTIVE PIN of the zero-value finding, so the behavior cannot drift silently:
 /// a zero-amount send from an address with no balance entry is ACCEPTED,
 /// mints zero-valued Balances entries for both sides, consumes a nonce,
 /// registers the first-spend pk, and moves the state root BY THE ZERO
@@ -124,7 +124,7 @@ fn pin_zero_sends_commit_tx_effects_but_the_live_root_stops_witnessing_them() {
     // zero entries minted, nonce consumed, pk registered
     let tx = zero_send(from, 0, rcpt, Some(pk.clone()));
     st.advance_block_v03(1, miner, &[tx], 0, &[])
-        .expect("the zero-amount send stays accepted (tx-level face untouched by P2)");
+        .expect("the zero-amount send stays accepted (tx-level face untouched by the policy)");
     assert_eq!(
         st.balances.get(&from),
         Some(&0),
@@ -141,7 +141,7 @@ fn pin_zero_sends_commit_tx_effects_but_the_live_root_stops_witnessing_them() {
         "the first-spend pk is registered (tx-level effects all commit)"
     );
 
-    // (2) FLIPPED (batch 34i M2a): the LIVE root no longer witnesses the
+    // (2) FLIPPED: the LIVE root no longer witnesses the
     // zero entries — pruning them returns the root to the pre-send value
     // (the root moved only by the nonce leaf). The LEGACY face still
     // witnesses them: that is exactly what the auditor's pre-activation
@@ -154,7 +154,7 @@ fn pin_zero_sends_commit_tx_effects_but_the_live_root_stops_witnessing_them() {
     assert_eq!(
         state_root_v03(&pruned),
         root_after,
-        "P2: the live root holds no leaves for the zero-valued entries (it still holds the nonce leaf)"
+        "the live root holds no leaves for the zero-valued entries (it still holds the nonce leaf)"
     );
     assert_ne!(
         state_root_v03_legacy(&st),
@@ -174,13 +174,13 @@ fn pin_zero_sends_commit_tx_effects_but_the_live_root_stops_witnessing_them() {
     );
 }
 
-// ---------------- candidate policy P1 (ignored until ruled) ----------------
+// ---------------- the rejected candidate (ignored, decision record) ----------------
 
-/// CANDIDATE POLICY P1: reject zero-amount sends. (**REJECTED by the user
+/// REJECTED CANDIDATE: reject zero-amount sends. (**REJECTED by the user
 /// ruling of 2026-11-19** — kept verbatim as the decision record; the chosen
-/// policy is P2 below. Do not activate without a new ruling.)
+/// policy is below. Do not activate without a new ruling.)
 ///
-/// Expected behavior once P1 is adopted:
+/// Expected behavior once it is adopted:
 /// 1. Any SEND with `amount == 0` — from a funded address, a zero-valued
 ///    entry, or an address with no entry at all — must reject with a typed
 ///    reason naming the zero-amount rule, leaving the state bitwise
@@ -200,8 +200,8 @@ fn pin_zero_sends_commit_tx_effects_but_the_live_root_stops_witnessing_them() {
 ///    (`pin_current_zero_amount_send_mints_zero_balance_leaves`) must be
 ///    flipped in the same change; its first and third assertions will red.
 #[test]
-#[ignore = "policy candidate P1 (reject zero-amount sends) - REJECTED by user ruling 2026-11-19; kept as the decision record"]
-fn policy_p1_reject_zero_amount_sends() {
+#[ignore = "policy candidate (reject zero-amount sends) - REJECTED by user ruling 2026-11-19; kept as the decision record"]
+fn policy_reject_zero_amount_sends() {
     let pk = keypair(0xB7);
     let from = addr_bytes_of_pk(&pk);
     let rcpt = plain_addr(0x73);
@@ -214,7 +214,7 @@ fn policy_p1_reject_zero_amount_sends() {
     let outcome = st.advance_block_v03(1, miner, &[tx], 0, &[]);
     assert!(
         outcome.is_ok(),
-        "precondition under CURRENT rules: the facet-1 zero send is accepted (this flips to Err when P1 lands)"
+        "precondition under CURRENT rules: the facet-1 zero send is accepted (this flips to Err when the reject-at-admission policy lands)"
     );
     assert_eq!(
         st.balances.get(&from),
@@ -265,31 +265,32 @@ fn policy_p1_reject_zero_amount_sends() {
         "precondition: the batch minted the zero entry too"
     );
 
-    // The policy assertions live below the return. Activate them when P1 is
-    // ruled in (see FLIP PROTOCOL in the module docs).
-    #[allow(clippy::needless_return)] // keep: FLIP PROTOCOL 显式激活闸,34zP123
+    // The policy assertions live below the return. Activate them if the
+    // reject-at-admission policy is ever chosen (see the flip protocol in
+    // the module docs).
+    #[allow(clippy::needless_return)] // keep: the explicit return is the activation gate of the flip protocol
     return;
 
-    // ---- ACTIVE WHEN POLICY P1 IS CHOSEN (delete the `return;` above) ----
-    // let err = outcome.expect_err("P1: the zero-amount send must reject");
+    // ---- ACTIVE IF THE REJECT-AT-ADMISSION POLICY IS CHOSEN (delete the `return;` above) ----
+    // let err = outcome.expect_err("the zero-amount send must reject");
     // assert!(err.contains("zero"), "typed zero-amount rejection: {err}");
     // facet 1 leaves NOTHING behind:
-    // assert_eq!(st.balances.get(&from), None, "P1: no sender entry minted");
-    // assert_eq!(st.balances.get(&rcpt), None, "P1: no recipient entry minted");
-    // assert_eq!(st.nonces.get(&from).copied().unwrap_or(0), 0, "P1: no nonce burn");
-    // assert!(!st.pubkeys.contains_key(&from), "P1: the failed first spend registers nothing");
-    // assert_eq!(state_root_v03(&st), root_before, "P1: rejected txs leave the root untouched");
+    // assert_eq!(st.balances.get(&from), None, "no sender entry minted");
+    // assert_eq!(st.balances.get(&rcpt), None, "no recipient entry minted");
+    // assert_eq!(st.nonces.get(&from).copied().unwrap_or(0), 0, "no nonce burn");
+    // assert!(!st.pubkeys.contains_key(&from), "the failed first spend registers nothing");
+    // assert_eq!(state_root_v03(&st), root_before, "rejected txs leave the root untouched");
     // facet 2 rejects ATOMICALLY — the sibling 10-atom op applies nothing:
-    // let berr = boutcome.expect_err("P1: a batch carrying a zero-amount op must reject");
+    // let berr = boutcome.expect_err("a batch carrying a zero-amount op must reject");
     // assert!(berr.contains("zero"), "typed zero-amount rejection: {berr}");
-    // assert_eq!(st.balances.get(&payer), Some(&100), "P1: no partial batch application");
-    // assert_eq!(st.balances.get(&rcpt).copied().unwrap_or(0), 0, "P1: the sibling op never applied");
-    // assert_eq!(st.nonces.get(&payer).copied().unwrap_or(0), 0, "P1: no nonce burn for the rejected batch");
+    // assert_eq!(st.balances.get(&payer), Some(&100), "no partial batch application");
+    // assert_eq!(st.balances.get(&rcpt).copied().unwrap_or(0), 0, "the sibling op never applied");
+    // assert_eq!(st.nonces.get(&payer).copied().unwrap_or(0), 0, "no nonce burn for the rejected batch");
 }
 
-// ---------------- candidate policy P2 (ignored until ruled) ----------------
+// ---------------- the chosen policy (ignored: landed, kept for the record) ----------------
 
-/// CANDIDATE POLICY P2: accept zero-amount sends but keep zero-valued
+/// THE CHOSEN POLICY: accept zero-amount sends but keep zero-valued
 /// entries OUT of the state-root leaf set. (**SELECTED by the user ruling of
 /// 2026-11-19** — activation is DEFERRED until the fees/Forks table activates:
 /// the registration fee prices every tx, and this root-semantics change then
@@ -297,7 +298,7 @@ fn policy_p1_reject_zero_amount_sends() {
 /// `#[ignore]`d until that activation lands; the ACTIVE pin carries today's
 /// behavior until then.)
 ///
-/// Expected behavior once P2 is adopted:
+/// Expected behavior once it is adopted:
 /// 1. The zero-amount send itself stays ACCEPTED with today's tx-level
 ///    effects: nonce consumed, first-spend pk registered, the zero entries
 ///    written into the balance map (so repeat sends keep working).
@@ -307,7 +308,7 @@ fn policy_p1_reject_zero_amount_sends() {
 ///    change touches the Balances component only — Locked/Nonce/Escrow/etc.
 ///    leaves are untouched.
 /// 3. THIS IS A ROOT-SEMANTICS CHANGE, not a tx-rule change: the state root
-///    formula is consensus-visible and frozen for replay. Adopting P2
+///    formula is consensus-visible and frozen for replay. Adopting it
 ///    carries the full coordinated-release obligations of any root-formula
 ///    change (spec table update, cross-implementation reconciliation, KAT /
 ///    root-pin refresh, and an explicit answer for HISTORICAL roots — roots
@@ -320,19 +321,19 @@ fn policy_p1_reject_zero_amount_sends() {
 ///    sensitivity assert (2) inverts — removing zero entries would no
 ///    longer move the root.
 #[test]
-fn policy_p2_zero_entries_out_of_the_root_leaf_set() {
+fn policy_zero_entries_out_of_the_root_leaf_set() {
     let pk = keypair(0xC7);
     let from = addr_bytes_of_pk(&pk);
     let rcpt = plain_addr(0x77);
     let miner = plain_addr(0x78);
     let mut st = StateV03::default();
 
-    // the tx-level behavior P2 keeps: accepted, effects committed
+    // the tx-level behavior the policy keeps: accepted, effects committed
     let tx = zero_send(from, 0, rcpt, Some(pk.clone()));
     let outcome = st.advance_block_v03(1, miner, &[tx], 0, &[]);
     assert!(
         outcome.is_ok(),
-        "precondition: the zero-amount send is accepted today AND stays accepted under P2"
+        "precondition: the zero-amount send is accepted today AND stays accepted under the policy"
     );
     assert_eq!(
         st.nonces.get(&from),
@@ -349,7 +350,7 @@ fn policy_p2_zero_entries_out_of_the_root_leaf_set() {
         "precondition: the zero entries exist in the map today"
     );
 
-    // P2 LANDED (batch 34i M2a): the zero entries hold NO leaf — pruning
+    // LANDED: the zero entries hold NO leaf — pruning
     // them leaves the root unchanged
     let root_with = state_root_v03(&st);
     let mut pruned = st.clone();
@@ -358,9 +359,9 @@ fn policy_p2_zero_entries_out_of_the_root_leaf_set() {
     let root_pruned = state_root_v03(&pruned);
     assert_eq!(
         root_with, root_pruned,
-        "P2: zero-valued Balances entries contribute NO leaf to the state root"
+        "zero-valued Balances entries contribute NO leaf to the state root"
     );
-    // the pre-P2 face still witnesses them (the auditor's frozen surface)
+    // the pre-policy face still witnesses them (the auditor's frozen surface)
     assert_ne!(
         state_root_v03_legacy(&st),
         state_root_v03_legacy(&pruned),
@@ -372,6 +373,6 @@ fn policy_p2_zero_entries_out_of_the_root_leaf_set() {
     assert_ne!(
         state_root_v03(&st),
         root_with,
-        "P2: a nonzero balance re-enters the leaf set (the root flips back)"
+        "a nonzero balance re-enters the leaf set (the root flips back)"
     );
 }

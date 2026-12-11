@@ -251,14 +251,14 @@ fn clock_verdict_helpers_and_display() {
 }
 
 // ---------------------------------------------------------------------------
-// 5. snapshot chunking constants (batch 34a) — design-rationale self-checks
+// 5. snapshot chunking constants — design-rationale self-checks
 // ---------------------------------------------------------------------------
 
 #[test]
 fn snapshot_chunk_hex_rides_inside_the_rpc_line_cap() {
     // A chunk request line = JSON wrapper + hex(chunk) = 2x binary + keys
     // (one 64-char chunk_root hex among them). 4 KiB headroom is generous;
-    // if this goes red the chunk size no longer rides the batch-13 line cap
+    // if this goes red the chunk size no longer rides the rpc line cap
     // and the red line is being widened — stop and re-adjudicate.
     let hex_chunk = SNAPSHOT_CHUNK_MAX_BYTES * 2;
     assert!(
@@ -291,9 +291,9 @@ fn snapshot_chunked_face_carries_the_single_shot_face() {
 
 #[test]
 fn snapshot_chunk_capacity_covers_the_projected_envelope() {
-    // Batch 14C measured the 10^5-leaf envelope at 7.05 MiB and linearly
-    // extrapolates the 10^6-leaf envelope to ~64 MiB (INFERRED, batch 33d
-    // §1.4 — not a chain-achieved number). The declared chunk face must
+    // A measured 10^5-leaf envelope is 7.05 MiB, linearly extrapolated to
+    // a ~64 MiB 10^6-leaf envelope (INFERRED projection —
+    // not a chain-achieved number). The declared chunk face must
     // carry that projection with margin.
     let capacity = SNAPSHOT_CHUNK_COUNT_MAX as u64 * SNAPSHOT_CHUNK_MAX_BYTES as u64;
     assert!(

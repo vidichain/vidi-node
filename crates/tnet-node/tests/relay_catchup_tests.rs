@@ -74,16 +74,16 @@ impl Kid {
         if let Some(g) = gossip {
             cmd.arg("--gossip").arg(g);
         } else {
-            // batch 15 M2 follow-up: a node without --gossip would bind the
+            // a node without --gossip would bind the
             // hardcoded 127.0.0.1:9212 default, and two coexisting nodes race
             // it — the loser now exits 2 (fail-fast listeners).
-            // batch 34n 2b-i: the no-consumer case rides `:0` directly.
+            // the no-consumer case rides `:0` directly.
             cmd.arg("--gossip").arg("127.0.0.1:0");
         }
         if let Some(p) = peer {
             cmd.arg("--peer").arg(p);
         }
-        // batch 34n 2b-i: the rpc side always rides `:0` — the caller learns
+        // the rpc side always rides `:0` — the caller learns
         // the real address off the node's own listening line (bind precedes
         // the print; the reserve->drop->spawn window is gone by construction)
         cmd.arg("--rpc").arg("127.0.0.1:0");
@@ -318,7 +318,7 @@ fn header_first_follower_catchup_drill() {
     miner[1] = 0x5a;
     let miner_hex = to_hex(&miner);
 
-    // batch 34n 2b-i: the ordering rides `:0` on both ports and BOTH
+    // the ordering rides `:0` on both ports and BOTH
     // addresses are learned off its own listening lines (bind precedes the
     // print — the learn IS the readiness); the followers' --peer points at
     // the learned gossip below.
@@ -346,7 +346,7 @@ fn header_first_follower_catchup_drill() {
     // follower joins 50 behind: its first sync pull runs genesis-anchored
     // (no trusted header yet — per-block acceptance validates everything),
     // then the header-first gate takes over from its first local tip header.
-    // batch 34n 2b-i: the follower's rpc rides `:0` and is learned; gossip
+    // the follower's rpc rides `:0` and is learned; gossip
     // None rides `:0`; each restart relearns its fresh port.
     let mut fol = Kid { node: None };
     let stdout_f = fol.spawn("follower", &dir_f, None, Some(&gossip_a));
@@ -414,7 +414,7 @@ fn snapshot_replica_tail_replay_drill() {
     miner[1] = 0x5a;
     let miner_hex = to_hex(&miner);
 
-    // batch 34n 2b-i: the ordering rides `:0` on both ports and BOTH
+    // the ordering rides `:0` on both ports and BOTH
     // addresses are learned off its own listening lines; the replicas'
     // --peer points at the learned gossip below.
     let mut src = Kid { node: None };
@@ -477,7 +477,7 @@ fn snapshot_replica_tail_replay_drill() {
         r#"{{"snapshot_apply":{{"envelope":"{envelope}","root":"{root}","anchor":{anchor}}}}}"#
     );
     let mut rep = Kid { node: None };
-    // batch 34n 2b-i: the replica's rpc rides `:0` and is learned; gossip
+    // the replica's rpc rides `:0` and is learned; gossip
     // None rides `:0` (no consumer in the install phase)
     let stdout_r = rep.spawn("ordering", &dir_r, None, None);
     let addr_r = common::wait_listening_port(
@@ -501,7 +501,7 @@ fn snapshot_replica_tail_replay_drill() {
         "installed replica must re-serve a byte-identical envelope"
     );
     rep.kill();
-    // batch 34n 2b-i: the marker-restart rebinds a fresh `:0` port, learned
+    // the marker-restart rebinds a fresh `:0` port, learned
     // anew (no external consumer — only this test dials it)
     let stdout_r2 = rep.spawn("ordering", &dir_r, None, None);
     let addr_r = common::wait_listening_port(
@@ -525,7 +525,7 @@ fn snapshot_replica_tail_replay_drill() {
         r#"{{"snapshot_apply":{{"envelope":"{envelope}","root":"{root}","anchor":{bad_anchor}}}}}"#
     );
     let mut rep_bad = Kid { node: None };
-    // batch 34n 2b-i: the tampered replica's install phase is rpc-only
+    // the tampered replica's install phase is rpc-only
     let stdout_bad = rep_bad.spawn("ordering", &dir_bad, None, None);
     let addr_bad = common::wait_listening_port(
         &stdout_bad,
@@ -580,7 +580,7 @@ fn snapshot_replica_tail_replay_drill() {
         "self-consistent fake anchor installs (detection is the tail binding's job): {applied_fake}"
     );
     rep_bad.kill();
-    // batch 34n 2b-i: the follower re-role rides `:0` (learned anew); its
+    // the follower re-role rides `:0` (learned anew); its
     // --peer is the ordering's LEARNED gossip address
     let stdout_bad2 = rep_bad.spawn("follower", &dir_bad, None, Some(&gossip_a));
     let addr_bad = common::wait_listening_port(

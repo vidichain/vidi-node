@@ -3,8 +3,8 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! Black-box regression pins for the batch-4 panic-DoS audit findings, as
-//! fixed fail-closed in the node (GEN-1/2/3/8 in the genesis binary).
+//! Black-box regression pins for the panic-DoS audit findings, as
+//! fixed fail-closed in the node.
 //!
 //! Every drill runs real node processes over the real wire and asserts the
 //! same contract: hostile or out-of-range input must cost the attacker one
@@ -14,20 +14,20 @@
 //! checked with honest follow-up traffic that must still land.
 //!
 //! Scenarios:
-//! 1. malformed BLKS to a follower uplink (GEN-1): a varint length near
+//! 1. malformed BLKS to a follower uplink: a varint length near
 //!    u64::MAX (the wrap case), a length far beyond the payload, and a huge
 //!    count with a truncated body — the connector thread must ignore each
 //!    one and then still apply an honest batch (tip moves, hash matches).
-//! 2. fork-shaped BLKS (GEN-2): a batch claiming heights [1, 999999] must be
+//! 2. fork-shaped BLKS: a batch claiming heights [1, 999999] must be
 //!    dropped by the height-monotonicity precondition instead of indexing
 //!    the hash vec past its end; the follower keeps its tip and keeps
 //!    accepting honest blocks afterwards.
-//! 3. fast-sync replica OOB probes (GEN-3): a replica installed from a
+//! 3. fast-sync replica OOB probes: a replica installed from a
 //!    snapshot at h=50 and caught up to the tail answers {"block"} probes at
 //!    unheld heights with typed errors, refuses the mining template loudly,
 //!    and stays alive — never an absolute row index into a tail-relative
 //!    vec.
-//! 4. fan-slot release (GEN-8): sixteen gossip peers that complete the
+//! 4. fan-slot release: sixteen gossip peers that complete the
 //!    handshake and then drop abruptly must free their slots — the cap is
 //!    observable while they are open, and a real follower syncs afterwards.
 //! 5. FINDING pin: the {"mine"} verb on a fast-sync replica still slices
@@ -72,7 +72,7 @@ struct Kid {
 }
 
 impl Kid {
-    /// batch 34n 2b-ii: rpc always rides `:0` and the caller learns the real
+    /// rpc always rides `:0` and the caller learns the real
     /// address off the returned stdout path (bind precedes the print — the
     /// learn IS the readiness); gossip None rides `:0` directly, Some passes
     /// an explicit address through.
@@ -94,10 +94,10 @@ impl Kid {
         if let Some(g) = gossip {
             cmd.arg("--gossip").arg(g);
         } else {
-            // batch 15 M2 follow-up: a node without --gossip would bind the
+            // a node without --gossip would bind the
             // hardcoded 127.0.0.1:9212 default, and two coexisting nodes race
             // it (the loser now exits 2, fail-fast listeners).
-            // batch 34n 2b-ii: the no-consumer case rides `:0` directly.
+            // the no-consumer case rides `:0` directly.
             cmd.arg("--gossip").arg("127.0.0.1:0");
         }
         if let Some(p) = peer {
@@ -282,7 +282,7 @@ fn build_block(height: u64, prev: [u8; 32], ts: u64) -> ([u8; 32], Vec<u8>) {
         bits: START_BITS as u8,
         miner,
         state_root: None,
-        // batch 34i M2b: the header's fee face follows the same schedule the
+        // the header's fee face follows the same schedule the
         // node's accept path demands (0 in the legacy era); an empty body
         // burns nothing
         base_fee: common::drill_block_base_fee(height),
@@ -512,21 +512,21 @@ fn fetch_snapshot(addr: &str, height: u64) -> (String, String, Value) {
     (envelope, root, anchor)
 }
 
-// ---------------- scenario 1 (GEN-1): malformed BLKS at a follower uplink ----------------
+// ---------------- scenario 1: malformed BLKS at a follower uplink ----------------
 
 #[test]
 fn malformed_blks_frames_cannot_kill_the_follower_uplink() {
     let _lock = common::FleetLock::acquire("malformed_blks_frames_cannot_kill_the_follower_uplink");
     let dir_f = fresh_dir("dos_blks_fol");
 
-    // batch 34n 2b-ii: the fake ordering is this test's OWN in-process
+    // the fake ordering is this test's OWN in-process
     // endpoint — direct-bind on `:0` (no reserve->drop window at all), the
     // bound socket IS the address.
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake ordering listener");
     let gaddr = listener.local_addr().expect("fake ordering addr").to_string();
 
     // the follower dials OUR listener, so this test is the peer on its uplink.
-    // batch 34n 2b-ii: rpc rides `:0`; the learn IS the readiness gate.
+    // rpc rides `:0`; the learn IS the readiness gate.
     let mut fol = Kid { node: None };
     let stdout_f = fol.spawn("follower", &dir_f, None, Some(&gaddr));
     let addr_f = common::wait_listening_port(
@@ -539,7 +539,7 @@ fn malformed_blks_frames_cannot_kill_the_follower_uplink() {
     let anchor = hex32(&genesis_anchor_hex());
     let (_b1_hash, b1_face) = build_block(1, anchor, now_unix() + 2);
 
-    // hostile frame A (the wrap case, GEN-1's exact shape): one block entry
+    // hostile frame A (the wrap case): one block entry
     // whose length varint is u64::MAX — a naive `pos + len` wraps past usize
     // and the bounds check defeats itself; checked_add must read this as
     // malformed and move on.
@@ -588,7 +588,7 @@ fn malformed_blks_frames_cannot_kill_the_follower_uplink() {
     assert_alive(&mut fol, &addr_f, "after the honest batch landed");
 }
 
-// ---------------- scenario 2 (GEN-2): fork-shaped batch refused, not fatal ----------------
+// ---------------- scenario 2: fork-shaped batch refused, not fatal ----------------
 
 #[test]
 fn fork_shaped_blks_batch_is_dropped_without_panicking_the_follower() {
@@ -596,7 +596,7 @@ fn fork_shaped_blks_batch_is_dropped_without_panicking_the_follower() {
         common::FleetLock::acquire("fork_shaped_blks_batch_is_dropped_without_panicking_the_follower");
     let dir_f = fresh_dir("dos_fork_fol");
 
-    // batch 34n 2b-ii: the fake ordering is this test's OWN in-process
+    // the fake ordering is this test's OWN in-process
     // endpoint — direct-bind on `:0` (no reserve->drop window at all).
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake ordering listener");
     let gaddr = listener.local_addr().expect("fake ordering addr").to_string();
@@ -624,7 +624,7 @@ fn fork_shaped_blks_batch_is_dropped_without_panicking_the_follower() {
         assert_eq!(got, to_hex(hash), "h={hgt}: tip hash must be the block we sent");
     }
 
-    // the fork-shaped garbage (GEN-2's exact shape): a batch claiming to be
+    // the fork-shaped garbage: a batch claiming to be
     // the whole branch from height 1 but carrying heights [1, 999999]. The
     // fork scan compares against the local hash vec — a batch whose claimed
     // heights are not exactly 1..=n must be dropped BEFORE any indexing.
@@ -649,7 +649,7 @@ fn fork_shaped_blks_batch_is_dropped_without_panicking_the_follower() {
     assert_alive(&mut fol, &addr_f, "after the honest h=4 landed");
 }
 
-// ---------------- scenario 3 (GEN-3): fast-sync replica OOB probes ----------------
+// ---------------- scenario 3: fast-sync replica OOB probes ----------------
 
 #[test]
 fn fast_sync_replica_answers_out_of_range_probes_typed() {
@@ -663,7 +663,7 @@ fn fast_sync_replica_answers_out_of_range_probes_typed() {
     let miner_hex = to_hex(&miner);
 
     // ordering mines to the h=50 checkpoint.
-    // batch 34n 2b-ii: the ordering rides `:0` on both ports and BOTH
+    // the ordering rides `:0` on both ports and BOTH
     // addresses are learned off its own listening lines — the replica
     // follower's --peer points at the learned gossip below.
     let mut src = Kid { node: None };
@@ -694,7 +694,7 @@ fn fast_sync_replica_answers_out_of_range_probes_typed() {
         r#"{{"snapshot_apply":{{"envelope":"{envelope}","root":"{root}","anchor":{anchor}}}}}"#
     );
     let mut rep = Kid { node: None };
-    // batch 34n 2b-ii: the replica install phase is rpc-only — rpc rides
+    // the replica install phase is rpc-only — rpc rides
     // `:0` and is learned; gossip None rides `:0` (the re-role spawn below
     // rebinds fresh and its gossip is relearned where it is dialed)
     let stdout_r = rep.spawn("ordering", &dir_r, None, None);
@@ -716,7 +716,7 @@ fn fast_sync_replica_answers_out_of_range_probes_typed() {
     // while its tip reads 55 — exactly the geometry the naive absolute row
     // indexing cannot survive.
     rep.kill();
-    // batch 34n 2b-ii: the follower re-role is the PLAIN class — no external
+    // the follower re-role is the PLAIN class — no external
     // peer points at the replica's rpc, so it takes a fresh `:0` and
     // relearns (shadow, no pin); --peer is the ordering's LEARNED gossip.
     let stdout_r2 = rep.spawn("follower", &dir_r, None, Some(&gossip_a));
@@ -779,7 +779,7 @@ fn fast_sync_replica_answers_out_of_range_probes_typed() {
     //    tail, so restart the replica as a bare ordering (marker reinstall,
     //    tail not yet re-caught): every GET must still come back a typed NAK.
     rep.kill();
-    // batch 34n 2b-ii: the re-role back to a bare ordering binds fresh `:0`
+    // the re-role back to a bare ordering binds fresh `:0`
     // ports and BOTH addresses are relearned — its gossip IS dialed below
     // (the raw GET probes), so it must be learned, not guessed.
     let stdout_r3 = rep.spawn("ordering", &dir_r, None, None);
@@ -843,7 +843,7 @@ fn mine_verb_on_fast_sync_replica_answers_typed_not_panic() {
     let dir_a = fresh_dir("dos_mine_ord");
     let dir_r = fresh_dir("dos_mine_rep");
 
-    // batch 34n 2b-ii: the ordering rides `:0` on both ports and BOTH
+    // the ordering rides `:0` on both ports and BOTH
     // addresses are learned off its own listening lines — the replica
     // follower's --peer points at the learned gossip below.
     let mut miner = [0u8; 33];
@@ -872,10 +872,10 @@ fn mine_verb_on_fast_sync_replica_answers_typed_not_panic() {
         r#"{{"snapshot_apply":{{"envelope":"{envelope}","root":"{root}","anchor":{anchor}}}}}"#
     );
     let mut rep = Kid { node: None };
-    // batch 15 M2 follow-up: src is LIVE and holds gossip_a — a second
+    // src is LIVE and holds gossip_a — a second
     // simultaneous ordering node cannot share that bind (fail-fast would
     // exit 2; the old shape silently went deaf).
-    // batch 34n 2b-ii: the install phase is rpc-only — rpc rides `:0` and
+    // the install phase is rpc-only — rpc rides `:0` and
     // is learned; gossip None rides `:0`.
     let stdout_r = rep.spawn("ordering", &dir_r, None, None);
     let addr_r = common::wait_listening_port(
@@ -890,7 +890,7 @@ fn mine_verb_on_fast_sync_replica_answers_typed_not_panic() {
         "snapshot_apply must succeed: {applied}"
     );
     rep.kill();
-    // batch 34n 2b-ii: the follower re-role is the PLAIN class — fresh `:0`
+    // the follower re-role is the PLAIN class — fresh `:0`
     // rpc, relearned (shadow, no pin); --peer is the learned gossip_a.
     let stdout_r2 = rep.spawn("follower", &dir_r, None, Some(&gossip_a));
     let addr_r = common::wait_listening_port(
@@ -920,7 +920,7 @@ fn mine_verb_on_fast_sync_replica_answers_typed_not_panic() {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     let probed = reader.read_line(&mut line);
-    // 34m: drain to EOF before dropping (client TIME_WAIT doctrine, 34l-fix)
+    // drain to EOF before dropping (client TIME_WAIT doctrine)
     use std::io::Read as _;
     loop {
         let mut sink = [0u8; 4096];
@@ -961,7 +961,7 @@ fn mine_verb_on_fast_sync_replica_answers_typed_not_panic() {
     assert_alive(&mut rep, &addr_r, "after the mine probe");
 }
 
-// ---------------- scenario 5 (GEN-8): fan slots survive mass abrupt drops ----------------
+// ---------------- scenario 5: fan slots survive mass abrupt drops ----------------
 
 #[test]
 fn fan_slots_survive_mass_abrupt_disconnects() {
@@ -969,7 +969,7 @@ fn fan_slots_survive_mass_abrupt_disconnects() {
     let dir_a = fresh_dir("dos_fan_ord");
     let dir_f = fresh_dir("dos_fan_fol");
 
-    // batch 34n 2b-ii: the ordering rides `:0` on both ports and BOTH
+    // the ordering rides `:0` on both ports and BOTH
     // addresses are learned off its own listening lines — the fan-in waves
     // below dial the learned gossip.
     let mut miner = [0u8; 33];
@@ -994,10 +994,10 @@ fn fan_slots_survive_mass_abrupt_disconnects() {
     let chain3 = mine_to(&addr_a, &miner_hex, 1, 3, &mut prev_hex, &mut prev_ts);
     let tip3 = to_hex(&chain3[2]);
 
-    // E8 (batch 8): gossip admission counts ACCEPTED sockets per address
+    // gossip admission counts ACCEPTED sockets per address
     // (cap 4 per IP), so the old sixteen-concurrent-peers shape can no
     // longer exist on loopback — and the per-address refusal probe now
-    // lives in gossip_wiring_tests (drill 5). The GEN-8 intent of THIS test
+    // lives in gossip_wiring_tests (drill 5). The fan-slot intent of THIS test
     // is unchanged and stays here: abrupt mass disconnects must never weld
     // the listener shut. The mass is expressed as WAVES of four: complete
     // the handshake, then vanish abruptly, wave after wave.
@@ -1041,7 +1041,7 @@ fn fan_slots_survive_mass_abrupt_disconnects() {
 
     // the real proof: a genuine follower must connect, sync the chain, and
     // keep following live blocks through a freshly registered slot.
-    // batch 34n 2b-ii: the follower's rpc rides `:0` and is learned; gossip
+    // the follower's rpc rides `:0` and is learned; gossip
     // None rides `:0`; --peer is the ordering's LEARNED gossip.
     let mut fol = Kid { node: None };
     let stdout_f2 = fol.spawn("follower", &dir_f, None, Some(&gossip_a));

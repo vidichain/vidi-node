@@ -754,7 +754,7 @@ fn malformed_unit_shape_rejects_and_requires_fallback() {
     assert!(fallback_required(err));
 }
 
-/// The catch-up window enforces the N-1 formula bindings —
+/// The catch-up window enforces the previous-header formula bindings —
 /// prompt_sha recomputes from the seed and pow_digest matches the
 /// (toks, logits_digest) formula. An honest with_pow chain passes; a unit
 /// with a transplanted prompt_sha, or a pow_digest that still meets the

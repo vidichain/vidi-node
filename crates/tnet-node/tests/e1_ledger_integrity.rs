@@ -3,12 +3,12 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! E1 ledger-integrity drills (34z-9 VLDG face): fsync'd record appends
+//! Ledger-integrity drills (VLDG face): fsync'd record appends
 //! with a height->offset index, torn-tail quarantine, mid-file fail-closed,
 //! and the index-mismatch boot refusal.
 //!
 //! The crash window being drilled is kill-mid-append: a truncated final
-//! RECORD in the binary ledger. The replay contract (34z-9):
+//! RECORD in the binary ledger. The replay contract:
 //!   - a truncated final record -> quarantine the raw tail bytes to
 //!     genesis_ledger.vldg.corrupt, truncate the ledger to the good prefix,
 //!     LOUD log, replay proceeds
@@ -198,7 +198,7 @@ fn build_block(height: u64, tip_hash: &str) -> (String, String) {
         bits: START_BITS as u8,
         miner: miner_addr(0xE1),
         state_root: None,
-        // batch 34i M2b: the header's fee face follows the same schedule the
+        // the header's fee face follows the same schedule the
         // node's accept path demands (0 in the legacy era); an empty body
         // burns nothing
         base_fee: common::drill_block_base_fee(height),
@@ -242,7 +242,7 @@ fn ledger_torn_tail_index_refusal_and_self_heal() {
     let exe = env!("CARGO_BIN_EXE_vidid-genesis");
 
     let dir = unique_temp_dir("ordering");
-    // batch 34n 2b-ii: rpc and gossip both ride `:0` — the old
+    // rpc and gossip both ride `:0` — the old
     // reserve->drop->spawn handoff windows are gone by construction; this
     // drill has no gossip-address consumer, and the phase-3 restart has no
     // same-port consumer either (fresh `:0`, relearned, no pin needed)
@@ -301,7 +301,7 @@ fn ledger_torn_tail_index_refusal_and_self_heal() {
     let mut torn = good_ledger.clone();
     torn.extend_from_slice(torn_tail);
     fs::write(ledger_of(&dir), &torn).unwrap();
-    // index damaged: only one entry survives — under the 34z-9 contract a
+    // index damaged: only one entry survives — under the VLDG contract a
     // present-but-mismatched index REFUSES the boot (fail-closed); the
     // recovery is named in the refusal: delete the .idx and reboot.
     fs::write(idx_of(&dir), &idx_before[..8]).unwrap();
@@ -424,7 +424,7 @@ fn ledger_torn_tail_index_refusal_and_self_heal() {
         "e1: the panic must name the checksum failure: {combined}"
     );
 
-    // (c) R-3: a flipped LENGTH field inside a MID-FILE record. Its decode
+    // (c) a flipped LENGTH field inside a MID-FILE record. Its decode
     // fails "truncated" — the same text a torn FINAL record produces — but
     // the later records are intact. Classification must be structural (a
     // complete record follows), so the boot panics fail-closed instead of
@@ -457,7 +457,7 @@ fn ledger_torn_tail_index_refusal_and_self_heal() {
     assert!(
         combined.contains("a mid-file failure is fail-closed")
             && combined.contains("a complete record decodes at byte"),
-        "e1: the R-3 structural refusal must name the following complete record: {combined}"
+        "e1: the structural refusal must name the following complete record: {combined}"
     );
     assert!(
         !combined.contains("LEDGER TAIL QUARANTINE"),

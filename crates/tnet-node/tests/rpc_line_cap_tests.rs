@@ -3,7 +3,7 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! Batch 13 M2: the node RPC line read is bounded WHILE READING. The E7 cap
+//! The node RPC line read is bounded WHILE READING. The cap
 //! used to be enforced only after `read_line` had already allocated whatever
 //! the peer streamed — a newline-less flow ballooned the buffer before the
 //! check fired. Now a fresh per-line `take(RPC_LINE_MAX_BYTES + 1)` bounds
@@ -53,10 +53,9 @@ impl Kid {
             .arg("ordering")
             .arg("--data")
             .arg(dir)
-            // batch 34n 2b-ii: rpc and gossip both ride `:0` — the old
+            // rpc and gossip both ride `:0` — the old
             // reserve->drop->spawn handoff windows are gone by construction
-            // (this spawn was the batch-16 census's last no-explicit-gossip
-            // ordering; the hardcoded-default race is closed here too).
+            // (the hardcoded-default race is closed here too).
             .arg("--rpc")
             .arg("127.0.0.1:0")
             .arg("--gossip")
@@ -128,7 +127,7 @@ fn rpc_line_cap_bounds_the_read_and_keeps_the_boundary() {
     let dir = std::env::temp_dir().join(format!("rpccap_{}_{}", std::process::id(), uniq));
     std::fs::create_dir_all(&dir).expect("tmp dir");
 
-    // batch 34n 2b-ii: `:0` + learn the real address off the node's own
+    // `:0` + learn the real address off the node's own
     // listening line (the reserve->drop->spawn window is gone)
     let (kid, stdout) = Kid::spawn(&dir);
     let rpc = common::wait_listening_port(
@@ -212,7 +211,7 @@ fn rpc_line_cap_bounds_the_read_and_keeps_the_boundary() {
     );
 
     // ---- probe 4: healthy traffic unaffected — 16 sequential calls answered
-    // (16 SIMULTANEOUS same-IP connections would hit the E7 per-address
+    // (16 SIMULTANEOUS same-IP connections would hit the per-address
     // admission cap, which is design, not this cap) ----
     for i in 0..16 {
         let v = rpc_raw(&rpc, r#"{"tip":null}"#, &format!("seq-{i}"));

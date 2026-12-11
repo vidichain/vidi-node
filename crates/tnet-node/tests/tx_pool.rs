@@ -1,6 +1,6 @@
-//! TX-POOL integration test: the v0.3 node tx entry (T1-node, 2026-11-17).
+//! TX-POOL integration test (2026-11-17).
 //! =========================================================================
-//! G4 method (temp dirs + ephemeral ports + TN_TEST_SKIP_GPU=1, no remote
+//! Self-contained method (temp dirs + ephemeral ports + TN_TEST_SKIP_GPU=1, no remote
 //! machine): one ordering node + one follower on localhost. Choreography:
 //!   1. Ordering node up; follower joins via --peer (connection observed on
 //!      the ordering stdout BEFORE any tx is submitted — MSG_TXS is a push,
@@ -257,7 +257,7 @@ fn tx_pool_rpc_submit_gossip_relay_and_dedupe() {
     let mut kids = Kids::new();
 
     // ---- phase 1: ordering + follower up, follower connected BEFORE submits ----
-    // batch 34n 2a: every listener rides `:0` and the REAL addresses are
+    // every listener rides `:0` and the REAL addresses are
     // learned off the node's own listening lines (bind precedes the print,
     // so the learn is the readiness). The follower's --peer target is the
     // ordering's LEARNED gossip address — spawning order makes it exact.
@@ -293,7 +293,7 @@ fn tx_pool_rpc_submit_gossip_relay_and_dedupe() {
     );
 
     // ---- phase 2: two signed txs submitted via the ordering rpc ----
-    // batch 34k M1: the node's admission fee floor refuses fee=0 txs, so
+    // the node's admission fee floor refuses fee=0 txs, so
     // fleet txs stamp the exact charge off the h=1 schedule face (a fresh
     // node's intake face is FEE_BASE_INITIAL; the shared fixed-point helper
     // absorbs the fee's own varint growth). These txs only ever ride the
@@ -473,7 +473,7 @@ fn tx_pool_rpc_submit_gossip_relay_and_dedupe() {
         "over-cap wire must err: {}",
         over_resp
     );
-    // batch 34i M2b: the old negative here was a nonzero fee leaning on the
+    // the old negative here was a nonzero fee leaning on the
     // compile-time inactive gate, which the flip retires (and a bad-signature
     // tx is not an admission negative — signatures die at apply, admission
     // pools them; a bad version byte cannot even build a sign message). The
@@ -500,7 +500,7 @@ fn tx_pool_rpc_submit_gossip_relay_and_dedupe() {
     println!("txpool: phase 7 done; children stopped by the Drop guard");
 }
 
-// ---- batch 31a: scripted duplicate-submit sequence (Orien methodology —
+// ---- scripted duplicate-submit sequence (the methodology:
 // sequenced attacks over random single shots). Wiring-order fact: the submit
 // rate limiter sits BEFORE the tx_id dedupe, so duplicates consume submit
 // budget; this drill pins the DEDUPE semantics under repetition — the pool
@@ -535,7 +535,7 @@ fn duplicate_submit_sequence_never_mutates_the_pool() {
             first_pk: Some(pk.clone()),
             sig: Vec::new(),
         };
-        // batch 34k M1: stamp the admission floor's exact charge (fresh node
+        // stamp the admission floor's exact charge (fresh node
         // -> the h=1 intake face) BEFORE signing — the fee is preimage input
         t.fee = common::fee_for(tnet_core::v03::FEE_BASE_INITIAL, &t);
         signed_tx(&sk, &pk, &mut t);

@@ -101,8 +101,8 @@ fn counters_saturate_at_u64_max_never_panic_or_wrap() {
     for b in VERIFY_BOUNDS_MS {
         m.observe_verify_ms(b); // buckets 1..=10 finite, 1024 -> overflow
     }
-    m.verify_nominee_dropped(); // batch 23 site: saturates like the rest
-    m.verify_nominee_malformed(); // batch 27 site: same saturation policy
+    m.verify_nominee_dropped(); // saturates like the rest
+    m.verify_nominee_malformed(); // same saturation policy
 
     assert_eq!(m.block_accept_total(), u64::MAX);
     for reason in BlockRejectReason::ALL {
@@ -334,9 +334,9 @@ fn mixed_sequence_ends_at_exact_numbers() {
     m.block_reject(BlockRejectReason::SealFailure); // bad seal in a shaped block
     m.tx_reject(TxRejectReason::Duplicate); // tx_id already pooled
     m.tx_reject(TxRejectReason::PoolCap); // pool at cap
-    // Batch 23: two hits arrive with foreign-nominee verify_rpc strings; the
+    // two hits arrive with foreign-nominee verify_rpc strings; the
     // allowlist gate drops both (the blocks themselves are adjudicated
-    // normally — the drop is not a rejection). Batch 27: one more hit
+    // normally — the drop is not a rejection). One more hit
     // carries a shape-broken nominee; the malformed counter moves instead.
     m.verify_nominee_dropped();
     m.verify_nominee_dropped();
@@ -447,7 +447,7 @@ fn mixed_sequence_ends_at_exact_numbers() {
 }
 
 // ---------------------------------------------------------------------------
-// Verify delegation counter (batch 23): presence, isolation, saturation
+// Verify delegation counter: presence, isolation, saturation
 // ---------------------------------------------------------------------------
 
 #[test]

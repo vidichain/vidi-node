@@ -3,7 +3,7 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! Batch 14 M3: the 30-minute hermetic soak (three nodes, one machine).
+//! The 30-minute hermetic soak (three nodes, one machine).
 //!
 //! ```text
 //! cargo test --release -p tnet-node --test soak30_drill soak30_run_a -- --ignored --exact --nocapture
@@ -21,7 +21,7 @@
 //!             degraded-mines exactly MAX_REORG_DEPTH = 20 blocks; the
 //!             ordering then comes up and the authority override reorgs the
 //!             follower onto the honest chain (depth exactly 20, applied —
-//!             the batch-13 boundary shape) inside the first minute.
+//!             the boundary shape) inside the first minute.
 //!   phase 1 — continuous mining at ~2 blocks/s (400 ms pacing) with events
 //!             keyed by block height: an exact-integer SEND every 100 blocks
 //!             (alternating recipients), a full SEAL_RUN_MAX seal release
@@ -79,7 +79,7 @@ struct Kid {
 }
 
 impl Kid {
-    /// batch 34n 2b-ii: the rpc address STAYS a parameter — the phase-2
+    /// the rpc address STAYS a parameter — the phase-2
     /// ord-2 restart is a SAME-PORT restart (fc8 class): the follower is
     /// still alive dialing the ordering's held gossip address, and every
     /// later phase keeps using rpc_o, so the respawn rebinds the LEARNED
@@ -96,10 +96,10 @@ impl Kid {
         if let Some(g) = gossip {
             cmd.arg("--gossip").arg(g);
         } else {
-            // batch 15 M2 follow-up: a node without --gossip would bind the
+            // a node without --gossip would bind the
             // hardcoded 127.0.0.1:9212 default, and two coexisting nodes race
             // it (the loser now exits 2, fail-fast listeners).
-            // batch 34n 2b-ii: the no-consumer case rides `:0` directly.
+            // the no-consumer case rides `:0` directly.
             cmd.arg("--gossip").arg("127.0.0.1:0");
         }
         if let Some(p) = peer { cmd.arg("--peer").arg(p); }
@@ -264,7 +264,7 @@ fn mine_one(
             .try_into()
             .expect("33B"),
         state_root: tpl.get("state_root").and_then(Value::as_str).map(hex32),
-        // batch 34i M2b: echo the template's fee face
+        // echo the template's fee face
         base_fee: tpl.get("base_fee").and_then(Value::as_u64).unwrap_or(0),
         fee_burned: tpl.get("fee_burned").and_then(Value::as_u64).unwrap_or(0),
     };
@@ -309,7 +309,7 @@ fn make_seal(sk: &[u8], pk: &[u8], miner: &[u8; 33], range: &BTreeMap<u64, [u8; 
     seal
 }
 
-/// Exact-integer signed SEND. 34k M1: `landing_h` stamps the fee for that
+/// Exact-integer signed SEND. `landing_h` stamps the fee for that
 /// height's schedule demand BEFORE signing (the fee is preimage input; the
 /// admission floor at tip h-1 prices the same base, so the stamp clears both
 /// the door and the landing charge exactly — zero tip).
@@ -429,15 +429,16 @@ fn soak(role_rotation: u32) {
         std::fs::create_dir_all(d).expect("node dir");
     }
 
-    // batch 34n 2b-ii PRE-KNOWN PEER ADDRESS exemption: gossip_o keeps its
+    // PRE-KNOWN PEER ADDRESS exemption: gossip_o keeps its
     // HELD reservation — the FOLLOWER spawns FIRST (phase 0) with --peer
     // already pointing at this address while the ordering does not exist yet
     // (that IS the degraded-mode setup), and the held reservation guards the
     // address across the degraded-mining phase. `:0`+learn cannot express
-    // this. 34p: the guard is released right before the ordering spawns —
+    // this. The guard is released right before the ordering spawns —
     // holding it through the spawn makes the ordering's own bind of gossip_o
-    // collide with the test's hold (10048, deterministic; first soak run
-    // after the migration caught it). The ord-2 restart rebinds this same
+    // collide with the test's hold (bind-in-use error 10048, deterministic;
+    // the first soak run after the migration caught it). The ord-2 restart
+    // rebinds this same
     // address explicitly (same-port restart; the live follower dials it).
     // All RPC ports ride `:0` and are learned off each node's stdout.
     let guard_gos_o = common::reserve_port();
@@ -466,7 +467,7 @@ fn soak(role_rotation: u32) {
             bits: tnet_core::START_BITS as u8,
             miner: synth_addr(0xD3),
             state_root: None,
-            // batch 34i M2b: the direct degraded build still owes the REAL
+            // the direct degraded build still owes the REAL
             // schedule demand for its height (replay checks it)
             base_fee: common::drill_block_base_fee(h),
             fee_burned: 0,
@@ -498,9 +499,9 @@ fn soak(role_rotation: u32) {
         prev.copy_from_slice(&hex32(&thash));
     }
     let mut ord = Kid::default();
-    // batch 34n 2b-ii: the ordering's rpc rides `:0` and the address is
+    // the ordering's rpc rides `:0` and the address is
     // learned; its gossip is the PRE-KNOWN peer address (exemption above).
-    // 34p: release the held reservation HERE, immediately before the spawn —
+    // Release the held reservation HERE, immediately before the spawn —
     // the drop→bind window is the exemption's known residual race, so it is
     // kept minimal.
     drop(guard_gos_o);
@@ -520,7 +521,7 @@ fn soak(role_rotation: u32) {
         bits: tnet_core::START_BITS as u8,
         miner: m_addr,
         state_root: None,
-        // batch 34i M2b: h=1 carries the schedule's activation demand
+        // h=1 carries the schedule's activation demand
         base_fee: common::drill_block_base_fee(1),
         fee_burned: 0,
     };
@@ -561,7 +562,7 @@ fn soak(role_rotation: u32) {
     let mut nonce_m: u64 = 0;
     let mut seals_done: u64 = 0;
     let mut replica_joined = false;
-    // batch 34n 2b-ii: the replica's rpc address is learned fresh at every
+    // the replica's rpc address is learned fresh at every
     // replica spawn (install + follower re-role — each is a fresh `:0`);
     // hoisted here because the post-join phases all dial it.
     let mut rpc_r = String::new();
@@ -569,7 +570,7 @@ fn soak(role_rotation: u32) {
     let mining_started = Instant::now();
     let mut h: u64 = 1;
     let mut last_report = Instant::now();
-    // 34k M1: the running Σ of the stamped send fees — each stamped fee IS
+    // the running Σ of the stamped send fees — each stamped fee IS
     // the exact burn of its landing block (zero tip), and the sender M is
     // also the miner of every block here, so the balance identity carries
     // the whole fee as burn
@@ -601,7 +602,7 @@ fn soak(role_rotation: u32) {
             // checkpoint heights.
             let to = if (h / 100).is_multiple_of(2) { r1 } else { r2 };
             let t = signed_send(&m_sk, &m_pk, nonce_m, to, 1_000_000 + h, nonce_m == 0, h);
-            // 34k M1: the stamped fee IS the exact charge at h (zero tip —
+            // the stamped fee IS the exact charge at h (zero tip —
             // M mines this block too), so the burn ledger accumulates t.fee
             burned_total += t.fee;
             // the pinned prefix comes from the node's mempool: submit first
@@ -654,7 +655,7 @@ fn soak(role_rotation: u32) {
             // ordering-mode process on the machine (v5 evidence: the twin
             // run's rep-install held 9212, this one died WSAEADDRINUSE 10048
             // inside rep-install-err.log — caught by the log-hygiene scan).
-            // batch 34n 2b-ii: the replica install phase is rpc-only and its
+            // the replica install phase is rpc-only and its
             // gossip has NO external consumer (checked per dispatch) — the
             // PLAIN class: fresh `:0` on both ports, rpc learned below; the
             // follower re-role and later re-roles likewise relearn fresh.
@@ -678,7 +679,7 @@ fn soak(role_rotation: u32) {
                 "replica install: {applied}"
             );
             rep.kill();
-            // batch 34n 2b-ii: the follower re-role is the PLAIN class —
+            // the follower re-role is the PLAIN class —
             // fresh `:0` rpc, relearned (no external peer points at the
             // replica's rpc); --peer is the ordering's pre-known gossip.
             let (rep_out2, rep_err2) =
@@ -761,7 +762,7 @@ fn soak(role_rotation: u32) {
 
     // ---- phase 2: mid-run restarts ----
     // follower hard-kill + respawn (catches up over gossip).
-    // batch 34n 2b-ii: the follower restart is the PLAIN class — no external
+    // the follower restart is the PLAIN class — no external
     // peer points at the follower's rpc, so it takes a fresh `:0` and
     // relearns (shadow, no pin); --peer stays the pre-known gossip address.
     fol.kill();
@@ -786,7 +787,7 @@ fn soak(role_rotation: u32) {
     println!("soak{}: follower restarted and caught up to h={mined_blocks}", role_rotation);
 
     // ordering graceful-kill + respawn on the same data dir (ledger replay + WAL).
-    // batch 34n 2b-ii: SAME-PORT restart (fc8 class) — the follower is still
+    // SAME-PORT restart (fc8 class) — the follower is still
     // alive dialing gossip_o, and every later phase keeps using rpc_o, so
     // the respawn rebinds the LEARNED rpc + the pre-known gossip explicitly
     // (wait_port_closed above pins the old port's release first). The
@@ -850,7 +851,7 @@ fn soak(role_rotation: u32) {
     }
 
     // conservation off the RPC surface: the miner's balance + outstanding
-    // escrow == released-by-seals minus sends minus burned fees (34k M1:
+    // escrow == released-by-seals minus sends minus burned fees (
     // every send carries its exact landing charge — zero tip, and M mines
     // the consuming block, so the fee leaves M's balance as pure burn),
     // asserted to the atom.
@@ -899,7 +900,7 @@ fn soak(role_rotation: u32) {
     );
 
     // the replica's own snapshot face: a caught-up fast-sync replica holds no
-    // pre-snapshot rows, so it honestly REFUSES h=100 (the batch-13 fix for
+    // pre-snapshot rows, so it honestly REFUSES h=100 (the fix for
     // the old branch that mis-served the tip state at the snapshot height).
     // What it must serve is its own tip — and that serve must carry the same
     // state_root as the ordering node's serve at the same height.
@@ -948,7 +949,7 @@ fn u64f(v: &Value, k: &str) -> u64 {
     v.get(k).and_then(Value::as_u64).unwrap_or_else(|| panic!("{k} missing: {v}"))
 }
 
-/// Batch 15 sub-A: real workingset sampling on Windows — `tasklist` CSV rows
+/// Real workingset sampling on Windows — `tasklist` CSV rows
 /// for every vidid-genesis.exe on the machine, summed. Both soak runs execute
 /// in parallel in one process, so the number is machine-level (both fleets
 /// interleaved); recorded as such in the COMPLETE block.

@@ -169,7 +169,7 @@ fn empty_state_minimal_tree_and_root_bit_identical() {
 
 /// Full-component synthetic state: root equality is the bit-consistency gate;
 /// per-component leaf spot checks pin every tag's key/value encoding.
-/// GEN-7 P2 (batch 34i M2a): a3's balance is ZERO — its leaf is EXCLUDED
+/// a3's balance is ZERO — its leaf is EXCLUDED
 /// (the live root has 22 leaves, not the legacy 23).
 #[test]
 fn synthetic_state_root_bit_identical_and_leaves_match_encodings() {
@@ -199,11 +199,11 @@ fn synthetic_state_root_bit_identical_and_leaves_match_encodings() {
         balance_leaf(&a1, 1_000)
     );
 
-    // GEN-7 P2: the zero balance is UNPROVABLE — no leaf, no index
+    // the zero balance is UNPROVABLE — no leaf, no index
     assert_eq!(
         account_leaf_index(&st, AccountField::Balance, &a3),
         None,
-        "a zero balance is not a holding (P2)"
+        "a zero balance is not a holding"
     );
     // and the two faces genuinely differ on this state (explicit P2 pin)
     assert_ne!(state_root_v03(&st), state_root_v03_legacy(&st));
@@ -349,7 +349,7 @@ fn every_account_proof_roundtrips() {
     let cases = [
         (AccountField::Balance, a1),
         (AccountField::Balance, a2),
-        // GEN-7 P2: a3's ZERO balance is deliberately absent from the list —
+        // a3's ZERO balance is deliberately absent from the list —
         // pinned separately below (no leaf, no index, no proof)
         (AccountField::Locked, a1),
         (AccountField::Locked, a3),

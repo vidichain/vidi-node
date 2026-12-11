@@ -3,7 +3,7 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! D3 verification-cone INTEGRATION drill (batch 10): snapshot anchor + BLKS
+//! Verification-cone INTEGRATION drill: snapshot anchor + BLKS
 //! tail catch-up + fork-choice reorg, combined, real processes, real wire.
 //!
 //! The unit surfaces are already pinned elsewhere (`cone_tests.rs` for the

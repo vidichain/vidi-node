@@ -3,21 +3,21 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! Batch 34a T6: the chunked-snapshot E2E drill over a REAL chain.
+//! The chunked-snapshot E2E drill over a REAL chain.
 //!
 //! Choreography: an ordering node mines a real chain to the h=50 checkpoint
 //! -> the chunked serve face returns the manifest / transfer anchor of the
 //! REAL checkpoint state, anchor-identical to the single-shot face -> a
-//! fresh replica stages and commits the real transfer (E2: a
+//! fresh replica stages and commits the real transfer (a
 //! wrong-chunk_root first put is refused before anything lands on disk) -> a
 //! second replica crashes between staging and commit, restarts, resumes from
 //! status and installs the same checkpoint -> the source mines ahead; the
 //! fast-synced replica catches the tail up over gossip (tip hash equality,
 //! proving the marker's anchor bound the tail correctly) -> with rows now
 //! held, the staging gates refuse put AND commit with "chain not empty"
-//! (I5, the third one-install gate, exercised on the live face) -> the old
+//! (the third one-install gate, exercised on the live face) -> the old
 //! single-shot face re-serves the checkpoint byte-identically across both
-//! nodes (I6). Timings are printed for the report (measured, not estimated).
+//! nodes. Timings are printed for the report (measured, not estimated).
 
 mod common;
 
@@ -68,16 +68,16 @@ impl Kid {
         if let Some(g) = gossip {
             cmd.arg("--gossip").arg(g);
         } else {
-            // batch 15 M2 follow-up: a node without --gossip would bind the
+            // a node without --gossip would bind the
             // hardcoded default and two coexisting nodes race it.
-            // batch 34n 2b-i: the no-consumer case rides `:0` directly, for
+            // the no-consumer case rides `:0` directly, for
             // both ordering and follower spawns.
             cmd.arg("--gossip").arg("127.0.0.1:0");
         }
         if let Some(p) = peer {
             cmd.arg("--peer").arg(p);
         }
-        // batch 34n 2b-i: the rpc side always rides `:0` — the caller learns
+        // the rpc side always rides `:0` — the caller learns
         // the real address off the node's own listening line (bind precedes
         // the print; the reserve->drop->spawn window is gone by construction)
         cmd.arg("--rpc").arg("127.0.0.1:0");
@@ -308,7 +308,7 @@ fn chunked_snapshot_e2e_drill() {
     let dir_b = fresh_dir("e2echunk", uniq);
     let dir_c = fresh_dir("e2eresume", uniq);
 
-    // batch 34n 2b-i: the source rides `:0` on both ports and BOTH addresses
+    // the source rides `:0` on both ports and BOTH addresses
     // are learned off its own listening lines (bind precedes the print — the
     // learn IS the readiness). the gossip address has a real consumer below
     // (the rep_c follower's `--peer`), so it must be learned, not guessed.
@@ -368,8 +368,8 @@ fn chunked_snapshot_e2e_drill() {
     assert_eq!(chunk0["snapshot_chunk"]["ok"].as_bool(), Some(true), "chunk 0: {chunk0}");
     let chunk0_hex = chunk0["snapshot_chunk"]["chunk"].as_str().expect("chunk").to_string();
 
-    // ---- replica B: E2 probe, then the honest chunked install ----
-    // batch 34n 2b-i: the replica's rpc rides `:0` and is learned off its
+    // ---- replica B: wrong-root probe, then the honest chunked install ----
+    // the replica's rpc rides `:0` and is learned off its
     // own listening line; its gossip listener has no consumer (None rides
     // `:0`)
     let mut rep_b = Kid { node: None };
@@ -400,14 +400,14 @@ fn chunked_snapshot_e2e_drill() {
     assert_eq!(
         r["snapshot_chunk_put"]["ok"].as_bool(),
         Some(false),
-        "E2: wrong-chunk_root first put must refuse: {r}"
+        "wrong-chunk_root first put must refuse: {r}"
     );
     assert!(
         r["snapshot_chunk_put"]["err"]
             .as_str()
             .unwrap_or("")
             .contains("does not bind to chunk_root"),
-        "E2 refusal must cite the binding: {r}"
+        "the wrong-root refusal must cite the binding: {r}"
     );
     assert!(
         !dir_b.join("snapshot_parts").exists(),
@@ -421,7 +421,7 @@ fn chunked_snapshot_e2e_drill() {
         ),
     );
     assert_eq!(r["snapshot_chunk_put"]["ok"].as_bool(), Some(true), "honest put: {r}");
-    // 34zA2 R-2 (swap-root): a fully self-consistent anchor triple whose
+    // swap-root probe: a fully self-consistent anchor triple whose
     // HEADER commits a different state_root must be refused — the envelope
     // root is not what the anchor header promises. Before the fix the anchor
     // header's root was never compared, so this installed.
@@ -452,14 +452,14 @@ fn chunked_snapshot_e2e_drill() {
     assert_eq!(
         r["snapshot_chunk_commit"]["ok"].as_bool(),
         Some(false),
-        "R-2: swap-root anchor must refuse: {r}"
+        "swap-root anchor must refuse: {r}"
     );
     assert!(
         r["snapshot_chunk_commit"]["err"]
             .as_str()
             .unwrap_or("")
             .contains("state_root"),
-        "R-2 refusal must name the root binding: {r}"
+        "the swap-root refusal must name the root binding: {r}"
     );
     let r = rpc_raw(
         &addr_b,
@@ -487,7 +487,7 @@ fn chunked_snapshot_e2e_drill() {
     let _ = std::fs::remove_dir_all(&dir_b);
 
     // ---- replica C: crash between staging and commit, resume, install ----
-    // batch 34n 2b-i: each spawn rides `:0` and learns its fresh port anew
+    // each spawn rides `:0` and learns its fresh port anew
     let mut rep_c = Kid { node: None };
     let stdout_c = rep_c.spawn("ordering", &dir_c, None, None);
     let addr_c = common::wait_listening_port(
@@ -555,7 +555,7 @@ fn chunked_snapshot_e2e_drill() {
     assert_eq!(a_tip, 60, "source tip");
     let t2 = Instant::now();
     rep_c.kill();
-    // batch 34n 2b-i: the follower rides `:0` on rpc (learned anew) and its
+    // the follower rides `:0` on rpc (learned anew) and its
     // `--peer` is the source's LEARNED gossip address
     let stdout_c3 = rep_c.spawn("follower", &dir_c, None, Some(&gossip_a));
     let addr_c = common::wait_listening_port(

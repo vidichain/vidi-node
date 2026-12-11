@@ -54,7 +54,7 @@
 //!             stake share, no third sink), recipient balances exact, and
 //!             the account state byte-identical across both processes.
 //!
-//! KNOWN EXCLUSION (batch-8 finding, measured 2026-11-19): the caught-up tail
+//! KNOWN EXCLUSION (measured 2026-11-19): the caught-up tail
 //! [51..=tip] must stay SEAL-FREE. A seal riding a tail block FAILS the
 //! replica's catch-up replay fail-closed — with the snapshot at h=50 and a
 //! seal over [1..=32] riding h=53, the replica died at startup with

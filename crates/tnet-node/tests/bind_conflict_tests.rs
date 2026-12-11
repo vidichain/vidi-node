@@ -3,10 +3,10 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! Batch 15 M2: a node whose rpc or gossip port is already taken must exit
+//! A node whose rpc or gossip port is already taken must exit
 //! non-zero with a typed line — never "alive but deaf".
 //!
-//! The batch-14 soak measured the old gossip shape (bind `expect` inside the
+//! An earlier soak measured the old gossip shape (bind `expect` inside the
 //! spawned thread): an occupied port panicked only the thread and the process
 //! kept serving without its listener — a crippled node that looks healthy in
 //! every other respect. Both listeners now bind on the MAIN thread and exit(2)
@@ -113,10 +113,10 @@ fn gossip_port_occupied_exits_typed_2() {
 
 #[test]
 fn missing_gossip_flag_warns_exactly_once_and_runs() {
-    // batch 17 M3: ordering WITHOUT --gossip falls back to the hardcoded
+    // ordering WITHOUT --gossip falls back to the hardcoded
     // 9212 default — allowed (single-machine), but it must print EXACTLY ONE
     // explicit warning line and the node must come up normally (the warning
-    // was previously only evidenced in bind_conflict_v15.txt; now it is a
+    // was previously only evidenced in a manual capture file; now it is a
     // pinned test).
     let dir = std::env::temp_dir().join(format!(
         "bindconflict_warn_{}_{}",
@@ -178,10 +178,10 @@ fn missing_gossip_flag_warns_exactly_once_and_runs() {
 
 #[test]
 fn explicit_gossip_flag_never_warns() {
-    // batch 19 M2: the negative half of the batch-17 pin. With an explicit
+    // the negative half of the missing-flag pin. With an explicit
     // --gossip on free ports the fallback warning must not appear at all —
     // the warning is printed before the listeners bind on the main thread
-    // (batch 15 shape), so by the time rpc accepts a connection its presence
+    // (the bind shape above), so by the time rpc accepts a connection its presence
     // or absence in stderr is already settled.
     let dir = std::env::temp_dir().join(format!(
         "bindconflict_nowarn_{}_{}",

@@ -3,8 +3,8 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! Vouch receive face drill (batch 34u-2a). =========================================================================
-//! G4 method (temp dir + ephemeral ports + TN_TEST_SKIP_GPU=1): one ordering
+//! Vouch receive face drill. =========================================================================
+//! Self-contained method (temp dir + ephemeral ports + TN_TEST_SKIP_GPU=1): one ordering
 //! node on localhost. With `VOUCH_ACTIVATION_HEIGHT=None` the `{"vouch"}`
 //! verb must be fail-closed at EVERY height — and the gate must precede ALL
 //! decode work: a perfectly signed, perfectly encoded vouch face, garbage
@@ -105,7 +105,7 @@ impl Drop for Kids {
 }
 
 /// One JSON-line rpc call: connect, write one line, read one line back,
-/// drain to EOF (34m doctrine).
+/// drain to EOF (the drain doctrine).
 fn rpc_call(addr: &str, request: &str) -> Value {
     let stream =
         TcpStream::connect(addr).unwrap_or_else(|e| panic!("connect node rpc {}: {}", addr, e));

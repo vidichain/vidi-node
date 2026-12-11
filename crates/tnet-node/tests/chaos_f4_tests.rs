@@ -3,7 +3,7 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! Batch-9 lane A, F4 chaos extension (tests only — zero src changes): four
+//! F4 chaos extension (tests only — zero src changes): four
 //! chaos dimensions layered on the hermetic fleet base, each converging on the
 //! same invariants — the chain does not fork (every node lands on the same tip
 //! height AND hash), a restarted node catches up, and the conservation ledger
@@ -41,7 +41,7 @@
 //! lands cleanly — the externally observable half of clock-offset chaos.
 //!
 //! Drill 4 — bad-frame session recovery (the stateful complement of the
-//! fuzz_c8 single-frame drills): ONE gossip session that takes damage and
+//! single-frame fuzz drills): ONE gossip session that takes damage and
 //! must keep serving on the same socket. A GET frame dribbled across three
 //! TCP writes (a half-frame that stays open) must be reassembled and served;
 //! a garbage-payload GET must NAK typed ("height beyond tip") and a

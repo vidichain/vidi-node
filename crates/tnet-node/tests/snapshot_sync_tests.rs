@@ -67,13 +67,13 @@ impl Kid {
         if let Some(g) = gossip {
             cmd.arg("--gossip").arg(g);
         } else {
-            // batch 15 M2 follow-up: an ordering node without --gossip would
+            // an ordering node without --gossip would
             // bind the hardcoded 127.0.0.1:9212 default, and two coexisting
             // nodes race it — the loser now exits 2 (fail-fast listeners).
-            // batch 34n 2b-i: the no-consumer case rides `:0` directly.
+            // the no-consumer case rides `:0` directly.
             cmd.arg("--gossip").arg("127.0.0.1:0");
         }
-        // batch 34n 2b-i: the rpc side always rides `:0` — the caller learns
+        // the rpc side always rides `:0` — the caller learns
         // the real address off the node's own listening line (bind precedes
         // the print; the reserve->drop->spawn window is gone by construction)
         cmd.arg("--rpc").arg("127.0.0.1:0");
@@ -254,7 +254,7 @@ fn snapshot_sync_replica_drill() {
     std::fs::create_dir_all(&dir_a).expect("source data dir");
     std::fs::create_dir_all(&dir_b).expect("replica data dir");
 
-    // batch 34n 2b-i: rpc rides `:0` and the address is learned off the
+    // rpc rides `:0` and the address is learned off the
     // node's own listening line (the learn IS the readiness); this fleet
     // has no gossip-address consumer, so gossip rides `:0` via None
     let mut src = Kid { node: None };
@@ -538,7 +538,7 @@ fn snapshot_sync_replica_drill() {
         "double install must refuse: {r}"
     );
 
-    // ---- batch 31a scripted sequence: a hostile apply AFTER the install
+    // ---- scripted sequence: a hostile apply AFTER the install
     //      must refuse and leave the installed marker byte-identical (the
     //      refusal rides the one-install rule, never a corruption-driven
     //      rewrite), with the original snapshot still served byte-identical
@@ -674,7 +674,7 @@ fn snapshot_sync_replica_drill() {
 
 #[test]
 fn chunked_transfer_audit_regressions() {
-    // Batch 34a audit regressions, through the REAL rpc face:
+    // Audit regressions, through the REAL rpc face:
     // P0 — a put with total=0 (or an out-of-range index) is a typed
     //      refusal, never a panic, and the node keeps answering.
     // P1 — an honestly-served envelope staged under a RELABELED height
@@ -692,7 +692,7 @@ fn chunked_transfer_audit_regressions() {
     std::fs::create_dir_all(&dir_a).expect("source data dir");
     std::fs::create_dir_all(&dir_b).expect("replica data dir");
 
-    // batch 34n 2b-i: rpc rides `:0` and the address is learned off the
+    // rpc rides `:0` and the address is learned off the
     // node's own listening line; no gossip-address consumer, gossip None
     let mut src = Kid { node: None };
     let stdout_a = src.spawn(&dir_a, None);
@@ -911,10 +911,10 @@ fn chunked_transfer_audit_regressions() {
     );
 }
 
-// ---------------- batch 34a T5: the rest of the 33e matrix ----------------
+// ---------------- the rest of the synthetic-state matrix ----------------
 //
 // These tests need a MULTI-CHUNK transfer, which the honest testnet state
-// (a few KB) cannot produce — batch 14C's synthetic-state technique instead:
+// (a few KB) cannot produce — the synthetic-state technique instead:
 // build a fully valid VSNAP1 envelope over a synthetic state test-side and
 // feed it through the real put/commit/apply faces. The staging faces accept
 // any self-consistent binding by design (the trust boundary is the header
@@ -1043,7 +1043,7 @@ fn chunked_install_marker_bytes_equal_single_shot() {
     let total = chunks.len() as u64;
 
     // replica A: the chunked path — every chunk staged, then commit
-    // batch 34n 2b-i: rpc rides `:0`, address learned off the listening line
+    // rpc rides `:0`, address learned off the listening line
     let dir_a = std::env::temp_dir().join(format!("chunki1_{uniq}"));
     std::fs::create_dir_all(&dir_a).expect("chunked replica dir");
     let mut a = Kid { node: None };
@@ -1141,7 +1141,7 @@ fn chunked_resume_crash_tamper_and_gates() {
     let total = chunks.len() as u64;
     let mf = manifest_json(&manifest);
 
-    // batch 34n 2b-i: rpc rides `:0`, address learned off the listening line
+    // rpc rides `:0`, address learned off the listening line
     let mut rep = Kid { node: None };
     let stdout_r = rep.spawn(&dir, None);
     let addr = common::wait_listening_port(
@@ -1387,7 +1387,7 @@ fn chunked_quota_and_ttl_hygiene() {
         .as_nanos();
     let dir = std::env::temp_dir().join(format!("chunkq_{uniq}"));
     std::fs::create_dir_all(&dir).expect("replica dir");
-    // batch 34n 2b-i: rpc rides `:0`, address learned off the listening line
+    // rpc rides `:0`, address learned off the listening line
     let mut rep = Kid { node: None };
     let stdout_q = rep.spawn(&dir, None);
     let addr = common::wait_listening_port(
@@ -1497,7 +1497,7 @@ fn chunked_quota_and_ttl_hygiene() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Batch 34f (F2) marker-atomicity drill — REAL processes, not unit mocks:
+/// Marker-atomicity drill — REAL processes, not unit mocks:
 /// (a) NEGATIVE CONTROL pinning today's behavior: a zero-byte marker at the
 ///     final path makes boot fail LOUDLY (parse panic) — the node never
 ///     silently treats garbage as "no marker";
@@ -1518,7 +1518,7 @@ fn marker_atomicity_drill() {
     let dir_a = std::env::temp_dir().join(format!("markerzero_{uniq}"));
     std::fs::create_dir_all(&dir_a).expect("data dir");
     std::fs::write(dir_a.join("snapshot_state.json"), b"").expect("zero-byte marker");
-    // batch 34n 2b-i: this probe ASSERTS a startup failure, so it needs no
+    // this probe ASSERTS a startup failure, so it needs no
     // learned address at all — the reserve section is gone and `--gossip`
     // rides the `:0` literal
     let stderr_path = dir_a.join("probe-stderr.log");
@@ -1562,7 +1562,7 @@ fn marker_atomicity_drill() {
     std::fs::write(dir_b.join("snapshot_state.tmp"), b"torn bytes from a dead process")
         .expect("crash residue");
 
-    // batch 34n 2b-i: rpc rides `:0`, address learned off the listening line
+    // rpc rides `:0`, address learned off the listening line
     let mut rep = Kid { node: None };
     let stdout_m = rep.spawn(&dir_b, None);
     let addr = common::wait_listening_port(

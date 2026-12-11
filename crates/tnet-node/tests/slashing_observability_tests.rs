@@ -3,7 +3,7 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! N-1 slashing observability drill (batch 11): a cross-block double-seal
+//! Slashing observability drill: a cross-block double-seal
 //! confiscation must be (a) logged on the live accept path — the in-block
 //! evidence path has logged since the 2026-11-18 incident, the cross-block
 //! path was silent until now — (b) visible in {"status"} as derived
@@ -56,10 +56,10 @@ impl Kid {
             .arg(dir)
             .arg("--rpc")
             .arg(rpc);
-        // batch 15 M2 follow-up: every ordering node binds a gossip socket;
+        // every ordering node binds a gossip socket;
         // without an explicit --gossip two coexisting nodes race the hardcoded
         // 127.0.0.1:9212 default and the loser now exits 2 (fail-fast).
-        // batch 34n 2b-i: the gossip side also rides `:0` — the old
+        // the gossip side also rides `:0` — the old
         // reserve->drop->spawn handoff window is gone by construction, and
         // this drill never needs the gossip address (no peer, no consumer).
         cmd.arg("--gossip").arg("127.0.0.1:0");
@@ -173,7 +173,7 @@ fn mine_with_seals(
     .try_into()
     .expect("33B");
     let ts = *prev_ts + 1;
-    // batch 34i M2b: the template carries the schedule's demand and the
+    // the template carries the schedule's demand and the
     // header's fee_burned claim — echo both into the assembled header
     let base_fee = tpl.get("base_fee").and_then(Value::as_u64).unwrap_or(0);
     let fee_burned = tpl.get("fee_burned").and_then(Value::as_u64).unwrap_or(0);
@@ -238,7 +238,7 @@ fn make_seal(
 }
 
 #[test]
-#[allow(unused_assignments)] // keep: 循环携带态末轮存储固有,34zP123(函数级:表达式属性 E0658 不达)
+#[allow(unused_assignments)] // keep: the final loop iteration's carried store is inherent (a function-level attribute cannot reach expression position)
 fn cross_block_double_seal_is_logged_counted_and_restart_consistent() {
     let _fleet = common::FleetLock::acquire("slashing_observability");
     let seed_m: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(71).wrapping_add(17));
@@ -253,7 +253,7 @@ fn cross_block_double_seal_is_logged_counted_and_restart_consistent() {
     let dir = std::env::temp_dir().join(format!("slashobs_{}_{}", std::process::id(), uniq));
     std::fs::create_dir_all(&dir).expect("tmp dir");
 
-    // batch 34n 2b-i: `:0` + learn the real address off the node's own
+    // `:0` + learn the real address off the node's own
     // listening line (bind precedes the print — the learn IS the readiness;
     // the reserve->drop->spawn window is gone by construction)
     let mut ord = Kid::default();
@@ -313,7 +313,7 @@ fn cross_block_double_seal_is_logged_counted_and_restart_consistent() {
             .cloned()
             .expect("plain template");
         let ts = prev_ts + 1;
-        // batch 34i M2b: the template carries the schedule's demand and the
+        // the template carries the schedule's demand and the
         // header's fee_burned claim — echo both into the assembled header
         let base_fee = tpl.get("base_fee").and_then(Value::as_u64).unwrap_or(0);
         let fee_burned = tpl.get("fee_burned").and_then(Value::as_u64).unwrap_or(0);

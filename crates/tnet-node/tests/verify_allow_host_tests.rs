@@ -3,7 +3,7 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! V2-3b self-nomination allowlist drills (batch 21): the hit-carried
+//! Self-nomination allowlist drills: the hit-carried
 //! `verify_rpc` nominee must name a host the node actually trusts — the
 //! hosts of `--miner-rpc`, every `--verify-pool` entry, and every
 //! `--verify-allow-host` entry, matched exactly at host level (no DNS). A
@@ -11,7 +11,7 @@
 //! line — and the hit itself is still adjudicated end to end by the real
 //! recompute face (dropping a nomination is never a block rejection).
 //!
-//! Matrix = design appendix §4, one drill per row (batch 21 dispatch):
+//! Matrix = design appendix §4, one drill per row:
 //! - row 1: nominee host = miner_rpc host -> accepted, nominee heads the chain
 //! - row 2: nominee host = verify_pool entry host -> same
 //! - row 3: foreign host -> degrade + pinned loud line exactly once; hit flows
@@ -26,14 +26,14 @@
 //! - row 8: same host, other port -> passes (host-level semantics)
 //! - row 9: foreign nominee + dishonest block -> still adjudicated and
 //!   REJECTED by the real recompute face (+ loud line)
-//! - row 10 (regression, no drill here): verify_delegation + fuzz_c8_live
+//! - row 10 (regression, no drill here): verify_delegation + fuzz_live
 //!   stay green in the FULL gate — their fixtures nominate 127.0.0.1
 //!   endpoints, naturally inside the default set.
-//! - row 11 (batch 23): the E5 status counter counts dropped nominees —
+//! - row 11: the status counter counts dropped nominees —
 //!   {"status"}.metrics.verify_delegation.nominee_dropped_total == 2 after
 //!   two foreign-nominee hits (exactly two loud lines), unchanged by a
 //!   third hit with an in-set nominee; every hit is adjudicated end to end.
-//! - row 12 (batch 27): the E5b counter nominee_malformed_total counts
+//! - row 12: the malformed counter nominee_malformed_total counts
 //!   shape failures (1 -> 3 across three broken shapes) while
 //!   nominee_dropped_total stays 0; one foreign-host hit then flips the
 //!   drop counter to 1 with the malformed counter unmoved — the two
@@ -124,7 +124,7 @@ fn honest_slot() -> Arc<Mutex<FakeCfg>> {
     }))
 }
 
-/// The pinned loud line (batch 21): stable text, asserted verbatim by the
+/// The pinned loud line: stable text, asserted verbatim by the
 /// drills. `<endpoint>` is the advertised verify_rpc string as sent.
 fn loud_line(endpoint: &str) -> String {
     format!("verify nominee dropped: {endpoint} not in the allow set (miner_rpc/verify_pool/--verify-allow-host)")
@@ -271,7 +271,7 @@ impl Drop for FakeMiner {
 }
 
 /// Direct-bind a free `:0` port and serve one canned verify answer per
-/// request until the guard drops. batch 34n 2b-ii: the reserve->drop->bind
+/// request until the guard drops. The reserve->drop->bind
 /// handoff is gone — the bound socket IS the address (an in-process fake
 /// endpoint, nothing to race).
 fn spawn_fake_miner(cfg: Arc<Mutex<FakeCfg>>) -> FakeMiner {
@@ -299,7 +299,7 @@ fn spawn_fake_miner(cfg: Arc<Mutex<FakeCfg>>) -> FakeMiner {
             }
             let req: Value = serde_json::from_str(req_line.trim()).unwrap_or(Value::Null);
             let cfg = cfg_t.lock().expect("vah: cfg lock").clone();
-            // 34zA2 R-1: the verdict must be attributable — sign it with the
+            // the verdict must be attributable — sign it with the
             // drill-key keypair (the block miner is that key's address).
             let (sk, pk) = drill_keypair();
             let resp = signed_vr(&req, &cfg.toks, &cfg.ld, &cfg.ps, &sk, &pk);
@@ -316,7 +316,7 @@ fn spawn_fake_miner(cfg: Arc<Mutex<FakeCfg>>) -> FakeMiner {
 /// afterwards, and that is the point (this is the configured fallback the
 /// drills must never need). A semantic dead address, not a spawn port — the
 /// release race is the feature, implemented locally instead of via the
-/// fleet reserve helper (batch 34n 2b-ii).
+/// fleet reserve helper.
 fn dead_port() -> String {
     let l = TcpListener::bind("127.0.0.1:0").expect("vah: dead-port bind");
     let addr = l.local_addr().expect("vah: dead-port addr").to_string();
@@ -347,7 +347,7 @@ fn build_hit_block(
         bits: START_BITS as u8,
         miner,
         state_root: None,
-        // batch 34i M2b: the header's fee face follows the same schedule the
+        // the header's fee face follows the same schedule the
         // node's accept path demands (0 in the legacy era); an empty body
         // burns nothing
         base_fee: common::drill_block_base_fee(height),
@@ -432,7 +432,7 @@ fn base_toks() -> [i64; 4] {
     [11, 22, 33, 44]
 }
 
-/// 34zA2 R-1: committee=1 refuses unsigned verdicts now, so the drill miner
+/// Committee=1 refuses unsigned verdicts, so the drill miner
 /// is a real keypair — the block's miner field is that key's address and the
 /// honest fake signs the verdict with it.
 fn drill_keypair() -> (Vec<u8>, Vec<u8>) {
@@ -459,7 +459,7 @@ fn pow_digest_of(ld_hex: &str, toks: &[i64]) -> String {
     to_hex(&h.finalize())
 }
 
-/// A signed `{"vr":…}` verdict over the request's block fields (34zA2 R-1).
+/// A signed `{"vr":…}` verdict over the request's block fields.
 fn signed_vr(
     req: &Value,
     toks: &[i64],
@@ -520,7 +520,7 @@ fn rig(exe: &str, fallback: Option<&FakeMiner>) -> Rig {
 
 /// Rig variant with extra CLI args (`--verify-pool`, `--verify-allow-host`)
 /// and an optional TN_TEST_SKIP_GPU=1 node.
-/// batch 34n 2b-ii: rpc rides `:0` and the address is learned off the node's
+/// rpc rides `:0` and the address is learned off the node's
 /// own listening line (the learn IS the readiness); gossip has no consumer
 /// and rides `:0`.
 fn rig_with(exe: &str, fallback: Option<&FakeMiner>, extra: &[String], skip_gpu: bool) -> Rig {
@@ -546,7 +546,7 @@ fn rig_with(exe: &str, fallback: Option<&FakeMiner>, extra: &[String], skip_gpu:
         }
     }
     args.extend_from_slice(extra);
-    // 34zA2 R-1 default flip: the rows pin the single-endpoint nomination
+    // default flip: the rows pin the single-endpoint nomination
     // set; the production default is committee=2, so opt into the explicit
     // legacy serial spelling.
     args.push("--verify-committee".to_string());
@@ -580,7 +580,7 @@ fn rig_with(exe: &str, fallback: Option<&FakeMiner>, extra: &[String], skip_gpu:
 
 /// Row 6 rig: NO --miner-rpc flag at all — the node runs on the built-in
 /// default (127.0.0.1:9222), and the allowlist must still admit 127.0.0.1
-/// nominees via that default. (batch 34n 2b-ii: the rpc/gossip ports ride
+/// nominees via that default. (the rpc/gossip ports ride
 /// `:0` + learn like every other rig; the 9222 MINER default is untouched.)
 fn rig_no_miner_flag(exe: &str) -> Rig {
     let dir = unique_temp_dir("ordering-nominer");
@@ -593,7 +593,7 @@ fn rig_no_miner_flag(exe: &str) -> Rig {
         "127.0.0.1:0".to_string(),
         "--gossip".to_string(),
         "127.0.0.1:0".to_string(),
-        // R-1 default flip: row 6 is a single-endpoint drill
+        // single-endpoint drill: opt into the explicit committee=1 spelling
         "--verify-committee".to_string(),
         "1".to_string(),
     ];
@@ -1068,7 +1068,7 @@ fn vah_row9_foreign_nominee_block_still_adjudicated_and_rejected() {
     cleanup(rig);
 }
 
-/// Row 11 (batch 23): the status counter counts dropped nominees. Two
+/// Row 11: the status counter counts dropped nominees. Two
 /// foreign-nominee hits -> {"status"}.metrics.verify_delegation.
 /// nominee_dropped_total == 2 (exactly two loud lines); a third hit with an
 /// IN-SET nominee leaves the counter at 2 (an admitted nominee is never
@@ -1177,7 +1177,7 @@ fn vah_row11_status_counter_counts_dropped_nominees() {
     cleanup(rig);
 }
 
-/// Row 12 (batch 27): the E5b status counter counts shape failures. Three
+/// Row 12: the status counter counts shape failures. Three
 /// malformed-nominee hits (missing port / empty host / port overflow) drive
 /// {"status"}.metrics.verify_delegation.nominee_malformed_total 1 -> 2 -> 3
 /// while nominee_dropped_total stays 0 (the drop counter sits BEHIND the
@@ -1289,7 +1289,7 @@ fn vah_row12_malformed_counter_counts_shape_failures_only() {
     cleanup(rig);
 }
 
-/// Row 13 (batch 31a): the gate is STATELESS per hit — a scripted
+/// Row 13: the gate is STATELESS per hit — a scripted
 /// same-host variant sequence (exact -> padded -> port-zero -> exact ->
 /// trailing-space -> exact) must keep admits as admits and drops as drops
 /// with no carry-over: a hostile variant never poisons a later exact

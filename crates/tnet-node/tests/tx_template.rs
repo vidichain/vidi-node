@@ -242,7 +242,7 @@ fn signed_send(sk: &[u8], pk: &[u8]) -> TxV03 {
         first_pk: Some(pk.to_vec()),
         sig: Vec::new(),
     };
-    // batch 34k M1: the admission fee floor refuses fee=0 txs — stamp the
+    // the admission fee floor refuses fee=0 txs — stamp the
     // exact charge off the h=1 intake face (a fresh node) BEFORE signing;
     // the tx is doomed at the transition anyway (zero balance), admission
     // must still take it.

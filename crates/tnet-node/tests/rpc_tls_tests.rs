@@ -4,7 +4,7 @@
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
 
-//! E6 RPC TLS e2e faces (34zW35 Q2/Q3, dispatcher-ruled C1-B/C2/C3/C5).
+//! RPC TLS e2e faces (the TLS design's endpoint pins).
 //! Every face spawns the REAL binary. The client side of the TLS faces is
 //! the node's own transport_tls module, path-included — the same verifier a
 //! pinned consumer runs, so these prove the real protocol, not a lookalike.

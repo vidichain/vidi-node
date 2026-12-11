@@ -3,8 +3,8 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! Batch 33b (2026-11-20): promote the three registry gap rules to scripted
-//! coverage. The Orien lesson (32d): random fuzzing finds crashes, scripted
+//! Promotion (2026-11-20): the three registry gap rules become scripted
+//! coverage. The Orien lesson: random fuzzing finds crashes, scripted
 //! attacks find MISSING rules — "any Err counts" is still the random caliber.
 //! Every case here is built from FIXED literal bytes and pins its exact
 //! error substring / verdict, measured against the codec source

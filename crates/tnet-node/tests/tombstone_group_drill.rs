@@ -3,13 +3,13 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! Batch 34b: the tombstone GROUP commit drill over a real chain (design
-//! A道-tombstone组提交设计-2026-11-19 §3.3).
+//! The tombstone GROUP commit drill over a real chain (per the
+//! group-commit tombstone design notes, 2026-11-19 §3.3).
 //!
 //! Choreography: an ordering node mines the SEAL_RUN_MAX=32 run and releases
 //! it at h=33 (the soak drill's funding pattern — escrow reaches a balance
 //! only through a seal release) -> 32 signed sends are pooled (a subset of
-//! MAX_TXS=44 since batch 34t; 32 stays the drill's own group size)
+//! MAX_TXS=44; 32 stays the drill's own group size)
 //! -> one block consumes all 32 -> the node's WAL tail must be ONE
 //! contiguous group of 32 del lines (one buffered write, one fsync — the
 //! unit tests pin the fsync count; this drill pins the on-disk shape) ->
@@ -41,7 +41,7 @@ use tnet_core::v03::{
 
 const SEAL_LAST: u64 = 32;
 const CONSUME_H: u64 = 34;
-#[allow(dead_code)] // needs-ruling 候裁: 删/留两可(agentA 判词清单),34zP123
+#[allow(dead_code)] // keep: documents the choreography's eviction landing height (CONSUME_H+1); not referenced in code
 const EVICT_H: u64 = 35;
 
 // ---------------- node process handling (kill on every exit path) ----------------
@@ -71,10 +71,10 @@ impl Kid {
             .unwrap_or_else(|e| panic!("create stderr log {:?}: {}", stderr_path, e));
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_vidid-genesis"));
         cmd.arg("--mode").arg(mode).arg("--data").arg(data_dir);
-        // batch 15 M2 follow-up: every ordering node binds a gossip socket;
+        // every ordering node binds a gossip socket;
         // without an explicit --gossip two coexisting nodes race the hardcoded
         // 127.0.0.1:9212 default and the loser now exits 2 (fail-fast).
-        // batch 34n 2b-i: rpc and gossip both ride `:0` — the old
+        // rpc and gossip both ride `:0` — the old
         // reserve->drop->spawn handoff windows are gone by construction, and
         // this drill never needs the gossip address (no peer, no consumer).
         cmd.arg("--rpc").arg("127.0.0.1:0");
@@ -199,7 +199,7 @@ fn template_to_face(tpl: &Value, txs: Vec<TxV03>, seals: Vec<SealV03>, ts: u64) 
         .expect("miner hex")
         .try_into()
         .expect("miner 33B");
-    // batch 34i M2b: the template carries the schedule's demand and the
+    // the template carries the schedule's demand and the
     // header's fee_burned claim — echo both into the assembled header
     let base_fee = tpl.get("base_fee").and_then(Value::as_u64).unwrap_or(0);
     let fee_burned = tpl.get("fee_burned").and_then(Value::as_u64).unwrap_or(0);
@@ -404,7 +404,7 @@ fn tombstone_group_commit_drill() {
     let mut hashes: BTreeMap<u64, [u8; 32]> = BTreeMap::new();
 
     let mut ord = Kid::new();
-    // batch 34n 2b-i: `:0` + learn the real address off the node's own
+    // `:0` + learn the real address off the node's own
     // listening line (bind precedes the print — the learn IS the readiness;
     // the reserve->drop->spawn window is gone by construction)
     let stdout1 = ord.spawn("ordering", &dir_ord, "ord-1");
@@ -514,7 +514,7 @@ fn tombstone_group_commit_drill() {
 
     // ---- phase 4: the eviction path tombstones as its own group ----
     // an unfunded sender passes admission but fails the template transition:
-    // the batch eviction tombstones it (1-element group). 34k M1: the tx
+    // the batch eviction tombstones it (1-element group). The tx
     // still stamps its fee (None would be the legacy zero-fee face, which
     // the admission floor now refuses) — the tip here is CONSUME_H, so the
     // landing face for CONSUME_H+1 IS the current floor; the doom stays the

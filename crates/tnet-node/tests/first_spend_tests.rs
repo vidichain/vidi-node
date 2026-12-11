@@ -227,7 +227,7 @@ fn mismatched_first_pk_registers_nothing() {
 }
 
 
-/// P-4 (batch 7, user ruling): the parallel precheck keeps both fail-closed
+/// DECIDED: the parallel precheck keeps both fail-closed
 /// semantics — one bad signature anywhere in a full block still rejects the
 /// whole block, and the discovery order (parallel chunks) never turns a
 /// bad block good.
@@ -255,7 +255,7 @@ fn parallel_path_rejects_one_bad_signature_in_a_full_block() {
         .unwrap_or_else(|e| panic!("the all-good 32-tx block must accept under parallelism: {e}"));
 }
 
-/// P-4 edge shapes: the empty block (zero chunks) and the single-tx block
+/// Parallel-path edge shapes: the empty block (zero chunks) and the single-tx block
 /// must stay trivially correct on the parallel path.
 #[test]
 fn parallel_path_handles_the_empty_and_single_tx_blocks() {

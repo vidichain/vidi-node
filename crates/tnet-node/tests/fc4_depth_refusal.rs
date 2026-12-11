@@ -433,11 +433,11 @@ fn spawn_ordering_with_gossip(data_dir: &Path, gossip: &str) -> NodeProc {
     }
 }
 
-// ---------------- N-6 (batch 12, charter FC-7): the depth == D boundary ----------------
+// ---------------- charter gate FC-7: the depth == D boundary ----------------
 
 /// The mirror of the refusal above at the boundary: a degraded chain of
 /// EXACTLY D = 20 blocks is inside MAX_REORG_DEPTH, so the same shape that
-/// fc4 refuses at 25 must APPLY here — and (N-6) the completion line now
+/// fc4 refuses at 25 must APPLY here — and the completion line now
 /// carries the apply wall clock, recorded (no budget line, numbers only).
 #[test]
 fn fc4_depth20_boundary_reorg_applies_with_wall_clock() {

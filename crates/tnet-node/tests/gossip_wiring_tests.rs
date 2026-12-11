@@ -790,7 +790,7 @@ fn banned_uplink_is_not_reconnected_follower_side() {
 }
 
 
-/// Drill 5 (E8, batch 8): the gossip listener admits per ADDRESS as well as
+/// Drill 5: the gossip listener admits per ADDRESS as well as
 /// per total — and it counts ACCEPTED sockets, not registered fans, so
 /// handshake-window connections can no longer hide from the cap. The fifth
 /// concurrent loopback connection is refused at accept (EOF, no Hello),

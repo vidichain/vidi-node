@@ -3,7 +3,7 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! Batch 14 lane-C scale numbers drill (numbers only — no optimization in
+//! Scale numbers drill (numbers only — no optimization in
 //! scope). Three independent `#[ignore]`d tests, each run EXPLICITLY, in
 //! RELEASE, on a quiet machine, ONE AT A TIME (FleetLock is re-entrant
 //! inside one process, so `--exact` serialization is part of the run
@@ -108,7 +108,7 @@ struct Kid {
 }
 
 impl Kid {
-    /// batch 34n 2b-ii: rpc AND gossip both ride `:0` — the old reserve->drop
+    /// rpc AND gossip both ride `:0` — the old reserve->drop
     /// windows are gone by construction; the caller learns the real rpc
     /// address off `log_path` via `common::wait_listening_port_within`
     /// (heavy boots use caps of 120-300s). No gossip-address consumer exists
@@ -121,10 +121,10 @@ impl Kid {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_vidid-genesis"));
         cmd.arg("--mode").arg("ordering");
         cmd.arg("--data").arg(data_dir);
-        // batch 15 M2 follow-up: every ordering node binds a gossip socket;
+        // every ordering node binds a gossip socket;
         // without an explicit --gossip two coexisting nodes race the hardcoded
         // 127.0.0.1:9212 default and the loser now exits 2 (fail-fast).
-        // batch 34n 2b-ii: the no-consumer case rides `:0` directly.
+        // the no-consumer case rides `:0` directly.
         cmd.arg("--rpc").arg("127.0.0.1:0");
         cmd.arg("--gossip").arg("127.0.0.1:0");
         cmd.env("TN_TEST_SKIP_GPU", "1");
@@ -403,7 +403,7 @@ fn sync_replay_10k() {
             bits,
             miner: m_addr,
             state_root,
-            // batch 34i M2b: the offline walk must carry the REAL schedule
+            // the offline walk must carry the REAL schedule
             // demand per height (the node's replay checks it on import)
             base_fee: common::drill_base_fee(h),
             fee_burned: 0,
@@ -432,7 +432,7 @@ fn sync_replay_10k() {
     std::fs::create_dir_all(&dir_data).expect("dir");
     let t0 = Instant::now();
     let mut kid = Kid::spawn(&dir_base, "base");
-    // batch 34n 2b-ii: `:0` + learn the real address off the node's own
+    // `:0` + learn the real address off the node's own
     // listening line (bind precedes the print — the learn IS readiness);
     // wait_log_line above/below keeps timing the same line for the report.
     let base_log = wait_log_line(&kid, t0, "node rpc listening on", 120);
@@ -469,7 +469,7 @@ fn sync_replay_10k() {
     for k in 1..=10u64 {
         let t0 = Instant::now();
         for (hash, face) in &faces[((k - 1) * 1000) as usize..(k * 1000) as usize] {
-            // 34z-9: the ledger is VLDG binary records now
+            // the ledger is VLDG binary records now
             let rec = ledger_vldg::encode_record(
                 &<[u8; 32]>::try_from(hash.as_slice()).expect("hash 32B"),
                 false,
@@ -480,7 +480,7 @@ fn sync_replay_10k() {
         }
         f.sync_all().expect("ledger sync");
         let write = t0.elapsed();
-        // 34z-9: the hand-appended records leave the previous boot's index
+        // the hand-appended records leave the previous boot's index
         // stale — under the mismatch-refusal contract the boot would refuse,
         // so drop the .idx (the operator recovery the refusal names) and let
         // the boot rebuild it.
@@ -623,7 +623,7 @@ fn snapshot_100k_leaf_install() {
             bits: bits_for_height_v03(50, |hh| hh) as u8,
             miner: m_addr,
             state_root: Some(*root),
-            // batch 34i M2b: a checkpoint header carries the schedule's
+            // a checkpoint header carries the schedule's
             // demand for its height — the marker face must be a shape a
             // real node would accept (empty-body walk, burned 0)
             base_fee: common::drill_base_fee(50),
@@ -681,7 +681,7 @@ fn snapshot_100k_leaf_install() {
     };
 
     // (a) marker install @ 100k: the node must refuse to boot, loudly.
-    // batch 34n 2b-ii: this node never serves an rpc call (the boot must
+    // this node never serves an rpc call (the boot must
     // PANIC), so no address is learned at all.
     let dir_100k = base.join("install100k");
     let marker_bytes_100k = write_marker(&dir_100k, &env, &root);
@@ -1035,7 +1035,7 @@ fn seal_dense_1000_max() {
             bits,
             miner: m_addr,
             state_root,
-            // batch 34i M2b: echo the template's fee face
+            // echo the template's fee face
             base_fee: tpl.get("base_fee").and_then(Value::as_u64).unwrap_or(0),
             fee_burned: tpl.get("fee_burned").and_then(Value::as_u64).unwrap_or(0),
         };

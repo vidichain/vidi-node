@@ -3,11 +3,10 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! Network-identity literal census (W32-4, 2026-12-08).
+//! Network-identity literal census (2026-12-08).
 //!
 //! The mainnet flip rewrites the network identity in a canonical, enumerated
-//! set of sites (SOP §1.6 flip sites + the domain-face enumeration it
-//! references). This census is the tripwire that keeps that enumeration
+//! set of sites (the flip-site enumeration). This census is the tripwire that keeps that enumeration
 //! exhaustive: it pins, per counting discipline, how many tracked files and
 //! lines carry the current-network literal `vidi/test`, and pins the
 //! per-file line counts of every file in the classified enumeration.
@@ -22,11 +21,10 @@
 //! `*.rs` face and the full tracked face.
 //!
 //! If this test goes red, a literal appeared, moved or disappeared outside
-//! the classified enumeration — reclassify it first (A: flips with the
-//! network / A-mirror: flips in lockstep via the generator chain / B:
-//! frozen specimen, must never flip / sentinel: re-pinned at the flip
-//! window), then update the pinned numbers in the same commit that carries
-//! the classification decision.
+//! the classified enumeration — reclassify it first (flip-with-network /
+//! generator-derived mirror / frozen specimen that must never flip /
+//! sentinel re-pinned at the flip window), then update the pinned numbers in
+//! the same commit that carries the classification decision.
 
 use std::collections::BTreeMap;
 use std::process::Command;
@@ -39,7 +37,7 @@ const NEEDLE: &str = "vidi/test";
 const SELF_PATH: &str = "vidi-node/crates/tnet-node/tests/network_identity_census.rs";
 
 /// Per-file line counts for every tracked `*.rs` file carrying the needle
-/// (classification lives in the runbook 差异清单; this table is its face).
+/// (classification lives in the ops runbook's divergence inventory; this table is its face).
 const RS_EXPECTED: &[(&str, usize)] = &[
     (
         "vidi-kernels/crates/pow2-pcg64/src/prims.rs",
@@ -61,21 +59,21 @@ const RS_EXPECTED: &[(&str, usize)] = &[
     ("vidi-node/crates/tnet-core/src/lib.rs", 6),
     ("vidi-node/crates/tnet-core/src/tx.rs", 6),
     ("vidi-node/crates/tnet-core/src/v03.rs", 9),
-    // E6 wave1 (8538b55): genesis.rs carries the TLS-on default's network-
-    // literal comparison (S7: non-test networks boot TLS-on); the TLS module
-    // carries the Q1 policy + its unit tests (pin_enforcement).
-    // E6 RPC TLS (this commit): genesis.rs +2 — the --rpc-tls validation and
+    // genesis.rs carries the TLS-on default's network-
+    // literal comparison (non-test networks boot TLS-on); the TLS module
+    // carries the pin-enforcement policy + its unit tests. The RPC-TLS work
+    // added genesis.rs +2 — the --rpc-tls validation and
     // the mainnet single-listener gate (both comparison faces of the same
-    // S7 family: the literal names the testnet identity the check against
+    // family: the literal names the testnet identity the check against
     // NETWORK resolves). The consumers dial with the testnet policy face:
-    // faucet main.rs +1 (FA_NODE_TLS client face — the faucet serves the
+    // faucet main.rs +1 (the faucet serves the
     // testnet only), vidi-light lib.rs +1 (tls@ RPC addresses — same
     // testnet-only service face), and the e2e suite rpc_tls_tests.rs +3
     // (client_face calls in the seven faces). Needles stay out of comments.
     // (needle kept out of this comment: the self-face pin must not move)
     ("vidi-node/crates/tnet-node/src/bin/genesis.rs", 3),
     ("vidi-node/crates/tnet-node/src/transport_tls.rs", 7),
-    ("vidi-node/crates/tnet-node/tests/fuzz_c8_live.rs", 2),
+    ("vidi-node/crates/tnet-node/tests/fuzz_live.rs", 2),
     ("vidi-node/crates/tnet-node/tests/rpc_tls_tests.rs", 3),
     (
         "vidi-node/crates/tnet-node/tests/verify_allow_host_tests.rs",
@@ -88,11 +86,11 @@ const RS_EXPECTED: &[(&str, usize)] = &[
 ];
 
 /// Pinned totals: (rs line, rs occurrence, rs file, all-tracked line,
-/// all-tracked occurrence, all-tracked file). Land 2026-12-08; E6 wave1
-/// (8538b55) admits genesis.rs +1 and transport_tls.rs +7 (Q1 policy faces).
-/// E6 RPC TLS (this commit) admits genesis.rs +2, faucet main.rs +1,
+/// all-tracked occurrence, all-tracked file). Pinned 2026-12-08; the TLS
+/// work admitted genesis.rs +1 and transport_tls.rs +7 (policy faces).
+/// The RPC-TLS work admitted genesis.rs +2, faucet main.rs +1,
 /// vidi-light lib.rs +1, rpc_tls_tests.rs +3 (client-face comparison sites).
-/// E6 miner TLS dial (this commit) admits mine_8b_net.rs +1 and
+/// The miner TLS dial admitted mine_8b_net.rs +1 and
 /// mine_8b_net_tail.rs +1 (the tail's dial_node TLS face reuses the node's
 /// own client_face with the testnet policy — the generated product inherits
 /// the same line from the tail; both files are tracked .rs, so the rs face

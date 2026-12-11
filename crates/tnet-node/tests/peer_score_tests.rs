@@ -3,7 +3,7 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! E4 peer scoring/ban decision core tests (module-first).
+//! Peer scoring/ban decision core tests (module-first).
 //!
 //! tnet-node has no lib target (`autobins = false`), so the module under test
 //! is included by path — the standard module-first compile surface, identical

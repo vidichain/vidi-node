@@ -81,7 +81,7 @@ const POISON_TXS: usize = 4096;
 /// magnitude. A constant, not LCG bytes: the seed's determinism contract
 /// stays byte-for-byte intact.
 const JUNK_FEE: u64 = 1_000_000_000_000;
-/// The template prefix cap = tnet-core MAX_TXS (44 since batch 34t) — one
+/// The template prefix cap = tnet-core MAX_TXS (the current cap) — one
 /// hardened template call batch-evicts exactly this many doomed txs off a
 /// fully-poisoned head. Derived, not hand-pinned: if the cap moves again,
 /// this drill follows it.

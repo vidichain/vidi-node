@@ -17,9 +17,9 @@
 //! tnet_core` directly); no src/ file is touched.
 //!
 //! Runs UN-GATED in `cargo test` on purpose: this corpus is the regression
-//! suite for the Reader::take checked_add fix (commit 8d5b40e — 9752 panics
+//! suite for the Reader::take checked_add fix (history: 9752 panics
 //! on 360k inputs before, 0 after). Measured cost, debug profile,
-//! 2026-11-17, RTX-4090 dev box: 360,000 inputs in ~3.1s total wall (the
+//! 2026-11-17, dev workstation: 360,000 inputs in ~3.1s total wall (the
 //! three decoders run as parallel test threads; block is the slowest at
 //! ~3.1s, tx 0.8s, seal 0.5s) — noise next to any compile step, so neither
 //! `#[ignore]` nor an env gate is warranted. Full-corpus command with

@@ -3,9 +3,9 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! Batch 34r tx-throughput drill (the drill changes no constant; it reads
+//! Tx-throughput drill (the drill changes no constant; it reads
 //! MAX_TXS / MAX_BLOCK_BYTES / MAX_VOUCHES / the schedule constants exactly
-//! as committed — MAX_TXS moved 32→44 in batch 34t on this drill's numbers).
+//! as committed — MAX_TXS moved 32→44 on this drill's numbers).
 //! Two independent `#[ignore]`d tests, each run
 //! EXPLICITLY, in RELEASE, on a quiet machine, ONE AT A TIME (FleetLock is
 //! re-entrant inside one process, so `--exact` serialization is part of the
@@ -17,9 +17,9 @@
 //! ```
 //!
 //! The question this drill fed: is `MAX_TXS=32` the right cap when a body
-//! is 320 KiB? Per the dispatch calipers a first-spend send is ~7.3 KB (so
+//! is 320 KiB? Per the measured calipers a first-spend send is ~7.3 KB (so
 //! ~43 fill a body) and a follow-up send is ~4.7 KB (so ~69 fill one). The
-//! drill measured, it did not decide — the ruling came in batch 34t:
+//! drill measured, it did not decide — the ruling came with the cap decision:
 //! MAX_TXS 32→44 (the first-spend byte-fill number; a 45th first-spend
 //! send overflows a body). The count checks below read the constant, so
 //! N=43 faces now assemble as within-cap rows and only N=64 is refused.
@@ -39,8 +39,8 @@
 //!
 //! 2. `cost_only_counts` — IN-PROCESS, no node: for N in {32, 43, 64} x
 //!    {first-spend, follow-up} faces, the verification/apply cost is
-//!    measured by calling the real functions directly. With MAX_TXS=44
-//!    (batch 34t) the N=43 faces assemble as within-cap rows; the N=64
+//!    measured by calling the real functions directly. Under the current cap
+//!    the N=43 faces assemble as within-cap rows; the N=64
 //!    faces exceed the cap and go through the raw codec bypass. Every
 //!    number from this test is labeled cost-only, not consensus acceptance:
 //!    the drill prints each above-cap face's own refusal
@@ -48,7 +48,7 @@
 //!    Faces measured (the node's real
 //!    accept decomposition minus gossip/target/seed):
 //!    - per-tx signature verify, sequential (tx_sign_msg + keys::verify);
-//!    - whole-face signature verify on the node's REAL P-4 path
+//!    - whole-face signature verify on the node's REAL parallel path
 //!      (`verify_block_tx_signatures`, compiled in via the standard
 //!      module-first `#[path]` include; scoped threads at
 //!      min(available_parallelism, 8) — same caliper as bench-cpu);
@@ -96,7 +96,7 @@ const FEE_STAMP_BASE: u64 = 64;
 /// Measured blocks per phase (p50/p95/max sample count).
 const MEASURED_BLOCKS: u64 = 12;
 /// Txs per measured block = the cap on trial when this drill was written
-/// (32; the cap is 44 since batch 34t). Kept at 32 — a legal subset under
+/// (32; the cap is 44 now). Kept at 32 — a legal subset under
 /// the new cap — so the measured faces stay comparable across the ruling.
 const TXS_PER_BLOCK: usize = 32;
 /// Fee-margin floor added to every funded balance.
@@ -132,7 +132,7 @@ struct Kid {
 }
 
 impl Kid {
-    /// batch 34n 2b-ii: rpc AND gossip both ride `:0`; the caller learns the
+    /// rpc AND gossip both ride `:0`; the caller learns the
     /// real rpc address off `log_path` via `common::wait_listening_port`.
     fn spawn(data_dir: &Path, tag: &str) -> Kid {
         let log_path = data_dir.join(format!("{tag}-stdout.log"));
@@ -334,7 +334,7 @@ fn submit_ok(rpc: &str, face_hex: &str, ctx: &str) {
 /// (hash, face bytes, hit round trip, template base_fee). The body is
 /// exactly the template's tx order (the template's state_root is computed
 /// for that order — reordering would change the state commitment).
-#[allow(clippy::too_many_arguments)] // fix-form: allow 优先,e2e_soak:472 在案先例,struct 备选候窗,34zP123
+#[allow(clippy::too_many_arguments)] // fix-form: attribute-level allow preferred over a parameter struct
 fn mine_pooled_block(
     rpc: &str,
     miner_hex: &str,
@@ -756,7 +756,7 @@ fn n32_end_to_end() {
 /// EVERY number here is cost-only, not consensus acceptance: the node's
 /// encode/assemble/decode count checks reject these faces (the refusals are
 /// printed verbatim below). The faces measured are the node's real accept
-/// decomposition minus gossip/target/seed: sig verify (seq + the real P-4
+/// decomposition minus gossip/target/seed: sig verify (seq + the real
 /// parallel path), codec, tx ids + root, whole-face state apply.
 #[test]
 #[ignore = "tx throughput: run explicitly in release, one drill at a time (--exact)"]
@@ -867,7 +867,7 @@ fn cost_only_counts() {
         stats_line("sig verify SEQ per tx", &mut per_tx);
         println!("  seq whole face: {} ms", ms(t0.elapsed()));
 
-        // ---- whole-face verify on the node's REAL P-4 parallel path ----
+        // ---- whole-face verify on the node's REAL parallel path ----
         // registry view: follow-ups resolve via the pre-block registry;
         // first-spends carry their pk inline (empty registry view).
         let registered: BTreeMap<[u8; 33], Vec<u8>> = if first {
@@ -889,7 +889,7 @@ fn cost_only_counts() {
             par.push(s.elapsed());
         }
         stats_line(
-            &format!("sig verify PAR face ({threads}T, node P-4)"),
+            &format!("sig verify PAR face ({threads}T, node path)"),
             &mut par,
         );
 
