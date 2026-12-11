@@ -135,6 +135,87 @@ fn gossip_vouch_rate_admit_key(key: &[u8]) -> bool {
         .admit(now, key)
 }
 
+// ---- expensive-verb gates (2026-12-12 audit): hit and template are
+// unauthenticated expensive-work triggers, and the raw gossip GET encodes
+// 64-block windows under the chain lock. The SECURITY threat model puts any
+// TCP client in scope; the fleet UFW allowlist is deployment relief, not a
+// protocol answer.
+
+/// Audit-gate cap resolver: under the CPU-only test gate
+/// (`TN_TEST_SKIP_GPU`, the whole-verify-stack test mode; production nodes
+/// never set it) the harness drills mine whole chains through these verbs,
+/// so the caps open up — the gate exists for the production threat model,
+/// not to throttle a test world.
+fn audit_gate_cap(default: u32) -> usize {
+    if std::env::var("TN_TEST_SKIP_GPU").is_ok() {
+        1_000_000
+    } else {
+        default as usize
+    }
+}
+
+/// RPC/gossip HIT rate limiter, per peer IP (60/min): every plausible
+/// candidate dials the verify endpoints for a real ~57s GPU recompute —
+/// without the gate, one connection turns the node into a free amplifier
+/// against its own verify pool. SUBMIT_RATE deliberately covers only
+/// `submit` (hits were "bounded by mining economics" — that bound assumes
+/// an honest submitter, which the threat model does not).
+static RPC_HIT_RATE: std::sync::OnceLock<Mutex<limits::RateLimiter>> = std::sync::OnceLock::new();
+
+fn rpc_hit_rate_admit_key(key: &[u8]) -> bool {
+    let now = unix_now_s();
+    RPC_HIT_RATE
+        .get_or_init(|| Mutex::new(limits::RateLimiter::new(audit_gate_cap(60), 60)))
+        .lock()
+        .expect("rpc hit rate limiter")
+        .admit(now, key)
+}
+
+/// RPC TEMPLATE rate limiter, per peer IP (60/min): each template call
+/// holds the chain lock through ~50 state transitions (seal probes + tail
+/// scan, each re-verifying signatures) — a streaming client starves
+/// acceptance (the left-unjudged freeze class).
+static RPC_TEMPLATE_RATE: std::sync::OnceLock<Mutex<limits::RateLimiter>> =
+    std::sync::OnceLock::new();
+
+fn rpc_template_rate_admit_key(key: &[u8]) -> bool {
+    let now = unix_now_s();
+    RPC_TEMPLATE_RATE
+        .get_or_init(|| Mutex::new(limits::RateLimiter::new(audit_gate_cap(60), 60)))
+        .lock()
+        .expect("rpc template rate limiter")
+        .admit(now, key)
+}
+
+/// Gossip MSG_GET rate limiter, per peer IP (120/min — a syncing follower
+/// honest cadence sits well below this; each answer walks+encodes a window
+/// under the chain lock).
+static GOSSIP_GET_RATE: std::sync::OnceLock<Mutex<limits::RateLimiter>> =
+    std::sync::OnceLock::new();
+
+fn gossip_get_rate_admit(peer: SocketAddr) -> bool {
+    let now = unix_now_s();
+    GOSSIP_GET_RATE
+        .get_or_init(|| Mutex::new(limits::RateLimiter::new(audit_gate_cap(120), 60)))
+        .lock()
+        .expect("gossip get rate limiter")
+        .admit(now, peer.ip().to_string().as_bytes())
+}
+
+/// Gossip MSG_HIT rate limiter, per peer IP (60/min — same economics as the
+/// rpc hit face; a relayed hit costs the same verify delegation).
+static GOSSIP_HIT_RATE: std::sync::OnceLock<Mutex<limits::RateLimiter>> =
+    std::sync::OnceLock::new();
+
+fn gossip_hit_rate_admit(peer: SocketAddr) -> bool {
+    let now = unix_now_s();
+    GOSSIP_HIT_RATE
+        .get_or_init(|| Mutex::new(limits::RateLimiter::new(audit_gate_cap(60), 60)))
+        .lock()
+        .expect("gossip hit rate limiter")
+        .admit(now, peer.ip().to_string().as_bytes())
+}
+
 // The {"snapshot"} / {"cone"} verbs replay the whole
 // chain under the chain lock, so each carries (a) its own per-peer-IP E7 rate
 // limiter (60/min — a spam backstop, generous against honest sync traffic and
@@ -267,7 +348,21 @@ const HIT_HEARTBEAT_SECS: Duration = Duration::from_secs(5);
 /// the deadline then only fires on a genuinely dead session (the h=116 wedge:
 /// a 600s blind stall).
 const VERIFY_QUIET_SECS: u64 = 90;
+/// Total budget for one verify-delegation call, across ALL lines (2026-12-12
+/// audit): the quiet deadline is PER READ and a heartbeat every <90s re-arms
+/// it forever — a slow-drip endpoint (one junk line per 89s) would hold the
+/// acceptance walk (and the committee batch join) indefinitely, the liveness
+/// twin of the h=116 wedge. The budget must cover the slowest honest
+/// recompute many times over (cuda 56.6s typical, 600s worst legacy budget);
+/// hitting it is a typed transport error and walks the endpoint chain.
+const VERIFY_TOTAL_SECS: u64 = 300;
 const GOSSIP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Fan-out write timeout (2026-12-12 audit): broadcast writers share the
+/// global fans mutex, so one zero-window reader blocking in write_all would
+/// weld every block/tx/vouch push (and all fan registration) behind it. The
+/// timeout turns a stalled fan into a failed write, which the broadcast
+/// retain-loop prunes, instead of an indefinite weld.
+const FAN_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONNECTIONS: usize = 16;
 /// Max blocks carried in one BLKS answer.
@@ -4880,6 +4975,9 @@ fn rpc_call_verify(addr: &str, req: &serde_json::Value) -> Result<serde_json::Va
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(VERIFY_QUIET_SECS);
+    // total budget: heartbeats re-arm the per-read quiet deadline forever, so
+    // the loop needs its own wall clock (the slow-drip liveness hole)
+    let started = std::time::Instant::now();
     let s = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
     s.set_read_timeout(Some(Duration::from_secs(quiet)))
         .map_err(|e| format!("rpc {addr}: set read timeout: {e}"))?;
@@ -4891,6 +4989,12 @@ fn rpc_call_verify(addr: &str, req: &serde_json::Value) -> Result<serde_json::Va
     writeln!(w, "{line}").map_err(|e| format!("rpc send: {e}"))?;
     let mut r = BufReader::new(s);
     loop {
+        if started.elapsed() > Duration::from_secs(VERIFY_TOTAL_SECS) {
+            return Err(format!(
+                "rpc read: {addr} exceeded the {VERIFY_TOTAL_SECS}s total verify budget \
+                 (heartbeats kept the quiet deadline armed — slow-drip liveness hole, fail-closed)"
+            ));
+        }
         let mut resp = String::new();
         // per-line bound: a fresh take per read — one peer line may not hold
         // more than VERIFY_LINE_CAP of our memory
@@ -6051,12 +6155,19 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
     // longest passing prefix (of the post-eviction head — strictly the
     // honest maximum); acceptance re-validates whatever a miner assembles,
     // so no consensus surface moves.
-    let mut prefix: Vec<TxV03> = c.mempool.iter().take(MAX_TXS).cloned().collect();
-    let (pinned_len, pinned_proj, evicted, draft_face) =
+    let prefix: Vec<TxV03> = c.mempool.iter().take(MAX_TXS).cloned().collect();
+    // The tuple carries the SURVIVING SET (`pinned_keep`) alongside its
+    // length: the response's `txs` echo and the `state_root`/`fee_burned`
+    // faces must be computed over the SAME set (2026-12-12 audit — the old
+    // echo sliced `prefix` to the surviving length, which diverges from the
+    // surviving set whenever the first doomed tx is interior and a later tx
+    // passes the scan).
+    let (pinned_len, pinned_keep, pinned_proj, evicted, draft_face) =
         match template_transition(&c, &view, h, prev, bits as u8, miner, &prefix, &seals, &vouches)
         {
             Ok((proj, bf, fb)) => (
                 prefix.len(),
+                prefix.clone(),
                 Some(proj),
                 Vec::<[u8; 32]>::new(),
                 Some((bf, fb)),
@@ -6079,12 +6190,20 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
                     }
                 }
                 // tail scan: one probe per remaining head tx — passes join the
-                // surviving prefix (`keep`), fails are doomed after it and
-                // evicted in the batch below. `proj` always mirrors the state
-                // of exactly `keep` — also for lo == 0: the empty-tx
-                // transition still applies the coinbase and the seal
-                // releases/slashes, so a checkpoint state root stays a real
-                // root (never null) even when every pooled tx is doomed.
+                // surviving set (`keep`), fails are doomed after it and
+                // evicted in the batch below (WHOLESALE: one poisoned call
+                // cleans the whole doomed head, so an attacker cannot make
+                // every later template re-pay the doomed probes). `proj`
+                // always mirrors the state of exactly `keep` — and the echo
+                // below carries `keep` itself, not a prefix of the head, so
+                // the tx set the miner receives is byte-for-byte the set the
+                // state root was computed on (2026-12-12 audit: the old echo
+                // sliced a prefix, which diverges from `keep` whenever the
+                // first doomed tx is interior and a later tx passes). Also
+                // for lo == 0: the empty-tx transition still applies the
+                // coinbase and the seal releases/slashes, so a checkpoint
+                // state root stays a real root (never null) even when every
+                // pooled tx is doomed.
                 let mut keep: Vec<TxV03> = prefix[..lo].to_vec();
                 let (mut proj, mut face): (Option<StateV03>, Option<(u64, u64)>) =
                     match template_transition(
@@ -6119,7 +6238,7 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
                         }
                     }
                 }
-                (keep.len(), proj, doomed, face)
+                (keep.len(), keep, proj, doomed, face)
             }
         };
     if !evicted.is_empty() {
@@ -6148,9 +6267,8 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
             c.mempool_ids.remove(id);
         }
     }
-    prefix.truncate(pinned_len);
     // checkpoint heights carry the post-block state root, computed through the
-    // SAME transition that validated the pinned prefix — seal releases and
+    // SAME transition that validated the surviving set — seal releases and
     // slashes included (the coinbase at h is credited to `miner` — see
     // template_placeholder_miner)
     let state_root_hex = if h.is_multiple_of(STATE_ROOT_EVERY) {
@@ -6164,7 +6282,9 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
     // None arm is unreachable in practice: the seal gate above proved the
     // empty-tx transition passes, so at least one Ok has fired.
     let (draft_base_fee, draft_fee_burned) = draft_face.unwrap_or((0, 0));
-    let txs_hex: Vec<String> = prefix
+    // the echo carries the SURVIVING SET — byte-for-byte the set the state
+    // root and fee face were computed on (not a prefix slice of the head)
+    let txs_hex: Vec<String> = pinned_keep
         .iter()
         .map(|t| match encode_tx_v03(t) {
             Ok(f) => hexs(&f),
@@ -6251,7 +6371,7 @@ fn ordering_conn_loop(
                 let mut w = lock_ok(&my_writer);
                 let _ = send_frame(&mut *w, MSG_TIP, &p);
             }
-            MSG_GET => {
+            MSG_GET if gossip_get_rate_admit(peer) => {
                 let from = read_varint(&payload, &mut 0usize, "GET height").unwrap_or(0);
                 // (answer, typed NAK reason — a range touching a
                 // pruned height NAKs with b"pruned"; frame shapes unchanged,
@@ -6261,9 +6381,16 @@ fn ordering_conn_loop(
                     if from == 0 || from > c.tip_height() {
                         (None, None)
                     } else {
-                        let end = c.tip_height().min(from + SYNC_WINDOW - 1);
-                        let mut buf = Vec::new();
-                        write_varint(&mut buf, end - from + 1);
+                        let mut end = c.tip_height().min(from + SYNC_WINDOW - 1);
+                        // Frame budget (2026-12-12 audit): a full 64-block
+                        // window of near-MAX_BLOCK_BYTES faces exceeds
+                        // MAX_FRAME — the receiver would kill the link and
+                        // re-request the identical window forever (sync
+                        // livelock). Serve a SHORTER window instead; the
+                        // follower walks the remainder with follow-up GETs.
+                        // Budget stays comfortably under the frame ceiling.
+                        const BLKS_FRAME_BUDGET: usize = 12 * 1024 * 1024;
+                        let mut faces: Vec<Vec<u8>> = Vec::new();
                         let mut bad = false;
                         let mut reason: Option<&[u8]> = None;
                         for h in from..=end {
@@ -6291,8 +6418,20 @@ fn ordering_conn_loop(
                             }
                             match face_of_height(&ctx.data, &c, h) {
                                 Ok(face) => {
-                                    write_varint(&mut buf, face.len() as u64);
-                                    buf.extend_from_slice(&face);
+                                    // budget gate: end the window here rather
+                                    // than ship an undeliverable frame
+                                    if faces
+                                        .iter()
+                                        .map(|f| f.len() + 5)
+                                        .sum::<usize>()
+                                        + face.len()
+                                        + 5
+                                        > BLKS_FRAME_BUDGET
+                                    {
+                                        end = h - 1;
+                                        break;
+                                    }
+                                    faces.push(face);
                                 }
                                 Err(e) => {
                                     eprintln!("gossip: GET encode failed at h={h}: {e}");
@@ -6301,7 +6440,17 @@ fn ordering_conn_loop(
                                 }
                             }
                         }
-                        if bad { (None, reason) } else { (Some(buf), None) }
+                        if bad {
+                            (None, reason)
+                        } else {
+                            let mut buf = Vec::new();
+                            write_varint(&mut buf, end - from + 1);
+                            for f in faces {
+                                write_varint(&mut buf, f.len() as u64);
+                                buf.extend_from_slice(&f);
+                            }
+                            (Some(buf), None)
+                        }
                     }
                 };
                 let mut w = lock_ok(&my_writer);
@@ -6318,7 +6467,7 @@ fn ordering_conn_loop(
                     }
                 }
             }
-            MSG_HIT => match decode_block_v03(&payload) {
+            MSG_HIT if gossip_hit_rate_admit(peer) => match decode_block_v03(&payload) {
                 Ok(b) =>
                 // gossip-relayed hits carry no verifier address; the frame
                 // is face-only, so this path keeps the configured fallback
@@ -6443,6 +6592,24 @@ fn ordering_conn_loop(
                     }
                 }
             }
+            // over-cap fallthroughs: the guarded arms above skip here when
+            // the per-ip window is exhausted — one typed NAK, no chain lock
+            MSG_GET => {
+                let mut w = lock_ok(&my_writer);
+                let _ = send_frame(
+                    &mut *w,
+                    MSG_NAK,
+                    b"get rate limited: over 120 MSG_GET/min per peer ip",
+                );
+            }
+            MSG_HIT => {
+                let mut w = lock_ok(&my_writer);
+                let _ = send_frame(
+                    &mut *w,
+                    MSG_NAK,
+                    b"hit rate limited: over 60 MSG_HIT/min per peer ip",
+                );
+            }
             other => {
                 eprintln!("gossip: unexpected mtype {other} from {peer} ignored");
             }
@@ -6469,6 +6636,9 @@ fn run_gossip_listener(ctx: GossipCtx, listener: TcpListener) {
             Err(_) => continue,
         };
         let sock = sock;
+        // the write side of this socket becomes a shared fan writer; bound
+        // it so a zero-window reader cannot weld the broadcast (FAN_WRITE_TIMEOUT)
+        let _ = sock.set_write_timeout(Some(FAN_WRITE_TIMEOUT));
         // A currently-banned peer is refused at accept, before any
         // handshake work. The ban is per-IP, so a fresh source port does not
         // re-admit; unknown peers are neutral (Accept) and pass.
@@ -6584,6 +6754,7 @@ fn probe_candidate_tip(
     tls: Option<&Arc<transport_tls::TlsClientFace>>,
 ) -> Result<(u64, String), String> {
     let sock = TcpStream::connect(addr).map_err(|e| format!("connect: {e}"))?;
+    let _ = sock.set_write_timeout(Some(FAN_WRITE_TIMEOUT));
     let link = match tls {
         Some(face) => {
             if face.enforcement == transport_tls::PinEnforcement::RefuseDial {
@@ -7946,14 +8117,17 @@ fn run_follower_connector(ctx: GossipCtx, peer: String) {
                     std::thread::sleep(Duration::from_secs(RECONNECT_BACKOFF_S));
                     continue;
                 }
-                Ok(sock) => match transport_tls::client_handshake(sock, &face.config) {
-                    Err(e) => {
-                        eprintln!("gossip: {e}");
-                        std::thread::sleep(Duration::from_secs(RECONNECT_BACKOFF_S));
-                        continue;
+                Ok(sock) => {
+                    let _ = sock.set_write_timeout(Some(FAN_WRITE_TIMEOUT));
+                    match transport_tls::client_handshake(sock, &face.config) {
+                        Err(e) => {
+                            eprintln!("gossip: {e}");
+                            std::thread::sleep(Duration::from_secs(RECONNECT_BACKOFF_S));
+                            continue;
+                        }
+                        Ok(s) => transport_tls::GossipLink::Client(Arc::new(Mutex::new(s))),
                     }
-                    Ok(s) => transport_tls::GossipLink::Client(Arc::new(Mutex::new(s))),
-                },
+                }
             }
         } else {
             match TcpStream::connect(&peer) {
@@ -7961,7 +8135,10 @@ fn run_follower_connector(ctx: GossipCtx, peer: String) {
                     std::thread::sleep(Duration::from_secs(RECONNECT_BACKOFF_S));
                     continue;
                 }
-                Ok(sock) => transport_tls::GossipLink::Plain(sock),
+                Ok(sock) => {
+                    let _ = sock.set_write_timeout(Some(FAN_WRITE_TIMEOUT));
+                    transport_tls::GossipLink::Plain(sock)
+                }
             }
         };
         // the uplink writer rides the same session (TLS has no try_clone)
@@ -8468,6 +8645,26 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                         continue;
                     }
                 };
+                // Expensive-verb gate (2026-12-12 audit): a hit dials the
+                // verify endpoints for a real GPU recompute round, a
+                // template holds the chain lock through ~50 state
+                // transitions. One written reply either way — the
+                // one-request/one-answer contract holds.
+                let verb = req.as_object().and_then(|o| o.keys().next().cloned());
+                if matches!(verb.as_deref(), Some("hit") | Some("template")) {
+                    let key = peer_ip
+                        .map(|p| p.to_string().into_bytes())
+                        .unwrap_or_else(|| b"rpc-unattributed".to_vec());
+                    let ok = if verb.as_deref() == Some("hit") {
+                        rpc_hit_rate_admit_key(&key)
+                    } else {
+                        rpc_template_rate_admit_key(&key)
+                    };
+                    if !ok {
+                        let _ = writeln!(&mut w, r#"{{"err":"rate limit (per-ip, 60/min)"}}"#);
+                        continue;
+                    }
+                }
                 let resp = match req.as_object().and_then(|o| o.keys().next().cloned()) {
                     Some(k) if k == "tip" => {
                         let c = lock_ok(&ctx.chain);

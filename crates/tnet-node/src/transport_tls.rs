@@ -257,10 +257,22 @@ impl rustls::client::danger::ServerCertVerifier for PeerVerifier {
 
 // ---------------- handshakes (fail-closed, timeout-bounded) ----------------
 
+/// Total handshake budget (2026-12-12 audit): the per-read timeout resets on
+/// every progress byte, so a trickling client (1 byte per <10s) holds a
+/// listen slot for tens of minutes. The absolute deadline drops the session.
+const HANDSHAKE_TOTAL_SECS: u64 = 60;
+
 fn drive_server_handshake(
     stream: &mut StreamOwned<ServerConnection, TcpStream>,
 ) -> Result<(), String> {
+    let started = std::time::Instant::now();
     while stream.conn.is_handshaking() {
+        if started.elapsed() > std::time::Duration::from_secs(HANDSHAKE_TOTAL_SECS) {
+            return Err(format!(
+                "tls: handshake exceeded the {HANDSHAKE_TOTAL_SECS}s total budget \
+                 (trickle hold — dropping)"
+            ));
+        }
         let (rd, wr) = stream
             .conn
             .complete_io(&mut stream.sock)
@@ -275,7 +287,14 @@ fn drive_server_handshake(
 fn drive_client_handshake(
     stream: &mut StreamOwned<ClientConnection, TcpStream>,
 ) -> Result<(), String> {
+    let started = std::time::Instant::now();
     while stream.conn.is_handshaking() {
+        if started.elapsed() > std::time::Duration::from_secs(HANDSHAKE_TOTAL_SECS) {
+            return Err(format!(
+                "tls: handshake exceeded the {HANDSHAKE_TOTAL_SECS}s total budget \
+                 (trickle hold — dropping)"
+            ));
+        }
         let (rd, wr) = stream
             .conn
             .complete_io(&mut stream.sock)

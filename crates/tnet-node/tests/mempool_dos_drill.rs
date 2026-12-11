@@ -568,16 +568,42 @@ fn mempool_template_dos_drill() {
             let t0 = Instant::now();
             let _ = rpc_call(&probe_addr, r#"{"status":null}"#);
             worst = worst.max(t0.elapsed().as_millis());
+            // ~50 probes/s is far above any honest status cadence while
+            // keeping the ephemeral-port churn bounded — the drain phase now
+            // runs ~60s under the template gate, and an unpaced probe loop
+            // exhausts Windows ephemeral ports (WSAEADDRINUSE) mid-drain.
+            thread::sleep(Duration::from_millis(20));
         }
         worst
     });
     let mut drain_ms = Vec::new();
     let mut calls = 0usize;
+    let mut gated = 0usize;
     let mut pool = pool_after_1;
     let drain_start = Instant::now();
     while pool > 0 {
-        let (_, ms) = template_call(&rpc_p);
+        let (resp, ms) = template_call(&rpc_p);
         drain_ms.push(ms);
+        // the 60/min template gate (2026-12-12 audit hardening) NAKs
+        // over-cap calls with a typed {"err":"rate limit ..."} reply —
+        // production template demand is one call per block cadence, an
+        // order of magnitude under the gate. A gated call is a pause, not
+        // progress: pace to the gate cadence and spend wall-clock budget,
+        // never the effective-call budget.
+        if resp
+            .get("err")
+            .and_then(Value::as_str)
+            .map(|e| e.contains("rate limit"))
+            .unwrap_or(false)
+        {
+            gated += 1;
+            assert!(
+                gated <= 400,
+                "template gate stayed shut too long ({gated} gated replies)"
+            );
+            thread::sleep(Duration::from_millis(1200));
+            continue;
+        }
         calls += 1;
         pool = pool_len(&rpc_p);
         assert!(
