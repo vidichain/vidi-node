@@ -105,7 +105,7 @@ impl Kids {
         let err_file = std::fs::File::create(&stderr_path)
             .unwrap_or_else(|e| panic!("f4wr: create stderr log: {e}"));
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_vidid-genesis"));
-        // batch 34n 2b-i: rpc and gossip both ride `:0` — the old
+        // rpc and gossip both ride `:0` — the old
         // reserve->drop->spawn handoff windows are gone by construction, and
         // this drill never needs the gossip address (no peer, no consumer).
         cmd.arg("--mode")
@@ -241,7 +241,7 @@ fn wait_pool_ids(addr: &str, want: &[&str], cap_secs: u64) -> Vec<String> {
 
 /// Build and properly sign one v0.3 zero-amount lock tx from a fresh
 /// deterministic key (admits with zero balance, same shape tx_pool drills).
-/// Batch 34k M1: the fee floor refuses fee=0 txs — stamp the exact h=1-face
+/// The fee floor refuses fee=0 txs — stamp the exact h=1-face
 /// charge before signing (the fee is preimage input). The txs only ride the
 /// pool/WAL; the fee never meets a block. CRITICAL for phase 2: the first
 /// submit must get PAST the floor to reach the WAL open failure it exists to
@@ -284,18 +284,18 @@ fn f4_mempool_wal_write_refusal_is_loud_and_recoverable() {
 
     let dir = unique_temp_dir("ordering");
     let wal = dir.join("mempool.wal");
-    // 34zP24: block the WAL PATH itself — a directory occupies mempool.wal,
+    // block the WAL PATH itself — a directory occupies mempool.wal,
     // so the lazy append open fails with "Is a directory" on every platform
     // (the unopenable-target class of write refusal). The earlier shape (a
     // read-only FILE) only bound on Windows: on POSIX the boot compaction's
     // tmp+rename replaces a read-only file (rename needs just a writable
-    // directory) and the face never fired — the 221 first run accepted the
+    // directory) and the face never fired — the first live run accepted the
     // tx where \"wal open\" was expected. A directory also survives the boot
     // replay: read_to_string fails with EISDIR -> empty pool, ORIGINAL
     // PRESERVED, compaction skipped (read_ok=false refuses to compact).
     fs::create_dir(&wal).unwrap_or_else(|e| panic!("f4wr: occupy wal path with dir: {e}"));
 
-    // batch 34n 2b-i: `:0` + learn the real address off the node's own
+    // `:0` + learn the real address off the node's own
     // listening line (bind precedes the print — the learn IS the readiness;
     // the reserve->drop->spawn window is gone by construction)
     let inode = kids.spawn(&dir, "ordering");

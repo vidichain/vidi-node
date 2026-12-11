@@ -2,7 +2,7 @@
 //! exceeds D = MAX_REORG_DEPTH (charter §3, gate FC-4: "reorg deeper than D is refused")
 //! must be REFUSED by a real follower process, keeping its own (deeper) chain.
 //!
-//! G4 method (temp dirs + ephemeral ports + TN_TEST_SKIP_GPU=1; no remote
+//! Self-contained method (temp dirs + ephemeral ports + TN_TEST_SKIP_GPU=1; no remote
 //! machine is ever touched):
 //!   1. Follower spawned FIRST, --peer pointed at an ordering gossip address
 //!      that is not listening yet (fc7 pattern) -> degraded local acceptance.
@@ -93,7 +93,7 @@ impl Drop for NodeProc {
     }
 }
 
-/// batch 34n 2b-ii: the rpc side always rides `:0` — the caller learns the
+/// the rpc side always rides `:0` — the caller learns the
 /// real address off the node's own listening line (bind precedes the print;
 /// the reserve->drop->spawn window is gone by construction).
 fn spawn_node(mode: &str, data_dir: &Path, peer: Option<&str>) -> NodeProc {
@@ -222,7 +222,7 @@ fn build_empty_face(height: u64, prev: [u8; 32], ts: u64, miner: [u8; 33]) -> St
         miner,
         // heights stay < STATE_ROOT_EVERY (= 50), so no state root is required
         state_root: None,
-        // batch 34i M2b: the header's fee face follows the same schedule the
+        // the header's fee face follows the same schedule the
         // node's accept path demands (0 in the legacy era); an empty body
         // burns nothing
         base_fee: common::drill_block_base_fee(height),
@@ -305,7 +305,7 @@ fn fc4_depth_refusal_keeps_the_local_chain() {
     let _fleet = common::FleetLock::acquire("fc4_depth_refusal");
 
     // ---- phase 0: ports + dirs; follower FIRST (peer not yet listening) ----
-    // batch 34n 2b-ii PRE-KNOWN PEER ADDRESS exemption: gossip_o keeps its
+    // PRE-KNOWN PEER ADDRESS exemption: gossip_o keeps its
     // reserve. the follower spawns FIRST with --peer already pointing at
     // this address while nobody listens on it — that IS the drill's premise
     // — and the held reservation guards the address against external theft
@@ -321,7 +321,7 @@ fn fc4_depth_refusal_keeps_the_local_chain() {
     let follower_args_peer = gossip_o.clone();
     let follower = spawn_node("follower", &dir_f, Some(&follower_args_peer));
     // From here on the follower is guarded (Drop kills it on panic).
-    // batch 34n 2b-ii: rpc rides `:0`; learning the listening line IS the
+    // rpc rides `:0`; learning the listening line IS the
     // readiness gate.
     let rpc_f = common::wait_listening_port(
         &follower.stdout_path,
@@ -400,7 +400,7 @@ fn fc4_depth_refusal_keeps_the_local_chain() {
 
 /// Ordering spawn with its gossip address (separate helper so the follower
 /// spawn above can pass None cleanly).
-/// batch 34n 2b-ii: the rpc side rides `:0` (the caller learns the real
+/// the rpc side rides `:0` (the caller learns the real
 /// address off the listening line); the GOSSIP address stays an explicit
 /// parameter — the PRE-KNOWN PEER ADDRESS exemption (see the reserve site
 /// in the drills).
@@ -444,7 +444,7 @@ fn fc4_depth20_boundary_reorg_applies_with_wall_clock() {
     let _fleet = common::FleetLock::acquire("fc4_depth20_apply");
     const DEGRADED: u64 = 20; // == MAX_REORG_DEPTH: allowed, applied
 
-    // batch 34n 2b-ii PRE-KNOWN PEER ADDRESS exemption: gossip_o keeps its
+    // PRE-KNOWN PEER ADDRESS exemption: gossip_o keeps its
     // reserve (follower first with --peer, held across the degraded phase).
     let gossip_o_r = common::reserve_port();
     let gossip_o = format!("127.0.0.1:{}", gossip_o_r.port());
@@ -454,7 +454,7 @@ fn fc4_depth20_boundary_reorg_applies_with_wall_clock() {
 
     let follower_args_peer = gossip_o.clone();
     let follower = spawn_node("follower", &dir_f, Some(&follower_args_peer));
-    // batch 34n 2b-ii: rpc rides `:0`; the learn IS the readiness gate.
+    // rpc rides `:0`; the learn IS the readiness gate.
     let rpc_f = common::wait_listening_port(
         &follower.stdout_path,
         "node rpc listening on ",

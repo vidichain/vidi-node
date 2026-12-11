@@ -158,10 +158,10 @@ impl Kid {
         if let Some(g) = gossip {
             cmd.arg("--gossip").arg(g);
         } else {
-            // batch 15 M2 follow-up: a node without --gossip would bind the
+            // a node without --gossip would bind the
             // hardcoded 127.0.0.1:9212 default, and two coexisting nodes race
             // it — the loser now exits 2 (fail-fast listeners).
-            // batch 34n 2b-i: the no-consumer case rides `:0` directly.
+            // the no-consumer case rides `:0` directly.
             cmd.arg("--gossip").arg("127.0.0.1:0");
         }
         if let Some(p) = peer {
@@ -344,7 +344,7 @@ fn synth_addr(tag: u8) -> [u8; 33] {
 // ---------------- tx / seal / block construction (honest miner flow) ----------------
 
 /// Exact-integer signed SEND. `landing_h` stamps the fee for that height's
-/// schedule demand BEFORE signing — the fee is preimage input (34i M2b; the
+/// schedule demand BEFORE signing — the fee is preimage input (the
 /// legacy era stamps 0). The wallet accounting is u64 atoms — nothing here
 /// goes near a float.
 fn signed_send(
@@ -433,7 +433,7 @@ fn template_to_face(
         .expect("miner hex")
         .try_into()
         .expect("miner 33B");
-    // batch 34i M2b: the template carries the schedule's demand and the
+    // the template carries the schedule's demand and the
     // header's fee_burned claim — echo both into the assembled header
     let base_fee = tpl.get("base_fee").and_then(Value::as_u64).unwrap_or(0);
     let fee_burned = tpl.get("fee_burned").and_then(Value::as_u64).unwrap_or(0);
@@ -629,7 +629,7 @@ fn e2e_soak_drill_full_fleet() {
     std::fs::create_dir_all(&dir_ord).expect("ordering data dir");
     std::fs::create_dir_all(&dir_rep).expect("replica data dir");
 
-    // batch 34n 2b-i: the ordering rides `:0` on both ports and BOTH
+    // the ordering rides `:0` on both ports and BOTH
     // addresses are learned off its own listening lines (bind precedes the
     // print — the learn IS the readiness). the learned pair has two real
     // consumers below: rep-follow's --peer, and the phase-5 same-port
@@ -823,7 +823,7 @@ fn e2e_soak_drill_full_fleet() {
     );
     // replica: install on an EMPTY chain, then prove cross-process serve
     // equality at the checkpoint before any tail replay happens.
-    // batch 34n 2b-i: the replica's rpc rides `:0` and is learned; gossip
+    // the replica's rpc rides `:0` and is learned; gossip
     // None rides `:0` (no consumer in the install phase)
     let mut rep = Kid::new();
     let (rep_out, rep_err) =
@@ -862,7 +862,7 @@ fn e2e_soak_drill_full_fleet() {
         "cross-process state equality at the h=50 checkpoint"
     );
     // restart as a follower pinned to the ordering: BLKS catch-up to the tip.
-    // batch 34n 2b-i: second spawn on the same data dir — a fresh `:0` rpc
+    // second spawn on the same data dir — a fresh `:0` rpc
     // port, learned anew; --peer is the ordering's LEARNED gossip address.
     rep.kill();
     let (rep_out2, rep_err2) = rep.spawn(
@@ -900,7 +900,7 @@ fn e2e_soak_drill_full_fleet() {
     wait_port_closed(&rpc_a);
     wait_port_closed(&gossip_a);
     println!("soak: phase 5 — ordering killed at h={pre_h}, ports released");
-    // batch 34n 2b-i exception (34n design §7, the fc8/fc6 class): rep-follow
+    // exception (the fc8/fc6 same-port-restart class): rep-follow
     // is still alive and dials gossip_a, and every later phase keeps using
     // rpc_a — the restart rebinds the SAME learned ports explicitly, it does
     // not take fresh `:0` binds. This is a same-port restart, not a
@@ -1144,7 +1144,7 @@ fn e2e_soak_drill_full_fleet() {
     );
     // fleet-observable conservation: balances + escrow + escrow-expiry burn
     // + fee burn == the 70% side — stamped fees leave supply entirely
-    // (34i M2b), so they are their own accounting term
+    // (burned), so they are their own accounting term
     let balances_total = u64_field(&acct_m_ord, "balance", "x")
         + u64_field(&acct_obj(&rpc_a, &r1_hex), "balance", "x")
         + u64_field(&acct_obj(&rpc_a, &r2_hex), "balance", "x");

@@ -1,6 +1,6 @@
-//! Block-index by-hash drill (batch 34k M2 — 34g §2, D-g2: pure cache,
+//! Block-index by-hash drill (pure cache,
 //! boot-rebuilt, never persisted). =========================================================================
-//! G4 method (temp dirs + ephemeral ports + TN_TEST_SKIP_GPU=1): one ordering
+//! Self-contained method (temp dirs + ephemeral ports + TN_TEST_SKIP_GPU=1): one ordering
 //! node on localhost, three blocks mined from live templates, then the
 //! {"block"} verb's TWO faces are driven against the same chain:
 //!
@@ -91,7 +91,7 @@ impl Kids {
             .arg(data_dir)
             .arg("--rpc")
             .arg(rpc_addr);
-        // batch 34n 2a: both listeners ride `:0` — the kernel picks the port
+        // both listeners ride `:0` — the kernel picks the port
         // atomically at bind, and the drill learns the REAL addresses from
         // the node's own listening lines (wait_listening_port). The old
         // reserve->drop->spawn handoff window is gone by construction.
@@ -181,7 +181,7 @@ fn rpc_call(addr: &str, request: &str) -> Value {
 // ---------------- template mining (honest miner flow) ----------------
 
 /// Assemble a block exactly the way a miner would from the template face:
-/// template fields verbatim (miner echo, fee face echo — 34i M2b), body
+/// template fields verbatim (miner echo, fee face echo), body
 /// empty, unit zeroed then seed recomputed.
 fn assemble_from_template(tpl: &Value, ts: u64) -> String {
     let height = tpl
@@ -289,7 +289,7 @@ fn block_index_by_hash_matches_height_and_survives_restart() {
     let _fleet = common::FleetLock::acquire("block_index_by_hash");
     let mut kids = Kids::new();
     let dir = unique_dir("ordering");
-    // batch 34n 2a: `:0` + learn the real address off the node's own
+    // `:0` + learn the real address off the node's own
     // listening line — the learn IS the readiness (bind precedes the print)
     let io = kids.spawn(&dir, "127.0.0.1:0", "ord-1");
     let rpc = common::wait_listening_port(
@@ -383,7 +383,7 @@ fn block_index_by_hash_matches_height_and_survives_restart() {
     );
     println!("blkidx: phase 3 unknown/bad-hex/ambiguous all typed-rejected");
 
-    // ---- phase 3b: the adversarial battery (34l L4) ----
+    // ---- phase 3b: the adversarial battery ----
     // every hostile input must draw a typed {"err":...}, never a panic,
     // never a silent success — and the verb must keep serving afterwards
     let battery: Vec<(&str, Value, String)> = vec![

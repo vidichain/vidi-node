@@ -221,7 +221,7 @@ fn wait_tips_match(a: &str, b: &str, want_height: u64, secs: u64) {
 
 /// Signed zero-amount (or funded) SEND tx. `first` marks a registry first
 /// spend (first_pk witness). `landing_h` stamps the fee for that height's
-/// schedule demand BEFORE signing — the fee is preimage input (34i M2b).
+/// schedule demand BEFORE signing — the fee is preimage input.
 #[allow(clippy::too_many_arguments)]
 fn make_send(
     sk: &[u8],
@@ -271,7 +271,7 @@ fn build_block(
         bits: tnet_core::START_BITS as u8,
         miner,
         state_root: None,
-        // batch 34i M2b: the header's fee face follows the same schedule the
+        // the header's fee face follows the same schedule the
         // node's accept path demands (0 in the legacy era); fee_burned
         // claims the Σ base charge of the txs riding this block
         base_fee: common::drill_block_base_fee(height),
@@ -316,7 +316,7 @@ fn fc7_reorg_semantics() {
     let (m2_sk, m2_pk) = keys::keypair_from_seed(&[3u8; 32]);
     let m2 = addr_bytes_of_pk(&m2_pk);
 
-    // batch 34n 2b-ii PRE-KNOWN PEER ADDRESS exemption: ordering_gossip keeps
+    // PRE-KNOWN PEER ADDRESS exemption: ordering_gossip keeps
     // its HELD reservation — the follower spawns FIRST with --peer already
     // pointing at this address while nobody listens on it (that IS the
     // degraded-mode setup), and the held reservation must survive the whole
@@ -368,13 +368,13 @@ fn fc7_reorg_semantics() {
         ordering_gossip.clone(),
     ];
     let follower = spawn_node(&follower_args, &follower_out, &follower_err);
-    // batch 34n 2b-ii: the learn IS the readiness gate (bind precedes print)
+    // the learn IS the readiness gate (bind precedes print)
     let follower_rpc = common::wait_listening_port(&follower_out, "node rpc listening on ", &follower_err);
     wait_file_contains(&follower_err, "TEST MODE", 10);
     wait_file_contains(&follower_err, "NEVER deploy", 10);
 
     // ---- phase 1: degraded branch d1..d5 on the follower rpc ----
-    // (batch 34i M2b: a fee-bearing tx debits the sender's balance, which
+    // (a fee-bearing tx debits the sender's balance, which
     // only a seal-released escrow can fund — so M first mines three empty
     // blocks, d4's seal releases their escrow, and d5 carries the txs.)
     println!("phase 1: degraded branch d1..d5 (miner = M)");

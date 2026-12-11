@@ -108,7 +108,7 @@ impl Kid {
     /// Spawn one vidid-genesis process with redirected logs `<tag>-stdout.log`
     /// / `<tag>-stderr.log` inside the data dir (distinct tags per spawn keep
     /// same-dir restarts' logs apart). Returns the stdout log path.
-    /// batch 34n 2b-i: the rpc address STAYS a parameter because drill 2's
+    /// the rpc address STAYS a parameter because drill 2's
     /// fol-restart is a SAME-PORT restart (fc8 class) — the later tip and
     /// parity assertions keep using the learned rpc; restarts pass the
     /// learned address explicitly, ordinary spawns pass "127.0.0.1:0" and
@@ -133,10 +133,10 @@ impl Kid {
         if let Some(g) = gossip {
             cmd.arg("--gossip").arg(g);
         } else {
-            // batch 15 M2 follow-up: a node without --gossip would bind the
+            // a node without --gossip would bind the
             // hardcoded 127.0.0.1:9212 default, and two coexisting nodes race
             // it (the loser now exits 2, fail-fast listeners).
-            // batch 34n 2b-i: the no-consumer case rides `:0` directly.
+            // the no-consumer case rides `:0` directly.
             cmd.arg("--gossip").arg("127.0.0.1:0");
         }
         if let Some(p) = peer {
@@ -805,7 +805,7 @@ fn chaos_slow_peer_proxy_never_drags_the_ordering() {
     let miner_hex = drill_miner_hex();
     let dir = fresh_dir("proxy");
 
-    // batch 34n 2b-i: the ordering rides `:0` on both ports and BOTH
+    // the ordering rides `:0` on both ports and BOTH
     // addresses are learned off its own listening lines — the proxy dials
     // the learned gossip, the test drives the learned rpc. the PROXY's own
     // reserve->drop->bind is an in-process fake endpoint (no spawn window)
@@ -1016,7 +1016,7 @@ fn chaos_follower_hard_kill_restart_replays_and_catches_up() {
     let dir_ord = fresh_dir("ord");
     let dir_fol = fresh_dir("fol");
 
-    // batch 34n 2b-i: the ordering rides `:0` on both ports and BOTH
+    // the ordering rides `:0` on both ports and BOTH
     // addresses are learned off its own listening lines — the follower's
     // --peer points at the learned gossip_a.
     let mut ord = Kid::new();
@@ -1029,7 +1029,7 @@ fn chaos_follower_hard_kill_restart_replays_and_catches_up() {
 
     // the follower joins via --peer BEFORE any block exists, so the very
     // first block already exercises the gossip push path.
-    // batch 34n 2b-i: the follower's rpc rides `:0` and is learned.
+    // the follower's rpc rides `:0` and is learned.
     let mut fol = Kid::new();
     let stdout_f =
         fol.spawn("follower", &dir_fol, "127.0.0.1:0", None, Some(&gossip_a), "fol-1");
@@ -1065,7 +1065,7 @@ fn chaos_follower_hard_kill_restart_replays_and_catches_up() {
     assert_eq!(tip_of(&rpc_a).0, 12);
 
     // ---- respawn on the SAME data dir + SAME rpc address ----
-    // batch 34n 2b-i: SAME-PORT restart (34n design §7, the fc8 class) — the
+    // SAME-PORT restart (the fc8 class) — the
     // later tip/parity assertions keep using rpc_f, so the respawn rebinds
     // the LEARNED address explicitly (--peer stays the ordering's learned
     // gossip); the listening-line learn doubles as the readiness gate and is
@@ -1241,7 +1241,7 @@ fn chaos_block_ts_boundaries_fail_closed() {
     let miner_hex = drill_miner_hex();
     let dir = fresh_dir("clock");
 
-    // batch 34n 2b-i: this drill exercises only the rpc face — rpc rides
+    // this drill exercises only the rpc face — rpc rides
     // `:0` and the address is learned; gossip has no consumer and rides
     // `:0` via None.
     let mut kid = Kid::new();
@@ -1324,7 +1324,7 @@ fn chaos_bad_frame_session_recovery_on_one_socket() {
     let miner_hex = drill_miner_hex();
     let dir = fresh_dir("badframe");
 
-    // batch 34n 2b-i: both ports ride `:0` and BOTH addresses are learned
+    // both ports ride `:0` and BOTH addresses are learned
     // off the node's own listening lines — dial_ordering punches raw frames
     // at the learned gossip below.
     let mut kid = Kid::new();

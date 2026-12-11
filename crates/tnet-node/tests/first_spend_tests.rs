@@ -6,7 +6,7 @@
 //! Two surfaces are asserted against the SAME block shapes:
 //! - the precheck `first_spend::verify_block_tx_signatures` (the module the
 //!   bin's `state_transition` calls; included here by path because tnet-node
-//!   has no lib target — the D2/E7 module-first pattern);
+//!   has no lib target — the module-first pattern);
 //! - the state machine `tnet_core::state_v03::StateV03::advance_block_v03`,
 //!   the semantic authority. `apply_tx` there is PER-TX SEQUENTIAL: each tx
 //!   registers its `first_pk` inside its own projection (registry-before-ops

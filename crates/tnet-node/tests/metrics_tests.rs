@@ -3,7 +3,7 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! E5 node metrics tests (module-first).
+//! Node metrics tests (module-first).
 //!
 //! tnet-node has no lib target (`autobins = false`), so the module under test
 //! is included by path — the standard module-first compile surface.
@@ -29,7 +29,7 @@ use serde_json::json;
 // ---------------------------------------------------------------------------
 
 #[test]
-#[allow(clippy::needless_range_loop)] // keep: 索引形=长度自证,P94 panic-bound 先例,34zP123
+#[allow(clippy::needless_range_loop)] // keep: the indexed form proves the length bound itself
 fn histogram_bucket_placement_at_boundaries_and_overflow() {
     // Bucket 0 is [0, 1): sub-millisecond observations.
     assert_eq!(VerifyHistogram::bucket_of(0), 0);
@@ -71,7 +71,7 @@ fn histogram_observe_places_every_bucket_exactly() {
     m.observe_verify_ms(u64::MAX); // overflow again
     let counts = m.verify_counts();
     assert_eq!(counts[0], 1);
-    #[allow(clippy::needless_range_loop)] // keep: 越界 panic=长度自证,P94 panic-bound 先例,34zP123
+    #[allow(clippy::needless_range_loop)] // keep: an out-of-bounds panic IS the length bound being proven
     for i in 1..VERIFY_BOUNDS_MS.len() {
         assert_eq!(counts[i], 1, "bucket {i} must hold exactly one sample");
     }
@@ -282,7 +282,7 @@ fn report_is_complete_and_keys_are_stable() {
         assert_eq!(r["gauges"][k], json!(0), "gauge {} missing", k);
     }
 
-    // Verify delegation (batch 23/27, 34zV1): the top-level segment is
+    // Verify delegation: the top-level segment is
     // ALWAYS present, even at zero, with exactly three keys — zero is
     // rendered, never omitted, so consumers can diff reports without
     // key-set churn.
@@ -589,7 +589,7 @@ fn histogram_first_and_last_bucket_edges_exact() {
     let counts = h.counts();
     assert_eq!(counts[0], 1, "0 ms alone occupies bucket 0");
     assert_eq!(counts[1], 1, "exactly bounds[0] ms lands in bucket 1");
-    #[allow(clippy::needless_range_loop)] // keep: 越界 panic=长度自证,P94 panic-bound 先例,34zP123
+    #[allow(clippy::needless_range_loop)] // keep: an out-of-bounds panic IS the length bound being proven
     for i in 2..VERIFY_BOUNDS_MS.len() - 1 {
         assert_eq!(counts[i], 0, "untouched finite bucket {i}");
     }

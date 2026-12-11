@@ -29,10 +29,10 @@
 //!
 //! Drill 2 — follower node (fed by an in-test fake ordering listener): the
 //! BLKS shape corpus on the follower parser (count=0, count=u64::MAX, len=0,
-//! the GEN-1 u64::MAX length wrap probe, exact/+1/-1 lengths, two partial
+//! the u64::MAX length wrap probe, exact/+1/-1 lengths, two partial
 //! blocks, duplicate lengths, a non-canonical varint inside a face vs a
 //! non-canonical count varint at the gossip layer), fork-style batches with
-//! non-monotonic heights ([1,1], [2], [1,3], [0], [1, 999999] — the GEN-2
+//! non-monotonic heights ([1,1], [2], [1,3], [0], [1, 999999] — the
 //! precondition inputs), and the honest anchors (sequential blocks accepted,
 //! duplicate batch = identical-chain no-op, trailing bytes after a well-formed
 //! batch ignored, state advances).
@@ -105,14 +105,14 @@ impl Kid {
         if let Some(g) = gossip {
             cmd.arg("--gossip").arg(g);
         } else {
-            // batch 34n 2b-i: the no-consumer gossip case rides `:0` directly
+            // the no-consumer gossip case rides `:0` directly
             // (an explicit address is only passed when the drill dials it)
             cmd.arg("--gossip").arg("127.0.0.1:0");
         }
         if let Some(p) = peer {
             cmd.arg("--peer").arg(p);
         }
-        // batch 34n 2b-i: the rpc side always rides `:0` — the caller learns
+        // the rpc side always rides `:0` — the caller learns
         // the real address off the node's own listening line (bind precedes
         // the print; the reserve->drop->spawn window is gone by construction)
         cmd.arg("--rpc").arg("127.0.0.1:0");
@@ -441,7 +441,7 @@ fn build_face(height: u64, prev_hex: &str, ts: u64) -> (Vec<u8>, [u8; 32]) {
         bits: START_BITS as u8,
         miner,
         state_root: None,
-        // batch 34i M2b: the header's fee face follows the same schedule the
+        // the header's fee face follows the same schedule the
         // node's accept path demands (0 in the legacy era); an empty body
         // burns nothing
         base_fee: common::drill_block_base_fee(height),
@@ -607,7 +607,7 @@ fn frame_shape_ordering_get_and_session_corpus() {
     let (anchor, anchor_hex) = genesis_anchor();
 
     let mut node = Kid { node: None };
-    // batch 34n 2b-i: both ports ride `:0`, and BOTH addresses are learned
+    // both ports ride `:0`, and BOTH addresses are learned
     // off the node's own listening lines (bind precedes the print — the
     // learn IS the readiness; the old rpc + gossip connect-probe polls are
     // gone). the gossip address is dialed all over this corpus, so it must
@@ -780,14 +780,14 @@ fn frame_shape_ordering_get_and_session_corpus() {
 fn frame_shape_follower_blks_corpus() {
     let _lock = common::FleetLock::acquire("frame_shape_follower_blks_corpus");
     let dir = unique_temp_dir("follower_blks");
-    // batch 34n 2b-i: bind_fake_ordering HOLDS its listener (never dropped
+    // bind_fake_ordering HOLDS its listener (never dropped
     // before the address is consumed), so there is no window — the
-    // fake-endpoint direct-bind cleanup is 2b-ii, not this cut.
+    // fake-endpoint direct-bind is the settled shape here.
     let fake = bind_fake_ordering();
     let (anchor, anchor_hex) = genesis_anchor();
 
     let mut fol = Kid { node: None };
-    // batch 34n 2b-i: the follower's rpc rides `:0` and is learned off its
+    // the follower's rpc rides `:0` and is learned off its
     // own listening line (the learn IS the readiness); its own gossip
     // listener has no consumer, so it rides `:0` via the None branch; the
     // held fake-ordering address is the real `--peer` target.
@@ -833,7 +833,7 @@ fn frame_shape_follower_blks_corpus() {
         p.extend_from_slice(&h1_face);
         p
     }, "malformed BLKS ignored", "A3b count=u64::MAX + valid face");
-    // A4: len=u64::MAX (canonical 10-byte varint) — the GEN-1 wrap probe: the
+    // A4: len=u64::MAX (canonical 10-byte varint) — the u64::MAX wrap probe: the
     // parser's pos.checked_add(len) must overflow to None, not wrap
     a({
         let mut p = varint(1);
@@ -917,7 +917,7 @@ fn frame_shape_follower_blks_corpus() {
     assert_tip(&rpc, 0, &anchor_hex, "after phase B");
     println!("frame-shape: non-fork-shaped batches ([2], [0]) pulled the branch from h=1, tip 0");
 
-    // ---------- phase C: fork-shaped batches violating heights 1..=n (GEN-2) ----------
+    // ---------- phase C: fork-shaped batches violating heights 1..=n ----------
     // These claim to be the branch from height 1 but carry non-monotonic
     // heights; the height-monotonicity precondition drops each one BEFORE any
     // hash-vec indexing (the exact inputs that panicked the naive scan).
@@ -932,11 +932,11 @@ fn frame_shape_follower_blks_corpus() {
         wait_stderr_line(&dir, &pin, what);
         assert_no_get(&mut sess, what);
     };
-    fork_batch(&[1, 1], "C1 heights [1,1]", "fork batch height 1 at position 2 (want 2)".to_string());
-    fork_batch(&[1, 3], "C2 heights [1,3]", "fork batch height 3 at position 2 (want 2)".to_string());
-    fork_batch(&[1, 999999], "C3 heights [1,999999]", "fork batch height 999999 at position 2 (want 2)".to_string());
+    fork_batch(&[1, 1], "heights [1,1]", "fork batch height 1 at position 2 (want 2)".to_string());
+    fork_batch(&[1, 3], "heights [1,3]", "fork batch height 3 at position 2 (want 2)".to_string());
+    fork_batch(&[1, 999999], "heights [1,999999]", "fork batch height 999999 at position 2 (want 2)".to_string());
     assert_tip(&rpc, 0, &anchor_hex, "after phase C");
-    println!("frame-shape: GEN-2 corpus ([1,1], [1,3], [1,999999]) dropped by the height precondition, tip 0");
+    println!("frame-shape: fork-shaped corpus ([1,1], [1,3], [1,999999]) dropped by the height precondition, tip 0");
 
     // ---------- phase D: honest anchors (the tip moves only here) ----------
     // D1: count=1 with the EXACT face length — honest h=1 on the genesis
@@ -1006,14 +1006,14 @@ fn frame_shape_follower_blks_corpus() {
 fn frame_shape_follower_tip_corpus() {
     let _lock = common::FleetLock::acquire("frame_shape_follower_tip_corpus");
     let dir = unique_temp_dir("follower_tip");
-    // batch 34n 2b-i: bind_fake_ordering HOLDS its listener (never dropped
+    // bind_fake_ordering HOLDS its listener (never dropped
     // before the address is consumed), so there is no window — the
-    // fake-endpoint direct-bind cleanup is 2b-ii, not this cut.
+    // fake-endpoint direct-bind is the settled shape here.
     let fake = bind_fake_ordering();
     let (anchor, anchor_hex) = genesis_anchor();
 
     let mut fol = Kid { node: None };
-    // batch 34n 2b-i: the follower's rpc rides `:0` and is learned off its
+    // the follower's rpc rides `:0` and is learned off its
     // own listening line (the learn IS the readiness); its own gossip
     // listener has no consumer, so it rides `:0` via the None branch; the
     // held fake-ordering address is the real `--peer` target.

@@ -46,7 +46,7 @@ fn now_unix() -> u64 {
         .as_secs()
 }
 
-/// Count complete VLDG records (34z-9) — panics on any malformed record,
+/// Count complete VLDG records — panics on any malformed record,
 /// which is what these drills want from a well-formed ledger read.
 fn record_count(bytes: &[u8]) -> usize {
     let mut n = 0;
@@ -169,7 +169,7 @@ fn build_block(height: u64, tip_hash: &str) -> (String, String) {
             a
         },
         state_root: None,
-        // batch 34i M2b: the header's fee face follows the same schedule the
+        // the header's fee face follows the same schedule the
         // node's accept path demands (0 in the legacy era); an empty body
         // burns nothing
         base_fee: common::drill_block_base_fee(height),
@@ -199,7 +199,7 @@ fn f4_ledger_write_refusal_is_atomic_and_recoverable() {
         "ordering".into(),
         "--data".into(),
         dir.to_string_lossy().into_owned(),
-        // batch 34n 2b-i: rpc and gossip both ride `:0` — the old
+        // rpc and gossip both ride `:0` — the old
         // reserve->drop->spawn handoff windows are gone by construction, and
         // this drill never needs the gossip address (no peer, no consumer).
         "--rpc".into(),
@@ -262,7 +262,7 @@ fn f4_ledger_write_refusal_is_atomic_and_recoverable() {
     assert_eq!(tip_hash_after, tip_hash2, "f4: tip hash unchanged");
 
     // ---- recovery: writability restored -> the same block commits cleanly ----
-    #[allow(clippy::permissions_set_readonly_false)] // keep: set_readonly(false) 即测试对象本体,34zP123
+    #[allow(clippy::permissions_set_readonly_false)] // keep: set_readonly(false) IS the behavior under test
     perms.set_readonly(false);
     fs::set_permissions(&ledger, perms).unwrap();
     let hitr3b = rpc_call(&rpc, &format!(r#"{{"hit":{{"face":"{face3}"}}}}"#));
@@ -283,7 +283,7 @@ fn f4_ledger_write_refusal_is_atomic_and_recoverable() {
     // restart: the recovered ledger replays fully (no quarantine, no loss)
     drop(node);
     let (node2, log2) = spawn_node(exe, &args, &dir, "restart");
-    // batch 34n 2b-i: the restart rebinds a fresh `:0` port — learning the
+    // the restart rebinds a fresh `:0` port — learning the
     // listening line IS the readiness gate; no rpc consumer exists after
     // the restart, so the learned address is intentionally discarded
     let _rpc_restart = common::wait_listening_port(

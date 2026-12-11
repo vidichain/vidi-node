@@ -4,7 +4,7 @@
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
 
-//! E6 wave1 gossip-TLS e2e faces (34zW35 design §4 pins 1-5, node level).
+//! Gossip-TLS e2e faces (the TLS design's five pins, node level).
 //! Every face spawns the REAL binary; node-side TLS behavior is judged from
 //! logs, files and wire behavior — no TLS library on the test side is needed
 //! for these faces (the module unit tests cover the crypto core in-process).
@@ -245,8 +245,8 @@ fn tls_plaintext_downgrade_drops_typed() {
     node.assert_alive("after second downgrade attempt");
 }
 
-/// E6 wave3 integration face: a follower with NO --peer runs the DNS seed
-/// bootstrap; with the Q6 TXT records not yet published the lookups find
+/// Integration face: a follower with NO --peer runs the DNS seed
+/// bootstrap; with the seed TXT records not yet published the lookups find
 /// nothing, zero candidates survive, and the start refuses TYPED — eclipse
 /// defense layer 3 manifest (exit 2, the verdict names the manual --peer
 /// face). This is the first e2e touch of the genesis.rs bootstrap path.
@@ -267,7 +267,8 @@ fn follower_without_peer_types_the_eclipse_exit() {
         // no --peer; the seeds point at the RFC-reserved .invalid TLD —
         // guaranteed fast NXDOMAIN on any resolver, so the bootstrap's
         // empty-candidate face is deterministic on every box (the built-in
-        // dual-domain default stays live-DNS territory: Q6 pending, this
+        // dual-domain default stays live-DNS territory: the production TXT
+        // records are still unpublished, and this
         // box's resolver path runs through a DNS-intercepting proxy)
         "--dns-seed".into(),
         "seed-a.invalid".into(),

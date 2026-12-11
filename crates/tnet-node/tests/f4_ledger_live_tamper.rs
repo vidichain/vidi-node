@@ -88,7 +88,7 @@ fn idx_of(dir: &Path) -> PathBuf {
     dir.join("genesis_ledger.vldg.idx")
 }
 
-/// Count complete VLDG records (34z-9) — panics on any malformed record,
+/// Count complete VLDG records — panics on any malformed record,
 /// which is what these drills want from a well-formed ledger read.
 fn record_count(bytes: &[u8]) -> usize {
     let mut n = 0;
@@ -119,7 +119,7 @@ impl Kids {
     fn new() -> Kids {
         Kids { nodes: Vec::new() }
     }
-    // batch 34n 2b-ii: rpc and gossip both ride `:0` — the old
+    // rpc and gossip both ride `:0` — the old
     // reserve->drop->spawn handoff windows are gone by construction, and
     // this drill has no gossip-address consumer.
     fn spawn(&mut self, data_dir: &Path, tag: &str) -> usize {
@@ -177,7 +177,7 @@ fn kill_and_reap(kids: &mut Kids, i: usize, tag: &str) {
 
 /// Spawn a node that must REFUSE to start (replay panic). Returns when the
 /// process has exited; the caller asserts the exit status and the logs.
-/// batch 34n 2b-ii: this probe asserts a STARTUP FAILURE, so it needs no
+/// this probe asserts a STARTUP FAILURE, so it needs no
 /// learned address at all — both ports ride the `:0` literal.
 fn spawn_expect_refusal(data_dir: &Path, tag: &str) -> Child {
     let stdout_log = data_dir.join(format!("{tag}-stdout.log"));
@@ -304,7 +304,7 @@ fn build_block(height: u64, tip_hash: &str) -> (String, String) {
             a
         },
         state_root: None,
-        // batch 34i M2b: the header's fee face follows the same schedule the
+        // the header's fee face follows the same schedule the
         // node's accept path demands (0 in the legacy era); an empty body
         // burns nothing
         base_fee: common::drill_block_base_fee(height),
@@ -356,7 +356,7 @@ fn f4_external_ledger_tampering_while_live_is_bounded() {
 
     // ================= Phase A: tail garbage appended while live ============
     let dir_a = unique_temp_dir("tail-garbage");
-    // batch 34n 2b-ii: rpc rides `:0`; the address is learned off the node's
+    // rpc rides `:0`; the address is learned off the node's
     // own listening line (bind precedes the print — the learn IS readiness)
     let ia = kids.spawn(&dir_a, "ordering");
     let rpc_a = common::wait_listening_port(
@@ -431,7 +431,7 @@ fn f4_external_ledger_tampering_while_live_is_bounded() {
 
     // ================= Phase B: ledger truncated while live =================
     let dir_b = unique_temp_dir("truncate-live");
-    // batch 34n 2b-ii: rpc rides `:0` and is learned
+    // rpc rides `:0` and is learned
     let ib = kids.spawn(&dir_b, "ordering");
     let rpc_b = common::wait_listening_port(
         kids.stdout_path_of(ib),
@@ -477,10 +477,10 @@ fn f4_external_ledger_tampering_while_live_is_bounded() {
     // restart: the h4 record fails prev-mismatch AS THE LAST RECORD ->
     // quarantine. But the foreign truncation left the live node's index
     // (4 entries) disagreeing with the truncated ledger (2 records) — and
-    // under the 34z-9 contract a mismatched index REFUSES the boot first
+    // under the VLDG contract a mismatched index REFUSES the boot first
     // (fail-closed, named recovery). The drill walks that exact path:
     // refuse -> delete the .idx -> boot -> quarantine + honest rewind.
-    // batch 34n 2b-ii: the restart chain (ib2/ib3) has no external peer and
+    // the restart chain (ib2/ib3) has no external peer and
     // no same-port consumer — the PLAIN class: each restart takes a fresh
     // `:0` and relearns (learning = readiness), overwriting rpc_b, no pin.
     kill_and_reap(&mut kids, ib, "ordering");

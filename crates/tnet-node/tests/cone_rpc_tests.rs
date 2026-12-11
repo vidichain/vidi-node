@@ -41,10 +41,10 @@ impl Kid {
             .expect("create stderr log");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_vidid-genesis"));
         cmd.arg("--mode").arg("ordering").arg("--data").arg(data_dir);
-        // batch 15 M2 follow-up: every ordering node binds a gossip socket;
+        // every ordering node binds a gossip socket;
         // without an explicit --gossip two coexisting nodes race the hardcoded
         // 127.0.0.1:9212 default and the loser now exits 2 (fail-fast).
-        // batch 34n 2b-i: rpc and gossip both ride `:0` — the old
+        // rpc and gossip both ride `:0` — the old
         // reserve->drop->spawn handoff windows are gone by construction (the
         // verify node is state-free and never peers, so no address consumer).
         cmd.arg("--rpc").arg("127.0.0.1:0");
@@ -185,7 +185,7 @@ fn cone_prove_then_statefree_verify_drill() {
     let miner_hex = to_hex(&miner);
 
     let mut src = Kid { node: None };
-    // batch 34n 2b-i: `:0` + learn the real address off the node's own
+    // `:0` + learn the real address off the node's own
     // listening line (bind precedes the print — the learn IS the readiness;
     // the reserve->drop->spawn window is gone by construction)
     let stdout_a = src.spawn(&dir_a);

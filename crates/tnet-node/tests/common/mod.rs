@@ -31,7 +31,7 @@
 // file but consumes only its own subset, so per-item dead_code here is
 // inclusion noise, not dead weight — every item is exercised by at least
 // one including target. Allow, don't trim.
-#![allow(dead_code, clippy::duplicated_attributes)] // keep: 模块文档钦定 Allow, don't trim,34zP123
+#![allow(dead_code, clippy::duplicated_attributes)] // keep: the module docs pin this Allow on purpose, don't trim
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -81,19 +81,19 @@ pub fn reserve_port() -> ReservedPort {
     }
 }
 
-/// Learn a node's REAL bound address from its own stdout listening line
-/// (batch 34n stage 1). The node prints `node rpc listening on <addr>` /
+/// Learn a node's REAL bound address from its own stdout listening line.
+/// The node prints `node rpc listening on <addr>` /
 /// `gossip listening on <addr>` from `listener.local_addr()` AFTER the bind
 /// succeeded (genesis.rs:2959-2963/:4396-4400), so a line match implies the
 /// port is bound and connectable — this is readiness AND address discovery
 /// in one wait, with no reserve→drop→spawn window for the kernel to lose.
 ///
-/// Deadline-bounded with the stdout/stderr tails on timeout (the 34i
-/// lesson: a bare wait hangs the gate and a bare panic names nothing).
+/// Deadline-bounded with the stdout/stderr tails on timeout (the hard
+/// lesson: a bare wait hangs forever and a bare panic names nothing).
 /// `marker` is the full line prefix, e.g. `"node rpc listening on "`.
 pub fn wait_listening_port(stdout_path: &PathBuf, marker: &str, stderr_path: &PathBuf) -> String {
     // 60s covers every standard boot; heavy drills (10k/50k-block replays)
-    // use the explicit-cap variant below (batch 34n 2b-ii).
+    // use the explicit-cap variant below.
     wait_listening_port_within(stdout_path, marker, stderr_path, 60)
 }
 
@@ -206,7 +206,7 @@ impl Drop for FleetLock {
     }
 }
 
-/// Batch 34i M2b — the shared tx-fee helper the dispatcher ordered: the fee a
+/// The shared tx-fee helper: the fee a
 /// fleet-drill tx must carry to be acceptable in a block whose header base
 /// fee is `base_fee`. FEES_ACTIVE=false → 0 (the legacy byte-identical era);
 /// FEES_ACTIVE=true → the exact base charge at the FIXED POINT — the fee's
@@ -235,7 +235,7 @@ pub fn fee_for(base_fee: u64, tx: &tnet_core::v03::TxV03) -> u64 {
     fee
 }
 
-/// Batch 34i M2b — the drill-level schedule: the base fee a block at
+/// The drill-level schedule: the base fee a block at
 /// `height` carries, walking from FEE_BASE_INITIAL at h=1 with the drill
 /// bodies' (underweight) weight. Fleet drills mine sequentially, so the
 /// walk from a zero-prior through underweight blocks is exactly what the
@@ -255,7 +255,7 @@ pub fn stamp_drill_fee(height: u64, tx: &mut tnet_core::v03::TxV03) {
     tx.fee = fee_for(base, tx);
 }
 
-/// Batch 34i M2b — the base_fee a drill-ASSEMBLED block at `height` carries:
+/// The base_fee a drill-ASSEMBLED block at `height` carries:
 /// the schedule's demand under the active regime, 0 in the legacy era
 /// (byte-identical pre-fee blocks). The walk (`drill_base_fee`) matches the
 /// node's own schedule check exactly for drill chains: every drill body is

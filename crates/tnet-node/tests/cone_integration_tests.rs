@@ -116,7 +116,7 @@ impl Kid {
     /// Spawn one vidid-genesis process with redirected logs `<tag>-stdout.log`
     /// / `<tag>-stderr.log` inside the data dir. Returns the log paths so
     /// assertions can pin stdout/stderr lines (REORG banners, refusals).
-    /// batch 34n 2b-i: the rpc address STAYS a parameter because this drill
+    /// the rpc address STAYS a parameter because this drill
     /// has three same-port restarts (rep-follow-1, rep-follow-2, fol-reorg)
     /// whose followers' tip assertions keep using the learned rpc — the
     /// restarts pass the LEARNED address explicitly, ordinary spawns pass
@@ -141,10 +141,10 @@ impl Kid {
         if let Some(g) = gossip {
             cmd.arg("--gossip").arg(g);
         } else {
-            // batch 15 M2 follow-up: a node without --gossip would bind the
+            // a node without --gossip would bind the
             // hardcoded 127.0.0.1:9212 default, and two coexisting nodes race
             // it (the loser now exits 2, fail-fast listeners).
-            // batch 34n 2b-i: the no-consumer case rides `:0` directly.
+            // the no-consumer case rides `:0` directly.
             cmd.arg("--gossip").arg("127.0.0.1:0");
         }
         if let Some(p) = peer {
@@ -413,7 +413,7 @@ fn template_to_face(tpl: &Value, ts: u64) -> (String, [u8; 32]) {
         .expect("miner hex")
         .try_into()
         .expect("miner 33B");
-    // batch 34i M2b: the template carries the schedule's demand and the
+    // the template carries the schedule's demand and the
     // header's fee_burned claim — echo both into the assembled header
     let base_fee = tpl.get("base_fee").and_then(Value::as_u64).unwrap_or(0);
     let fee_burned = tpl.get("fee_burned").and_then(Value::as_u64).unwrap_or(0);
@@ -633,7 +633,7 @@ fn cone_snapshot_tail_reorg_end_to_end() {
     let mb_hex = to_hex(&miner_b);
 
     // ================= phase 1: ordering A baseline (1..=52) =================
-    // batch 34n 2b-i: ordering A rides `:0` on both ports and BOTH addresses
+    // ordering A rides `:0` on both ports and BOTH addresses
     // are learned off its own listening lines (bind precedes the print — the
     // learn IS the readiness); F and R's --peer point at the learned gossip.
     let mut node_a = Kid::new();
@@ -726,7 +726,7 @@ fn cone_snapshot_tail_reorg_end_to_end() {
     // tip still equals the checkpoint (genesis.rs state-selection: snapshot
     // state is live while tip <= snapshot height) — this is the cross-process
     // prove window used here.
-    // batch 34n 2b-i: the replica's rpc rides `:0` and is learned off its
+    // the replica's rpc rides `:0` and is learned off its
     // own listening line; its gossip has no consumer and rides `:0` (None)
     let mut node_r = Kid::new();
     let (out_r, err_r) =
@@ -780,7 +780,7 @@ fn cone_snapshot_tail_reorg_end_to_end() {
     assert_acct_miner_share(&rpc_r, &ma_hex, CP, "replica install-time conservation");
 
     // ================= phase 3: BLKS tail catch-up to the ordering tip ======
-    // batch 34n 2b-i: SAME-PORT restart (34n design §7, the fc8/fc6 class) —
+    // SAME-PORT restart (the fc8/fc6 class) —
     // the later tip assertions keep using rpc_r, so the respawn rebinds the
     // LEARNED address explicitly; the listening-line learn doubles as the
     // readiness gate and is pinned to equal it.
@@ -819,7 +819,7 @@ fn cone_snapshot_tail_reorg_end_to_end() {
     );
 
     // ================= phase 4: ordering B — shared prefix + divergent tail =
-    // batch 34n 2b-i: ordering B rides `:0` on both ports and BOTH addresses
+    // ordering B rides `:0` on both ports and BOTH addresses
     // are learned off its own listening lines (after the reorg F dials the
     // learned gossip_b).
     let mut node_b = Kid::new();
@@ -903,7 +903,7 @@ fn cone_snapshot_tail_reorg_end_to_end() {
     assert_eq!(a_tip_h, A_TIP_H);
     assert_eq!(a_tip_hash, to_hex(&a_hashes[&A_TIP_H]));
 
-    // batch 34n 2b-i: F's rpc rides `:0` and is learned off its own
+    // F's rpc rides `:0` and is learned off its own
     // listening line; gossip None rides `:0`; --peer is A's LEARNED gossip.
     let mut node_f = Kid::new();
     let (f_out1, f_err1) = node_f.spawn(
@@ -939,7 +939,7 @@ fn cone_snapshot_tail_reorg_end_to_end() {
     // 54-40=14 <= MAX_REORG_DEPTH; authority override executes the reorg.
     node_f.kill();
     wait_rpc_down(&rpc_f);
-    // batch 34n 2b-i: SAME-PORT restart — the post-reorg tip assertions keep
+    // SAME-PORT restart — the post-reorg tip assertions keep
     // using rpc_f, so the respawn rebinds the LEARNED address explicitly
     // (now pointed at B's learned gossip); the learn pins the rebind.
     let (f_out2, f_err2) = node_f.spawn(
@@ -1080,7 +1080,7 @@ fn cone_snapshot_tail_reorg_end_to_end() {
     //       installing B's snapshot — by design.
     node_r.kill();
     wait_rpc_down(&rpc_r);
-    // batch 34n 2b-i: SAME-PORT restart — the immobility observations below
+    // SAME-PORT restart — the immobility observations below
     // keep polling rpc_r, so the respawn rebinds the LEARNED address
     // explicitly (now pointed at B's learned gossip); the learn pins it.
     let (r_out2, r_err2) = node_r.spawn(

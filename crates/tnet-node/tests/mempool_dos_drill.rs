@@ -1,13 +1,13 @@
-//! MEMPOOL/TEMPLATE DoS drill (batch 13, lane A, P1-3 — 2026-11-19).
+//! MEMPOOL/TEMPLATE DoS drill (2026-11-19).
 //! =========================================================================
-//! G4 method (temp dirs + ephemeral ports + TN_TEST_SKIP_GPU=1, no remote
+//! Self-contained method (temp dirs + ephemeral ports + TN_TEST_SKIP_GPU=1, no remote
 //! machine), ordering nodes on localhost, one fleet at a time. Attack
 //! surfaces under drill — everything here is the NODE face; tnet-core is
 //! read-only and no consensus surface is exercised beyond the template's
 //! honest transition:
 //!
 //!   1. TEMPLATE POISON — the mempool holds MEMPOOL_CAP junk txs that pass
-//!      admission (canonical decode, fee rule + fee floor [34k M1: the junk
+//!      admission (canonical decode, fee rule + fee floor [the junk
 //!      carries JUNK_FEE], tx_id dedupe, cap) but FAIL
 //!      the acceptance transition (garbage ML-DSA witness / unregistered
 //!      sender / same-nonce cluster). Admission does not run the transition,
@@ -72,7 +72,7 @@ const LCG_SEED: u64 = 0xD055_EED0_0001;
 
 /// MEMPOOL_CAP in the node (genesis.rs) — the poison fills the pool to cap.
 const POISON_TXS: usize = 4096;
-/// Batch 34k M1: the junk fee — junk must still PASS ADMISSION (the fee-era
+/// The junk fee — junk must still PASS ADMISSION (the fee-era
 /// floor refuses fee=0 txs at the door) so the drill keeps testing its
 /// actual subject, the TEMPLATE face under a poisoned prefix. The poison is
 /// never mined (the transition evicts it), so the fee never burns; 1e12
@@ -135,7 +135,7 @@ impl Kids {
         let err_file = std::fs::File::create(&stderr_path)
             .unwrap_or_else(|e| panic!("create stderr log {:?}: {}", stderr_path, e));
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_vidid-genesis"));
-        // batch 34n 2b-i: the rpc side always rides `:0` — the caller learns
+        // the rpc side always rides `:0` — the caller learns
         // the real address off the node's own listening line (bind precedes
         // the print; the reserve->drop->spawn window is gone by construction)
         cmd.arg("--mode")
@@ -147,10 +147,10 @@ impl Kids {
         if let Some(gossip) = gossip_addr_opt {
             cmd.arg("--gossip").arg(gossip);
         } else {
-            // batch 15 M2 follow-up: an ordering node without --gossip would
+            // an ordering node without --gossip would
             // bind the hardcoded 127.0.0.1:9212 default, and two coexisting
             // nodes race it — the loser now exits 2 (fail-fast listeners).
-            // batch 34n 2b-i: the no-consumer case rides `:0` directly.
+            // the no-consumer case rides `:0` directly.
             cmd.arg("--gossip").arg("127.0.0.1:0");
         }
         cmd.env("TN_TEST_SKIP_GPU", "1");
@@ -294,14 +294,14 @@ fn to_hex(bytes: &[u8]) -> String {
 
 // ---------------- junk generation (deterministic) ----------------
 
-/// One junk tx: canonical face, fee JUNK_FEE (34k M1: the fee-era admission
+/// One junk tx: canonical face, fee JUNK_FEE (the fee-era admission
 /// floor refuses fee=0 txs — the poison must clear the DOOR to keep testing
 /// the template), real shape — doomed by the acceptance
 /// transition, never by admission. Class by `i % 4`:
 ///   0/1 — garbage ML-DSA witness (inline 2592B pk + 4627B sig): the heavy
 ///         class; every transition probe pays real ML-DSA-87 verifies for it;
 ///   2   — one-sender cluster: one FIXED from with an INCREMENTING nonce per
-///         frame (34z-52: admission now refuses a (from, nonce) twin already
+///         frame (admission refuses a (from, nonce) twin already
 ///         pooled — one tx per nonce — so the cluster spreads over nonces;
 ///         distinct to/amount keep the bodies — and tx_ids — distinct, so
 ///         admission never eats them);
@@ -322,7 +322,7 @@ fn junk_tx(rng: &mut Lcg, i: usize) -> TxV03 {
         htlc: None,
         kind: TX_KIND_SEND,
         from,
-        // 34z-52: a pooled (from, nonce) twin is refused at admission — the
+        // a pooled (from, nonce) twin is refused at admission — the
         // one-sender class must spread over nonces to keep every frame live
         nonce: if class == 2 { (i / 4) as u64 } else { 0 },
         fee: JUNK_FEE,
@@ -352,7 +352,7 @@ fn junk_addr(rng: &mut Lcg) -> [u8; 33] {
 
 /// Seed `dir/mempool.wal` with `n` junk add records. The node's boot replay
 /// runs the same admission surface as the live gate MINUS the fee floor
-/// (34k M1: replay is floor-independent — the poison lands via the WAL
+/// (replay is floor-independent — the poison lands via the WAL
 /// either way; these txs carry JUNK_FEE and would pass the live floor too).
 /// Returns the generated txs (index-aligned with the WAL order).
 fn seed_poison_wal(dir: &Path, n: usize) -> Vec<TxV03> {
@@ -454,7 +454,7 @@ fn mempool_template_dos_drill() {
     // ================ phase 0: honest baseline ================
     let dir_honest = unique_dir("honest");
     let ih = kids.spawn(&dir_honest, None);
-    // batch 34n 2b-i: `:0` + learn the real address off the node's own
+    // `:0` + learn the real address off the node's own
     // listening line (bind precedes the print — the learn IS the readiness)
     let rpc_h = common::wait_listening_port(
         kids.stdout_path_of(ih),

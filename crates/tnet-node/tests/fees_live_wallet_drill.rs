@@ -3,7 +3,7 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! Batch 34i M2b step-5 live drill (#[ignore] — manual evidence run): the
+//! Live wallet drill (#[ignore] — manual evidence run): the
 //! REAL wallet binary pays on a REAL node with fees active, and the ledger
 //! replays byte-conservingly across a restart.
 //!
@@ -65,8 +65,8 @@ impl NodeGuard {
         let err = std::fs::File::create(dir.join(format!("{tag}-stderr.log"))).expect("stderr log");
         let mut cmd = Command::new(exe_of("VIDID_GENESIS_EXE", "the node"));
         cmd.arg("--mode").arg("ordering").arg("--data").arg(dir);
-        // batch 34n 2b-ii: the gossip side previously rode the hardcoded
-        // 127.0.0.1:9212 default (no --gossip was passed at all) — the
+        // the gossip side previously rode the hardcoded
+        // 127.0.0.1:9212 default (no --gossip was passed at all) —the
         // no-consumer case rides `:0` directly. the rpc address stays a
         // parameter: the phase-R restart is a SAME-PORT restart (fc8 class)
         // and rebinds the LEARNED address explicitly.
@@ -146,7 +146,7 @@ fn hex32(s: &str) -> [u8; 32] {
 /// One template -> assemble -> hit cycle; returns (hash, base_fee,
 /// fee_burned) — the template's fee face is the node's own pricing for this
 /// exact body, echoed byte-exact into the header.
-#[allow(clippy::too_many_arguments)] // fix-form: allow 优先,e2e_soak:472 在案先例,struct 备选候窗,34zP123
+#[allow(clippy::too_many_arguments)] // fix-form: attribute-level allow preferred over a parameter struct
 fn mine_from_template(
     rpc: &str,
     miner_hex: &str,
@@ -246,7 +246,7 @@ fn make_seal(
 }
 
 #[test]
-#[ignore = "manual live drill: needs VIDID_GENESIS_EXE + VIDID_WALLET_EXE (batch 34i M2b step-5 evidence)"]
+#[ignore = "manual live drill: needs VIDID_GENESIS_EXE + VIDID_WALLET_EXE (fee-era live evidence)"]
 fn fees_live_wallet_pays_per_status_and_the_ledger_replays() {
     let _lock = common::FleetLock::acquire("fees_live_wallet_drill");
 
@@ -285,7 +285,7 @@ fn fees_live_wallet_pays_per_status_and_the_ledger_replays() {
     }
 
     // ---- fleet: the REAL node
-    // batch 34n 2b-ii: rpc rides `:0` and the address is learned off the
+    // rpc rides `:0` and the address is learned off the
     // node's own listening line (bind precedes the print — the learn IS the
     // readiness); gossip rides `:0` via the spawn-side literal
     let (mut node, stdout1) = NodeGuard::spawn(&dir, "127.0.0.1:0", "ord-1");
@@ -372,8 +372,7 @@ fn fees_live_wallet_pays_per_status_and_the_ledger_replays() {
     // wallet prices with TWO blocks of compound headroom (fee_from_status
     // margin 2) against a DECAYING schedule, so the stamped fee OVERPAYS the
     // landing charge — the overpay is the miner's tip, and W mines h=6
-    // itself, so the tip lands right back in W's balance (the c9 lesson,
-    // batch 34i M2b)
+    // itself, so the tip lands right back in W's balance
     let (_hash6, base6, burned6) =
         mine_from_template(&rpc, &miner_hex, 6, &mut prev, &mut prev_ts, vec![], &faces, "pay block");
     let tip = pay_tx.fee - burned6;
@@ -413,7 +412,7 @@ fn fees_live_wallet_pays_per_status_and_the_ledger_replays() {
 
     // ---- phase R: RESTART — kill, respawn the SAME data dir; the boot IS
     // the replay (a red replay fails readiness with the stderr tail).
-    // batch 34n 2b-ii: SAME-PORT restart (fc8 class) — every later assertion
+    // SAME-PORT restart (fc8 class) — every later assertion
     // keeps using rpc, so the respawn rebinds the LEARNED address
     // explicitly; the listening-line learn doubles as the readiness gate
     // and is pinned to equal it.

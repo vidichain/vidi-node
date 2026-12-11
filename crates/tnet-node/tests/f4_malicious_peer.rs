@@ -255,7 +255,7 @@ fn build_block(height: u64, tip_hash: &str) -> (String, String) {
             a
         },
         state_root: None,
-        // batch 34i M2b: the header's fee face follows the same schedule the
+        // the header's fee face follows the same schedule the
         // node's accept path demands (0 in the legacy era); an empty body
         // burns nothing
         base_fee: common::drill_block_base_fee(height),
@@ -285,7 +285,7 @@ fn f4_malicious_peers_cannot_disrupt_a_live_node() {
         "ordering".into(),
         "--data".into(),
         dir.to_string_lossy().into_owned(),
-        // batch 34n 2b-i: rpc and gossip both ride `:0` — the old
+        // rpc and gossip both ride `:0` — the old
         // reserve->drop->spawn handoff windows are gone by construction
         "--rpc".into(),
         "127.0.0.1:0".into(),
@@ -356,7 +356,7 @@ fn f4_malicious_peers_cannot_disrupt_a_live_node() {
         w.flush().unwrap();
         let mut r = BufReader::new(stream);
         let mut line = String::new();
-        // GEN-4 (1415654) contract, batch-10 F-1: a bad-JSON line gets ONE
+        // typed-refusal contract: a bad-JSON line gets ONE
         // written reply on the SAME connection — {"err":"bad json"} — instead
         // of the old silence this test pinned before. Line 1 is that typed
         // refusal; line 2 is the tip answer; the session must survive both.
@@ -367,7 +367,7 @@ fn f4_malicious_peers_cannot_disrupt_a_live_node() {
         assert_eq!(
             refusal["err"].as_str(),
             Some("bad json"),
-            "f4mp: the garbage line must come back as the typed GEN-4 refusal: {refusal}"
+            "f4mp: the garbage line must come back as the typed bad-json refusal: {refusal}"
         );
         let mut line2 = String::new();
         r.read_line(&mut line2)
@@ -501,7 +501,7 @@ fn f4_malicious_peers_cannot_disrupt_a_live_node() {
     //    pins the chain half of the hello gate; this pins the version half
     //    (genesis.rs: hello mismatch "their chain_id=.. wire_version=.."):
     //    a peer speaking stale wire must be dropped identically — never a
-    //    silent downgrade, never a crash (34zW33-A1).
+    //    silent downgrade, never a crash.
     {
         let mut s = TcpStream::connect(&gossip).expect("f4mp: gossip connect");
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();

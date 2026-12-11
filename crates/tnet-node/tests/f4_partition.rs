@@ -308,7 +308,7 @@ fn build_empty_face(height: u64, prev_hex: &str, ts: u64) -> String {
         bits: START_BITS as u8,
         miner: miner_addr(0xC7),
         state_root: None,
-        // batch 34i M2b: the header's fee face follows the same schedule the
+        // the header's fee face follows the same schedule the
         // node's accept path demands (0 in the legacy era); an empty body
         // burns nothing
         base_fee: common::drill_block_base_fee(height),
@@ -331,7 +331,7 @@ fn submit_hit(addr: &str, face: &str) -> Value {
 }
 
 /// Build and properly sign one v0.3 send tx from a fresh deterministic key.
-/// Batch 34k M1: the fee floor refuses fee=0 txs, so the tx stamps the exact
+/// The fee floor refuses fee=0 txs, so the tx stamps the exact
 /// charge off the h=1 schedule face before signing. The schedule DECAYS while
 /// underweight, so the h=1 face clears every floor this drill's tips (2..=4)
 /// produce; the txs only ever ride pools, the overpay never meets a block.
@@ -368,7 +368,7 @@ fn f4_partition_follower_cut_ordering_unaffected_rejoin_catches_up() {
     let mut kids = Kids::new();
 
     // ---- phase 1: ordering + follower up and connected ----
-    // batch 34n 2a: `:0` + learn from the listening lines. The follower's
+    // `:0` + learn from the listening lines. The follower's
     // --peer is the ordering's LEARNED gossip address; spawn order makes
     // the handoff exact (no reserve->drop->spawn window anywhere).
     let dir_o = unique_temp_dir("ordering");

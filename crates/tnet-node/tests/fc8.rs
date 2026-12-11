@@ -1,6 +1,6 @@
 //! FC-8: local three-replica disconnect drill (ordering + two followers, all on localhost).
 //! =========================================================================
-//! G4 method: temp dirs + ephemeral ports + TN_TEST_SKIP_GPU=1; no remote machine
+//! Self-contained method: temp dirs + ephemeral ports + TN_TEST_SKIP_GPU=1; no remote machine
 //! is ever touched. The drill exercises the full degraded-acceptance -> reconnect
 //! -> authority-override convergence cycle:
 //!   1. Ordering node up (test-mode banner discipline checked on stderr).
@@ -269,7 +269,7 @@ fn build_empty_face(height: u64, prev_hex: &str, ts: u64, miner: [u8; 33]) -> St
         miner,
         // Heights here are below STATE_ROOT_EVERY, so no state root is required.
         state_root: None,
-        // batch 34i M2b: the header's fee face follows the same schedule the
+        // the header's fee face follows the same schedule the
         // node's accept path demands (0 in the legacy era); an empty body
         // burns nothing
         base_fee: common::drill_block_base_fee(height),
@@ -340,11 +340,11 @@ fn fc8_three_replica_disconnect_drill() {
     let dir_f1 = unique_dir("follower1");
     let dir_f2 = unique_dir("follower2");
 
-    // batch 34n 2b-i: the ordering rides `:0` on BOTH ports and BOTH
+    // the ordering rides `:0` on BOTH ports and BOTH
     // addresses are learned off its own listening lines (bind precedes the
     // print — the learn IS the readiness). both followers' --peer will point
     // at the learned gossip, and the phase-6 restart REUSES this learned
-    // pair (same-port restart, 34n design §7 — the fc6 class, NOT a
+    // pair (same-port restart — the fc6 class, NOT a
     // reserve->drop->spawn window).
     let mut ordering = spawn_node("ordering", &dir_o, "127.0.0.1:0", Some("127.0.0.1:0"), None);
     let rpc_o = common::wait_listening_port(
@@ -381,7 +381,7 @@ fn fc8_three_replica_disconnect_drill() {
     );
 
     // ---- phase 2: two followers join via --peer to the ordering gossip addr ----
-    // batch 34n 2b-i: the followers' rpc ports ride `:0` and are learned off
+    // the followers' rpc ports ride `:0` and are learned off
     // their own listening lines; `--peer` is the ordering's LEARNED gossip
     // address (learned in phase 1, before the followers spawn).
     let mut f1 = spawn_node("follower", &dir_f1, "127.0.0.1:0", None, Some(&gossip_o));
@@ -522,7 +522,7 @@ fn fc8_three_replica_disconnect_drill() {
     );
 
     // ---- phase 6: reconnect — respawn ordering on the SAME learned ports ----
-    // batch 34n 2b-i exception (34n design §7, the fc6 class): both followers
+    // exception (the fc6 same-port-restart class): both followers
     // are still alive and dial the OLD gossip port to converge; a fresh `:0`
     // bind would hand the ordering a new port their --peer can never reach
     // and phase 7 would hang. this is a same-port restart on the LEARNED

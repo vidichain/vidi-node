@@ -151,7 +151,7 @@ fn extend_chain(
         }
         blk.header.unit.seed = pow_seed_v03(&blk.header, blk.header.unit.nonce)
             .expect("pow seed recomputes");
-        // 34zV2 (V2): the catch-up window now also enforces the prompt face —
+        // the catch-up window now also enforces the prompt face —
         // fixtures must be production-legal units (prompt recomputes from the
         // final seed).
         blk.header.unit.prompt_sha = unhex32(
@@ -754,7 +754,7 @@ fn malformed_unit_shape_rejects_and_requires_fallback() {
     assert!(fallback_required(err));
 }
 
-/// 34zV2 (V2): the catch-up window enforces the N-1 formula bindings —
+/// The catch-up window enforces the N-1 formula bindings —
 /// prompt_sha recomputes from the seed and pow_digest matches the
 /// (toks, logits_digest) formula. An honest with_pow chain passes; a unit
 /// with a transplanted prompt_sha, or a pow_digest that still meets the

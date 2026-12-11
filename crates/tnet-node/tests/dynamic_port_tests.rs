@@ -1,9 +1,9 @@
-//! Dynamic-port drill (batch 34n stage 1): `--rpc/--gossip 127.0.0.1:0`
+//! Dynamic-port drill: `--rpc/--gossip 127.0.0.1:0`
 //! must bind REAL ports, print them in the listening lines (already
 //! `local_addr()`-based), and report those resolved addresses in the
 //! {"status"} listeners face — the request string (`127.0.0.1:0`) must
 //! never leak into the status answer. =========================================================================
-//! G4 method (temp dirs + TN_TEST_SKIP_GPU=1, one ordering node):
+//! Self-contained method (temp dirs + TN_TEST_SKIP_GPU=1, one ordering node):
 //!   1. spawn with `:0` on both listeners;
 //!   2. learn BOTH addresses off the stdout listening lines
 //!      (`wait_listening_port` — the line is printed after the bind, so a
@@ -79,7 +79,7 @@ fn rpc_raw(addr: &str, request: &str) -> Value {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).expect("read rpc response");
-    // 34m doctrine: drain to EOF before dropping (no client TIME_WAIT)
+    // drain doctrine: read to EOF before dropping (no client TIME_WAIT)
     use std::io::Read as _;
     loop {
         let mut sink = [0u8; 4096];
