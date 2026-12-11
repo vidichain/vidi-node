@@ -69,7 +69,7 @@
 //!    pro-rata distribution over locked balances on the basis of THIS BLOCK's
 //!    `coinbase_stake` (the 30% budget actually minted at h) with integer
 //!    floor division; the unpaid remainder (budget − paid) carries into the
-//!    pool. Basis: state_v03 module header step 6, as corrected by the P0 fix
+//!    pool. Basis: state_v03 module header step 6, as corrected by the staking fix
 //!    (2026-11-18): the old `stake::STAKE_PER_BLOCK` constant basis credited
 //!    `paid` with no source and minted supply out of nothing the moment
 //!    locked > 0; the differential review surfaced it and the reference was
@@ -173,7 +173,7 @@ pub fn fold_block(
         tips += apply_tx(st, h, t, base_fee)?;
     }
     // step 5: coinbase + staking income + tips (rule 9) — the split basis is
-    // THIS BLOCK's coinbase_stake (P0 mirror, 2026-11-18), not a constant.
+    // THIS BLOCK's coinbase_stake (mirror of the staking fix, 2026-11-18), not a constant.
     let (_coinbase_miner, coinbase_stake) = coinbase_for(h);
     let total_locked: u64 = st.accounts.values().map(|a| a.locked).sum();
     let mut paid: u64 = 0;
@@ -575,7 +575,7 @@ mod tests {
             .contains("insufficient balance"));
     }
 
-    /// Rule 9 floor arithmetic (P0 mirror, 2026-11-18): stakers 150 and 33
+    /// Rule 9 floor arithmetic (mirror of the staking fix, 2026-11-18): stakers 150 and 33
     /// split THIS block's coinbase_stake pro-rata with floor division; paid +
     /// pool carry must conserve the block's 30% budget exactly.
     #[test]
@@ -616,7 +616,7 @@ mod tests {
         .unwrap();
         assert_eq!(st.accounts.get(&alice).unwrap().locked, 150);
         assert_eq!(st.accounts.get(&bob).unwrap().locked, 33);
-        // h=1 block-tail paid floor shares over THIS block's budget (P0 mirror);
+        // h=1 block-tail paid floor shares over THIS block's budget (mirror of the staking fix);
         // the lock ops themselves debited balance->locked, so add those back to
         // isolate the staking income.
         let base1 = coinbase_for(1).1;

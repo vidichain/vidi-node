@@ -9,7 +9,7 @@ description = "VIDI consensus library: blocks, canonical serialization, cheap va
 keywords = ["blockchain", "consensus", "post-quantum", "ml-dsa-87"]
 categories = ["cryptography", "network-programming"]
 
-# testnet v0 shared skeleton (blocks / serialization / cheap-layer validation / coinbase / retarget) — charter testnet §1
+# testnet v0 shared skeleton (blocks / serialization / cheap-layer validation / coinbase / retarget)
 [dependencies]
 pow2-pcg64 = { path = "../../../vidi-kernels/crates/pow2-pcg64" }
 serde = { version = "1", features = ["derive"] }

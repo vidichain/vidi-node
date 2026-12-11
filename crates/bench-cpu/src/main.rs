@@ -4,7 +4,7 @@
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
 
-//! bench-cpu — F6 CPU performance benchmark harness (budget gate P-8, spec §9.5).
+//! bench-cpu — CPU performance benchmark harness against the genesis budget gate.
 //!
 //! std-only (no criterion — offline environment): `std::time::Instant` per
 //! iteration + hand-rolled p50/p95/max over the per-iteration samples.
@@ -17,7 +17,7 @@
 //! synthetic; keys come from `keys::keypair_from_seed` with fixed seeds — no
 //! real key file is ever read. No GPU, no live chain, no network port.
 //!
-//! Budget gate (mainnet genesis spec v0.3, 2026-11-17, §9.5 P-8):
+//! Budget gate (mainnet genesis spec v0.3, 2026-11-17):
 //!   block verify (excl. inference) < 50ms | state_root (10^6 accounts) < 2s
 //!   verify 32 signatures < 5ms            | sync 1000 blocks < 60s
 //! Verdict rule: PASS iff p95(per-iteration) < budget (max reported too).
@@ -913,7 +913,7 @@ fn main() {
     }
     let want = |n: &str| filter.as_deref().map(|f| f == n).unwrap_or(true);
 
-    println!("bench-cpu (F6): CPU acceptance-path benchmarks vs budget gate P-8 (spec §9.5)");
+    println!("bench-cpu: CPU acceptance-path benchmarks vs the genesis budget gate");
     println!("release profile; verdict = p95 < budget; synthetic data, no GPU/chain/network\n");
     print_header();
 

@@ -42,7 +42,6 @@ use hickory_resolver::proto::rr::RecordType;
 use hickory_resolver::Resolver;
 
 pub const DEFAULT_GOSSIP_PORT: &str = "9212";
-pub const SEED_LOOKUP_TIMEOUT: u64 = 10;
 /// Built-in operational seed domains (2026-12-08: one domain per
 /// seed — dnsseed0/dnsseed1 — so the layer-1 merge sees two independent
 /// resolution paths and the layer-3 single-source gate stays honest; a

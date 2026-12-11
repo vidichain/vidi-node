@@ -13,7 +13,7 @@
 //!
 //! The other F4 faces are covered by existing drills: kill-mid-append and
 //! bad-ledger-row by e1_ledger_integrity, gossip disconnect/rejoin by fc8
-//! (ordering down, degraded, authority override on reconnect) and p34
+//! (ordering down, degraded, authority override on reconnect) and late_join
 //! (late-join backfill), follower restart by fc6 phase B. The 2026-11-18
 //! expansion adds four dedicated drills: hostile peers on the wire (rpc +
 //! gossip garbage/oversized/malformed frames) in f4_malicious_peer, a

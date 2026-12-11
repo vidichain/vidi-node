@@ -20,7 +20,7 @@
 //! unit fields do not feed the envelope hash, so the seed binding from the
 //! fc6 choreography is unaffected.
 //!
-//! Error-class routing under test (P0-1 §2-d; the two classes are the
+//! Error-class routing under test (the two classes are the
 //! explicit `rpc_call` Result boundary — Transport — vs the body checks —
 //! Semantic; never string-matched):
 //! - T1 primary ok            -> accepted; fallback never contacted

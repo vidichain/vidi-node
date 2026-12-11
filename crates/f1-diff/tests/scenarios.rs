@@ -20,7 +20,7 @@
 //! - `s4_batch_failure_atomicity` — per-tx commit, first-failure abort, projection discard
 //! - `s5_first_spend_same_block` — body-order execution, same-block first spends,
 //!   release-before-txs, coinbase-after-txs
-//! - `s6_per_block_coinbase_stake_budget` — the P0 semantics with exact per-block numbers
+//! - `s6_per_block_coinbase_stake_budget` — the staking-budget semantics with exact per-block numbers
 //! - `s7_conservation_long_mixed_run` — every-height mixed run, all counters exact
 //! - `s8_unlock_failure_paths_fail_closed` — fix coverage for the unlock failure paths: zero-amount /
 //!   no-locked-entry / over-unlock all typed-Err on BOTH sides, state bitwise
@@ -737,7 +737,7 @@ fn s5_first_spend_same_block() {
     );
 }
 
-// ---------------- s6: per-block coinbase / staking budget (P0) ----------------
+// ---------------- s6: per-block coinbase / staking budget ----------------
 
 #[test]
 fn s6_per_block_coinbase_stake_budget() {

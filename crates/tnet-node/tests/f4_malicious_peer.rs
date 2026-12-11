@@ -21,7 +21,7 @@
 //!
 //! The other F4 faces: ledger write refusal in f4_chaos, kill-mid-append /
 //! offline bad rows in e1, disconnect+degraded+override in fc8, follower
-//! restart in fc6, late-join backfill in p34, partition-with-tx-in-flight
+//! restart in fc6, late-join backfill in late_join, partition-with-tx-in-flight
 //! in f4_partition, mempool-WAL write refusal in f4_wal_refusal, and
 //! live-external ledger tampering in f4_ledger_live_tamper.
 

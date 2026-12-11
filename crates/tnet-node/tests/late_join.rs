@@ -3,7 +3,7 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! P3-4 late-join catch-up drill: a follower that starts AFTER the ordering
+//! Late-join catch-up drill: a follower that starts AFTER the ordering
 //! has already produced blocks must backfill to parity over the gossip
 //! MSG_GET -> MSG_BLKS path, then keep following live blocks.
 //!
@@ -54,13 +54,13 @@ fn unique_temp_dir(label: &str) -> PathBuf {
         .unwrap()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "p34-{}-{}-{}-{}",
+        "late_join-{}-{}-{}-{}",
         std::process::id(),
         nanos,
         n,
         label
     ));
-    fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("p34: create temp dir: {e}"));
+    fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("late_join: create temp dir: {e}"));
     dir
 }
 
@@ -73,9 +73,9 @@ fn spawn_node(
     let stdout_log = data.join(format!("{tag}-stdout.log"));
     let stderr_log = data.join(format!("{tag}-stderr.log"));
     let out_f =
-        File::create(&stdout_log).unwrap_or_else(|e| panic!("p34: create {tag} stdout: {e}"));
+        File::create(&stdout_log).unwrap_or_else(|e| panic!("late_join: create {tag} stdout: {e}"));
     let err_f =
-        File::create(&stderr_log).unwrap_or_else(|e| panic!("p34: create {tag} stderr: {e}"));
+        File::create(&stderr_log).unwrap_or_else(|e| panic!("late_join: create {tag} stderr: {e}"));
     let child = Command::new(exe)
         .args(args)
         .env("TN_TEST_SKIP_GPU", "1")
@@ -83,7 +83,7 @@ fn spawn_node(
         .stdout(Stdio::from(out_f))
         .stderr(Stdio::from(err_f))
         .spawn()
-        .unwrap_or_else(|e| panic!("p34: spawn {tag}: {e}"));
+        .unwrap_or_else(|e| panic!("late_join: spawn {tag}: {e}"));
     (ChildGuard { child }, stdout_log, stderr_log)
 }
 
@@ -137,12 +137,12 @@ fn rpc_call(addr: &str, body: &str) -> Result<Value, String> {
 }
 
 fn get_tip(addr: &str) -> (u64, String) {
-    let resp = rpc_call(addr, "{\"tip\":null}").expect("p34: tip rpc");
+    let resp = rpc_call(addr, "{\"tip\":null}").expect("late_join: tip rpc");
     (
-        resp["tip"]["height"].as_u64().expect("p34: tip height"),
+        resp["tip"]["height"].as_u64().expect("late_join: tip height"),
         resp["tip"]["hash"]
             .as_str()
-            .expect("p34: tip hash")
+            .expect("late_join: tip hash")
             .to_string(),
     )
 }
@@ -156,7 +156,7 @@ fn wait_tips_equal(
     let deadline = Instant::now() + Duration::from_secs(cap_secs);
     loop {
         if Instant::now() >= deadline {
-            panic!("p34: tips did not converge within {cap_secs}s (ordering vs follower)");
+            panic!("late_join: tips did not converge within {cap_secs}s (ordering vs follower)");
         }
         let (oh, ohash) = get_tip(ordering_rpc);
         let (fh, fhash) = get_tip(follower_rpc);
@@ -177,7 +177,7 @@ fn miner_addr(fill: u8) -> [u8; 33] {
 }
 
 fn build_block(height: u64, tip_hash: &str) -> (String, String) {
-    let prev_bytes = hex_to_bytes(tip_hash).expect("p34: tip hex");
+    let prev_bytes = hex_to_bytes(tip_hash).expect("late_join: tip hex");
     let mut prev = [0u8; 32];
     prev.copy_from_slice(&prev_bytes);
     let params = AssembleParams {
@@ -198,17 +198,17 @@ fn build_block(height: u64, tip_hash: &str) -> (String, String) {
         seals: Vec::new(),
         vouches: Vec::new(),
     };
-    let mut block = assemble_block(&params, &body).unwrap_or_else(|e| panic!("p34: assemble: {e}"));
+    let mut block = assemble_block(&params, &body).unwrap_or_else(|e| panic!("late_join: assemble: {e}"));
     block.header.unit.seed = pow_seed_v03(&block.header, block.header.unit.nonce)
-        .unwrap_or_else(|e| panic!("p34: seed: {e}"));
-    let face = encode_block_v03(&block).unwrap_or_else(|e| panic!("p34: encode: {e}"));
-    let hash = block_hash_v03(&block).unwrap_or_else(|e| panic!("p34: hash: {e}"));
+        .unwrap_or_else(|e| panic!("late_join: seed: {e}"));
+    let face = encode_block_v03(&block).unwrap_or_else(|e| panic!("late_join: encode: {e}"));
+    let hash = block_hash_v03(&block).unwrap_or_else(|e| panic!("late_join: hash: {e}"));
     (to_hex(&face), to_hex(&hash))
 }
 
 #[test]
 fn late_follower_backfills_then_follows() {
-    let _fleet = common::FleetLock::acquire("p34");
+    let _fleet = common::FleetLock::acquire("late_join");
     let exe = env!("CARGO_BIN_EXE_vidid-genesis");
 
     let dir_o = unique_temp_dir("ordering");
@@ -240,7 +240,7 @@ fn late_follower_backfills_then_follows() {
         assert_eq!(
             hitr["hitr"]["ok"].as_bool(),
             Some(true),
-            "p34: hit h{h}: {hitr}"
+            "late_join: hit h{h}: {hitr}"
         );
     }
     let (five_h, five_hash) = get_tip(&rpc_o);
@@ -268,10 +268,10 @@ fn late_follower_backfills_then_follows() {
 
     // backfill: TIP cadence -> GET -> BLKS -> parity at 5 with the same hash
     let (h, hash) = wait_tips_equal(&rpc_o, &rpc_f, 5, 60);
-    assert_eq!(h, 5, "p34: late follower must backfill to the ordering tip");
-    assert_eq!(hash, five_hash, "p34: parity must be hash-identical");
+    assert_eq!(h, 5, "late_join: late follower must backfill to the ordering tip");
+    assert_eq!(hash, five_hash, "late_join: parity must be hash-identical");
     println!(
-        "p34: late follower backfilled to h={h} (hash {})",
+        "late_join: late follower backfilled to h={h} (hash {})",
         &hash[..8.min(hash.len())]
     );
 
@@ -282,18 +282,18 @@ fn late_follower_backfills_then_follows() {
     assert_eq!(
         hitr["hitr"]["ok"].as_bool(),
         Some(true),
-        "p34: hit h6: {hitr}"
+        "late_join: hit h6: {hitr}"
     );
     let (h2, hash2) = wait_tips_equal(&rpc_o, &rpc_f, 6, 60);
-    assert_eq!(h2, 6, "p34: both nodes must advance past the backfill");
+    assert_eq!(h2, 6, "late_join: both nodes must advance past the backfill");
     assert_eq!(hash2, get_tip(&rpc_o).1);
-    println!("p34: live block followed to h={h2}");
+    println!("late_join: live block followed to h={h2}");
 
     // ---- fork-choice safety net untouched: plain extension only ----
     let f_err = fs::read_to_string(&ferr).unwrap_or_default();
     assert!(
         !f_err.contains("authority override") && !f_err.contains("plan_reorg"),
-        "p34: plain backfill must not trip the fork-choice safety net; stderr:\n{f_err}"
+        "late_join: plain backfill must not trip the fork-choice safety net; stderr:\n{f_err}"
     );
 
     drop(ordering);

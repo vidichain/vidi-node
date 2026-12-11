@@ -172,34 +172,34 @@ const SCRIPTED_TESTS: &[(&str, &str, &[&str])] = &[
         "nominee_allowlist_gate_hostile_corpus_never_kills_the_hit",
         &["R-VAH-ALLOW", "R-VAH-SHAPE"],
     ),
-    // ---- fuzz_c8_wire.rs: scripted decision-core corpora ----
+    // ---- fuzz_wire.rs: scripted decision-core corpora ----
     (
-        "fuzz_c8_wire.rs",
+        "fuzz_wire.rs",
         "relay_honest_windows_and_blind_spot",
         &["R-SCHEDULE-ORACLE", "R-RELAY-BOUNDARY"],
     ),
     (
-        "fuzz_c8_wire.rs",
+        "fuzz_wire.rs",
         "relay_error_families_exact",
         &["R-RELAY-TYPED", "R-RELAY-BOUNDARY"],
     ),
     (
-        "fuzz_c8_wire.rs",
+        "fuzz_wire.rs",
         "score_u64_max_stamps_and_decay_extremes",
         &["R-SCORE-TYPED"],
     ),
     (
-        "fuzz_c8_wire.rs",
+        "fuzz_wire.rs",
         "score_clamp_and_ban_bounds_exact",
         &["R-SCORE-TYPED"],
     ),
     (
-        "fuzz_c8_wire.rs",
+        "fuzz_wire.rs",
         "score_saturation_eviction_and_ring",
         &["R-SCORE-TABLE"],
     ),
     (
-        "fuzz_c8_wire.rs",
+        "fuzz_wire.rs",
         "u64_max_height_predecessor_yields_typed_discontinuity_never_overflow",
         &["R-RELAY-BOUNDARY"],
     ),
@@ -458,10 +458,10 @@ const RANDOM_TESTS: &[(&str, &str)] = &[
     ("s1_fuzz_v03_decoders.rs", "s1_fuzz_decode_block_v03"),
     ("s1_fuzz_wire.rs", "s1_fuzz_wire_frame"),
     ("s1_fuzz_wire.rs", "s1_fuzz_wire_hello"),
-    ("fuzz_c8_wire.rs", "relay_mutation_families_lcg"),
-    ("fuzz_c8_wire.rs", "relay_garbage_fields_lcg"),
-    ("fuzz_c8_wire.rs", "relay_schedule_oracle_differential"),
-    ("fuzz_c8_wire.rs", "score_peer_boundaries_flood"),
+    ("fuzz_wire.rs", "relay_mutation_families_lcg"),
+    ("fuzz_wire.rs", "relay_garbage_fields_lcg"),
+    ("fuzz_wire.rs", "relay_schedule_oracle_differential"),
+    ("fuzz_wire.rs", "score_peer_boundaries_flood"),
     ("../../tnet-core/src/v03.rs", "c10_seal_horizon_edge_fuzz"),
 ];
 
@@ -475,7 +475,7 @@ fn file_source(name: &str) -> &'static str {
     match name {
         "frame_shape_tests.rs" => include_str!("frame_shape_tests.rs"),
         "fuzz_live.rs" => include_str!("fuzz_live.rs"),
-        "fuzz_c8_wire.rs" => include_str!("fuzz_c8_wire.rs"),
+        "fuzz_wire.rs" => include_str!("fuzz_wire.rs"),
         "s1_fuzz_v03_decoders.rs" => include_str!("s1_fuzz_v03_decoders.rs"),
         "s1_fuzz_wire.rs" => include_str!("s1_fuzz_wire.rs"),
         "f4_chaos.rs" => include_str!("f4_chaos.rs"),

@@ -2,7 +2,7 @@
 //!
 //! Coverage map (F4 chaos matrix, quadrant "partition"). fc8 already covers
 //! the ORDERING-side outage (degraded accepts + authority override on
-//! reconnect), fc6 covers a plain follower restart, p34 covers late-join
+//! reconnect), fc6 covers a plain follower restart, late_join covers late-join
 //! backfill from empty. This drill takes the DIFFERENTIAL face: the follower
 //! is cut away while the ordering keeps working, with txs in the pipe:
 //!   1. Ordering + follower sync at height 2; tx1 relayed to BOTH pools

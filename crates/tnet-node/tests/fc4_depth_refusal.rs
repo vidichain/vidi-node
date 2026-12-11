@@ -1,5 +1,5 @@
-//! FC-4 node-level negative drill: a candidate branch whose rollback depth
-//! exceeds D = MAX_REORG_DEPTH (charter §3, gate FC-4: "reorg deeper than D is refused")
+//! Node-level negative drill: a candidate branch whose rollback depth
+//! exceeds D = MAX_REORG_DEPTH (the gate: "reorg deeper than D is refused")
 //! must be REFUSED by a real follower process, keeping its own (deeper) chain.
 //!
 //! Self-contained method (temp dirs + ephemeral ports + TN_TEST_SKIP_GPU=1; no remote

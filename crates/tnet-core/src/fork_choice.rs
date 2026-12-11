@@ -3,8 +3,8 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! Fork choice (charter "fork-choice-reorg-charter-2026-11-17", internal doc,
-//! A3 stage-2 implementation on the v0.3 face).
+//! Fork choice (the 2026-11-17 reorg-charter decisions, implemented on the
+//! v0.3 face).
 //!
 //! Sum-of-work chain selection with deterministic tie-breaks, reorg planning
 //! bounded by depth D, and tx requeue for orphaned blocks. Pure integers; work
@@ -12,15 +12,15 @@
 //! "more work".
 //!
 //! v0.3 uses the bit-granular target (check_target_v2) from genesis, so
-//! `work = 1 << bits` for EVERY height — the charter's v1 formula
-//! `1 << (4 * (bits / 4))` survives only in old-chain replay tooling (charter §1
-//! correction record; spec §11.7).
+//! `work = 1 << bits` for EVERY height — the old v1 formula
+//! `1 << (4 * (bits / 4))` survives only in old-chain replay tooling
+//! (the genesis correction record).
 //!
-//! Selection (charter §1/§2): candidate wins iff strictly more accumulated work;
+//! Selection: candidate wins iff strictly more accumulated work;
 //! equal work -> higher tip; same height -> lexicographically smaller tip hash
 //! (byte order, never string order). Reorgs deeper than D are refused fail-closed.
 //!
-//! Ordering-point note (charter §4, ruling A): on the testnet the relay/ordering
+//! Ordering-point note (the degraded-case ruling): on the testnet the relay/ordering
 //! point is the acceptance authority; this module adjudicates between chains a
 //! node actually holds. A follower converging back to the ordering point after a
 //! degraded split always takes the ordering branch (authority override, logged
@@ -28,10 +28,10 @@
 
 use crate::v03::BlockV03;
 
-/// Maximum reorg depth D (charter §3, testnet initial value; params-file later).
+/// Maximum reorg depth D (testnet initial value; params-file later).
 pub const MAX_REORG_DEPTH: u64 = 20;
 
-/// Per-block work (spec §11.7): v0.3 network-wide `1 << bits`; bits > 62 is rejected
+/// Per-block work: v0.3 network-wide `1 << bits`; bits > 62 is rejected
 /// fail-closed (unreachable at planned difficulty; guards future parameter drift).
 pub fn block_work(bits: u8) -> Option<u64> {
     if bits > 62 {
@@ -40,7 +40,7 @@ pub fn block_work(bits: u8) -> Option<u64> {
     1u64.checked_shl(bits as u32)
 }
 
-/// Sum of work over a block slice; overflow is fail-closed (charter §1).
+/// Sum of work over a block slice; overflow is fail-closed.
 pub fn chain_work(blocks: &[BlockV03]) -> Option<u64> {
     let mut acc: u64 = 0;
     for b in blocks {
@@ -74,7 +74,7 @@ pub enum Selection {
     Switch,
 }
 
-/// Deterministic chain selection (charter §1/§2). The candidate replaces the
+/// Deterministic chain selection. The candidate replaces the
 /// current chain iff strictly more work; equal work -> higher tip height; same
 /// height -> lexicographically smaller tip hash. Equal on all three keeps the
 /// incumbent (no oscillation).
@@ -115,7 +115,7 @@ pub struct ReorgPlan {
 pub enum PlanError {
     /// The candidate branch does not connect to the local chain at any height.
     NoForkPoint,
-    /// Deeper than D — refused fail-closed (charter §3).
+    /// Deeper than D — refused fail-closed.
     TooDeep { depth: u64 },
     /// Candidate window is empty or internally inconsistent.
     BadBranch(&'static str),
@@ -171,8 +171,8 @@ pub fn plan_reorg(
     })
 }
 
-/// Rollback-only plan for the authority-shorter (degraded) case (charter §4
-/// ruling A): the ordering point adds nothing above the fork point, so the
+/// Rollback-only plan for the authority-shorter (degraded) case:
+/// the ordering point adds nothing above the fork point, so the
 /// authority override is a pure truncation back to its tip — `apply` stays
 /// empty and every rolled-back block's txs return to the mempool through the
 /// caller's backlog (which must come from the LOCAL rows, never from

@@ -13,7 +13,7 @@
 //! body_id    = sha256(body)              // body segment addressing, not in header
 //! ```
 //!
-//! INTERNAL REPRESENTATION (P-1, spec §9.5): all hashes are `[u8;32]`, addresses
+//! INTERNAL REPRESENTATION: all hashes are `[u8;32]`, addresses
 //! `[u8;33]` (ver byte + identity), pk/sig `Vec<u8>` — hex exists only at display
 //! and ledger-dump boundaries. Zero hex round-trips on the codec path.
 //!
@@ -317,7 +317,7 @@ pub fn hash_str(h: &[u8; 32]) -> String {
     hexs(h)
 }
 
-// ---------------- data types (bytes-native, P-1) ----------------
+// ---------------- data types (bytes-native) ----------------
 
 /// Unit of verifiable work (the unit-derived set, protected by recomputation).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2054,7 +2054,7 @@ pub fn sign_seal(sk: &[u8], pk: &[u8], s: &mut SealV03) -> Result<(), String> {
     Ok(())
 }
 
-/// Canonical-chain + registry context (fork-choice boundary, charter §4.4).
+/// Canonical-chain + registry context (fork-choice boundary).
 #[allow(clippy::type_complexity)] // the dyn-Fn fields ARE the fork-choice boundary API; aliases would hide the shapes
 pub struct SealCtx<'a> {
     pub current_height: u64,

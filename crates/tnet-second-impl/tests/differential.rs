@@ -231,7 +231,7 @@ fn mixed_sequence_projection_parity() {
         },
         // B3: ok send then INSUFFICIENT send -> block aborts after the first tx
         // (the failing amount must exceed alice's liquid balance comfortably —
-        // staking income is per-block-budget scale after the P0 fix, tiny at
+        // staking income is per-block-budget scale after the 2026-11-18 staking fix, tiny at
         // these heights, so 200e12 still clears)
         BlockSpec {
             label: "B3 insufficient balance mid-block",

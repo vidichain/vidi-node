@@ -95,7 +95,11 @@ const RS_EXPECTED: &[(&str, usize)] = &[
 /// own client_face with the testnet policy — the generated product inherits
 /// the same line from the tail; both files are tracked .rs, so the rs face
 /// gains 2 lines and 2 occurrences in total).
-const TOTALS: (usize, usize, usize, usize, usize, usize) = (98, 100, 20, 104, 111, 25);
+/// Reclassified 2026-12-11: the tnet-prims PROVENANCE domain-string record
+/// (2 lines, 3 occurrences) is documentation of the frozen primitives'
+/// domain semantics — admitted to the all-tracked face as a documentation
+/// site; the full-tree totals moved (104,111,25) -> (106,114,26).
+const TOTALS: (usize, usize, usize, usize, usize, usize) = (98, 100, 20, 106, 114, 26);
 
 fn git(root: &std::path::Path, args: &[&str]) -> String {
     let out = Command::new("git")

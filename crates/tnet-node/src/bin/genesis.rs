@@ -7431,7 +7431,7 @@ fn follower_on_blks(ctx: &GossipCtx, blocks: Vec<BlockV03>) {
             // blocks can never catch that mistake, and a production rollback
             // of a tx-carrying block would silently drop every tx.
             let planned = if branch.is_empty() {
-                // charter §4 ruling A, authority-shorter (degraded) case: the
+                // authority-shorter (degraded) ruling: the
                 // ordering point adds nothing above the fork, so the override
                 // is a pure truncation back to its tip
                 plan_rollback(&c.hashes, fork)
@@ -7441,7 +7441,7 @@ fn follower_on_blks(ctx: &GossipCtx, blocks: Vec<BlockV03>) {
             match planned {
                 Ok(plan) => {
                     // pure sum-of-work comparison, logged verbatim next to the
-                    // override (charter §4 ruling A): tail work above the common
+                    // override (the authority-shorter ruling): tail work above the common
                     // fork prefix. ordering_work=0 is the observable signature
                     // of the rollback-only case (the authority is shorter).
                     let mut local_tail: u64 = 0;
@@ -7992,7 +7992,7 @@ fn run_follower_connector(ctx: GossipCtx, peer: String) {
     }
 }
 
-/// Follower degraded local acceptance (charter §4): full acceptance chain via
+/// Follower degraded local acceptance: full acceptance chain via
 /// the shared choke point, no GPU recompute, loud stderr, honest gpu=false.
 fn degraded_accept(b: &BlockV03, face: Vec<u8>, ctx: &GossipCtx) -> serde_json::Value {
     match accept_and_measure(ctx, None, b) {

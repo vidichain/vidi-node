@@ -3,9 +3,9 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! v0.3 native consensus state (genesis Step 2 / A2, 2026-11-17).
+//! v0.3 native consensus state (2026-11-17).
 //!
-//! Bytes-native throughout (P-1): addresses are `[u8;33]`, roots `[u8;32]`, pks
+//! Bytes-native throughout: addresses are `[u8;33]`, roots `[u8;32]`, pks
 //! `Vec<u8>`. This type OWNS the v0.3 state machine — the v0.2 `StakeState` stays
 //! frozen for live-chain replay and carries no v0.3 fields.
 //!
@@ -222,7 +222,7 @@ pub fn state_root_v03(st: &StateV03) -> [u8; 32] {
     merkle_root(&collect_state_leaves(st, false))
 }
 
-/// The PRE-P2 face: zero-value BALANCES leaves INCLUDED. Audit-only —
+/// The legacy pre-live-root face: zero-value BALANCES leaves INCLUDED. Audit-only —
 /// vidi-verify uses it to re-audit pre-activation chains whose checkpoint
 /// headers pin this legacy derivation. Never change its inputs.
 pub fn state_root_v03_legacy(st: &StateV03) -> [u8; 32] {
@@ -683,9 +683,9 @@ impl StateV03 {
         //    pro-rata with pool carry. The split basis is THIS BLOCK's
         //    coinbase_stake — the 30% budget actually minted at h — never a
         //    constant: a constant basis credits `paid` into balances with no
-        //    source, minting supply out of nothing the moment locked > 0 (P0,
-        //    2026-11-18, found by the F1 second-implementation differential
-        //    review). Floor division keeps paid <= coinbase_stake by
+        //    source, minting supply out of nothing the moment locked > 0
+        //    (found 2026-11-18 by the f1-diff second-implementation
+        //    differential review). Floor division keeps paid <= coinbase_stake by
         //    construction and carry = budget - paid keeps the budget exactly
         //    conserved; with locked = 0 this block is a no-op, so recorded
         //    history replays bit-identically.
@@ -774,8 +774,8 @@ impl StateV03 {
         Ok(())
     }
 
-    /// Apply one tx (the caller has verified its signature). Atomic (A2
-    /// review fix): ALL mutations — registry registration,
+    /// Apply one tx (the caller has verified its signature). Atomic:
+    /// ALL mutations — registry registration,
     /// fee debit, burn, TIP TO THE MINER, ops, nonce — happen on the
     /// projection and commit together; every failure path before the commit
     /// is pure (read-only), so a rejected tx changes nothing (no
@@ -1886,8 +1886,8 @@ mod tests {
             .unwrap();
         assert_eq!(st.unlocking.len(), 0);
         // staking income: alice is the sole staker over the maturation
-        // advances — the basis is each block's coinbase_stake (P0 fix,
-        // 2026-11-18; the old constant STAKE_PER_BLOCK basis minted supply
+        // advances — the basis is each block's coinbase_stake (the 2026-11-18 fix;
+        // the old constant STAKE_PER_BLOCK basis minted supply
         // out of nothing the moment locked > 0).
         let staking_income = crate::v03::coinbase_for(2 + crate::stake::MATURITY - 1).1
             + crate::v03::coinbase_for(2 + crate::stake::MATURITY).1;
@@ -1897,7 +1897,7 @@ mod tests {
         );
     }
 
-    /// P0 regression (2026-11-18): the staking split's basis is THIS BLOCK's
+    /// Staking-issuance regression pin (2026-11-18): the staking split's basis is THIS BLOCK's
     /// coinbase_stake. With locked > 0, stakers' balance increase plus the
     /// pool carry must equal the 30% budget exactly — never a mint.
     #[test]
@@ -1994,7 +1994,7 @@ mod tests {
         );
     }
 
-    /// A2 review supplement: atomicity under NONZERO base_fee — registration,
+    /// Atomicity-review supplement: atomicity under NONZERO base_fee — registration,
     /// fee burn, nonce and ops all live inside one projection.
     #[test]
     fn fee_atomicity_nonzero_base_fee() {

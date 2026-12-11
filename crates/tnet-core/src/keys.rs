@@ -940,11 +940,11 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// M1 gate: deterministic keygen, exact -87 sizes, sign/verify roundtrip,
+    /// Keygen gate: deterministic keygen, exact -87 sizes, sign/verify roundtrip,
     /// SerDes roundtrip, negative cases (tampered / truncated sig, wrong-length pk).
     /// Frozen deterministic-signing KAT (v0.2, rnd=0). If any fips204 upgrade
     /// changes signature output, this test explodes BEFORE anything ships.
-    /// These values are cross-checked against the M5 cross-machine probe
+    /// These values are cross-checked against an independent cross-machine probe
     /// (same seed formula -> identical pk fingerprint across machines).
     /// Also walks the FROZEN v0.2 face (`sign_v02`/`verify_v02`) — the
     /// pinned signature sha256 is UNCHANGED from when this walked `sign`:
@@ -1087,7 +1087,7 @@ mod tests {
     }
 
     #[test]
-    fn m1_kat_87_roundtrip_and_negatives() {
+    fn kat_87_roundtrip_and_negatives() {
         let s = seed(0);
         let (sk, pk) = keypair_from_seed(&s);
         assert_eq!(sk.len(), SK_LEN);
@@ -1126,9 +1126,9 @@ mod tests {
         assert!(!verify(&pk, &m2, &sig));
     }
 
-    /// M3 gate: scheme table is closed and drives the expected lengths.
+    /// Scheme-table gate: the scheme table is closed and drives the expected lengths.
     #[test]
-    fn m3_scheme_table_fail_closed() {
+    fn scheme_table_fail_closed() {
         assert_eq!(scheme_lens(SCHEME_HEX).unwrap(), (PK_LEN, SIG_LEN));
         assert!(scheme_lens("44").is_err());
         assert!(scheme_lens("65").is_err());
@@ -1147,10 +1147,10 @@ mod tests {
         assert!(scheme_of("single-line").is_err());
     }
 
-    /// M3 gate: address v2 = vidi1 + ver("01") + 32B digest hex; old 160-bit
+    /// Address gate: address v2 = vidi1 + ver("01") + 32B digest hex; old 160-bit
     /// addresses and unknown versions are rejected.
     #[test]
-    fn m3_address_v2_format() {
+    fn address_v2_format() {
         let (sk, pk) = keypair_from_seed(&seed(1));
         let _ = sk;
         let addr = addr_of_pk(&pk);
