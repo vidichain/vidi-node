@@ -13246,7 +13246,7 @@ mod verify_allow_host_tests {
     }
 }
 
-/// Batch 32c (idempotency audit): the mempool WAL must be idempotent on BOTH
+/// Idempotency audit: the mempool WAL must be idempotent on BOTH
 /// sides. Replay: the same file replayed twice yields the same pool; doubled
 /// adds collapse (tx_id dedupe), del-del and del-unknown are no-ops, and the
 /// startup compaction rewrites the file down to the live adds so the second
