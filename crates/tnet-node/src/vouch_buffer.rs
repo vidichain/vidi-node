@@ -3,9 +3,9 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! Batch 34u-2a: the bounded, VERIFIED vouch receive buffer behind the
+//! The bounded, VERIFIED vouch receive buffer behind the
 //! `{"vouch"}` RPC (spec §6.4; the receiving half only — gossip, miner
-//! template feeding and block carrying are later cuts of 34u).
+//! template feeding and block carrying are later cuts).
 //!
 //! Rules (each fail-closed):
 //! 1. verified BEFORE stored — `check_vouch_one` at carrying height
@@ -21,7 +21,7 @@
 //!    first, then the LOWEST target height (closest to expiry) is evicted.
 //! 5. equivocation (same signer, same target height, DIFFERENT block hash)
 //!    keeps BOTH entries — the keys differ, nothing is silently dropped;
-//!    double-sign adjudication is C1 territory, not the buffer's.
+//!    double-sign adjudication is the challenge protocol's territory, not the buffer's.
 
 use tnet_core::v03::{
     check_vouch_one, VouchV03, MAX_VOUCHES, VOUCH_BUDGET_BYTES, VOUCH_WINDOW, VOUCH_WIRE_BYTES,
@@ -54,8 +54,8 @@ impl Default for VouchBuffer {
 
 impl VouchBuffer {
     /// Explicit limits (tests use small caps/TTLs; the node uses [`Default`]).
-    // dead_code in the bin target only: the unit tests and the 34u-2b
-    // template face consume these; nothing on the bin path reads them yet.
+    // dead_code in the bin target only: the unit tests and the template
+    // face consume these; nothing on the bin path reads them yet.
     #[allow(dead_code)]
     pub fn with_limits(cap: usize, ttl_blocks: u64) -> Self {
         VouchBuffer {
@@ -86,7 +86,7 @@ impl VouchBuffer {
             .retain(|k, _| tip <= k.0.saturating_add(self.ttl_blocks));
     }
 
-    /// The template's carrying set for block h (34u-2b-ii): buffered
+    /// The template's carrying set for block h: buffered
     /// entries whose target height is h-1 or h-2, ONE per signer (a signer
     /// endorsing BOTH ancestors keeps the h-1 endorsement — carrying both
     /// would trip acceptance's duplicate-signer refusal against the node's
@@ -374,7 +374,8 @@ mod tests {
         buf.insert(10, 10, &a, &pk_of, hash_at).expect("insert A");
         // the view changes (reorg-shaped): h=10 now points elsewhere; vouch
         // B signs THAT block. Both were valid against a view this node held;
-        // the buffer must keep both — no silent drop, adjudication is C1's.
+        // the buffer must keep both — no silent drop, adjudication is the
+        // challenge protocol's job.
         let fork_hash = [0xAB; 32];
         *chain.height10.borrow_mut() = fork_hash;
         let b = mk_vouch(&sk1, &pk1, fork_hash);
@@ -382,7 +383,7 @@ mod tests {
         assert_eq!(buf.len(), 2, "equivocal signatures: both entries stay");
     }
 
-    /// 34u-2b-ii: the template selection contract — window membership,
+    /// The template selection contract — window membership,
     /// signer byte order, one endorsement per signer (h-1 wins), the
     /// MAX_VOUCHES cap and the byte budget.
     #[test]
@@ -464,7 +465,7 @@ mod tests {
         assert!(sel.len() * VOUCH_WIRE_BYTES <= VOUCH_BUDGET_BYTES);
     }
 
-    /// 34u-2c: selection is REPRODUCIBLE — an equivocating signer (same
+    /// Selection is REPRODUCIBLE — an equivocating signer (same
     /// height, two hashes) has two entries whose (signer, height) sort keys
     /// are equal; the block_hash tiebreaker must make repeated calls pick
     /// the same face (HashMap iteration order must not decide).
@@ -483,7 +484,7 @@ mod tests {
         *chain.height10.borrow_mut() = fork_hash;
         let b = mk_vouch(&sk1, &pk1, fork_hash);
         buf.insert(10, 10, &b, &pk_of, hash_at).expect("insert B");
-        assert_eq!(buf.len(), 2, "equivocal pair stays (34u-2a)");
+        assert_eq!(buf.len(), 2, "equivocal pair stays");
 
         // repeated selections: one face per signer, and the SAME face every
         // time — the tiebreaker (hash asc) picks the fork hash here

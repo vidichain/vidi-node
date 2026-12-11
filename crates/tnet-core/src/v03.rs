@@ -47,13 +47,13 @@ use sha2::{Digest, Sha256};
 
 pub const BLOCK_VERSION_V03: u8 = 3;
 /// Per-block transaction count cap — 44 is the byte-fill number of the
-/// first-spend send class (measured wire 7,295 B, batch 34r drill):
+/// first-spend send class (measured wire 7,295 B in a drill):
 /// 44 × 7,295 = 320,980 ≤ [`MAX_BLOCK_BYTES`] while 45 × 7,295 = 328,275
 /// overflows it, so a first-spend-heavy block can actually fill a body.
 /// The count cap never fights the byte cap in practice: the template
 /// builder truncates its pinned prefix BY BYTES (acceptance-transition
 /// binary search) and seals take priority — a block that cannot carry
-/// another tx simply carries fewer. Batch 34t (user ruling 2026-11-22;
+/// another tx simply carries fewer. A user ruling (2026-11-22;
 /// PRE-launch: the chain is stopped, no historical block exists under the
 /// old cap; frozen at launch).
 pub const MAX_TXS: usize = 44;
@@ -61,14 +61,13 @@ pub const MAX_BATCH_OPS: usize = 256;
 pub const MAX_SEALS: usize = 4;
 /// Per-vouch body bytes: signer 33 + block_hash 32 + ML-DSA-87 signature 4627.
 pub const VOUCH_WIRE_BYTES: usize = 33 + 32 + keys::SIG_LEN;
-/// Standalone vouch face cap (RPC `{"vouch"}` transport boundary, batch
-/// 34u-2a) — the face is FIXED-SIZE, so the cap is the exact length; a face
+/// Standalone vouch face cap (RPC `{"vouch"}` transport boundary) — the face is FIXED-SIZE, so the cap is the exact length; a face
 /// over it is refused before any parsing, and `r.done()` closes the
 /// under-length/trailing side at decode.
 pub const VOUCH_MAX_BYTES: usize = VOUCH_WIRE_BYTES;
 /// The vouch face's byte budget inside a block body: 1/4 of [`MAX_BLOCK_BYTES`]
 /// (80 KiB). The remaining 3/4 stays with txs and seals — vouches may not eat
-/// the car (batch 34q; frozen once vouches activate).
+/// the car; frozen once vouches activate).
 pub const VOUCH_BUDGET_BYTES: usize = MAX_BLOCK_BYTES / 4;
 /// Per-block vouch count cap — DERIVED from the byte budget, not hand-picked.
 /// The u8 field's 255 is only the encoding ceiling; the real constraint is
@@ -103,13 +102,13 @@ pub const FEE_TARGET_WEIGHT: u64 = (MAX_BLOCK_BYTES as u64) / 2;
 /// base_fee clamp ceiling (spec §6.2).
 pub const FEE_BASE_CAP: u64 = 1_000_000_000;
 /// h=1 base fee (spec §6.2): the genesis HEADER carries base_fee 0, but the
-/// first MINED block's adjustment base is this constant (batch 34i M1,
-/// user-approved 2026-11-20). The auditor declares a chain's fee ruleset
+/// first MINED block's adjustment base is this constant (user-approved
+/// 2026-11-20). The auditor declares a chain's fee ruleset
 /// from its h=1 header base_fee: 0 = pre-activation chain, this value =
 /// activated chain.
 pub const FEE_BASE_INITIAL: u64 = 1000;
 
-/// Fee-base adjustment (spec §6.2, batch 34i M1): integer-only, ±max(1,
+/// Fee-base adjustment (spec §6.2): integer-only, ±max(1,
 /// prev>>3) around the target weight, clamped to [0, FEE_BASE_CAP]. `prev`
 /// is the previous block's header base_fee; `w_prev` its body weight (Σ
 /// tx_weight of the block's txs). No floats anywhere (red line).
@@ -137,7 +136,7 @@ pub fn expected_base_fee(height: u64, prev_base_fee: u64, prev_weight: u64) -> u
     }
 }
 
-/// Batch 34i M1: the header's `fee_burned` claim must equal the block's
+/// The header's `fee_burned` claim must equal the block's
 /// actual base charges — Σ base_fee × tx_weight(t) in checked arithmetic.
 /// A lying header fails closed here, identically in live acceptance, boot
 /// replay, and the auditor. Scaffold while FEES_ACTIVE is false (base fee 0
@@ -162,19 +161,19 @@ pub fn check_header_fee_burned(header: &HeaderV03, txs: &[TxV03]) -> Result<(), 
     }
     Ok(())
 }
-/// chain id — DERIVED SOURCE (batch 34d): the single network constant lives
+/// chain id — DERIVED SOURCE: the single network constant lives
 /// in `keys::CHAIN_ID` (adjacent to `keys::NETWORK`, one flip site per
 /// network migration); this alias keeps the historical name compiling.
 pub const CHAIN_ID_TESTNET: u64 = keys::CHAIN_ID;
 /// Forks-table placeholders (spec §6.2/§6.4/§7.2): until the genesis params file
 /// activates them, fee and vouch surfaces are fail-closed to zero.
-/// Fees are ACTIVE (batch 34i M2b coordinated flip, 2026-11-21): the header
+/// Fees are ACTIVE (coordinated flip, 2026-11-21): the header
 /// base_fee follows the §6.2 schedule (h=1 carries FEE_BASE_INITIAL, h>=2
 /// the adjusted value), apply_tx charges base_fee × weight, and the base
 /// walks with block weight. FEES_ACTIVE=false before this commit kept every
 /// fee surface at 0.
 pub const FEES_ACTIVE: bool = true;
-/// Vouch activation height (spec §6.4; batch 34u-1 — the boolean
+/// Vouch activation height (spec §6.4) — the boolean
 /// `VOUCHES_ACTIVE` became a height gate so activation is a PLANNED EVENT:
 /// setting a genesis parameter, not flipping code). `None` = never active
 /// (the default; every vouch surface stays fail-closed to zero at every
@@ -197,10 +196,11 @@ pub fn vouches_active_from(activation: Option<u64>, height: u64) -> bool {
         None => false,
     }
 }
-/// How many blocks back a carried vouch may target (spec §6.4, batch 34u-1):
+/// How many blocks back a carried vouch may target (spec §6.4):
 /// a vouch inside block h signs the header hash of block h-d for some
 /// d in 1..=VOUCH_WINDOW — a block's proof set has landed by h+2
-/// (无信任验证设计-模式A §3: "块 h 的证明集在 h+2 前到齐"). Pre-activation
+/// (trustless-verification design, mode A §3: "block h's proof set is
+/// complete by h+2"). Pre-activation
 /// parameter; frozen once vouches activate.
 pub const VOUCH_WINDOW: u64 = 2;
 
@@ -240,19 +240,19 @@ pub const TX_KIND_LOCK: u8 = 0;
 pub const TX_KIND_UNLOCK: u8 = 1;
 pub const TX_KIND_SEND: u8 = 2;
 pub const TX_KIND_BATCH: u8 = 3;
-/// Governance tx kinds (34j-B1). Kind-selective payloads with no presence
+/// Governance tx kinds. Kind-selective payloads with no presence
 /// byte — the same wire precedent as BATCH's ops: the payload follows the
 /// common fields only when the kind names it.
 pub const TX_KIND_GOV_PROPOSE: u8 = 4;
 pub const TX_KIND_GOV_VOTE: u8 = 5;
-/// Vouch-equivocation challenge (34j-C1a): the payload is TWO
+/// Vouch-equivocation challenge: the payload is TWO
 /// (header, vouch) pairs proving one signer vouched for two different
 /// blocks at the same target height. Evidence is SELF-CONTAINED (the
 /// headers bind the heights and recompute both block hashes), so the
 /// challenge carries no expiry.
 pub const TX_KIND_GOV_CHALLENGE: u8 = 6;
 
-/// HTLC primitives (34z-64 §1, batch 34z-HTLC). Absolute-height timeouts: our
+/// HTLC primitives. Absolute-height timeouts: our
 /// height math IS the clock, no new time base. Activation is gated by
 /// `htlc_activation_h` (gov-set); admission and apply both check it.
 pub const TX_KIND_HTLC_CREATE: u8 = 7;
@@ -261,7 +261,7 @@ pub const TX_KIND_HTLC_CLAIM: u8 = 8;
 /// Refund arm: valid at/after the timeout height (exclusive with claim).
 pub const TX_KIND_HTLC_REFUND: u8 = 9;
 
-/// 34z-HTLC §4 activation (GOV/VOUCH activation-constant doctrine): `None`
+/// HTLC activation (GOV/VOUCH activation-constant doctrine): `None`
 /// keeps every height fail-closed until the Forks table sets the upgrade
 /// height; `Some(a)` activates from `a` on. Admission AND apply both check.
 pub const HTLC_ACTIVATION_HEIGHT: Option<u64> = None;
@@ -274,7 +274,7 @@ pub fn htlc_active_at(height: u64) -> bool {
     }
 }
 
-/// 34z-HTLC §1.3 DOS caps (rulings 1-3, 2026-11-29).
+/// HTLC DOS caps (rulings 1-3, 2026-11-29).
 /// Timeout floor margin: a create's timeout must exceed h + MARGIN
 /// (= 10 minutes at the 60 s block target).
 pub const HTLC_MIN_TIMEOUT_MARGIN: u64 = 10;
@@ -338,8 +338,9 @@ pub enum BatchOp {
     Unlock { amount: u64 },
 }
 
-/// The governance payload carried by the GOV tx kinds (34j-B1, WIRE FACE
-/// only — the state fields and the proposal/vote lifecycle are 34j-B2/B3).
+/// The governance payload carried by the GOV tx kinds (WIRE FACE
+/// only — the state fields and the proposal/vote lifecycle live in the
+/// state module).
 /// PROPOSE names the target parameter (a [`crate::gov`] id) and its new
 /// value; VOTE names the proposal (= the PROPOSE tx_id) and the direction.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -347,9 +348,9 @@ pub enum BatchOp {
 pub enum GovOp {
     Propose { param_id: u8, new_value: u16 },
     Vote { proposal_id: [u8; 32], yes: bool },
-    /// Equivocation evidence (34j-C1a): two (header, vouch) pairs, same
+    /// Equivocation evidence: two (header, vouch) pairs, same
     /// signer, same target height, different block hashes. Pure evidence —
-    /// the slash/reward application is 34j-C1b.
+    /// the slash/reward application lives in the state module.
     Challenge {
         header_a: HeaderV03,
         vouch_a: VouchV03,
@@ -358,7 +359,7 @@ pub enum GovOp {
     },
 }
 
-/// HTLC wire fields (67 §4 reconciled form: one optional struct field on
+/// HTLC wire fields (reconciled form: one optional struct field on
 /// [`TxV03`]; kinds 0-6 always carry `htlc: None` and their byte faces stay
 /// unchanged). Naming rule: the reveal is `secret`, never `preimage` — the
 /// tx signature's canonical preimage is an unrelated tx_id concept.
@@ -387,7 +388,7 @@ pub struct TxV03 {
     pub to: [u8; 33],              // send only; zeroed otherwise
     pub amount: u64,               // lock/unlock/send
     pub ops: Vec<BatchOp>,         // batch only (1..=256)
-    pub gov: Option<GovOp>,        // gov kinds only (34j-B1); None elsewhere
+    pub gov: Option<GovOp>,        // gov kinds only; None elsewhere
     pub htlc: Option<HtlcFields>,  // htlc kinds only (7/8/9); None elsewhere
     pub first_pk: Option<Vec<u8>>, // witness: first-spend pk for the Step 2 registry
     pub sig: Vec<u8>,              // witness: ML-DSA-87 over chain_id||DOMAIN_TX||body
@@ -584,10 +585,10 @@ pub fn tx_body_bytes(t: &TxV03) -> Result<Vec<u8>, String> {
     w.bytes(&t.from);
     w.varint(t.nonce);
     w.varint(t.fee);
-    // 34j-B1/34j-C1a kind/payload coherence, fail-closed BOTH directions:
+    // kind/payload coherence, fail-closed BOTH directions:
     // only the three GOV kinds may carry a gov payload at all. (The GOV arms
     // below check the matching VARIANT; this guard refuses a payload on
-    // every other kind, so pre-34j-B1 faces stay byte-identical for
+    // every other kind, so pre-governance faces stay byte-identical for
     // gov: None.)
     if t.gov.is_some()
         && !matches!(
@@ -597,7 +598,7 @@ pub fn tx_body_bytes(t: &TxV03) -> Result<Vec<u8>, String> {
     {
         return Err("gov payload mismatch".into());
     }
-    // HTLC mirror of the same rule (67 §4 / 34z-HTLC §2), fail-closed both
+    // HTLC mirror of the same rule (wire §4 / HTLC §2), fail-closed both
     // directions: only kinds 7/8/9 may carry htlc fields, and kinds 7/8/9
     // must carry them.
     if t.htlc.is_some()
@@ -703,7 +704,7 @@ pub fn tx_body_bytes(t: &TxV03) -> Result<Vec<u8>, String> {
                 }) => {
                     // payload = four length-prefixed segments, in order:
                     // header_a, vouch_a, header_b, vouch_b — reusing the
-                    // standalone faces verbatim (34j-C1a)
+                    // standalone faces verbatim
                     for seg in [
                         encode_header_v03(header_a)?,
                         encode_vouch_v03(vouch_a)?,
@@ -803,7 +804,7 @@ pub fn tx_weight(t: &TxV03) -> Result<u64, String> {
         | TX_KIND_GOV_PROPOSE
         | TX_KIND_GOV_VOTE
         | TX_KIND_GOV_CHALLENGE => 1,
-        // HTLC carries no ops: weight = body_len (34z-HTLC §2) — the hash/
+        // HTLC carries no ops: weight = body_len (HTLC §2) — the hash/
         // secret/timeout payload bytes are already priced inside body_len.
         TX_KIND_HTLC_CREATE | TX_KIND_HTLC_CLAIM | TX_KIND_HTLC_REFUND => 0,
         TX_KIND_BATCH => t.ops.len() as u64,
@@ -819,7 +820,7 @@ pub fn tx_weight(t: &TxV03) -> Result<u64, String> {
 /// (converges in <= 3 steps for any realistic base; 8 rounds is a generous
 /// cap, and the last iterate is returned if it were somehow reached). ONE
 /// implementation for both sides of the wire: the node's admission-floor
-/// error face (34k M1: the client fills `minimum`, re-signs, admits) and
+/// error face (the client fills `minimum`, re-signs, admits) and
 /// the SDK's `fee_from_status` pricing — no client/server drift.
 pub fn min_fee_at(base: u64, t: &TxV03) -> Result<u64, String> {
     let mut fee = 0u64;
@@ -827,7 +828,7 @@ pub fn min_fee_at(base: u64, t: &TxV03) -> Result<u64, String> {
         let mut probe = t.clone();
         probe.fee = fee;
         let w = tx_weight(&probe)?;
-        // batch 34l L1: overflow is an ERR, never a saturation — a hostile
+        // overflow is an ERR, never a saturation — a hostile
         // status face (base_fee near u64::MAX) must not silently price a
         // u64::MAX fee; the caller reports the overflow instead of paying it
         let charge = base.checked_mul(w).ok_or_else(|| {
@@ -995,7 +996,7 @@ fn decode_tx(r: &mut Reader) -> Result<TxV03, String> {
         }
         TX_KIND_GOV_CHALLENGE => {
             // payload = four length-prefixed standalone faces, in order:
-            // header_a, vouch_a, header_b, vouch_b (34j-C1a). Every short
+            // header_a, vouch_a, header_b, vouch_b. Every short
             // read and trailing byte fails closed in the Reader below.
             let read_pair = |br: &mut Reader,
                                  what: &'static str|
@@ -1286,7 +1287,7 @@ pub fn vouch_id_v03(v: &VouchV03) -> Result<[u8; 32], String> {
     Ok(sha(&vouch_face_bytes(v)?))
 }
 
-/// Standalone vouch wire (batch 34u-2a, the `{"vouch"}` RPC transport):
+/// Standalone vouch wire (the `{"vouch"}` RPC transport):
 /// exactly [`vouch_face_bytes`], length-pinned to [`VOUCH_MAX_BYTES`].
 pub fn encode_vouch_v03(v: &VouchV03) -> Result<Vec<u8>, String> {
     let face = vouch_face_bytes(v)?;
@@ -1299,7 +1300,7 @@ pub fn encode_vouch_v03(v: &VouchV03) -> Result<Vec<u8>, String> {
     Ok(face)
 }
 
-/// Standalone vouch face decode (batch 34u-2a): over-`VOUCH_MAX_BYTES`
+/// Standalone vouch face decode: over-`VOUCH_MAX_BYTES`
 /// buffers are refused before any parsing (no allocation driven by
 /// attacker-declared lengths); the fixed-size parse plus `r.done()` close
 /// the truncated and trailing-byte sides.
@@ -1329,12 +1330,12 @@ pub fn decode_vouch_v03(buf: &[u8]) -> Result<VouchV03, String> {
 }
 
 /// Vouch signature message: varint(chain_id) || DOMAIN_VOUCH || signer(33B) ||
-/// block_hash(32B) — 34w: structurally IDENTICAL to the tx face
+/// block_hash(32B) — structurally IDENTICAL to the tx face
 /// (`tx_sign_msg`: varint(chain_id) || DOMAIN_TX || body). Two layers bind a
 /// vouch to its network: the ML-DSA signing CONTEXT (keys::CTX_V03, derived
 /// from keys::NETWORK, carried inside every signature — a signature made
-/// under one network's context never verifies under another's) and, since
-/// 34w, the explicit chain_id prefix in the preimage itself, which closes the
+/// under one network's context never verifies under another's) and the
+/// explicit chain_id prefix in the preimage itself, which closes the
 /// same-NETWORK-different-chain-id cross-replay face (two networks sharing a
 /// NETWORK string but not a chain id can no longer exchange vouch
 /// signatures). The wire face is untouched: the sig is still SIG_LEN bytes,
@@ -1358,7 +1359,7 @@ pub fn verify_vouch(v: &VouchV03, pk: &[u8]) -> Result<bool, String> {
     Ok(keys::verify(pk, &vouch_msg_bytes(v)?, &v.sig))
 }
 
-/// Production vouch verification (batch 34u-1): the fail-closed checks the
+/// Production vouch verification: the fail-closed checks the
 /// node acceptance layer runs on a NON-EMPTY vouch face at an ACTIVATED
 /// height. Pure function — no node types — so it unit-tests without a
 /// chain. `pk_of` resolves a signer address to its registered public key
@@ -1398,7 +1399,7 @@ pub fn check_vouch_set(
     Ok(())
 }
 
-/// Single-vouch core of the production verify path (batch 34u-2a): the
+/// Single-vouch core of the production verify path: the
 /// registered-signer, signature and window rules of [`check_vouch_set`]
 /// applied to ONE vouch — one implementation, so the block-set path and the
 /// node's vouch buffer cannot drift. The set-level concerns (face cap,
@@ -1508,8 +1509,8 @@ fn decode_header(r: &mut Reader) -> Result<HeaderV03, String> {
     }
     let chain_id = r.varint("chain_id").map_err(b2s)?;
     if chain_id != keys::CHAIN_ID {
-        // single source (batch 34d): the rendered text is identical to the
-        // pre-34d form — the batch-33b scripted pin depends on it verbatim
+        // single source: the rendered text is identical to the
+        // historical form — the scripted pin depends on it verbatim
         return Err(format!(
             "chain_id {chain_id} != {} (fail-closed)",
             keys::CHAIN_ID
@@ -1744,14 +1745,14 @@ pub fn block_hash_v03(b: &BlockV03) -> Result<[u8; 32], String> {
     Ok(sha(&encode_header(&b.header)?))
 }
 
-/// The standalone header face (34j-C1a): byte-for-byte the in-block header
+/// The standalone header face: byte-for-byte the in-block header
 /// encoding, re-exposed without the block wrapper so a challenge tx can
 /// carry raw headers and everyone recomputes the same bytes.
 pub fn encode_header_v03(h: &HeaderV03) -> Result<Vec<u8>, String> {
     encode_header(h)
 }
 
-/// Standalone header decode (34j-C1a). Over-`HEADER_MAX_BYTES` buffers are
+/// Standalone header decode. Over-`HEADER_MAX_BYTES` buffers are
 /// refused before any parsing (mirror of [`decode_vouch_v03`]); truncation
 /// and trailing bytes fail closed inside the Reader.
 pub fn decode_header_v03(buf: &[u8]) -> Result<HeaderV03, String> {
@@ -1767,7 +1768,7 @@ pub fn decode_header_v03(buf: &[u8]) -> Result<HeaderV03, String> {
     Ok(header)
 }
 
-/// §2.0 for a bare header (34j-C1a): the hash a vouch commits to, computed
+/// §2.0 for a bare header: the hash a vouch commits to, computed
 /// from the header alone — exactly [`block_hash_v03`] restricted to the
 /// header, which is why a challenge's (header, vouch) pairs are
 /// self-contained evidence.
@@ -1837,12 +1838,12 @@ pub struct AssembleParams {
 /// the genesis fail-closed rules (fee/vouch zero until activated). The unit stays
 /// zeroed — the miner fills it from pow_seed_v03 on hit. The vouch gate reads the
 /// shipped activation height; see [`assemble_block_with_vouch_verdict`] for the
-/// verdict-injected seam (batch 34v).
+/// verdict-injected seam.
 pub fn assemble_block(p: &AssembleParams, body: &BodyV03) -> Result<BlockV03, String> {
     assemble_block_with_vouch_verdict(p, body, vouches_active_at(p.height))
 }
 
-/// TEST SEAM (batch 34v): the same assembly with the vouch fail-closed gate
+/// TEST SEAM: the same assembly with the vouch fail-closed gate
 /// taking an INJECTED verdict instead of reading `VOUCH_ACTIVATION_HEIGHT`.
 /// The shipped constant is None, so the positive path — a block that really
 /// carries vouches and is accepted — has never executed; launch day must not
@@ -2148,7 +2149,7 @@ pub fn validate_seal(s: &SealV03, ctx: &SealCtx) -> SealVerdict {
     validate_seal_in(s, ctx, &keys::CTX_V03)
 }
 
-/// Network-parameterized form for the AUDITOR (batch 34d): `vidi-verify
+/// Network-parameterized form for the AUDITOR: `vidi-verify
 /// --network <name>` derives `name || "/v0.1/sig/v1"` and audits chains from
 /// any network with a single binary. Consensus NEVER calls this directly.
 pub fn validate_seal_in(s: &SealV03, ctx: &SealCtx, sig_ctx: &[u8]) -> SealVerdict {
@@ -2328,7 +2329,7 @@ pub fn double_seal_conflict(a: &SealV03, b: &SealV03) -> bool {
 
 // ---------------- coinbase derivation ----------------
 
-// ---------------- emission (user option E, 2026-12-09; spec 修订以白皮书 v1.1 为准) ----------------
+// ---------------- emission (user option E, 2026-12-09; the spec revision defers to whitepaper v1.1) ----------------
 
 pub const REWARD_R0: u64 = 50_000_000_000;
 pub const REWARD_TAIL: u64 = 5_000_000_000;
@@ -3991,10 +3992,10 @@ mod tests {
         println!("v0.3 genesis anchor = {}", hash_str(&a1));
     }
 
-    /// Genesis fail-closed surfaces + ts rule KAT. Batch 34i M2b: FEES_ACTIVE
+    /// Genesis fail-closed surfaces + ts rule KAT. FEES_ACTIVE
     /// is now true — the assemble fee gate is OPEN (nonzero fees assemble;
-    /// the schedule check and apply_tx charge do the gating). Batch 34u-1:
-    /// the vouches surface is HEIGHT-gated — `VOUCH_ACTIVATION_HEIGHT=None`
+    /// the schedule check and apply_tx charge do the gating). The vouches
+    /// surface is HEIGHT-gated — `VOUCH_ACTIVATION_HEIGHT=None`
     /// keeps every height shut, so a vouch face is refused at an UNACTIVATED
     /// height (the assemble gate takes params.height).
     #[test]
@@ -4096,7 +4097,7 @@ mod tests {
         }
     }
 
-    /// Batch 32b reverse-verification (option E update, 2026-12-09): the
+    /// Reverse-verification (option E update, 2026-12-09): the
     /// emission constants must keep expressing the documented calendar — a
     /// 90-day flat hold and a 13-year decay at a 365-day year, both in blocks
     /// of TARGET_BLOCK_S. If any schedule constant, the block-time target, or
@@ -4121,7 +4122,7 @@ mod tests {
         assert_eq!(reward_at(REWARD_HOLD), REWARD_R0);
     }
 
-    /// Batch 32b: the escrow burn window is DEFINED as W = 2B (SEAL_RUN_MAX's
+    /// The escrow burn window is DEFINED as W = 2B (SEAL_RUN_MAX's
     /// doc comment, spec §7.1). Pin the definitional relation so a one-sided
     /// retune of either constant trips here.
     #[test]
@@ -4129,7 +4130,7 @@ mod tests {
         assert_eq!(ESCROW_WINDOW, 2 * SEAL_RUN_MAX);
     }
 
-    /// Batch 32b: fee adjustment target = MAX_BLOCK_BYTES / 2 (spec §6.2). The
+    /// Fee adjustment target = MAX_BLOCK_BYTES / 2 (spec §6.2). The
     /// constant is derived in code; this pins the derivation so a hand retune
     /// of either side cannot pass silently.
     #[test]
@@ -4137,11 +4138,12 @@ mod tests {
         assert_eq!(FEE_TARGET_WEIGHT, MAX_BLOCK_BYTES as u64 / 2);
     }
 
-    /// 34z-21 Phase B pin ③: the payer COUNT/IDENTITY never feeds the fee
-    /// schedule or the caps (Phase A census §2 B4-B6, §5 two-wall doctrine).
+    /// The payer-neutrality pin: the payer COUNT/IDENTITY never feeds the fee
+    /// schedule or the caps (census finding; two-wall doctrine).
     /// The ratchet eats the block-level Σ weight only; `tx_weight` is a pure
     /// function of the body bytes + op count (the from address is a free
-    /// variable); FEE_BASE_CAP — the second wall of the 分摊长跑 — is a bare
+    /// variable); FEE_BASE_CAP — the second wall of the shared-fee long run —
+    /// is a bare
     /// constant with no payer dimension. If anyone ever couples the schedule
     /// to payer identity/count, this trips.
     #[test]
@@ -4196,39 +4198,37 @@ mod tests {
         let expected_via_single = expected_base_fee(9, 1_000, sum(&txs_one_payer));
         assert_eq!(expected_via_payers, expected_via_single);
         // (c) FEE_BASE_CAP: the second wall is a bare constant (no payer dim)
-        assert_eq!(FEE_BASE_CAP, 1_000_000_000, "the CAP wall, pinned for the 长跑");
+        assert_eq!(FEE_BASE_CAP, 1_000_000_000, "the CAP wall, pinned for the long run");
         // (d) the count cap is a bare count (MAX_TXS=44 pinned elsewhere): a
         // full 44-tx block MAY carry 44 DISTINCT payers — nothing in the
-        // cap face is per-payer (behavioral half of pin ③; the constant
-        // half lives in max_txs_is_first_spend_fill).
+        // cap face is per-payer (behavioral half of the payer-neutrality
+        // pin; the constant half lives in max_txs_is_first_spend_fill).
         assert_eq!(MAX_TXS, 44);
     }
 
-    /// Batch 32b, re-checked by 34t (MAX_TXS 32→44): binding hierarchy — a
+    /// Re-checked at the MAX_TXS 32→44 raise: binding hierarchy — a
     /// full batch of max-wire txs (44 × 32 KiB = 1,375 KiB ≈ 1.4 MiB)
     /// exceeds the body cap (320 KiB), so
     /// MAX_BLOCK_BYTES, not the count cap times the tx cap, is the operative
     /// byte bound on a block body. If either cap moves, this forces a fresh
     /// look at which bound actually bites.
     #[test]
-    #[allow(clippy::assertions_on_constants)] // keep: 文档言明常量钉子,P110-2 族保形,34zP123(函数级:lint 发于宏展开内)
+    #[allow(clippy::assertions_on_constants)] // keep: documented constant pin; shape-preserving allow (the lint fires at function level inside macro expansion)
     fn block_body_cap_binds_before_count_times_tx_cap() {
-         
-         // keep: 文档言明常量钉子,P110-2 族保形,34zP123
+        // keep: documented constant pin, shape-preserving allow
         assert!(MAX_TXS * TX_MAX_BYTES > MAX_BLOCK_BYTES);
     }
 
-    /// Batch 32b: the header has its own, smaller cap (MAX_BLOCK_BYTES doc
+    /// The header has its own, smaller cap (MAX_BLOCK_BYTES doc
     /// comment). Trivial today; it pins the cap ordering the framing relies on.
     #[test]
-    #[allow(clippy::assertions_on_constants)] // keep: 文档言明常量钉子,P110-2 族保形,34zP123(函数级:lint 发于宏展开内)
+    #[allow(clippy::assertions_on_constants)] // keep: documented constant pin; shape-preserving allow (the lint fires at function level inside macro expansion)
     fn header_cap_is_smaller_than_the_body_cap() {
-         
-         // keep: 文档言明常量钉子,P110-2 族保形,34zP123
+        // keep: documented constant pin, shape-preserving allow
         assert!(HEADER_MAX_BYTES < MAX_BLOCK_BYTES);
     }
 
-    /// Batch 32b: TX_MAX_BYTES' doc block derives the worst-case wire encoding
+    /// TX_MAX_BYTES' doc block derives the worst-case wire encoding
     /// at 18,544 B (256-op batch, u64::MAX fields, full ML-DSA-87 witness =
     /// PK 2592 + SIG 4627) with ~1.7x headroom under the 32 KiB cap. Recompute
     /// the actual encoding here so the derivation cannot rot: any wire-format
@@ -4354,9 +4354,9 @@ mod tests {
         assert!(!verify_vouch(&bad, &pk).unwrap());
     }
 
-    /// 34w: the vouch preimage binds the chain id — the cross-replay proof.
+    /// The vouch preimage binds the chain id — the cross-replay proof.
     /// A signature made over the preimage of a DIFFERENT chain id (same
-    /// NETWORK string, the exact gap 34w closes) must fail verification under
+    /// NETWORK string, the exact gap this closes) must fail verification under
     /// this chain's face, through BOTH the pure face (`verify_vouch`) and the
     /// acceptance rule (`check_vouch_one`, the node's verbatim text); the
     /// same-chain roundtrip still passes; the preimage is byte-pinned as
@@ -4433,11 +4433,11 @@ mod tests {
         );
     }
 
-    /// Batch 34q: the vouch cap is derived from the in-block byte budget,
+    /// The vouch cap is derived from the in-block byte budget,
     /// not hand-picked — pinned here so a budget change cannot silently
     /// walk the cap.
     #[test]
-    #[allow(clippy::assertions_on_constants)] // keep: 文档言明常量钉子,P110-2 族保形,34zP123(函数级:lint 发于宏展开内)
+    #[allow(clippy::assertions_on_constants)] // keep: documented constant pin; shape-preserving allow (the lint fires at function level inside macro expansion)
     fn max_vouches_is_budget_derived() {
         assert_eq!(
             VOUCH_WIRE_BYTES, 4_692,
@@ -4448,24 +4448,21 @@ mod tests {
             MAX_VOUCHES, 17,
             "81,920 / 4,692 = 17; 18 vouches would burst the budget"
         );
-         
-         // keep: 文档言明常量钉子,P110-2 族保形,34zP123
+        // keep: documented constant pin, shape-preserving allow
         assert!(
             MAX_VOUCHES * VOUCH_WIRE_BYTES <= VOUCH_BUDGET_BYTES,
             "a full vouch face fits the budget (compile-time asserted too)"
         );
-         
-         // keep: 文档言明常量钉子,P110-2 族保形,34zP123
+        // keep: documented constant pin, shape-preserving allow
         assert!(
             (MAX_VOUCHES + 1) * VOUCH_WIRE_BYTES > VOUCH_BUDGET_BYTES,
             "one more vouch would burst the budget: the cap is tight"
         );
-         
-         // keep: 文档言明常量钉子,P110-2 族保形,34zP123
+        // keep: documented constant pin, shape-preserving allow
         assert!(MAX_VOUCHES <= 255, "the u8 count field is the encoding ceiling");
     }
 
-    /// Batch 34q: one vouch over the derived cap is refused on every path —
+    /// One vouch over the derived cap is refused on every path —
     /// header encode, header decode (patched wire), body encode, assemble —
     /// each error naming the cap.
     #[test]
@@ -4537,7 +4534,7 @@ mod tests {
         );
     }
 
-    /// Batch 34u-1: activation is a HEIGHT GATE, not a boolean. The shipped
+    /// Activation is a HEIGHT GATE, not a boolean. The shipped
     /// constant is None, so every height is shut; `Some(a)` opens exactly at
     /// a and everything after — verified through the pure two-branch helper
     /// the shipped gate delegates to (the constant itself is not mutable, so
@@ -4556,7 +4553,7 @@ mod tests {
         assert!(vouches_active_from(Some(100), u64::MAX));
     }
 
-    /// Batch 34u-1: the production verify path, rule by rule, each refusal
+    /// The production verify path, rule by rule, each refusal
     /// text asserted exactly. Real ML-DSA-87 keypairs sign real vouch faces;
     /// the "chain" is three fake ancestor hashes behind the same closure
     /// shapes the node wires (registry lookup + prev-walk).
@@ -4649,7 +4646,7 @@ mod tests {
         assert_eq!(check_vouch_set(1, &[gen_target], &pk_of, hash_at), Ok(()));
     }
 
-    /// Batch 34u-2a: the standalone `{"vouch"}` transport codec — the face
+    /// The standalone `{"vouch"}` transport codec — the face
     /// is FIXED-SIZE (VOUCH_MAX_BYTES == the exact length), round-trips
     /// byte-identically, and every hostile shape is a typed refusal:
     /// over-long, truncated, trailing bytes (a short sig inside the cap
@@ -4703,29 +4700,27 @@ mod tests {
         assert!(err.contains("ver byte"), "ver refusal: {err}");
     }
 
-    /// Batch 34t: MAX_TXS=44 is the first-spend byte-fill number (34r
-    /// measured the class at 7,295 B wire). 44 fill a body, 45 overflow it —
+    /// MAX_TXS=44 is the first-spend byte-fill number (the class
+    /// measured at 7,295 B wire). 44 fill a body, 45 overflow it —
     /// the count cap sits exactly where the byte cap binds, so the count
     /// never promises a block the bytes cannot carry.
     #[test]
-    #[allow(clippy::assertions_on_constants)] // keep: 文档言明常量钉子,P110-2 族保形,34zP123(函数级:lint 发于宏展开内)
+    #[allow(clippy::assertions_on_constants)] // keep: documented constant pin; shape-preserving allow (the lint fires at function level inside macro expansion)
     fn max_txs_is_first_spend_fill() {
         assert_eq!(MAX_TXS, 44);
-         
-         // keep: 文档言明常量钉子,P110-2 族保形,34zP123
+        // keep: documented constant pin, shape-preserving allow
         assert!(
             MAX_TXS * 7_295 <= MAX_BLOCK_BYTES,
             "44 × 7,295 = 320,980 ≤ 327,680"
         );
-         
-         // keep: 文档言明常量钉子,P110-2 族保形,34zP123
+        // keep: documented constant pin, shape-preserving allow
         assert!(
             (MAX_TXS + 1) * 7_295 > MAX_BLOCK_BYTES,
             "45 × 7,295 = 328,275 > 327,680: the byte cap binds one tx earlier"
         );
     }
 
-    /// Batch 34q, byte truth re-pinned by 34t (MAX_TXS 32→44): the full
+    /// Byte truth re-pinned at the MAX_TXS 32→44 raise: the full
     /// vouch face (17 × 4,692 = 79,764 B, the whole 1/4 budget) leaves room
     /// for 33 first-spend txs at the typical size (~7.3 KB: 33B addr +
     /// 2,592B pk + 4,627B sig + fields); the 34th overflows the body. With
@@ -4736,21 +4731,19 @@ mod tests {
     /// threshold k a soft, client-side setting — never two hard caps
     /// fighting over the same bytes.
     #[test]
-    #[allow(clippy::assertions_on_constants)] // keep: 文档言明常量钉子,P110-2 族保形,34zP123(函数级:lint 发于宏展开内)
+    #[allow(clippy::assertions_on_constants)] // keep: documented constant pin; shape-preserving allow (the lint fires at function level inside macro expansion)
     fn full_vouch_face_bounds_first_spend_txs_to_33() {
-        // first-spend send tx wire, typical (34r measures the real face; this
+        // first-spend send tx wire, typical (the real face is measured; this
         // test only needs the arithmetic to hold at the typical size)
         const FIRST_SPEND_TX_BYTES: usize = 7_300;
         assert_eq!(MAX_VOUCHES * VOUCH_WIRE_BYTES, 79_764);
-         
-         // keep: 文档言明常量钉子,P110-2 族保形,34zP123
+        // keep: documented constant pin, shape-preserving allow
         assert!(
             MAX_VOUCHES * VOUCH_WIRE_BYTES + 33 * FIRST_SPEND_TX_BYTES
                 <= MAX_BLOCK_BYTES,
             "79,764 + 33×7,300 = 320,664 ≤ 327,680: a full vouch face still fits 33 first-spend txs"
         );
-         
-         // keep: 文档言明常量钉子,P110-2 族保形,34zP123
+        // keep: documented constant pin, shape-preserving allow
         assert!(
             MAX_VOUCHES * VOUCH_WIRE_BYTES + 34 * FIRST_SPEND_TX_BYTES
                 > MAX_BLOCK_BYTES,
@@ -4758,7 +4751,7 @@ mod tests {
         );
     }
 
-    /// Batch 34v: the verdict-injected assembly seam is behavior-neutral
+    /// The verdict-injected assembly seam is behavior-neutral
     /// while the shipped activation height is None — an empty-body block is
     /// BYTE-identical through both entries, a vouch-carrying body is refused
     /// by production and by seam(false) with the SAME text, and seam(true)
@@ -4830,7 +4823,7 @@ mod tests {
     }
 }
 
-/// Batch 34i M1: the fee-base adjustment schedule — the KAT table from the
+/// The fee-base adjustment schedule — the KAT table from the
 /// construction order (every value integer-derived, no floats), the h=1
 /// special case, and the fee_burned claim check.
 #[cfg(test)]
@@ -4934,7 +4927,7 @@ mod fee_adjustment_tests {
         check_header_fee_burned(&zero, &[]).expect("the FEES_ACTIVE=false scaffold");
     }
 
-    // batch 34l L1/L2: the minimum-fee fixed point — self-consistent, and
+    // the minimum-fee fixed point — self-consistent, and
     // its growth over the naive single-pass is the VARINT STEP (fee 0 is a
     // 1-byte varint; any payable fee for a real shape is multi-byte), NOT an
     // identity: at base 0 the minimum is 0 and nothing grows.
@@ -5008,7 +5001,7 @@ mod fee_adjustment_tests {
     }
 }
 
-/// 34j-B1: the two governance tx kinds — codec face, golden-byte pin for the
+/// The two governance tx kinds — codec face, golden-byte pin for the
 /// pre-existing kinds, fail-closed coherence, and proof the gov payload is
 /// inside the signed preimage.
 #[cfg(test)]
@@ -5285,7 +5278,7 @@ mod gov_tx_codec_tests {
         );
     }
 
-    /// 34j-C1a fixture: two same-height headers with different prevs (so
+    /// Fixture: two same-height headers with different prevs (so
     /// their §2.0 hashes differ) and one signer's vouches over each.
     fn challenge_header(height: u64, prev_byte: u8) -> HeaderV03 {
         HeaderV03 {
@@ -5462,7 +5455,7 @@ mod gov_tx_codec_tests {
     }
 }
 
-/// Batch 34z-HTLC: the wire face of kinds 7/8/9 — exact-byte KATs (hand-
+/// HTLC: the wire face of kinds 7/8/9 — exact-byte KATs (hand-
 /// assembled expectations: body = kind varint + from 33B + nonce varint +
 /// fee varint + payload per §2), round-trips, both-direction payload guards,
 /// the lazy-field ruling-6 refusals, truncation/trailing fail-closed, and

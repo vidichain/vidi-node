@@ -107,7 +107,7 @@ struct StateWire {
     slashed_double_seal: Vec<(String, (u64, u64))>,
     fee_pool: u64,
     fee_burned_total: u64,
-    /// 34j-B2 governance state. Field order is format: appended after the
+    /// Governance state. Field order is format: appended after the
     /// pre-gov fields so the old payload is a prefix of the new one, but an
     /// OLD envelope still fails decode (missing fields → parse error, and
     /// its root can never re-verify under the extended leaf set) — the
@@ -117,12 +117,12 @@ struct StateWire {
     proposals: Vec<(String, ProposalWire)>,
     locked_since: Vec<(String, u64)>,
     /// passed proposals awaiting timelock: (effective_height, param_id,
-    /// new_value) — 34j-B3. Appended after the B2 fields (format order is
-    /// declaration order); a B2 envelope fails at its now-unknown
+    /// new_value). Appended after the gov-params/proposal fields (format order is
+    /// declaration order); an envelope without them fails at its now-unknown
     /// `yes_stake`/`no_stake` proposal fields.
     scheduled: Vec<(u64, u8, u16)>,
     /// vouch-equivocation confiscations: (signer, target_height, amount)
-    /// — 34j-C1b. Appended after the B3 fields; a B3 envelope fails at its
+    /// — appended after the scheduled fields; an envelope without them fails at its
     /// missing `slashed_vouch` field.
     slashed_vouch: Vec<(String, u64, u64)>,
 }
@@ -245,7 +245,7 @@ fn state_to_wire(st: &StateV03) -> StateWire {
     }
 }
 
-#[allow(clippy::field_reassign_with_default)] // 34zP123: lint 发于逐字段赋值行,语句级不达;逐字段重建=每 map33 fail-closed 面
+#[allow(clippy::field_reassign_with_default)] // keep: the lint fires on the per-field assignment line, so a statement-level allow cannot reach it; field-by-field reconstruction keeps every map33 call a fail-closed face
 fn wire_to_state(w: StateWire) -> Result<StateV03, String> {
     fn map33(
         pairs: Vec<(String, u64)>,
@@ -304,7 +304,7 @@ fn wire_to_state(w: StateWire) -> Result<StateV03, String> {
     }
     st.fee_pool = w.fee_pool;
     st.fee_burned_total = w.fee_burned_total;
-    // 34j-B2: governance state. Fail-closed on the way in — the parameter
+    // governance state. Fail-closed on the way in — the parameter
     // triple must be a valid GovParams (real validation, not a cast), the
     // deposit owner is a 33B address, every voter is a 33B address, and the
     // decoded proposals must re-commit to the ids they are stored under
@@ -339,7 +339,7 @@ fn wire_to_state(w: StateWire) -> Result<StateV03, String> {
     for (a, s) in w.locked_since {
         st.locked_since.insert(addr_of_hex(&a)?, s);
     }
-    // 34j-B3: scheduled timelock entries — the param must be a REAL id
+    // scheduled timelock entries — the param must be a REAL id
     // (fail-closed), the value's range re-checks at effectuation anyway.
     for (eff, pid, v) in w.scheduled {
         if tnet_core::gov::gov_param_range(pid).is_none() {
@@ -462,7 +462,7 @@ pub fn decode_snapshot(
     })
 }
 
-// ---------------- transport chunking (batch 34a, candidate A) ----------------
+// ---------------- transport chunking ----------------
 //
 // The envelope FORMAT is untouched: chunking slices the encoded envelope
 // bytes for transport only. A reassembled transfer is byte-identical to the
@@ -574,7 +574,7 @@ mod tests {
         );
         st.slashed.insert(addr(2), (12, 100));
         st.slashed_double_seal.insert(addr(3), (50, 12345));
-        // 34j-B2 governance components: flipped params (NOT the genesis
+        // governance components: flipped params (NOT the genesis
         // values, so a default-shaped payload cannot pass for this state),
         // one open proposal with two voters, one locked_since entry.
         st.gov_params.vouch_slash_bps = 2500;
@@ -593,9 +593,9 @@ mod tests {
             },
         );
         st.locked_since.insert(addr(1), 3_950);
-        // 34j-B3: one scheduled timelock entry
+        // one scheduled timelock entry
         st.scheduled.insert((4_030, 1), 5000);
-        // 34j-C1b: one vouch-equivocation confiscation
+        // one vouch-equivocation confiscation
         st.slashed_vouch.insert((addr(3), 300), 777);
         st
     }
@@ -612,7 +612,7 @@ mod tests {
         assert_eq!(encode_snapshot(50, &st).expect("encode 2"), enc);
     }
 
-    /// 34j-B2: the governance state rides the envelope and the decoded
+    /// The governance state rides the envelope and the decoded
     /// proposals re-commit under the ids they were stored with.
     #[test]
     fn gov_state_roundtrips_exactly() {
@@ -638,7 +638,7 @@ mod tests {
         );
     }
 
-    /// A PRE-34j-B2 payload (no governance fields) is refused: the wire is
+    /// A PRE-GOVERNANCE payload (no governance fields) is refused: the wire is
     /// the frozen snapshot format, and an old envelope can never re-verify
     /// under the extended leaf set anyway. Hand-built old-shape JSON, real
     /// envelope wrapper.
@@ -666,30 +666,30 @@ mod tests {
             err.contains("gov_params") || err.contains("payload parse"),
             "old payload refused at the wire: {err}"
         );
-        // a B2-SHAPE payload (proposal carries yes_stake/no_stake) is ALSO
-        // refused: ProposalWire drops those fields in 34j-B3 and
+        // an OLDER-SHAPE payload (proposal carries yes_stake/no_stake) is ALSO
+        // refused: ProposalWire drops those fields in the current format and
         // deny_unknown_fields makes any surplus fatal.
-        let b2_payload = format!(
+        let older_payload = format!(
             r#"{{"balances":[],"locked":[],"unlocking":[],"pool":0,"burned":0,"nonces":[],"escrow":[],"escrow_claimed":0,"escrow_burned":0,"coinbase_miner_total":0,"coinbase_stake_total":0,"pubkeys":[],"sealed_ranges":[],"slashed":[],"slashed_double_seal":[],"fee_pool":0,"fee_burned_total":0,"gov_params":[1000,1000,0],"proposals":[["{}",{{"param_id":0,"new_value":1500,"proposed_at":10,"deposit_from":"{}","yes_stake":1,"no_stake":0,"voters":[]}}]],"locked_since":[],"root_unused":0}}"#,
             "11".repeat(32),
             hex_encode(&addr(2))
         )
         .replace(",\"root_unused\":0", "");
-        let mut b2root = [0u8; 32];
-        b2root[..8].copy_from_slice(&[1u8; 8]);
+        let mut older_root = [0u8; 32];
+        older_root[..8].copy_from_slice(&[1u8; 8]);
         let mut env2 = Vec::new();
         env2.extend_from_slice(&SNAPSHOT_MAGIC);
         env2.extend_from_slice(&50u64.to_le_bytes());
-        env2.extend_from_slice(&b2root);
-        env2.extend_from_slice(&(b2_payload.len() as u64).to_le_bytes());
-        env2.extend_from_slice(b2_payload.as_bytes());
+        env2.extend_from_slice(&older_root);
+        env2.extend_from_slice(&(older_payload.len() as u64).to_le_bytes());
+        env2.extend_from_slice(older_payload.as_bytes());
         let mut h2 = Sha256::new();
         h2.update(&env2);
         env2.extend_from_slice(&h2.finalize());
         let err2 = decode_snapshot(&env2, None).unwrap_err();
         assert!(
             err2.contains("yes_stake") || err2.contains("unknown field") || err2.contains("payload"),
-            "B2-shape payload refused at the wire: {err2}"
+            "older-shape payload refused at the wire: {err2}"
         );
     }
 
@@ -751,7 +751,7 @@ mod tests {
         );
     }
 
-    // ------------ transport chunking (batch 34a, candidate A) ------------
+    // ------------ transport chunking ------------
 
     #[test]
     fn chunker_slices_exactly_and_roundtrips_byte_identical() {

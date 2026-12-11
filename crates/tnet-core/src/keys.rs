@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 // ---------------------------------------------------------------------------
-// Single-source network identity (batch 34d, plan A; user-ratified 2026-11-20)
+// Single-source network identity (user-ratified 2026-11-20)
 //
 // NETWORK is the ONE network constant: the v0.3 signature context and the
 // chain id are DERIVED from it (const fn — a parallel literal is structurally
@@ -138,9 +138,9 @@ pub fn keypair_from_seed(seed: &[u8; 32]) -> (Vec<u8>, Vec<u8>) {
 
 pub fn bytes_save(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::write(path, bytes)?;
-    // 34z-40 rider: secret-key bytes land owner-only FROM BIRTH (Unix). This
+    // Secret-key bytes land owner-only FROM BIRTH (Unix). This
     // is the shared write path for every key file (miner key, wallet keys);
-    // fixing at the write point closes the whole class — the 34z-35 window
+    // fixing at the write point closes the whole class — an incident once
     // hit a 664 miner key that had been generated with a permissive umask and
     // only exploded at the FIRST RESTART (the load-time gate ran for the
     // first time on a file born weeks earlier).
@@ -209,7 +209,7 @@ pub fn sk_permissions_ok(path: &std::path::Path) -> Result<(), String> {
     }
 }
 
-// 34zA2 C-1: `seed_random` (clock + pid + exe-path hashed into a 32-byte
+// `seed_random` (clock + pid + exe-path hashed into a 32-byte
 // "seed") used to live here. It was never a CSPRNG — the production call
 // sites all moved to `getrandom` — and keeping a weak-entropy helper under
 // an attractive name is a trap, so it is REMOVED. Key generation wants
@@ -258,7 +258,7 @@ impl From<SignError> for String {
 /// fips204 PANICS (an internal assert, not a typed error) on an all-zero
 /// key inside `PrivateKey::try_from_bytes` — the guard refuses that shape
 /// first so the typed error path stays reachable for EVERY hostile key
-/// shape (34zP95; found by the P92 all-zero keyfile pin).
+/// shape (found by the all-zero keyfile regression pin).
 fn reject_all_zero(sk: &[u8]) -> Result<(), SignError> {
     if sk.iter().all(|&b| b == 0) {
         Err(SignError::BadSecretKey("all-zero secret key refused"))
@@ -329,7 +329,7 @@ pub fn verify(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     verify_with_ctx(pk, msg, sig, &CTX_V03)
 }
 
-/// Verify under an EXPLICIT context — the auditor's face (batch 34d):
+/// Verify under an EXPLICIT context — the auditor's face:
 /// `vidi-verify --network <name>` derives `name || "/v0.1/sig/v1"` and audits
 /// chains from any network with one binary. Consensus never calls this.
 pub fn verify_with_ctx(pk: &[u8], msg: &[u8], sig: &[u8], ctx: &[u8]) -> bool {
@@ -359,9 +359,9 @@ pub fn verify_v02(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     pk.verify(msg, &sig_arr, CTX_V02)
 }
 
-// ---------------- vr (verify-response) challenge signatures — batch 34z-35 ----------------
+// ---------------- vr (verify-response) challenge signatures ----------------
 //
-// ONE-implementation contract (dispatcher ruling, 34z-35 §1.1): the miner
+// ONE-implementation contract (dispatcher ruling): the miner
 // SIGNS and the ordering VERIFIES through THESE functions — the preimage
 // builder is shared, never duplicated across the two binaries (a second
 // implementation would be a drift surface on the one byte string that
@@ -376,7 +376,7 @@ pub const DOM_VR_SIG_V1: &[u8] = b"vidi/test/v0/verify-sig/v1";
 /// nonce, height, miner — a signature cannot be transplanted onto another
 /// block or another requesting node) and the FULL VERDICT (ok + toks +
 /// logits_digest + pow_digest + prompt_sha — a LYING vote, including a lying
-/// rejection, is attributable to its key, batch 34z-34 §4).
+/// rejection, is attributable to its key).
 pub struct VrSignFields<'a> {
     pub seed: &'a [u8; 32],
     pub nonce: u64,
@@ -449,9 +449,9 @@ pub fn vr_sig_verify(pk: &[u8], f: &VrSignFields, sig: &[u8]) -> bool {
     }
 }
 
-/// Domain separator for the signed pack report (batch 34z-37): a miner's
+/// Domain separator for the signed pack report: a miner's
 /// "running pack" claim. Deliberately independent from the verify-verdict
-/// preimage ([`DOM_VR_SIG_V1`]) — that preimage is frozen by the 34z-35
+/// preimage ([`DOM_VR_SIG_V1`]) — that preimage is frozen by an earlier
 /// ruling, and a pack report is a different fact that gets its own signed
 /// string.
 pub const DOM_PACK_REPORT_V1: &[u8] = b"vidi/test/v0.3/pack-report/v1";
@@ -498,7 +498,7 @@ pub fn pack_report_verify(pk: &[u8], f: &PackReportFields, sig: &[u8]) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// 34z-61 (K8): verifier recompute receipt.
+// Verifier recompute receipt.
 //
 // A verifier endpoint signs, for each full recompute, a receipt that carries the
 // whole re-execution input so the receipt is itself a challenge artifact: a
@@ -509,12 +509,12 @@ pub fn pack_report_verify(pk: &[u8], f: &PackReportFields, sig: &[u8]) -> bool {
 // signed and recheckable).
 //
 // Deliberately INDEPENDENT from the frozen verdict preimage
-// ([`DOM_VR_SIG_V1`], frozen by the 34z-35 ruling) and from the pack report
+// ([`DOM_VR_SIG_V1`], frozen by an earlier ruling) and from the pack report
 // ([`DOM_PACK_REPORT_V1`]): a receipt is a different fact and gets its own
 // signed string.
 // ---------------------------------------------------------------------------
 
-/// 34z-61: recompute-receipt domain.
+/// Recompute-receipt domain.
 pub const DOM_VERIFY_RECEIPT_V1: &[u8] = b"vidi/test/v0.3/verify-receipt/v1";
 
 /// The fields a recompute receipt binds. Fixed slots, len-prefixed nowhere —
@@ -679,7 +679,7 @@ mod pack_report_tests {
 mod vr_sig_tests {
     use super::*;
 
-    #[allow(clippy::too_many_arguments)] // fix-form: allow 优先,e2e_soak:472 在案先例,struct 备选候窗,34zP123
+    #[allow(clippy::too_many_arguments)] // keep: the allow is the chosen fix form; a parameter struct is the alternative under the lint
     fn ok_fields<'a>(
         seed: &'a [u8; 32],
         nonce: u64,
@@ -703,7 +703,7 @@ mod vr_sig_tests {
         }
     }
 
-    /// 34z-35 pin §6-1 core: sign/verify roundtrip, then EVERY preimage field
+    /// Preimage pin core: sign/verify roundtrip, then EVERY preimage field
     /// tampered one at a time must break verification (the signature binds
     /// the request AND the verdict, field by field).
     #[test]
@@ -861,9 +861,10 @@ mod tests {
         std::array::from_fn(|k| (k as u64 * 7 + i as u64) as u8)
     }
 
-    /// 34z-40 rider: bytes_save writes keys owner-only from birth (0600 on
+    /// bytes_save writes keys owner-only from birth (0600 on
     /// Unix) — the class closure at the shared write path. (The gate runs on
-    /// Windows; this pin executes on the Linux fleet at deploy verification.)
+    /// Windows; this pin executes on the Linux deployment hosts at deploy
+    /// verification.)
     #[test]
     #[cfg(unix)]
     fn bytes_save_lands_owner_only() {
@@ -882,7 +883,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// 34z-40 rider: the load-time gate refuses a group-readable key and
+    /// The load-time gate refuses a group-readable key and
     /// accepts a 0600 one (Unix face; Windows face = the icacls ACL check).
     #[test]
     #[cfg(unix)]
@@ -906,7 +907,7 @@ mod tests {
     /// Everyone must be refused with the ACL line named in the verdict.
     /// The GRANT uses the *SID form (*S-1-1-0 = Everyone) so it is
     /// locale-independent; the SCAN reads icacls's output lowercased by
-    /// design (34zW33-B1).
+    /// design.
     #[test]
     #[cfg(windows)]
     fn sk_permissions_ok_windows_acl_faces() {
@@ -945,7 +946,7 @@ mod tests {
     /// changes signature output, this test explodes BEFORE anything ships.
     /// These values are cross-checked against the M5 cross-machine probe
     /// (same seed formula -> identical pk fingerprint across machines).
-    /// Batch 34d: walks the FROZEN v0.2 face (`sign_v02`/`verify_v02`) — the
+    /// Also walks the FROZEN v0.2 face (`sign_v02`/`verify_v02`) — the
     /// pinned signature sha256 is UNCHANGED from when this walked `sign`:
     /// the frozen context bytes are identical, which is the byte-freeze
     /// evidence for the frozen audit surface itself.
@@ -984,7 +985,7 @@ mod tests {
         );
     }
 
-    /// Cross-network replay defense (batch 34d, acceptance pin): a signature
+    /// Cross-network replay defense (acceptance pin): a signature
     /// verifies ONLY under its own network-derived context — a MAINNET-flipped
     /// context (or any other string) rejects it. The frozen v0.2 face behaves
     /// EXACTLY when the contexts coincide: on the testnet build CTX_V03 ==
@@ -1021,7 +1022,7 @@ mod tests {
         assert_eq!(pk.verify(msg, &sig_v02_arr, &CTX_V03), same);
     }
 
-    /// Batch 34d structural guarantee (condition 2): on the testnet build the
+    /// Structural guarantee: on the testnet build the
     /// DERIVED v0.3 context must be BYTE-IDENTICAL to the historical
     /// `vidi/test/v0.1/sig/v1` — this is what keeps the frozen-ledger audits
     /// (DoubleSeal evidence package, v0.2 replay) alive across the refactor.
@@ -1134,7 +1135,7 @@ mod tests {
         assert!(scheme_lens("").is_err());
         assert!(scheme_lens("58").is_err());
         // frozen v0.2 domain string: scheme-extraction test material only
-        // (batch 34c — the string itself is a frozen audit specimen, see tx.rs)
+        // (the string itself is a frozen audit specimen, see tx.rs)
         let pre = format!("vidi/test/v0.1/tx/v1\nscheme {SCHEME_HEX}\ntype lock\n");
         assert_eq!(scheme_of(&pre).unwrap(), SCHEME_HEX);
         // block-canonical style: indented field lines, scheme not at a fixed position
@@ -1255,10 +1256,10 @@ mod verify_receipt_tests {
 mod all_zero_key_tests {
     use super::*;
 
-    /// 34zP95 — the all-zero secret-key shape must be refused TYPED by
+    /// The all-zero secret-key shape must be refused TYPED by
     /// every entry face: fips204 panics on it inside try_from_bytes, so
     /// without the guard the typed error path was unreachable for this
-    /// hostile shape (found by the P92 wallet pin, exit 101 → typed).
+    /// hostile shape (found by the wallet regression pin, exit 101 → typed).
     #[test]
     fn all_zero_secret_key_is_refused_typed_everywhere() {
         let zero = vec![0u8; SK_LEN];

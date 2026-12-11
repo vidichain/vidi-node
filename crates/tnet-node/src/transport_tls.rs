@@ -4,19 +4,18 @@
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
 
-//! E6 wave1 transport TLS (34zW35 design; frozen pack §3.1/§3.4, user-signed
-//! 2026-12-08). Gossip-plane TLS 1.3 only, per-node self-signed certificate,
+//! Transport TLS (design frozen at pack §3.1/§3.4, user-signed 2026-12-08). Gossip-plane TLS 1.3 only, per-node self-signed certificate,
 //! hand-pinned peers, fail-closed on every handshake error — there is no
 //! plaintext-fallback code path.
 //!
-//! Trust model (D-e1, deliberate): the peer certificate is NOT validated
+//! Trust model (deliberate): the peer certificate is NOT validated
 //! against system roots, hostnames or time windows — the `--pin` list IS the
-//! trust anchor (sha256 over the full cert DER, first 16 hex, Q5). A pinned
+//! trust anchor (sha256 over the full cert DER, first 16 hex). A pinned
 //! cert is exactly the cert the operator chose; pins outlive leaf validity
 //! windows, so validity checking is intentionally bypassed by our verifier.
 //! A non-pinned cert refuses the handshake, typed.
 //!
-//! Q1 enforcement (dispatcher-ruled 2026-12-08): pins configured → enforce;
+//! Pin enforcement (dispatcher-ruled 2026-12-08): pins configured → enforce;
 //! no pins + non-test network → refuse to dial (fail-closed); no pins +
 //! `vidi/test` → warn once and allow (the transition window rides the
 //! network identity, so the mainnet flip lands strict with zero ops steps).
@@ -49,9 +48,9 @@ pub const KEY_FILE: &str = "tls-key.der";
 /// HELLO timeout takes over afterwards (same socket, same semantics).
 pub const HANDSHAKE_TIMEOUT_SECS: u64 = 10;
 
-// ---------------- Q1: pin enforcement policy (pure, unit-pinned) ----------------
+// ---------------- pin enforcement policy (pure, unit-pinned) ----------------
 
-/// What the dial side does about peer-cert pinning (Q1, ruled 2026-12-08).
+/// What the dial side does about peer-cert pinning (ruled 2026-12-08).
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum PinEnforcement {
     /// pins configured: every dial verifies the peer fingerprint against them
@@ -65,7 +64,7 @@ pub enum PinEnforcement {
 /// Pure decision so the two states stay unit-pinned without flipping the
 /// build's network identity. `vidi/test` is the ONLY lenient network by
 /// name: the mainnet flip (NETWORK -> anything else) lands strict at the
-/// same commit — S7 with zero extra ops steps.
+/// same commit with zero extra ops steps.
 pub fn pin_enforcement(has_pins: bool, network: &str) -> PinEnforcement {
     if has_pins {
         PinEnforcement::Enforce
@@ -76,7 +75,7 @@ pub fn pin_enforcement(has_pins: bool, network: &str) -> PinEnforcement {
     }
 }
 
-/// Fingerprint = sha256 over the FULL certificate DER, first 16 hex (Q5).
+/// Fingerprint = sha256 over the FULL certificate DER, first 16 hex.
 pub fn fingerprint_hex16(cert_der: &[u8]) -> String {
     let h = Sha256::digest(cert_der);
     format!("{:x}", h)[..16].to_string()
@@ -93,15 +92,16 @@ pub struct TlsServerFace {
 /// Load `tls-cert.der`/`tls-key.der` from the data dir, generating a fresh
 /// self-signed pair on first boot (rcgen, ECDSA P-256, wide validity window
 /// — the pin model does not consult time). The key lands owner-only at the
-/// write point (34z-40 rider discipline: the 664 class dies at birth, not
-/// at the first restart).
+/// write point (key-file discipline: the group-readable class dies at
+/// birth, not at the first restart).
 pub fn server_face(data_dir: &Path) -> Result<TlsServerFace, String> {
     let (cert_der, key_der) = load_or_generate_pair(data_dir)?;
     let fingerprint = fingerprint_hex16(&cert_der);
-    // ring provider (D-e1 pure-Rust stack): deprecation note = no PQ KEX;
+    // ring provider (pure-Rust stack): deprecation note = no PQ KEX;
     // the TLS plane carries confidentiality + pinned identity, chain
     // signatures are already ML-DSA-87. PQ-KEX upgrade rides the aws-lc
-    // provider move (needs cmake infra decision) — tracked for wave3+.
+    // provider move (needs cmake infra decision) — tracked for a later
+    // wave.
     #[allow(deprecated)] // ring provider: see note above
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
@@ -157,21 +157,22 @@ fn load_or_generate_pair(data_dir: &Path) -> Result<(Vec<u8>, Vec<u8>), String> 
     Ok((cert_der, key_der))
 }
 
-// ---------------- client face: pin verifier (Q1 two states) ----------------
+// ---------------- client face: pin verifier (two states) ----------------
 
 pub struct TlsClientFace {
     pub config: Arc<rustls::ClientConfig>,
     pub enforcement: PinEnforcement,
-    /// warn-once flag for the transition window (Q1 WarnAllow)
+    /// warn-once flag for the transition window (WarnAllow)
     pub warned: Mutex<bool>,
 }
 
 pub fn client_face(pins: &[String], network: &str) -> Result<TlsClientFace, String> {
     let enforcement = pin_enforcement(!pins.is_empty(), network);
-    // ring provider (D-e1 pure-Rust stack): deprecation note = no PQ KEX;
+    // ring provider (pure-Rust stack): deprecation note = no PQ KEX;
     // the TLS plane carries confidentiality + pinned identity, chain
     // signatures are already ML-DSA-87. PQ-KEX upgrade rides the aws-lc
-    // provider move (needs cmake infra decision) — tracked for wave3+.
+    // provider move (needs cmake infra decision) — tracked for a later
+    // wave.
     #[allow(deprecated)] // ring provider: see note above
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
@@ -438,12 +439,13 @@ impl GossipLink {
 mod tests {
     use super::*;
 
-    /// Q1 two-state pins + the enforce face (34zW34-F1's sibling policy):
+    /// Two-state pin decision + the enforce face (sibling policy to the
+    /// key-file permission rule):
     /// pins -> Enforce regardless of network; no pins -> strict off-testnet,
     /// warning-pass on testnet. The mainnet flip changes nothing here —
     /// the decision is a pure function of (has_pins, network).
     #[test]
-    fn q1_pin_enforcement_two_states() {
+    fn pin_enforcement_two_states() {
         assert_eq!(pin_enforcement(true, "vidi/test"), PinEnforcement::Enforce);
         assert_eq!(pin_enforcement(true, "vidi/mainnet"), PinEnforcement::Enforce);
         // transition window: testnet warns and allows

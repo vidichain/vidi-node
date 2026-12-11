@@ -57,7 +57,7 @@ pub fn zero_addr() -> [u8; 33] {
 }
 
 /// state_root component tags (spec §2.5; pinned order). 12-14 are the
-/// governance components (34j-B2) — appended after the pre-existing tags so
+/// governance components — appended after the pre-existing tags so
 /// the pre-gov leaf sequence is a prefix of the new one.
 #[derive(Clone, Copy)]
 pub enum StateLeafComp {
@@ -86,19 +86,19 @@ pub enum StateLeafComp {
     /// when locked empties (see the StateV03.locked_since doc)
     LockedSince = 14,
     /// (effective_height LE8 || param_id) -> new_value: passed proposals
-    /// awaiting their timelock (34j-B3). u64 leaf — the value is a u16.
+    /// awaiting their timelock. u64 leaf — the value is a u16.
     GovScheduled = 15,
     /// (signer || target_height) -> the amount actually confiscated by a
-    /// vouch-equivocation challenge (34j-C1b). The key IS the idempotency
+    /// vouch-equivocation challenge. The key IS the idempotency
     /// key: one crime, one slash, forever.
     SlashedVouch = 16,
     /// one leaf per live HTLC: key = H (the create's 32B hash), value = the
-    /// locked amount (34z-HTLC). Appended last so the pre-HTLC leaf sequence
+    /// locked amount. Appended last so the pre-HTLC leaf sequence
     /// is a strict prefix of the new one (same convention as 12-16).
     Htlc = 17,
 }
 
-/// One live HTLC (34z-HTLC §1.1). Keyed by H in `StateV03.htlc`; H is
+/// One live HTLC. Keyed by H in `StateV03.htlc`; H is
 /// live-unique, which IS the duplicate-create refusal. `from` is the only
 /// refund party, `to` the only claim party. The state leaf commits
 /// (H -> amount) only — from/to/timeout/created_h are replay-derived from
@@ -128,7 +128,7 @@ pub struct StateV03 {
     pub escrow: BTreeMap<[u8; 33], Vec<(u64, u64)>>,
     pub escrow_claimed: u64,
     pub escrow_burned: u64,
-    /// live HTLCs keyed by H (34z-HTLC). Empty until the activation height —
+    /// live HTLCs keyed by H. Empty until the activation height —
     /// creates are refused before it — so every pre-HTLC state_root is
     /// bit-identical (zero new leaves).
     pub htlc: BTreeMap<[u8; 32], HtlcEntry>,
@@ -152,17 +152,18 @@ pub struct StateV03 {
     pub fee_pool: u64,
     /// cumulative burned base charges (header fee_burned sums to this)
     pub fee_burned_total: u64,
-    /// the governable parameters (34j-B2). Default = [`crate::gov::GOV_PARAMS_GENESIS`]
+    /// the governable parameters. Default = [`crate::gov::GOV_PARAMS_GENESIS`]
     /// — a fresh state commits the real launch parameters, never zeros.
     pub gov_params: GovParams,
     /// open proposals keyed by proposal_id (= the PROPOSE tx_id). Writers
-    /// are 34j-B3's lifecycle; B2 ships the storage, the tree leaf, and the
+    /// are the governance lifecycle; this struct ships the storage, the tree
+    /// leaf, and the
     /// commitment — the map stays empty until governance activates.
     pub proposals: BTreeMap<[u8; 32], GovProposal>,
     /// addr -> the height the address's CURRENT locked amount was
-    /// established at. Vote-eligibility input (34j-B3): a vote counts only
+    /// established at. Vote-eligibility input: a vote counts only
     /// if this is <= the proposal's creation height. Maintenance (conservative
-    /// anti-flash-stake rule, 34j-B2 dispatch): ANY locked increase resets it
+    /// anti-flash-stake rule): ANY locked increase resets it
     /// to the current height (adding stake forfeits seniority — a whale
     /// cannot top up right before a proposal and vote with the old
     /// timestamp); a partial decrease keeps it (the stake existed
@@ -170,12 +171,12 @@ pub struct StateV03 {
     /// Vote weight = the current locked amount; it counts only if this
     /// height predates the proposal.
     pub locked_since: BTreeMap<[u8; 33], u64>,
-    /// Passed proposals awaiting their timelock (34j-B3): keyed
+    /// Passed proposals awaiting their timelock: keyed
     /// `(effective_height, param_id)` -> the approved new value. Written by
     /// the finalize tick, consumed (and emptied) by the effectuate tick at
     /// exactly `effective_height`.
     pub scheduled: BTreeMap<(u64, u8), u16>,
-    /// Vouch-equivocation confiscations (34j-C1b): keyed
+    /// Vouch-equivocation confiscations: keyed
     /// `(signer, target_height)` -> the amount actually taken. The key is
     /// the idempotency key (one crime, one slash); the amount records the
     /// applied `vouch_slash_bps` at conviction time.
@@ -192,7 +193,7 @@ fn state_leaf(comp: StateLeafComp, key: &[u8], value: u64) -> [u8; 32] {
     sha(&h.finalize())
 }
 
-/// 32B-value leaf variant (34j-B2): the 0x01 separator domain-splits it from
+/// 32B-value leaf variant: the 0x01 separator domain-splits it from
 /// [`state_leaf`]'s 0x00, so a u64 leaf and a full-commitment leaf can never
 /// collide on the same (comp, key). Used ONLY by GovProposals — a consensus
 /// object's whole witness binds at full width, never 8 truncated bytes.
@@ -212,7 +213,7 @@ fn state_leaf32(comp: StateLeafComp, key: &[u8], value32: &[u8; 32]) -> [u8; 32]
 /// height); slashing evidence under one tag with distinct keys. Scale
 /// assumption <= 10^6 accounts (<2s per checkpoint) — spec §10.
 ///
-/// GEN-7 P2 (batch 34i M2a, user-approved): ZERO-value BALANCES leaves do
+/// A user-approved amendment: ZERO-value BALANCES leaves do
 /// not enter the root. The pre-amendment face — zero balances included —
 /// survives as [`state_root_v03_legacy`] for the auditor's pre-activation
 /// chains only. A zero balance is not a holding: an account that spent its
@@ -231,7 +232,7 @@ pub fn state_root_v03_legacy(st: &StateV03) -> [u8; 32] {
 fn collect_state_leaves(st: &StateV03, legacy: bool) -> Vec<[u8; 32]> {
     let mut leaves: Vec<[u8; 32]> = Vec::new();
     for (addr, bal) in &st.balances {
-        // GEN-7 P2: zero-value balance leaves stay out of the live root
+        // amendment: zero-value balance leaves stay out of the live root
         // (the legacy audit face keeps them)
         if !legacy && *bal == 0 {
             continue;
@@ -300,7 +301,7 @@ fn collect_state_leaves(st: &StateV03, legacy: bool) -> Vec<[u8; 32]> {
         leaves.push(state_leaf(StateLeafComp::Slashed, &key, *total));
     }
     leaves.push(state_leaf(StateLeafComp::FeePool, b"fee_pool", st.fee_pool));
-    // 34j-B2 governance components, appended after the pre-existing tags so
+    // governance components, appended after the pre-existing tags so
     // the pre-gov leaf sequence is a strict prefix of the new one.
     for (name, v) in [
         (
@@ -335,7 +336,7 @@ fn collect_state_leaves(st: &StateV03, legacy: bool) -> Vec<[u8; 32]> {
         key.extend_from_slice(&height.to_le_bytes());
         leaves.push(state_leaf(StateLeafComp::SlashedVouch, &key, *amount));
     }
-    // 34z-HTLC: appended AFTER every pre-existing component so the pre-HTLC
+    // HTLC: appended AFTER every pre-existing component so the pre-HTLC
     // leaf sequence is a strict prefix. An empty htlc map mints zero leaves
     // — every pre-HTLC state_root fixture is bit-identical (pinned by test).
     for (hh, e) in &st.htlc {
@@ -366,7 +367,7 @@ impl StateV03 {
         Ok(())
     }
 
-    /// HTLC conservation (34z-HTLC §1.2), full incl. outstanding — same
+    /// HTLC conservation, full incl. outstanding — same
     /// discipline as [`Self::escrow_conservation_v03`]: created == claimed +
     /// refunded + the live map's locked sum. Locked-in == locked-out, no
     /// slack anywhere.
@@ -386,17 +387,17 @@ impl StateV03 {
     }
 
     /// Double-seal confiscation (§4.3): burns the miner's entire balance, its
-    /// locked stake, AND every in-flight unlocking entry in full (34zA2 NC-4,
-    /// owner ruling 2026-12-11: the base is balance+locked+unlocking —
+    /// locked stake, AND every in-flight unlocking entry in full (owner
+    /// ruling 2026-12-11: the base is balance+locked+unlocking —
     /// otherwise an offender could start an unlock first and walk the
     /// confiscation down to ≈0 inside the maturity window). Recorded under
     /// its own reason key (independent idempotency per height).
-    /// NC-5: the sum and the burned counter are checked (GEN-5 discipline) —
+    /// The sum and the burned counter are checked (overflow discipline) —
     /// an overflow is a typed abort, never a silent wrap.
     pub fn slash_double_seal(&mut self, addr: &[u8; 33], height: u64) -> Result<u64, String> {
         let bal = self.balances.get(addr).copied().unwrap_or(0);
         let lk = self.locked.get(addr).copied().unwrap_or(0);
-        // NC-4: in-flight unlocking entries are seized at face value.
+        // in-flight unlocking entries are seized at face value.
         let unl = self
             .unlocking
             .iter()
@@ -416,7 +417,7 @@ impl StateV03 {
         self.balances.insert(*addr, 0);
         self.locked.insert(*addr, 0);
         self.unlocking.retain(|(a, _, _)| a != addr);
-        // 34j-B2: confiscation empties the locked stake, so the establishment
+        // confiscation empties the locked stake, so the establishment
         // record goes with it (a post-slash re-lock starts fresh).
         self.locked_since.remove(addr);
         self.burned = self
@@ -427,14 +428,14 @@ impl StateV03 {
         Ok(total)
     }
 
-    /// Production governance tick (34j-B3): reads the shipped (None)
-    /// activation constant — same 34v seam discipline as `apply_tx`.
+    /// Production governance tick: reads the shipped (None)
+    /// activation constant — same verdict-injection seam discipline as `apply_tx`.
     fn gov_lifecycle_tick(&mut self, h: u64) -> Result<(), String> {
         self.gov_lifecycle_tick_with(h, gov_active_at(h))
     }
 
     /// The lifecycle with the activation verdict INJECTED (TEST SEAM). Order
-    /// per the 34j-B3 design: EFFECTUATE due scheduled entries first, then
+    /// per the design: EFFECTUATE due scheduled entries first, then
     /// FINALIZE due proposals — mutually independent (a finalize schedules
     /// at h+GOV_TIMELOCK_BLOCKS, never at h). Called at the START of
     /// [`Self::advance_block_v03`], before the block's txs.
@@ -469,7 +470,7 @@ impl StateV03 {
                 .remove(&id)
                 .expect("filtered key must exist");
             // Weights are computed NOW from the CURRENT locked/locked_since
-            // (34j-B3 ruling): vote-then-unlock and vote-then-top-up both
+            // (settlement ruling): vote-then-unlock and vote-then-top-up both
             // zero out — only stake locked continuously since before the
             // proposal AND still locked at the tally counts.
             let mut yes = 0u64;
@@ -523,7 +524,7 @@ impl StateV03 {
     /// it applies, so a mid-block failure leaves the earlier txs' effects in
     /// `self`. Both production callers honor this (live acceptance advances
     /// the phase-1 clone; the boot replay advances a clone and swaps on
-    /// success — batch 34i), which is what makes a rejected block
+    /// success), which is what makes a rejected block
     /// zero-change for the chain.
     pub fn advance_block_v03(
         &mut self,
@@ -533,11 +534,11 @@ impl StateV03 {
         base_fee: u64,
         seal_releases: &[SealRelease],
     ) -> Result<(), String> {
-        // 34j-B3 governance lifecycle tick — effectuate-due scheduled
+        // governance lifecycle tick — effectuate-due scheduled
         // entries, then finalize-due proposals — runs at the START of the
         // shared per-block transition, BEFORE this block's txs, so replay,
         // live acceptance and every consumer of advance_block_v03 see the
-        // same deterministic lifecycle (dispatch hard requirement 1).
+        // same deterministic lifecycle (dispatch hard requirement).
         // Dead code while GOV_ACTIVATION_HEIGHT is None.
         self.gov_lifecycle_tick(h)?;
         // 0) in-block double-seal evidence (§4.3): a release overlapping an earlier
@@ -569,7 +570,7 @@ impl StateV03 {
         while i < self.unlocking.len() {
             if self.unlocking[i].2 <= h {
                 let (addr, amt, _) = self.unlocking[i];
-                // GEN-5: consensus-path credits are checked — an overflow is a
+                // consensus-path credits are checked — an overflow is a
                 // typed abort, never a silent wrap
                 let cur = self.balances.entry(addr).or_insert(0);
                 *cur = cur
@@ -604,7 +605,7 @@ impl StateV03 {
         // order. No activation gate needed: before the activation height the
         // map is structurally empty (creates are refused), so this is a
         // no-op there.
-        // NC-3: a REFUND tx in THIS block must find its entry — the sweep
+        // a REFUND tx in THIS block must find its entry — the sweep
         // runs BEFORE the txs, so an entry it removed could never be
         // refunded by the tx ("unknown or settled htlc hash" ⇒ every block
         // carrying a REFUND was unrepresentable). The sweep now YIELDS the
@@ -652,7 +653,7 @@ impl StateV03 {
                 sig: r.sig.clone(),
                 pk: r.registered_pk.clone(),
             });
-            // C3 (2026-11-18, scheduler-approved): first-seal registration.
+            // First-seal registration (2026-11-18, scheduler-approved):
             // The registry's admission paths widen from "tx first-spend" to
             // "tx first-spend + first seal" — cryptographically equivalent,
             // the seal's ML-DSA signature IS possession of the pk. Fail-closed
@@ -670,7 +671,7 @@ impl StateV03 {
             }
         }
         // 4) txs: single nonce, registry-before-ops, atomic batch, fee wiring.
-        // Batch 34i M1 (SECURITY §5 条 1): the tip is credited INSIDE
+        // SECURITY rule: the tip is credited INSIDE
         // apply_tx's projection — a mid-block failure aborts the whole block
         // with debit, burn AND tip booked together, so no partially-committed
         // view is ever short by the accrued tips (the pre-fix shape booked
@@ -733,16 +734,16 @@ impl StateV03 {
             .checked_add(carry)
             .ok_or_else(|| "pool carry overflow".to_string())?;
         // tips are miner income outside the 350 share — now credited inside
-        // apply_tx's projection (batch 34i M1); nothing accumulates here.
+        // apply_tx's projection; nothing accumulates here.
         Ok(())
     }
 
-    /// NC-3: the lazy HTLC timeout sweep. Entries at/after their timeout
+    /// The lazy HTLC timeout sweep. Entries at/after their timeout
     /// return their full amount to the creator — EXCEPT the hashes a REFUND
     /// tx in the same block targets: those stay for the refund path (which
     /// performs the identical refund), so a REFUND-carrying block is
     /// representable. Deterministic (BTreeMap order); the counter is the
-    /// checked GEN-5 boundary.
+    /// checked-overflow boundary.
     fn sweep_htlc_expired(
         &mut self,
         h: u64,
@@ -774,7 +775,7 @@ impl StateV03 {
     }
 
     /// Apply one tx (the caller has verified its signature). Atomic (A2
-    /// review fix + batch 34i M1): ALL mutations — registry registration,
+    /// review fix): ALL mutations — registry registration,
     /// fee debit, burn, TIP TO THE MINER, ops, nonce — happen on the
     /// projection and commit together; every failure path before the commit
     /// is pure (read-only), so a rejected tx changes nothing (no
@@ -786,14 +787,15 @@ impl StateV03 {
         base_fee: u64,
         miner: &[u8; 33],
     ) -> Result<(), String> {
-        // 34j-B1 gate + 34j-B3 lifecycle, both reading the shipped (None)
-        // activation constant. The `_with` variant is the 34v-style TEST
+        // governance-activation gate + lifecycle tick, both reading the
+        // shipped (None)
+        // activation constant. The `_with` variant is the TEST
         // SEAM: judgment-for-judgment identical while the constant is None.
         self.apply_tx_with_verdicts(h, t, base_fee, miner, gov_active_at(h), htlc_active_at(h))
     }
 
     /// [`Self::apply_tx`] with the governance-activation verdict INJECTED
-    /// (34v doctrine): the positive PROPOSE/VOTE path — a gov tx that is
+    /// (verdict-injection doctrine): the positive PROPOSE/VOTE path — a gov tx that is
     /// really applied — has never executed against the shipped constant,
     /// and launch day must not be its first run. Not a relaxation:
     /// `gov_active = false` refuses with the exact production text.
@@ -810,7 +812,7 @@ impl StateV03 {
     }
 
     /// [`Self::apply_tx_with_gov_verdict`] with BOTH activation verdicts
-    /// INJECTED — the htlc twin of the 34v seam: the positive HTLC path never
+    /// INJECTED — the htlc twin of the verdict-injected seam: the positive HTLC path never
     /// executes against the shipped (`None`) constant, and launch day must
     /// not be its first run. `htlc_active = false` refuses with the exact
     /// production text (same discipline as the gov seam — not a relaxation).
@@ -823,7 +825,7 @@ impl StateV03 {
         gov_active: bool,
         htlc_active: bool,
     ) -> Result<(), String> {
-        // 34j-B1: governance txs are refused BEFORE any other judgment while
+        // governance txs are refused BEFORE any other judgment while
         // governance is inactive, so the refusal text is deterministic no
         // matter what else the tx carries (GOV_ACTIVATION_HEIGHT=None keeps
         // every height inactive until the Forks table sets it).
@@ -861,7 +863,7 @@ impl StateV03 {
         }
         // atomic application: every mutation below happens on the projection
         let mut proj = self.clone();
-        // BUG-2 fix: the sender PAYS the fee (base burn + miner tip) on top
+        // fee fix: the sender PAYS the fee (base burn + miner tip) on top
         // of the transfer amounts. Previously the fee was booked — burned
         // into fee_burned_total and tipped to the miner — without ever being
         // charged to the sender: a dormant supply-minting path that activates
@@ -885,7 +887,7 @@ impl StateV03 {
             .fee_burned_total
             .checked_add(base_charge)
             .ok_or_else(|| "fee_burned_total overflow".to_string())?;
-        // batch 34i M1: the tip is the miner's income OUTSIDE the escrow
+        // the tip is the miner's income OUTSIDE the escrow
         // share — credited inside this projection so a later tx's failure
         // takes it with the rest of the block (atomicity). tip == 0 credits
         // NOTHING (no zero-balance leaf is minted — the pre-fee-era leaf
@@ -922,7 +924,7 @@ impl StateV03 {
                 }
             }
         TX_KIND_GOV_PROPOSE => {
-            // 34j-B3 lifecycle (the tx body already proved payload coherence
+            // governance lifecycle (the tx body already proved payload coherence
             // in tx_body_bytes). EVERY branch below happens inside the
             // projection — a failing branch leaves no deposit deduction, no
             // proposal entry, no nonce.
@@ -957,7 +959,7 @@ impl StateV03 {
             );
         }
         TX_KIND_GOV_CHALLENGE => {
-            // 34j-C1b: the slash state machine. Everything below happens on
+            // the slash state machine. Everything below happens on
             // the projection — any failing step leaves no confiscation, no
             // reward, no burn, no nonce.
             let Some(GovOp::Challenge {
@@ -1032,7 +1034,7 @@ impl StateV03 {
             proj.slashed_vouch.insert((signer, height), slash);
         }
         TX_KIND_GOV_VOTE => {
-            // 34j-B3: weights are NOT recorded here — the finalize tick
+            // weights are NOT recorded here — the finalize tick
             // computes them from the CURRENT locked/locked_since, so voting
             // and then unlocking (or topping up) zeroes the weight.
             let Some(GovOp::Vote { proposal_id, yes }) = &t.gov else {
@@ -1204,12 +1206,12 @@ impl StateV03 {
                 // balance entry must not panic on unwrap (fail-closed reject,
                 // never a torn rpc thread)
                 *self.balances.entry(from).or_insert(0) -= amount;
-                // GEN-5: credits are checked like the debits are guarded
+                // credits are checked like the debits are guarded
                 let cur = self.locked.entry(from).or_insert(0);
                 *cur = cur
                     .checked_add(amount)
                     .ok_or_else(|| "locked overflow (lock op)".to_string())?;
-                // 34j-B2 anti-flash-stake rule: ANY locked increase — the
+                // anti-flash-stake rule: ANY locked increase — the
                 // first stake AND a top-up alike — resets the establishment
                 // height to NOW. Seniority is forfeited by adding stake, so
                 // a whale cannot top up right before a proposal and vote
@@ -1219,7 +1221,7 @@ impl StateV03 {
                 }
             }
             TX_KIND_UNLOCK => {
-                // fail-closed on every degenerate path (BUG-1 fix): a signed
+                // fail-closed on every degenerate path (regression fix): a signed
                 // zero-amount unlock or an unlock from an address with no
                 // locked entry used to reach `locked.get_mut(...).unwrap()`
                 // and panic the caller's thread — reject, never panic.
@@ -1237,7 +1239,7 @@ impl StateV03 {
                     .locked
                     .get_mut(&from)
                     .ok_or_else(|| "locked entry vanished (internal)".to_string())? -= amount;
-                // 34j-B2: a partial decrease keeps the establishment height
+                // a partial decrease keeps the establishment height
                 // (the stake existed continuously); emptying the stake
                 // removes the record (a re-lock starts fresh).
                 if lk - amount == 0 {
@@ -1254,7 +1256,7 @@ impl StateV03 {
                     return Err(format!("insufficient balance: {bal} < {amount}"));
                 }
                 *self.balances.entry(from).or_insert(0) -= amount;
-                // GEN-5: credits are checked like the debits are guarded
+                // credits are checked like the debits are guarded
                 let cur = self.balances.entry(to).or_insert(0);
                 *cur = cur
                     .checked_add(amount)
@@ -1311,7 +1313,7 @@ mod tests {
         sl
     }
 
-    /// BUG-1 regression: the unlock failure paths that used to panic must
+    /// Regression pin: the unlock failure paths that used to panic must
     /// return clean typed Errs — zero amount, no locked entry, over-unlock —
     /// and the funded happy path still schedules the maturity entry.
     #[test]
@@ -1367,7 +1369,7 @@ mod tests {
         );
     }
 
-    /// BUG-2 regression: with a non-zero base fee the sender pays
+    /// Regression pin: with a non-zero base fee the sender pays
     /// amount + fee (no supply minted), the base charge lands in
     /// fee_burned_total, and the tip is the miner's income.
     #[test]
@@ -1435,11 +1437,11 @@ mod tests {
         assert_eq!(st.nonces.get(&sender).copied(), Some(1), "rejected tx must not burn a nonce");
     }
 
-    /// batch 34l L3: the ACCEPTANCE-side floor. An UNDERPRICED tx (fee <
+    /// The ACCEPTANCE-side floor. An UNDERPRICED tx (fee <
     /// base_charge) inside a block is rejected by the state machine itself
     /// with zero mutation — apply_tx's fee pre-check sits in the pure,
     /// read-only section before any projection exists. The mempool admission
-    /// floor (34k M1) does NOT replace this face: admission gates the door,
+    /// floor does NOT replace this face: admission gates the door,
     /// acceptance gates the block, and both must stand (a tx that pooled
     /// legally under an older floor still dies here, e.g. replayed into a
     /// block whose base fee rose). The differential-engine counterpart is
@@ -1678,7 +1680,7 @@ mod tests {
         st.escrow_conservation_v03().unwrap();
     }
 
-    /// NC-4 (owner ruling 2026-12-11): the confiscation base is
+    /// Owner ruling 2026-12-11: the confiscation base is
     /// balance + locked + EVERY in-flight unlocking entry at face value — an
     /// offender cannot park funds in the maturity window to shrink the slash.
     /// Other addresses' entries survive untouched; the maturity order face is
@@ -1717,7 +1719,7 @@ mod tests {
             0,
             "no post-confiscation maturity credit (the entry is gone)"
         );
-        println!("==== 单30 REPORT [nc-4-unlocking] full-base confiscation, no order arbitrage ====");
+        println!("==== REPORT [unlocking-confiscation] full-base confiscation, no order arbitrage ====");
     }
 
     /// SPEC-3: registry first-spend semantics on the native state.
@@ -2001,7 +2003,7 @@ mod tests {
         let bob = fixed_addr(0xB0);
         let (sk_m, pk_m) = keys::keypair_from_seed(&[0x52u8; 32]);
         let miner = addr_bytes_of_pk(&pk_m);
-        #[allow(non_snake_case)] // keep: 协议常量命名即文档,34zP123
+        #[allow(non_snake_case)] // keep: protocol-constant naming is the documentation
         let BASE_FEE = 7u64;
 
         let mk = |fee: u64,
@@ -2030,7 +2032,7 @@ mod tests {
         //     registration, no burn, no nonce, bitwise-identical state.
         let mut st = StateV03::default();
         st.advance_block_v03(1, miner, &[], 0, &[]).unwrap();
-        // BUG-2 fix: the sender now pays fee + amount, so alice funds every
+        // the sender now pays fee + amount, so alice funds every
         // phase (fee passes; op-level insufficiency in (1)/(3) stays the
         // rejection these scenarios are about)
         st.balances.insert(alice, 500_000);
@@ -2072,7 +2074,7 @@ mod tests {
         assert_eq!(
             st.balances.get(&miner).copied().unwrap_or(0),
             miner_bal_before + tip_first,
-            "batch 34i: the tip is booked inside the projection"
+            "the tip is booked inside the projection"
         );
         let registered_burn = st.fee_burned_total;
         assert_eq!(
@@ -2136,12 +2138,12 @@ mod tests {
         let _ = sk_m;
     }
 
-    /// 34z-21 Phase B pin ①: MULTI-PAYER block conservation on BOTH ledgers.
-    /// Phase A census (分析/34z21-多付款人位点普查-PhaseA-2026-11-27.md §1A3/§3):
+    /// Multi-payer conservation pin ①: MULTI-PAYER block conservation on BOTH ledgers.
+    /// Census finding:
     /// settlement is per-tx (`apply_tx` debits `t.from`, burns the base
     /// charge, credits the tip to the miner) with zero cross-payer state —
     /// this pin freezes that shape against drift, with the miner AS ONE OF
-    /// THE PAYERS (the 34-batch tip-rebate interaction face named):
+    /// THE PAYERS (the tip-rebate interaction face named):
     ///   per-payer ledger:  each payer's Δ == tips_total − (its fees + its sends)
     ///                      (for the miner-payer: tips flow IN, fee/sends OUT)
     ///   aggregate ledger:  Δfee_burned_total == Σ base charges
@@ -2302,11 +2304,11 @@ mod tests {
         assert_eq!(st, st2, "block state depends on the tx SET, not payer interleaving");
     }
 
-    /// 34z-21 Phase B pin ②: the fee-era rejection TEXTS are pinned verbatim
-    /// (Phase A §3 — named rejections must not drift under a refactor).
+    /// Text pin ②: the fee-era rejection TEXTS are pinned verbatim
+    /// (census §3 — named rejections must not drift under a refactor).
     /// Three distinct families at three distinct sites:
     ///   fee below the base charge      (apply_tx, state_v03.rs ~:680)
-    ///   balance below the FULL fee     (apply_tx, ~:711-714 — the BUG-2 face)
+    ///   balance below the FULL fee     (apply_tx, ~:711-714 — the full-fee face)
     ///   balance below a send amount    (apply_single, ~:917)
     #[test]
     fn fee_rejection_text_shapes_are_pinned() {
@@ -2356,14 +2358,14 @@ mod tests {
         assert_eq!(st.balances.get(&payer).copied(), Some(1_000_000));
         assert_eq!(st.fee_burned_total, 0);
 
-        // (2) balance below the FULL fee (BUG-2 face) — the text must be the
+        // (2) balance below the FULL fee (the full-fee family) — the text must be the
         // exact named family with both numbers, and NOTHING may move
         let fee = 1_000_001u64; // balance is 1,000,000 — one atom short
         let e = st.apply_tx(2, &mk(fee, 0), base_fee, &miner).unwrap_err();
         assert!(
             e.starts_with("insufficient balance for fee: ")
                 && e.contains("1000000 < 1000001"),
-            "fee insufficiency is the named BUG-2 family with numbers: {e}"
+            "fee insufficiency is the named full-fee family with numbers: {e}"
         );
         assert_eq!(st.balances.get(&payer).copied(), Some(1_000_000));
         assert_eq!(st.fee_burned_total, 0, "no burn on fee insufficiency");
@@ -2371,7 +2373,7 @@ mod tests {
 
         // (3) fee affordable, send amount not — the apply_single family, a
         // DIFFERENT text from (2) (same "insufficient balance:" prefix by
-        // design, no "for fee"). BUG-2 semantics: the ops see the POST-fee
+        // design, no "for fee"). Semantics: the ops see the POST-fee
         // balance (1,000,000 − 50,000 fee = 950,000 first), so the numbers
         // in the text pin that ordering too.
         let e = st.apply_tx(2, &mk(50_000, 2_000_000), base_fee, &miner).unwrap_err();
@@ -2384,27 +2386,27 @@ mod tests {
         assert_eq!(st.fee_burned_total, 0, "no burn: the ops failed after the fee check");
     }
 
-    /// 34z-21 Phase B LIVE SOAK — #[ignore]: evidence, not CI. Run standalone:
+    /// Multi-payer LIVE SOAK — #[ignore]: evidence, not CI. Run standalone:
     ///   cargo test -p tnet-core --lib soak_split --release -- --ignored --nocapture
-    /// The split-burn answer to 34z-19's single-payer self-limit, measured as
+    /// The split-burn answer to the single-payer self-limit, measured as
     /// a CONTROLLED PAIR on the same code path: ONE payer (self-paying,
-    /// self-tipping — the exact 34z-19 shape) vs THREE payers with identical
+    /// self-tipping — the exact single-payer shape) vs THREE payers with identical
     /// per-payer balances rotating the miner seat. Every tx goes through the
     /// REAL apply_tx face (fee debit, burn, tip, ops — everything that
     /// touches a balance; the coinbase correctly stays OUT of balances in
-    /// escrow, the boundary the 34z-19 exhaustion count was measured on).
+    /// escrow, the boundary the single-payer exhaustion count was measured on).
     /// A payer whose balance cannot cover the CURRENT charge stops sending
     /// honestly; the block weight falls and the ratchet slows — the two
     /// walls interact live.
     ///
     /// soak-r1 post-mortem (assertion was WRONG, not the machine): the first
-    /// draft asserted full_blocks(3P) > 101, borrowing 34z-19's number from
+    /// draft asserted full_blocks(3P) > 101, borrowing a number from
     /// a DIFFERENT balance regime — the fully-loaded span is set by total
     /// burn budget vs the EXPONENTIAL ratchet, so tripling the budget adds
     /// only log_{1.125}(3) ≈ 10 blocks. The honest pin is the controlled
     /// pair: the split must out-last the single payer at EQUAL per-payer
     /// balances, and the DEFERRAL MULTIPLE (<< the payer count) is the
-    /// measured answer to "分摊后能跑多远".
+    /// measured answer to "how far does splitting carry the chain".
     struct SoakOut {
         h_end: u64,
         full_blocks: u64,
@@ -2429,7 +2431,8 @@ mod tests {
             .map(|_| BatchOp::Send { to: sink, amount: 1 })
             .collect();
         const TOTAL_TXS: usize = 10;
-        // per-block tx counts: the single payer takes all 10 (34z-19 shape);
+        // per-block tx counts: the single payer takes all 10 (the
+        // single-payer shape);
         // the 3-payer shape is 4/3/3 with the heavy seat rotating every block
         let counts_for = |block0: u64, payer: usize| -> usize {
             if n_payers == 1 {
@@ -2606,13 +2609,13 @@ mod tests {
         );
     }
 
-    /// C3 first-seal registration (2026-11-18, scheduler-approved with five
+    /// First-seal registration (2026-11-18, scheduler-approved with five
     /// conditions). Registry admission paths widen from "tx first-spend" to
     /// "tx first-spend + first seal": a release's registered_pk enters
     /// st.pubkeys (the seal's ML-DSA signature IS possession of the pk), so a
     /// later seal may drop carries_pk and resolve through the registry.
     #[test]
-    fn c3_first_seal_registers_pk_and_later_seal_resolves() {
+    fn first_seal_registers_pk_and_later_seal_resolves() {
         let (sk, pk) = keys::keypair_from_seed(&[0xc3u8; 32]);
         let miner = addr_bytes_of_pk(&pk);
         let mut st = StateV03::default();
@@ -2817,8 +2820,8 @@ mod tests {
             "count/sig/pk must stay out of the state leaf"
         );
         // absolute freeze of the sealed leaf inputs (slice-b gate 1); any
-        // change to the leaf formula must trip this pin. (Re-pinned at
-        // 34j-B2: the state tree gained the three GovParams leaves, so the
+        // change to the leaf formula must trip this pin. (Re-pinned when
+        // governance landed: the state tree gained the three GovParams leaves, so the
         // root over this fixed state moved — the SEALED inputs themselves
         // are unchanged, as the mutation check above still proves.)
         assert_eq!(
@@ -2932,7 +2935,7 @@ mod tests {
         }
     }
 
-    /// Batch 34i M1 (SECURITY §5 条 1), negative control: a block of
+    /// SECURITY negative control: a block of
     /// [valid tx, failing tx] must reject AND leave the caller's state
     /// zero-change — no burn, no tip, no nonce spent, no balance moved —
     /// even though the first tx was fully valid and its fee debit, burn and
@@ -2989,12 +2992,11 @@ mod tests {
         assert_eq!(st.nonces.get(&sender).copied(), None, "nonce never spent");
         // the scratch clone holds the first tx's effects (pre-abort commit) —
         // visible only to the caller that kept it, never to the chain
-         
-         // keep: 失败值打印自证面,34zP123
+        // keep: the failure-value printout is a self-evidence face
         assert!(scratch.fee_burned_total > 0, "the clone saw tx 1 applied");
     }
 
-    /// Batch 34i M1: the tip is booked inside apply_tx's projection, so a
+    /// The tip is booked inside apply_tx's projection, so a
     /// VALID multi-tx block credits every tip to the miner exactly once —
     /// the same final state the pre-fix post-loop credit produced.
     #[test]
@@ -3045,7 +3047,7 @@ mod tests {
     }
 }
 
-/// 34j-B2: the governance state components — locked_since maintenance
+/// The governance state components — locked_since maintenance
 /// matrix, the new leaves' effect on the state root, and the default-root
 /// pin that feeds the genesis anchor.
 #[cfg(test)]
@@ -3146,7 +3148,7 @@ mod gov_state_tests {
             "emptying the stake removes the record"
         );
 
-        // (5) slash confiscation removes the record. NC-4: the in-flight
+        // (5) slash confiscation removes the record. The in-flight
         // unlocking entries (the step-(3) 100 at maturity 22 and the
         // step-(4) 5_000 at maturity 25 — both > h=21) are seized in full
         // too: the base is balance + locked + unlocking.
@@ -3159,7 +3161,7 @@ mod gov_state_tests {
         assert_eq!(burned, 777 + 100 + 5_000);
         assert!(
             st.unlocking.iter().all(|(a, _, _)| *a != alice),
-            "NC-4: the unlocking entries are confiscated with the rest"
+            "the unlocking entries are confiscated with the rest"
         );
         assert_eq!(
             st.locked_since.get(&alice).copied(),
@@ -3168,7 +3170,7 @@ mod gov_state_tests {
         );
 
         // (6) +0 is not an increase: a zero-amount lock leaves since alone.
-        // NC-4: the confiscation seized alice's in-flight unlocks, so the
+        // The confiscation seized alice's in-flight unlocks, so the
         // old "maturity credit funds the next lock" path is gone — re-fund
         // the fixture balance explicitly (the case under test is the +0 rule).
         st.balances.insert(alice, 1_000);
@@ -3253,11 +3255,11 @@ mod gov_state_tests {
             with_prop,
             "the proposal leaf carries the full commitment, not a truncation"
         );
-        // a scheduled entry moves the root too (34j-B3)
+        // a scheduled entry moves the root too
         let mut s = StateV03::default();
         s.scheduled.insert((500, 1), 2500);
         assert_ne!(state_root_v03(&s), base, "a scheduled leaf moves the root");
-        // a confiscation record moves the root too (34j-C1b)
+        // a confiscation record moves the root too
         let mut v = StateV03::default();
         v.slashed_vouch.insert((fixed_addr(0x47), 300), 200);
         assert_ne!(
@@ -3277,7 +3279,7 @@ mod gov_state_tests {
 
     /// The DEFAULT state's root is a frozen constant — this is the value
     /// the genesis header commits, so it IS the genesis anchor's feed.
-    /// (Moved at 34j-B2: the tree gained the three GovParams leaves with
+    /// (Re-pinned when governance landed: the tree gained the three GovParams leaves with
     /// the real launch parameters 1000/1000/0.)
     #[test]
     fn default_state_root_is_pinned() {
@@ -3289,8 +3291,8 @@ mod gov_state_tests {
     }
 }
 
-/// 34j-B3: the governance lifecycle — propose/vote/finalize/effectuate —
-/// exercised through the injected-activation seam (34v doctrine: the
+/// The governance lifecycle — propose/vote/finalize/effectuate —
+/// exercised through the injected-activation seam (verdict-injection doctrine: the
 /// shipped constant is None, so the positive path must not wait for launch
 /// day for its first run; the production faces stay closed and pinned).
 #[cfg(test)]
@@ -3680,7 +3682,7 @@ mod gov_lifecycle_tests {
         assert_eq!(st2.burned, GOV_PROPOSAL_DEPOSIT, "deposit burned on fail");
     }
 
-    /// The 34j-B3 settlement ruling, end to end: a voter who UNLOCKS after
+    /// The settlement ruling, end to end: a voter who UNLOCKS after
     /// voting has a zero weight at the tally — the zeroed voter is the
     /// majority decider, so the proposal that would pass on vote-time
     /// weights FAILS on settle-time weights.
@@ -3781,10 +3783,10 @@ mod gov_lifecycle_tests {
         );
     }
 
-    /// The PRODUCTION faces stay closed while the constant is None (34v
-    /// doctrine): a state holding proposals and scheduled entries is NOT
+    /// The PRODUCTION faces stay closed while the constant is None
+    /// (verdict-injection doctrine): a state holding proposals and scheduled entries is NOT
     /// ticked by the ungated tick, and a GOV tx through plain apply_tx
-    /// dies on the 34j-B1 text.
+    /// dies on the production text.
     #[test]
     fn production_gate_stays_closed() {
         let mut st = StateV03::default();
@@ -3850,7 +3852,7 @@ mod gov_lifecycle_tests {
         assert!(x.proposals.is_empty() && x.scheduled.is_empty());
     }
 
-    /// 34j-C1b evidence fixture: a genuine equivocation by the key at
+    /// Evidence fixture: a genuine equivocation by the key at
     /// `seed`, packaged as a challenge tx from the fixed challenger. The
     /// signer's address, the target height and the registered pk come back
     /// for state setup and assertions.
@@ -4142,7 +4144,7 @@ mod gov_lifecycle_tests {
         assert_ne!(gov_proposal_commitment(&p), base);
     }
 
-    // ---- 34z-2: the gov lifecycle under REAL signatures (live fire) ----
+    // ---- the gov lifecycle under REAL signatures (live fire) ----
     //
     // B3's lifecycle tests above drive the seams with unsigned fixtures:
     // the state machine trusts its caller (the node verifies signatures at
@@ -4150,7 +4152,7 @@ mod gov_lifecycle_tests {
     // the way production does: every tx carries a real ML-DSA-87 signature
     // over the canonical preimage (keys::sign_checked — the exact signing
     // function the SDK builders call; builder-output byte-equality is
-    // pinned in vidi-sdk's 34z-1 golden test), proven valid before it is
+    // pinned in vidi-sdk's golden test), proven valid before it is
     // fed in, and the lifecycle is walked through the PRODUCTION advance
     // face (advance_block_v03) wherever the injected verdict is not
     // needed — locks, unlocks, maturity claims, the whole wait window.
@@ -4178,7 +4180,7 @@ mod gov_lifecycle_tests {
     }
 
     /// One height with governance ACTIVE, via the injected-verdict seams
-    /// (34v doctrine): mirrors advance_block_v03's own first-line hook with
+    /// (verdict-injection doctrine): mirrors advance_block_v03's own first-line hook with
     /// the verdict the activation constant would supply. The production
     /// face stays dead and is separately proven dead below.
     fn step_active(st: &mut StateV03, h: u64, txs: &[crate::v03::TxV03]) {
@@ -4546,7 +4548,7 @@ mod gov_lifecycle_tests {
     }
 }
 
-/// Batch 34z-HTLC: the apply face of kinds 7/8/9, exercised through the 34v
+/// HTLC: the apply face of kinds 7/8/9, exercised through the injected
 /// seam (`apply_tx_with_verdicts` with htlc_active=true); the shipped-
 /// constant gate is pinned separately. Apply performs no signature checks
 /// (the caller verifies), so builders here carry registry entries and zero
@@ -4712,7 +4714,7 @@ mod htlc_apply_tests {
         st.htlc_conservation_v03().unwrap();
     }
 
-    /// NC-3: a REFUND tx in the SAME block must find its entry. The lazy
+    /// A REFUND tx in the SAME block must find its entry. The lazy
     /// sweep runs before the txs and used to remove every entry at/after
     /// its timeout, so the refund then died on "unknown or settled" and any
     /// REFUND-carrying block was unrepresentable. The sweep now yields the
@@ -4748,7 +4750,7 @@ mod htlc_apply_tests {
         assert_eq!(st.balances[&a], before + 300);
         assert_eq!(st.htlc_refunded, 1_000);
         st.htlc_conservation_v03().unwrap();
-        println!("==== 单18 REPORT [nc-3-htlc-refund] targeted entry refunds in-block ====");
+        println!("==== REPORT [htlc-refund] targeted entry refunds in-block ====");
     }
 
     #[test]

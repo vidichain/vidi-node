@@ -434,7 +434,7 @@ pub fn validate_window(
     let mut prev_hash = anchor.hash;
     let mut prev_height = anchor.height;
     let mut prev_ts = anchor.ts;
-    // batch 34i M2b: a window that reaches h=1 learns the chain's fee
+    // a window that reaches h=1 learns the chain's fee
     // ruleset from its own declaration (0 = pre-activation: the legacy zero
     // fee face is enforced window-wide; FEE_BASE_INITIAL = activated).
     // Deeper backfill windows cannot see h=1, so they get only the cheap
@@ -483,7 +483,7 @@ pub fn validate_window(
                 });
             }
         } else {
-            // batch 9 M3: a u64::MAX predecessor has NO valid successor —
+            // a u64::MAX predecessor has NO valid successor —
             // prev_height + 1 overflowed in debug builds (release wrapped).
             // checked_add answers None there and the typed discontinuity
             // fires; arithmetic hygiene, the shape stays unreachable on a
@@ -543,7 +543,7 @@ pub fn validate_window(
             });
         }
         // 7. genesis fee-face rule (ruleset-driven, never a compile-time
-        // constant — batch 34i M2b review P1/P2)
+        // constant — review finding)
         if at == 1 {
             match h.base_fee {
                 0 | FEE_BASE_INITIAL => h1_base_fee = Some(h.base_fee),
@@ -557,8 +557,8 @@ pub fn validate_window(
                 }
             }
         }
-        // cheap fee-face bound for EVERY window (deep backfill included —
-        // batch 34i M2b review P2): no header may claim a base fee above the
+        // cheap fee-face bound for EVERY window (deep backfill included,
+        // per review): no header may claim a base fee above the
         // schedule cap; the schedule's own clamp, checked without any chain
         // context
         if h.base_fee > FEE_BASE_CAP {
@@ -609,7 +609,7 @@ pub fn validate_window(
                 bits: h.bits as u32,
             });
         }
-        // 9b. 34zV2 (V2): catch-up formula bindings — prompt_sha recomputes
+        // 9b. V2 formula bindings for catch-up windows — prompt_sha recomputes
         // from the seed and pow_digest matches the (toks, logits_digest)
         // formula, the same two faces live acceptance enforces (the N-1
         // bindings). A catch-up window can no longer carry units that fail
@@ -892,7 +892,7 @@ mod tests {
     /// One-header window anchored at the `anchor(0, START_BITS)` helper that
     /// clears every layer ahead of the PoW surface (well-formedness, anchor
     /// binding, carried schedule, ts rule, state-root rule, fee surface, seed
-    /// binding, and the 34zV2 formula faces). The unit is FORMULA-CONSISTENT
+    /// binding, and the catch-up formula faces). The unit is FORMULA-CONSISTENT
     /// (prompt_sha recomputes, pow_digest = the (toks, logits) formula mined
     /// to START_BITS) so the only knob left under test is the pow surface
     /// itself.
@@ -946,7 +946,7 @@ mod tests {
         // A formula-consistent unit whose digest is then overwritten with the
         // all-zero face: the envelope never covers the unit, and the zero
         // digest would meet ANY target — so only the cheap gate stops it at
-        // this layer (it fires BEFORE the 34zV2 formula faces).
+        // this layer (it fires BEFORE the catch-up formula faces).
         let anchor = anchor(0, START_BITS as u8);
         let mut headers = vec![pow_layer_header()];
         headers[0].unit.pow_digest = [0; 32];
@@ -962,7 +962,7 @@ mod tests {
     #[test]
     fn non_zero_pow_digest_meeting_target_still_validates() {
         // The formula-consistent fixture itself: the mined digest passes the
-        // cheap gate and the target math, and the 34zV2 formula faces hold,
+        // cheap gate and the target math, and the catch-up formula faces hold,
         // validating to the header's own hash.
         let anchor = anchor(0, START_BITS as u8);
         let headers = vec![pow_layer_header()];

@@ -4,11 +4,11 @@
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
 
-//! On-chain governance of the C1 economic parameters (batch 34j-A) — PURE
+//! On-chain governance of the economic parameters — PURE
 //! FUNCTIONS, zero state wiring.
 //!
 //! RED LINE 1 (write this once, keep it true forever): the governable set is
-//! EXACTLY the three C1 bps parameters below —
+//! EXACTLY the three bps parameters below —
 //! [`GOV_PARAM_VOUCH_SLASH_BPS`], [`GOV_PARAM_CHALLENGER_SHARE_BPS`],
 //! [`GOV_PARAM_MISSED_VOUCH_PENALTY_BPS`]. The 70/30/0 block allocation, every
 //! `MAX_*` constant, [`TARGET_BLOCK_S`], the fee formula, and the activation
@@ -20,25 +20,26 @@
 //! `None`, so every predicate here is dead code chain-wide until a height is
 //! set. Changing the constant after launch is a hard fork.
 //!
-//! Vote semantics (C1 verdict 2026-11-23): stake-weighted voting (yes/no
+//! Vote semantics (user verdict 2026-11-23): stake-weighted voting (yes/no
 //! stake tallies, no per-address cap), passage = participation ≥ 1/3 of
 //! locked stake AND yes-stake > no-stake, and effectuation goes through the
 //! same activation mechanism — a passed proposal takes effect at
 //! [`effective_height`] = `passed_at + GOV_TIMELOCK_BLOCKS` (one retarget
 //! period), never immediately. A failed proposal forfeits its
-//! [`GOV_PROPOSAL_DEPOSIT`] (burned); the burn bookkeeping itself is C1's
-//! later slices, not this module.
+//! [`GOV_PROPOSAL_DEPOSIT`] (burned); the burn bookkeeping itself is
+//! later work, not this module.
 //!
-//! 34j-B2 adds the state-side types: [`GovProposal`] and its deterministic
+//! The state-side types: [`GovProposal`] and its deterministic
 //! [`gov_proposal_commitment`] (the value the state tree witnesses — full
 //! 32B, no truncation), the voting-window constant, and the hardened
 //! [`effective_height`] (checked add — an overflow is `None`, never a
 //! silent wrap). The proposal/vote LIFECYCLE (tx application, deposit
-//! escrow, tallying) is still 34j-B3; B2 ships the definitions and the
-//! commitment only.
+//! escrow, tallying) lives in the state module; this module ships the
+//! definitions and the commitment only.
 //!
 //! This module intentionally has no execution face: no tx kind dispatch, no
-//! RPC face, no challenge/slash logic. The challenge protocol is 34j-C.
+//! RPC face, no challenge/slash logic. The challenge protocol lives with
+//! the state application.
 
 /// The governance activation height — `None` = dead code at every height.
 /// Same discipline as the vouch gate: pre-launch this is a genesis
@@ -66,7 +67,7 @@ pub const GOV_TIMELOCK_BLOCKS: u64 = 30;
 /// Voting window (user verdict 2026-11-23): a proposal collects votes for
 /// `GOV_VOTE_WINDOW_BLOCKS` after its creation (1440 blocks ≈ 24h at target
 /// pace), then finalizes deterministically at that height. Consumed by the
-/// 34j-B3 lifecycle; pinned here so the parameter has one home.
+/// governance lifecycle; pinned here so the parameter has one home.
 pub const GOV_VOTE_WINDOW_BLOCKS: u64 = 1440;
 /// Quorum numerator: participation (yes+no stake) must reach
 /// `total_locked * GOV_QUORUM_NUM / GOV_QUORUM_DEN` = 1/3 of locked stake.
@@ -76,7 +77,7 @@ pub const GOV_QUORUM_DEN: u64 = 3;
 /// Proposal deposit = 1 tVIDI (same atom count as
 /// `committee::VOUCH_MIN_STAKE_TESTNET`). Forfeited (burned) when the
 /// proposal fails; returned when it passes. The burn/return bookkeeping is
-/// C1's later slices — this constant only pins the amount.
+/// later work — this constant only pins the amount.
 pub const GOV_PROPOSAL_DEPOSIT: u64 = 1_000_000_000;
 /// Basis-point denominator shared by every bps parameter here.
 pub const BPS_DENOMINATOR: u32 = 10_000;
@@ -88,7 +89,7 @@ pub const GOV_PARAM_CHALLENGER_SHARE_BPS: u8 = 1;
 pub const GOV_PARAM_MISSED_VOUCH_PENALTY_BPS: u8 = 2;
 pub const GOV_PARAM_COUNT: usize = 3;
 
-/// The three C1 economic parameters — the ONLY values on-chain governance
+/// The three economic parameters — the ONLY values on-chain governance
 /// can change (red line 1, see the module docs). bps values, each bounded by
 /// [`gov_param_range`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -97,7 +98,7 @@ pub struct GovParams {
     pub challenger_share_bps: u16,
     pub missed_vouch_penalty_bps: u16,
 }
-/// Genesis values (C1 parameter pack, ops archive §48): a caught invalid
+/// Genesis values (the launch parameter pack): a caught invalid
 /// vouch costs its signer 10% of the staked amount, the challenger earns
 /// 10%, and a missed vouch costs nothing in v1 (quality signal only).
 pub const GOV_PARAMS_GENESIS: GovParams = GovParams {
@@ -137,7 +138,7 @@ pub fn gov_param_get(p: &GovParams, id: u8) -> Option<u16> {
 }
 /// Set parameter `id` to `value`, bounds-checked. Fail-closed on an unknown
 /// id or an out-of-range value; returns the updated struct (red line 1 is
-/// structural here: there is no id for anything outside the three C1 bps
+/// structural here: there is no id for anything outside the three bps
 /// parameters).
 pub fn gov_param_set(p: &GovParams, id: u8, value: u16) -> Result<GovParams, String> {
     let Some((lo, hi)) = gov_param_range(id) else {
@@ -172,13 +173,13 @@ pub fn validate_gov_params(p: &GovParams) -> Result<(), String> {
 }
 /// `amount * bps / 10_000`, all-integer, floor, u128 intermediate — no
 /// overflow even at `amount = u64::MAX` and `bps = BPS_DENOMINATOR`
-/// (the result is exactly `amount`). This is the only arithmetic any C1
+/// (the result is exactly `amount`). This is the only arithmetic any
 /// slash/challenger split may use.
 pub fn apply_bps(amount: u64, bps: u16) -> u64 {
     (amount as u128 * bps as u128 / BPS_DENOMINATOR as u128) as u64
 }
 
-/// A stake-weighted vote tally (C1 verdict 2026-11-23: stake-weighted, no
+/// A stake-weighted vote tally (user verdict 2026-11-23: stake-weighted, no
 /// per-address cap). Atoms, like everything else.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct GovTally {
@@ -199,17 +200,17 @@ pub fn proposal_passes(t: GovTally, total_locked: u64) -> bool {
         && t.yes_stake > t.no_stake
 }
 /// When a proposal passed at `passed_at` takes effect (timelock,
-/// height-based). `None` on overflow — the 34j-A hardening: a value this
+/// height-based). `None` on overflow — hardening: a value this
 /// close to `u64::MAX` cannot exist on a real chain, and the arithmetic must
 /// ERR (here: `None`) rather than wrap silently.
 pub fn effective_height(passed_at: u64) -> Option<u64> {
     passed_at.checked_add(GOV_TIMELOCK_BLOCKS)
 }
 
-/// One on-chain governance proposal (34j-B3 lifecycle face). `proposal_id` =
+/// One on-chain governance proposal (lifecycle face). `proposal_id` =
 /// the PROPOSE tx_id — this struct is the VALUE stored under that id in
 /// `StateV03.proposals`. Vote weights are NOT stored: they are computed at
-/// finalization from the CURRENT `locked`/`locked_since` (34j-B3 ruling — a
+/// finalization from the CURRENT `locked`/`locked_since` (settlement ruling — a
 /// whale cannot vote and then unlock before the tally; see the commitment
 /// doc below and the state machine's finalize tick).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -230,7 +231,7 @@ pub const GOV_PROPOSAL_COMMITMENT_DOMAIN: &str = "vidi/test/v0.3/gov/proposal/v1
 
 use crate::v03::{header_hash_v03, verify_vouch, HeaderV03, VouchV03};
 
-/// Vouch-equivocation evidence check (34j-C1a) — PURE, no chain state.
+/// Vouch-equivocation evidence check — PURE, no chain state.
 ///
 /// The v1 consensus crime: one signer vouching for two DIFFERENT blocks at
 /// the SAME target height. The evidence is two (header, vouch) pairs and is
@@ -248,7 +249,7 @@ use crate::v03::{header_hash_v03, verify_vouch, HeaderV03, VouchV03};
 /// 6. the signer is registered ("unregistered vouch signer");
 /// 7. both signatures verify against the registered key ("vouch signature invalid").
 ///
-/// Returns `(signer, target_height)` for the 34j-C1b slash application.
+/// Returns `(signer, target_height)` for the slash application.
 pub fn check_vouch_equivocation(
     header_a: &HeaderV03,
     vouch_a: &VouchV03,
@@ -301,7 +302,7 @@ pub fn check_vouch_equivocation(
 /// the consensus object's whole witness, so truncating to 8B (the
 /// pubkeys/sealed precedent for per-ENTRY witnesses) would bind it to 64
 /// bits — birthday-collision territory a fast-sync replica must not accept.
-/// (34j-B3: yes/no stake tallies left the struct — weights are computed at
+/// (yes/no stake tallies left the struct — weights are computed at
 /// finalization, so committing them would commit a number nobody needs.)
 pub fn gov_proposal_commitment(p: &GovProposal) -> [u8; 32] {
     use sha2::{Digest, Sha256};
@@ -474,8 +475,8 @@ mod tests {
         ));
     }
 
-    /// Timelock is additive, height-based, and overflow-hardened (34j-A
-    /// recorded discipline: an overflow is None, never a silent wrap).
+    /// Timelock is additive, height-based, and overflow-hardened (recorded
+    /// discipline: an overflow is None, never a silent wrap).
     #[test]
     fn effective_height_adds_the_timelock() {
         assert_eq!(effective_height(0), Some(30));
@@ -594,7 +595,7 @@ mod tests {
         assert_eq!(GOV_VOTE_WINDOW_BLOCKS, 1440);
     }
 
-    /// 34j-C1a fixture: two same-height headers (different prevs -> different
+    /// Fixture: two same-height headers (different prevs -> different
     /// §2.0 hashes) and one signer's vouches over each.
     fn equivocation_headers() -> (HeaderV03, HeaderV03) {
         let mk = |prev_byte: u8| crate::v03::HeaderV03 {

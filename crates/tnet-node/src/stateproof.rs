@@ -158,7 +158,7 @@ pub fn fee_pool_leaf(fee_pool: u64) -> [u8; 32] {
     account_leaf(StateLeafComp::FeePool, b"fee_pool", fee_pool)
 }
 
-/// 32B-value leaf variant (34j-B2), byte-for-byte the private
+/// 32B-value leaf variant, byte-for-byte the private
 /// `state_v03::state_leaf32`: `sha256(DOMAIN || tag || key || 0x01 || value32)`.
 /// The 0x01 separator domain-splits it from [`account_leaf`]'s 0x00 — a u64
 /// leaf and a full-commitment leaf can never collide on the same (tag, key).
@@ -172,26 +172,26 @@ pub fn account_leaf32(comp: StateLeafComp, key: &[u8], value32: &[u8; 32]) -> [u
     sha(&h.finalize())
 }
 
-/// GovParam scalar leaf (tag 12, 34j-B2): one of three fixed ASCII keys,
+/// GovParam scalar leaf (tag 12): one of three fixed ASCII keys,
 /// value = the u16 parameter as u64 LE. Always present (genesis 1000/1000/0).
 pub fn gov_param_leaf(key: &[u8], value: u64) -> [u8; 32] {
     account_leaf(StateLeafComp::GovParams, key, value)
 }
 
-/// Open-proposal leaf (tag 13, 34j-B2): key = proposal_id (32B), value = the
+/// Open-proposal leaf (tag 13): key = proposal_id (32B), value = the
 /// proposal's FULL 32B commitment — a consensus object's whole witness is
 /// never truncated.
 pub fn gov_proposal_leaf(proposal_id: &[u8; 32], commitment: &[u8; 32]) -> [u8; 32] {
     account_leaf32(StateLeafComp::GovProposals, proposal_id, commitment)
 }
 
-/// Locked-since leaf (tag 14, 34j-B2): key = 33B address, value = the
+/// Locked-since leaf (tag 14): key = 33B address, value = the
 /// establishment height u64 LE.
 pub fn locked_since_leaf(addr: &[u8; 33], since: u64) -> [u8; 32] {
     account_leaf(StateLeafComp::LockedSince, addr, since)
 }
 
-/// Scheduled-change leaf (tag 15, 34j-B3): key = effective_height LE8 ||
+/// Scheduled-change leaf (tag 15): key = effective_height LE8 ||
 /// param_id, value = the approved new value (u16 as u64 LE). u64 leaf —
 /// the value is a small integer, no commitment needed.
 pub fn gov_scheduled_leaf(effective_height: u64, param_id: u8, new_value: u64) -> [u8; 32] {
@@ -201,7 +201,7 @@ pub fn gov_scheduled_leaf(effective_height: u64, param_id: u8, new_value: u64) -
     account_leaf(StateLeafComp::GovScheduled, &key, new_value)
 }
 
-/// Vouch-equivocation confiscation leaf (tag 16, 34j-C1b): key = signer(33)
+/// Vouch-equivocation confiscation leaf (tag 16): key = signer(33)
 /// || target_height LE8, value = the amount actually taken (u64 LE).
 pub fn slashed_vouch_leaf(signer: &[u8; 33], target_height: u64, amount: u64) -> [u8; 32] {
     let mut key = Vec::with_capacity(41);
@@ -226,14 +226,14 @@ pub const GOV_PARAM_KEYS: [&[u8]; 3] = [
 /// traversal in `state_root_v03`; the root-equality tests are the guard that
 /// the mirror never drifts.
 ///
-/// GEN-7 P2 (batch 34i M2a): ZERO-value BALANCES leaves do not enter the
+/// A user-approved amendment: ZERO-value BALANCES leaves do not enter the
 /// sequence — matching the live root. The pre-amendment sequence (zero
 /// balances included) is [`state_leaves_legacy`], the auditor's face for
 /// pre-activation chains.
 pub fn state_leaves(st: &StateV03) -> Vec<[u8; 32]> {
     let mut leaves: Vec<[u8; 32]> = Vec::new();
     for (addr, bal) in &st.balances {
-        // GEN-7 P2: zero-value balance leaves stay out (live root face)
+        // amendment: zero-value balance leaves stay out (live root face)
         if *bal == 0 {
             continue;
         }
@@ -273,7 +273,7 @@ pub fn state_leaves(st: &StateV03) -> Vec<[u8; 32]> {
         leaves.push(slashed_leaf(0x02, addr, *total, *height));
     }
     leaves.push(fee_pool_leaf(st.fee_pool));
-    // 34j-B2 governance components (tag order 12/13/14), mirroring
+    // governance components (tag order 12/13/14), mirroring
     // state_v03::collect_state_leaves line for line.
     let gp = st.gov_params;
     for (key, v) in [
@@ -289,11 +289,11 @@ pub fn state_leaves(st: &StateV03) -> Vec<[u8; 32]> {
     for (addr, since) in &st.locked_since {
         leaves.push(locked_since_leaf(addr, *since));
     }
-    // tag 15 (34j-B3): passed proposals awaiting their timelock
+    // tag 15: passed proposals awaiting their timelock
     for ((eff, param_id), v) in &st.scheduled {
         leaves.push(gov_scheduled_leaf(*eff, *param_id, *v as u64));
     }
-    // tag 16 (34j-C1b): vouch-equivocation confiscations
+    // tag 16: vouch-equivocation confiscations
     for ((signer, height), amount) in &st.slashed_vouch {
         leaves.push(slashed_vouch_leaf(signer, *height, *amount));
     }
@@ -341,7 +341,7 @@ pub fn state_leaves_legacy(st: &StateV03) -> Vec<[u8; 32]> {
         leaves.push(slashed_leaf(0x02, addr, *total, *height));
     }
     leaves.push(fee_pool_leaf(st.fee_pool));
-    // 34j-B2 governance components: the LEGACY face is "pre-P2 zero-balance
+    // governance components: the LEGACY face is "pre-P2 zero-balance
     // inclusion", not "pre-governance" — the gov leaves belong to both faces.
     let gp = st.gov_params;
     for (key, v) in [
@@ -357,11 +357,11 @@ pub fn state_leaves_legacy(st: &StateV03) -> Vec<[u8; 32]> {
     for (addr, since) in &st.locked_since {
         leaves.push(locked_since_leaf(addr, *since));
     }
-    // tag 15 (34j-B3): passed proposals awaiting their timelock
+    // tag 15: passed proposals awaiting their timelock
     for ((eff, param_id), v) in &st.scheduled {
         leaves.push(gov_scheduled_leaf(*eff, *param_id, *v as u64));
     }
-    // tag 16 (34j-C1b): vouch-equivocation confiscations
+    // tag 16: vouch-equivocation confiscations
     for ((signer, height), amount) in &st.slashed_vouch {
         leaves.push(slashed_vouch_leaf(signer, *height, *amount));
     }
@@ -374,7 +374,7 @@ pub fn state_leaves_legacy(st: &StateV03) -> Vec<[u8; 32]> {
 /// canonical sequence, and the bottom-up sibling path (`v03::merkle_proof`
 /// output order).
 ///
-/// 34zA2 B-2: the proof also carries the leaf's PREIMAGE inputs — the
+/// The proof also carries the leaf's PREIMAGE inputs — the
 /// component tag, the exact leaf KEY bytes (33B address, or the composite
 /// addr‖mature / addr‖credited key for entry leaves) and the u64 value — so a
 /// consumer can recompute `account_leaf(comp, key, value)` and refuse a
@@ -453,7 +453,7 @@ pub enum AccountField {
 
 /// Leaves preceding the Escrow component in tag order: balances + locked +
 /// nonces + unlocking + the pool/burned scalar pair.
-// GEN-7 P2 (batch 34i M2a): zero-value BALANCE entries hold no leaf. Every
+// Amendment: zero-value BALANCE entries hold no leaf. Every
 // index below counts balances through these two helpers so the indexes and
 // the leaf sequence can never disagree about which balances are leaves.
 fn nonzero_balances_before(st: &StateV03, addr: &[u8; 33]) -> usize {
@@ -486,7 +486,7 @@ fn pubkey_base(st: &StateV03) -> usize {
 pub fn account_leaf_index(st: &StateV03, field: AccountField, addr: &[u8; 33]) -> Option<usize> {
     match field {
         AccountField::Balance => {
-            // GEN-7 P2: a ZERO balance holds no leaf — there is nothing to
+            // amendment: a ZERO balance holds no leaf — there is nothing to
             // prove about a holding that does not exist
             match st.balances.get(addr) {
                 Some(v) if *v != 0 => Some(nonzero_balances_before(st, addr)),
@@ -555,7 +555,7 @@ pub fn prove_account(st: &StateV03, field: AccountField, addr: &[u8; 33]) -> Res
         )
     })?;
     let mut p = account_proof(&leaves, idx)?;
-    // 34zA2 B-2: expose the leaf preimage inputs with the proof.
+    // Expose the leaf preimage inputs with the proof.
     let (comp, value) = match field {
         AccountField::Balance => (
             StateLeafComp::Balances,
