@@ -4,7 +4,7 @@
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
 //! Promotion (2026-11-20): the three registry gap rules become scripted
-//! coverage. The Orien lesson: random fuzzing finds crashes, scripted
+//! coverage. The standing lesson: random fuzzing finds crashes, scripted
 //! attacks find MISSING rules — "any Err counts" is still the random caliber.
 //! Every case here is built from FIXED literal bytes and pins its exact
 //! error substring / verdict, measured against the codec source

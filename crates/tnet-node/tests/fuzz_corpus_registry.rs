@@ -5,7 +5,7 @@
 // compliance with the License.
 //! The fuzz-corpus registry (2026-11-20).
 //!
-//! The Orien lesson: random fuzzing finds crashes, scripted attacks find
+//! The standing lesson: random fuzzing finds crashes, scripted attacks find
 //! MISSING RULES. This file is the machine-checked ledger that separates the
 //! two corpus classes and binds every SCRIPTED case to the rule(s) it covers:
 //!
