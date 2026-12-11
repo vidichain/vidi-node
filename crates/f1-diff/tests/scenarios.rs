@@ -294,8 +294,13 @@ fn s2_in_block_double_seal_slash() {
     hz.advance(4, m, &[], &rels, "s2").unwrap();
     let (m1, _) = coinbase_for(1);
     let (m2, _) = coinbase_for(2);
-    let confiscated = 4_000 + s1 + s2 + s3 + 700;
-    assert_eq!(hz.actual.burned, confiscated, "slash burns balances + locked");
+    // NC-4 (owner 2026-12-11): the confiscation base includes the in-flight
+    // unlocking entry (300) — the maturity window is not a safe harbor.
+    let confiscated = 4_000 + s1 + s2 + s3 + 700 + 300;
+    assert_eq!(
+        hz.actual.burned, confiscated,
+        "slash burns balances + locked + in-flight unlocking"
+    );
     assert_eq!(
         hz.actual.slashed_double_seal.get(&m),
         Some(&(confiscated, 4)),
@@ -308,19 +313,22 @@ fn s2_in_block_double_seal_slash() {
         "slash zeroed, surviving release re-credited exactly"
     );
     assert_eq!(hz.actual.escrow_claimed, m1 + m2);
-    assert_eq!(
-        hz.actual.unlocking,
-        vec![(m, 300, 13)],
-        "in-flight unlocking is not confiscatable; it still claims"
+    assert!(
+        hz.actual.unlocking.is_empty(),
+        "NC-4: the in-flight unlocking entry is confiscated with the rest"
     );
 
-    // the scheduled claim lands at maturity and nowhere earlier
+    // the scheduled claim is gone: maturity credits nothing
     hz.advance(5, m, &[], &[], "s2").unwrap();
     hz.advance(12, m, &[], &[], "s2").unwrap();
-    assert_eq!(hz.actual.unlocking, vec![(m, 300, 13)], "12 < 13: not yet");
+    assert!(hz.actual.unlocking.is_empty(), "nothing left to claim");
     hz.advance(13, m, &[], &[], "s2").unwrap();
     assert!(hz.actual.unlocking.is_empty());
-    assert_eq!(hz.actual.balances.get(&m), Some(&(m1 + m2 + 300)));
+    assert_eq!(
+        hz.actual.balances.get(&m),
+        Some(&(m1 + m2)),
+        "no post-confiscation maturity credit"
+    );
 }
 
 // ---------------- s2b: cross-block double seal (offender path) ----------------

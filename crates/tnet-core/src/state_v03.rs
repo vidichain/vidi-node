@@ -385,21 +385,37 @@ impl StateV03 {
         Ok(())
     }
 
-    /// Double-seal confiscation (§4.3): burns the miner's entire balance + locked,
-    /// recorded under its own reason key (independent idempotency per height).
+    /// Double-seal confiscation (§4.3): burns the miner's entire balance, its
+    /// locked stake, AND every in-flight unlocking entry in full (34zA2 NC-4,
+    /// owner ruling 2026-12-11: the base is balance+locked+unlocking —
+    /// otherwise an offender could start an unlock first and walk the
+    /// confiscation down to ≈0 inside the maturity window). Recorded under
+    /// its own reason key (independent idempotency per height).
     /// NC-5: the sum and the burned counter are checked (GEN-5 discipline) —
     /// an overflow is a typed abort, never a silent wrap.
     pub fn slash_double_seal(&mut self, addr: &[u8; 33], height: u64) -> Result<u64, String> {
         let bal = self.balances.get(addr).copied().unwrap_or(0);
         let lk = self.locked.get(addr).copied().unwrap_or(0);
+        // NC-4: in-flight unlocking entries are seized at face value.
+        let unl = self
+            .unlocking
+            .iter()
+            .filter(|(a, _, _)| a == addr)
+            .map(|(_, amt, _)| *amt)
+            .try_fold(0u64, |acc, amt| {
+                acc.checked_add(amt)
+                    .ok_or_else(|| "double-seal confiscation total overflow".to_string())
+            })?;
         let total = bal
             .checked_add(lk)
+            .and_then(|t| t.checked_add(unl))
             .ok_or_else(|| "double-seal confiscation total overflow".to_string())?;
         if total == 0 {
             return Ok(0);
         }
         self.balances.insert(*addr, 0);
         self.locked.insert(*addr, 0);
+        self.unlocking.retain(|(a, _, _)| a != addr);
         // 34j-B2: confiscation empties the locked stake, so the establishment
         // record goes with it (a post-slash re-lock starts fresh).
         self.locked_since.remove(addr);
@@ -1660,6 +1676,48 @@ mod tests {
             "idempotent at same height"
         );
         st.escrow_conservation_v03().unwrap();
+    }
+
+    /// NC-4 (owner ruling 2026-12-11): the confiscation base is
+    /// balance + locked + EVERY in-flight unlocking entry at face value — an
+    /// offender cannot park funds in the maturity window to shrink the slash.
+    /// Other addresses' entries survive untouched; the maturity order face is
+    /// pinned too (after the confiscation the later claim finds nothing).
+    #[test]
+    fn double_seal_confiscates_unlocking_in_full() {
+        let mut st = StateV03::default();
+        let (a, other) = (fixed_addr(0x31), fixed_addr(0x32));
+        st.balances.insert(a, 100);
+        st.locked.insert(a, 200);
+        st.unlocking.push((a, 700, 25));
+        st.unlocking.push((other, 300, 25));
+        let total = st.slash_double_seal(&a, 20).unwrap();
+        assert_eq!(total, 1_000, "balance 100 + locked 200 + unlocking 700");
+        assert_eq!(st.balances.get(&a).copied().unwrap_or(0), 0);
+        assert_eq!(st.locked.get(&a).copied().unwrap_or(0), 0);
+        assert!(
+            st.unlocking.iter().all(|(x, _, _)| *x != a),
+            "the offender's unlocking entries are seized in full"
+        );
+        assert_eq!(
+            st.unlocking,
+            vec![(other, 300, 25)],
+            "other addresses' unlocking entries survive"
+        );
+        assert_eq!(st.burned, 1_000);
+        assert_eq!(
+            st.slashed_double_seal.get(&a).copied(),
+            Some((1_000, 20))
+        );
+        // order face: had the entry survived, h=25 would credit the offender;
+        // the confiscation removed it, so the matured claim finds nothing
+        st.advance_block_v03(25, fixed_addr(0x39), &[], 0, &[]).unwrap();
+        assert_eq!(
+            st.balances.get(&a).copied().unwrap_or(0),
+            0,
+            "no post-confiscation maturity credit (the entry is gone)"
+        );
+        println!("==== 单30 REPORT [nc-4-unlocking] full-base confiscation, no order arbitrage ====");
     }
 
     /// SPEC-3: registry first-spend semantics on the native state.
@@ -3088,21 +3146,32 @@ mod gov_state_tests {
             "emptying the stake removes the record"
         );
 
-        // (5) slash confiscation removes the record (balance pre-drained so
-        // the confiscation total is exactly the locked stake)
+        // (5) slash confiscation removes the record. NC-4: the in-flight
+        // unlocking entries (the step-(3) 100 at maturity 22 and the
+        // step-(4) 5_000 at maturity 25 — both > h=21) are seized in full
+        // too: the base is balance + locked + unlocking.
         st.advance_block_v03(20, miner, &[lock_tx(alice, 4, 777)], 0, &[])
             .unwrap();
         assert_eq!(st.locked_since.get(&alice).copied(), Some(20));
+        assert_eq!(st.unlocking.len(), 2, "both unlocks are still in flight");
         st.balances.insert(alice, 0);
         let burned = st.slash_double_seal(&alice, 21).unwrap();
-        assert_eq!(burned, 777);
+        assert_eq!(burned, 777 + 100 + 5_000);
+        assert!(
+            st.unlocking.iter().all(|(a, _, _)| *a != alice),
+            "NC-4: the unlocking entries are confiscated with the rest"
+        );
         assert_eq!(
             st.locked_since.get(&alice).copied(),
             None,
             "slash confiscation removes the record"
         );
 
-        // (6) +0 is not an increase: a zero-amount lock leaves since alone
+        // (6) +0 is not an increase: a zero-amount lock leaves since alone.
+        // NC-4: the confiscation seized alice's in-flight unlocks, so the
+        // old "maturity credit funds the next lock" path is gone — re-fund
+        // the fixture balance explicitly (the case under test is the +0 rule).
+        st.balances.insert(alice, 1_000);
         st.advance_block_v03(30, miner, &[lock_tx(alice, 5, 50)], 0, &[])
             .unwrap();
         assert_eq!(st.locked_since.get(&alice).copied(), Some(30));

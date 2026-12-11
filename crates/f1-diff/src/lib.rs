@@ -245,19 +245,27 @@ impl ShadowLedger {
         balances + locked + unlocking + self.pool as u128 + outstanding
     }
 
-    /// Double-seal confiscation: burns balances + locked, records (total,
-    /// height) under its own reason key. Nothing confiscated -> no record and
-    /// no burn (early return), which is what makes same-height re-calls no-ops
-    /// until new value arrives.
+    /// Double-seal confiscation: burns balances + locked + every in-flight
+    /// unlocking entry in full (34zA2 NC-4 mirror of the real state machine),
+    /// records (total, height) under its own reason key. Nothing confiscated
+    /// -> no record and no burn (early return), which is what makes
+    /// same-height re-calls no-ops until new value arrives.
     pub fn slash_double_seal(&mut self, addr: &[u8; 33], height: u64) -> u64 {
         let bal = self.balances.get(addr).copied().unwrap_or(0);
         let lk = self.locked.get(addr).copied().unwrap_or(0);
-        let total = bal + lk;
+        let unl: u64 = self
+            .unlocking
+            .iter()
+            .filter(|(a, _, _)| a == addr)
+            .map(|(_, amt, _)| *amt)
+            .sum();
+        let total = bal + lk + unl;
         if total == 0 {
             return 0;
         }
         self.balances.insert(*addr, 0);
         self.locked.insert(*addr, 0);
+        self.unlocking.retain(|(a, _, _)| a != addr);
         self.burned += total;
         self.slashed_double_seal.insert(*addr, (total, height));
         total
