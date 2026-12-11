@@ -4364,9 +4364,9 @@ fn check_vr_signature(
     let Some(sig_hex) = resp["vr"]["sig"].as_str() else {
         if require_sig {
             return Err(
-                "vr response carries no signature — refused: committee=1 requires an \
-                 attributable verdict (give the verify endpoint a signing key, or run \
-                 with --verify-committee 2)"
+                "vr response carries no signature — refused: an explicit --verify-committee 1 \
+                 requires an attributable verdict (give the verify endpoint a signing key, or \
+                 keep the default committee of 2 for independent signed votes)"
                     .into(),
             );
         }
@@ -4968,12 +4968,13 @@ struct GossipCtx {
     /// back to the legacy self-bind. Empty map = byte-identical legacy chain
     /// order AND legacy binding.
     verify_map: std::collections::HashMap<[u8; 33], VerifyMapEntry>,
-    /// 34z-35 (修法①): verify committee size N (--verify-committee). 1 = the
-    /// legacy serial delegation, byte-identical behavior (dispatcher ruling
-    /// R1: the production default stays 1 — quorum stalls take the chain
-    /// down with one dead miner; N>=2 is proven in the maintenance-window
-    /// drill and flipped when miners scale). Committee mode requires
-    /// SIGNED votes; unsigned responses carry no vote.
+    /// 34z-35 (修法①): verify committee size N (--verify-committee). The
+    /// PRODUCTION DEFAULT is 2 (34zA2 R-1 owner flip 2026-12-11: independence
+    /// is the point — one self-nominated signer is not a check). An explicit
+    /// --verify-committee 1 keeps the legacy serial delegation, byte-identical
+    /// behavior with the signed-verdict requirement (c2d72d5: unsigned is a
+    /// typed refusal there). Committee mode requires SIGNED votes from
+    /// DISTINCT keys; unsigned responses carry no vote.
     verify_committee: usize,
     /// S2 mempool WAL: every pool mutation fsyncs a record before memory;
     /// startup replay restores the pool (see MempoolWal).
@@ -10543,9 +10544,12 @@ fn main() {
     let mut verify_pool: Vec<String> = Vec::new();
     let mut verify_allow_extra: Vec<String> = Vec::new();
     // 34z-35: --verify-map "addr_hex=host:port,…" (修法②) and
-    // --verify-committee N (修法①; default 1 = legacy serial behavior).
+    // --verify-committee N (修法①). 34zA2 R-1 owner flip 2026-12-11: the
+    // production DEFAULT is 2 (two distinct signing keys before a hit is
+    // accepted); --verify-committee 1 explicitly keeps the legacy serial
+    // path (signed verdict still required).
     let mut verify_map: std::collections::HashMap<[u8; 33], VerifyMapEntry> = Default::default();
-    let mut verify_committee: usize = 1;
+    let mut verify_committee: usize = 2;
     let mut peers: Vec<String> = vec![];
     // E6 wave1: --tls forces the gossip plane onto TLS on the testnet (the
     // transition-window switch); non-test networks are TLS-on by default
@@ -13069,11 +13073,17 @@ mod batch14_binding_fleet_tests {
 
             // the honest unit: every binding passes at the production face —
             // the block walks all of phase 1 and dies at the GPU transport
-            // (this drill runs no verifier endpoint), never at a binding
+            // (this drill runs no verifier endpoint), never at a binding.
+            // 34zA2 R-1 default flip: the production default is committee=2,
+            // so the transport death now surfaces as the typed committee
+            // quorum/liveness face (the legacy committee=1 wording requires
+            // the explicit flag).
             let r = hit(&rpc, &face_honest);
             let err = r["hitr"]["err"].as_str().unwrap_or("");
             assert!(
-                err.contains("GPU verify delegation failed on every endpoint"),
+                err.contains("committee incomplete")
+                    || err.contains("liveness degraded")
+                    || err.contains("GPU verify delegation failed on every endpoint"),
                 "honest unit must clear ALL bindings at the production face: {r}"
             );
 
@@ -18161,8 +18171,10 @@ mod verify_committee_sig_tests {
         let err = check_vr_signature(&unsigned, &blk, None, true)
             .expect_err("committee=1 must refuse an unsigned verdict");
         assert!(
-            err.contains("no signature") && err.contains("--verify-committee 2"),
-            "the refusal must be actionable: {err}"
+            err.contains("no signature")
+                && err.contains("--verify-committee 1")
+                && err.contains("default committee of 2"),
+            "the refusal must be actionable under the new default: {err}"
         );
         // the same verdict, signed by the hit miner, still passes
         let signed = signed_response(&sk, &pk, &blk, true, None);

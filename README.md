@@ -67,7 +67,7 @@ Boot flags (each takes a value unless noted):
 | `--rpc` | newline-JSON RPC listen address (default `127.0.0.1:9211`) |
 | `--gossip` | gossip listen address; repeat `--peer <addr>` to join existing peers |
 | `--miner-rpc` | GPU-verify service endpoint the node queries |
-| `--verify-pool` / `--verify-allow-host` / `--verify-map` / `--verify-committee` | verifier-endpoint pool, allowed hosts, per-height map, and the committee size N (an acceptance requires N distinct endpoints' signed PASS votes) |
+| `--verify-pool` / `--verify-allow-host` / `--verify-map` / `--verify-committee` | verifier-endpoint pool, allowed hosts, per-height map, and the committee size N (an acceptance requires N distinct endpoints' signed PASS votes; default 2 since the R-1 owner flip — `--verify-committee 1` explicitly keeps the legacy serial path, still requiring a signed verdict) |
 | `--selftest` | boot-time self-test face |
 | `--convert-ledger` | legacy ledger conversion face |
 | `--version` / `-V` | print the build version line |

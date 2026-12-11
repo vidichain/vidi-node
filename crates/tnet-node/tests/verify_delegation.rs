@@ -567,6 +567,11 @@ fn rig_with(exe: &str, fallback: Option<&FakeMiner>, extra: &[String]) -> Rig {
         }
     }
     args.extend_from_slice(extra);
+    // 34zA2 R-1 default flip: these drills pin the single-endpoint serial
+    // delegation; the production default is committee=2, so opt into the
+    // explicit legacy spelling.
+    args.push("--verify-committee".to_string());
+    args.push("1".to_string());
     let (node, stdout_log) = spawn_ordering(exe, &args, &dir, "ordering");
     let stderr_log = dir.join("ordering-stderr.log");
     let rpc = common::wait_listening_port(&stdout_log, "node rpc listening on ", &stderr_log);
@@ -586,6 +591,93 @@ fn rig_with(exe: &str, fallback: Option<&FakeMiner>, extra: &[String]) -> Rig {
 fn base_toks() -> [i64; 4] {
     // batch 13 M1: toks are vocabulary-range token ids now (was [11, -22, 33, -44])
     [11, 22, 33, 44]
+}
+
+/// The same rig WITHOUT any --verify-committee flag: the node runs the
+/// production default (committee 2 since the 34zA2 R-1 owner flip).
+fn rig_default_committee(
+    exe: &str,
+    fallback: Option<&FakeMiner>,
+) -> Rig {
+    let dir = unique_temp_dir("ordering");
+    let mut args = vec![
+        "--mode".to_string(),
+        "ordering".to_string(),
+        "--data".to_string(),
+        dir.to_string_lossy().into_owned(),
+        "--rpc".to_string(),
+        "127.0.0.1:0".to_string(),
+        "--gossip".to_string(),
+        "127.0.0.1:0".to_string(),
+    ];
+    match fallback {
+        Some(m) => {
+            args.push("--miner-rpc".to_string());
+            args.push(m.addr.clone());
+        }
+        None => {
+            args.push("--miner-rpc".to_string());
+            args.push(dead_port());
+        }
+    }
+    let (node, stdout_log) = spawn_ordering(exe, &args, &dir, "ordering");
+    let stderr_log = dir.join("ordering-stderr.log");
+    let rpc = common::wait_listening_port(&stdout_log, "node rpc listening on ", &stderr_log);
+    let log = wait_file_contains(&stdout_log, "vidid-genesis v0.3 mode=ordering", 15);
+    assert!(
+        log.contains("test_skip_gpu=false"),
+        "vdel: default-committee drill must run GPU-active:\n{log}"
+    );
+    Rig {
+        node: Some(node),
+        ordering_rpc: rpc,
+        stdout_log,
+        dir,
+    }
+}
+
+/// R-1 DEFAULT FLIP regression (owner ruling 2026-12-11): with NO
+/// --verify-committee flag the production default is 2. One honest SIGNED
+/// endpoint is ONE signing key, never a quorum — the hit must stay unjudged
+/// with the typed incomplete-quorum text (independence by default), not be
+/// accepted on a self-nomination.
+#[test]
+fn vdel_default_committee_two_needs_two_signing_keys() {
+    let _fleet = common::FleetLock::acquire("vdel");
+    let exe = env!("CARGO_BIN_EXE_vidid-genesis");
+    let primary_cfg = FakeCfg::honest(Vec::new(), String::new(), String::new());
+    let primary = spawn_fake_miner(primary_cfg.clone(), false);
+    let mut rig = rig_default_committee(exe, None);
+    let (tip_height, tip_hash) =
+        get_tip(&rig.ordering_rpc).unwrap_or_else(|e| panic!("vdel default: initial tip: {e}"));
+    let (face, _hash, ld_hex, ps_hex, toks_v) =
+        build_hit_block(tip_height + 1, &tip_hash, drill_miner(), base_toks());
+    {
+        let mut c = primary_cfg.lock().unwrap();
+        c.toks = toks_v;
+        c.ld = ld_hex;
+        c.ps = ps_hex;
+    }
+    let hitr = submit_hit(
+        &rig.ordering_rpc,
+        &face,
+        Some(&primary.addr),
+        Duration::from_secs(60),
+    )
+    .unwrap_or_else(|e| panic!("vdel default: hit rpc: {e}"));
+    assert_eq!(
+        hitr["hitr"]["ok"].as_bool(),
+        Some(false),
+        "the default committee=2 must refuse a single signed endpoint: {hitr}"
+    );
+    let err = hitr["hitr"]["err"].as_str().unwrap_or("");
+    assert!(
+        (err.contains("committee incomplete") || err.contains("liveness degraded"))
+            && err.contains("1/2"),
+        "the refusal must be a typed quorum face (1/2): {err:?}"
+    );
+    rig.node = None;
+    std::fs::remove_dir_all(&rig.dir).ok();
 }
 
 /// T1: primary answers ok -> accepted; fallback never contacted.

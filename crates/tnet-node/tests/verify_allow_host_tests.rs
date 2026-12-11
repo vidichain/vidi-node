@@ -546,6 +546,11 @@ fn rig_with(exe: &str, fallback: Option<&FakeMiner>, extra: &[String], skip_gpu:
         }
     }
     args.extend_from_slice(extra);
+    // 34zA2 R-1 default flip: the rows pin the single-endpoint nomination
+    // set; the production default is committee=2, so opt into the explicit
+    // legacy serial spelling.
+    args.push("--verify-committee".to_string());
+    args.push("1".to_string());
     let node = spawn_ordering(exe, &args, &dir, "ordering", skip_gpu);
     let rpc = common::wait_listening_port(
         &dir.join("ordering-stdout.log"),
@@ -588,6 +593,9 @@ fn rig_no_miner_flag(exe: &str) -> Rig {
         "127.0.0.1:0".to_string(),
         "--gossip".to_string(),
         "127.0.0.1:0".to_string(),
+        // R-1 default flip: row 6 is a single-endpoint drill
+        "--verify-committee".to_string(),
+        "1".to_string(),
     ];
     let node = spawn_ordering(exe, &args, &dir, "ordering", false);
     let rpc = common::wait_listening_port(

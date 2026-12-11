@@ -95,6 +95,10 @@ impl Kid {
         if let Some(m) = miner_rpc {
             cmd.arg("--miner-rpc").arg(m);
         }
+        // 34zA2 R-1 default flip: these drills pin the SINGLE-endpoint serial
+        // delegation, so they opt into the explicit legacy spelling (the
+        // production default is now committee=2).
+        cmd.arg("--verify-committee").arg("1");
         cmd.args(extra);
         if gpu_active {
             cmd.env_remove("TN_TEST_SKIP_GPU");
