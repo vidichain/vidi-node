@@ -1310,6 +1310,34 @@ fn c8_snapshot_and_cone_verb_corpus() {
             &mut b, &addr_b, &marker,
         );
     }
+    {
+        // 34zA2 R-2 (swap-root): a fully self-consistent anchor triple whose
+        // HEADER commits a different state_root must refuse — the envelope
+        // root is not what the anchor header promises.
+        let mut swapped = legal_anchor.clone();
+        let face = hex_to_bytes(
+            swapped
+                .get("face")
+                .and_then(Value::as_str)
+                .expect("anchor face"),
+        )
+        .expect("anchor face hex");
+        let mut carrier =
+            tnet_core::v03::decode_block_v03(&face).expect("anchor face decode");
+        carrier.header.state_root = Some([0xAAu8; 32]);
+        let h = tnet_core::v03::block_hash_v03(&carrier).expect("swapped anchor hash");
+        swapped["hash"] = Value::from(to_hex(&h));
+        swapped["ts"] = Value::from(carrier.header.ts);
+        swapped["bits"] = Value::from(carrier.header.bits as u64);
+        swapped["face"] = Value::from(to_hex(
+            &tnet_core::v03::encode_block_v03(&carrier).expect("swapped anchor face"),
+        ));
+        refuse(
+            "anchor root swap",
+            apply_req(&envelope, &root, &swapped),
+            &mut b, &addr_b, &marker,
+        );
+    }
 
     // ---- the legal install -------------------------------------------------
     let applied = rpc_call(&addr_b, &apply_req(&envelope, &root, &legal_anchor), Duration::from_secs(60));

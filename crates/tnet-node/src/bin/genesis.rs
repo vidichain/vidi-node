@@ -2318,6 +2318,15 @@ fn install_snapshot_marker(data: &Path) -> Chain {
              the marker was tampered or written by a mixed version (fail-closed)"
         );
     }
+    // 34zA2 R-2: the marker's envelope root must be the root the anchor
+    // header committed; None or a different root is a torn/mixed marker and
+    // boot refuses instead of mounting a state no header promised.
+    if carrier.header.state_root != Some(root) {
+        panic!(
+            "snapshot marker anchor header state_root does not commit the envelope \
+             root (root not promised by the anchor header) — refusing, fail-closed"
+        );
+    }
     let dec = snapshot::decode_snapshot(&env, Some(&root))
         .unwrap_or_else(|e| panic!("snapshot marker verify failed: {e}"));
     if dec.height != height {
@@ -9345,6 +9354,18 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                             })?;
                             let a_ts = carrier.header.ts;
                             let a_bits = carrier.header.bits;
+                            // 34zA2 R-2: the envelope root must be the one the
+                            // anchor header COMMITTED. Without this the anchor
+                            // triple can be fully self-consistent while its
+                            // header commits a different (or missing) root —
+                            // a torn/mixed source (envelope from A, anchor
+                            // from B) installed a state no header promised.
+                            if carrier.header.state_root != Some(root) {
+                                return Err(serde_json::json!({"snapshot_apply": {"ok": false,
+                                    "err": "anchor header state_root does not commit the \
+                                        envelope root (root not promised by the anchor \
+                                        header) — refusing, fail-closed"}}));
+                            }
                             // cross-check the served readable triple against the face
                             let claimed_hash = av["hash"].as_str().ok_or_else(|| {
                                 serde_json::json!({"snapshot_apply": {"ok": false,
@@ -10140,6 +10161,15 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                             })?;
                             let a_ts = carrier.header.ts;
                             let a_bits = carrier.header.bits;
+                            // 34zA2 R-2: same root↔anchor-header binding as
+                            // {"snapshot_apply"} — the envelope root must be
+                            // the one the anchor header committed.
+                            if carrier.header.state_root != Some(root) {
+                                return Err(serde_json::json!({"snapshot_chunk_commit":
+                                    {"ok": false, "err": "anchor header state_root does not \
+                                        commit the envelope root (root not promised by the \
+                                        anchor header) — refusing, fail-closed"}}));
+                            }
                             let claimed_hash = av["hash"].as_str().ok_or_else(|| {
                                 serde_json::json!({"snapshot_chunk_commit": {"ok": false,
                                     "err": "missing anchor.hash"}})

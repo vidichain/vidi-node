@@ -32,8 +32,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tnet_core::tx;
 use tnet_core::v03::{
-    assemble_block, block_hash_v03, encode_block_v03, genesis_header, pow_seed_v03,
-    AssembleParams, BodyV03,
+    assemble_block, block_hash_v03, decode_block_v03, encode_block_v03, genesis_header,
+    pow_seed_v03, AssembleParams, BodyV03,
 };
 
 // ---------------- node process handling (kill on every exit path) ----------------
@@ -421,6 +421,46 @@ fn chunked_snapshot_e2e_drill() {
         ),
     );
     assert_eq!(r["snapshot_chunk_put"]["ok"].as_bool(), Some(true), "honest put: {r}");
+    // 34zA2 R-2 (swap-root): a fully self-consistent anchor triple whose
+    // HEADER commits a different state_root must be refused — the envelope
+    // root is not what the anchor header promises. Before the fix the anchor
+    // header's root was never compared, so this installed.
+    let swapped = {
+        let mut a = anchor.clone();
+        let face_hex = a["face"].as_str().expect("anchor face").to_string();
+        let face = tx::hex_to_bytes(&face_hex).expect("anchor face hex");
+        let mut carrier = decode_block_v03(&face).expect("anchor face decode");
+        assert_eq!(
+            carrier.header.state_root,
+            Some(hex32(&root_hex)),
+            "fixture: the served anchor must already commit the envelope root"
+        );
+        carrier.header.state_root = Some([0xAAu8; 32]);
+        let h = block_hash_v03(&carrier).expect("swapped anchor hash");
+        a["hash"] = Value::from(to_hex(&h));
+        a["ts"] = Value::from(carrier.header.ts);
+        a["bits"] = Value::from(carrier.header.bits as u64);
+        a["face"] = Value::from(to_hex(&encode_block_v03(&carrier).expect("swapped face")));
+        a
+    };
+    let r = rpc_raw(
+        &addr_b,
+        &format!(
+            r#"{{"snapshot_chunk_commit":{{"height":50,"root":"{root_hex}","chunk_root":"{croot_hex}","anchor":{swapped}}}}}"#
+        ),
+    );
+    assert_eq!(
+        r["snapshot_chunk_commit"]["ok"].as_bool(),
+        Some(false),
+        "R-2: swap-root anchor must refuse: {r}"
+    );
+    assert!(
+        r["snapshot_chunk_commit"]["err"]
+            .as_str()
+            .unwrap_or("")
+            .contains("state_root"),
+        "R-2 refusal must name the root binding: {r}"
+    );
     let r = rpc_raw(
         &addr_b,
         &format!(
