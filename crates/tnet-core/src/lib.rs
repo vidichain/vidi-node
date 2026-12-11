@@ -496,8 +496,14 @@ pub mod validate {
         ) {
             return Err("miner signature verification failed".into());
         }
-        // 7. tx_root consistency
-        let ids: Vec<String> = b.txs.iter().map(crate::tx::tx_id).collect();
+        // 7. tx_root consistency. NC-7: the acceptance path uses the CHECKED
+        // tx id — a malformed sig hex is a typed refusal here, never a
+        // silently empty-sig id feeding the root comparison.
+        let ids: Vec<String> = b
+            .txs
+            .iter()
+            .map(crate::tx::tx_id_checked)
+            .collect::<Result<Vec<_>, String>>()?;
         if stake::tx_root(&ids) != b.tx_root {
             return Err("tx_root mismatch".into());
         }

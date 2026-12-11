@@ -387,21 +387,28 @@ impl StateV03 {
 
     /// Double-seal confiscation (§4.3): burns the miner's entire balance + locked,
     /// recorded under its own reason key (independent idempotency per height).
-    pub fn slash_double_seal(&mut self, addr: &[u8; 33], height: u64) -> u64 {
+    /// NC-5: the sum and the burned counter are checked (GEN-5 discipline) —
+    /// an overflow is a typed abort, never a silent wrap.
+    pub fn slash_double_seal(&mut self, addr: &[u8; 33], height: u64) -> Result<u64, String> {
         let bal = self.balances.get(addr).copied().unwrap_or(0);
         let lk = self.locked.get(addr).copied().unwrap_or(0);
-        let total = bal + lk;
+        let total = bal
+            .checked_add(lk)
+            .ok_or_else(|| "double-seal confiscation total overflow".to_string())?;
         if total == 0 {
-            return 0;
+            return Ok(0);
         }
         self.balances.insert(*addr, 0);
         self.locked.insert(*addr, 0);
         // 34j-B2: confiscation empties the locked stake, so the establishment
         // record goes with it (a post-slash re-lock starts fresh).
         self.locked_since.remove(addr);
-        self.burned += total;
+        self.burned = self
+            .burned
+            .checked_add(total)
+            .ok_or_else(|| "burned counter overflow (double-seal)".to_string())?;
         self.slashed_double_seal.insert(*addr, (total, height));
-        total
+        Ok(total)
     }
 
     /// Production governance tick (34j-B3): reads the shipped (None)
@@ -518,9 +525,11 @@ impl StateV03 {
         // Dead code while GOV_ACTIVATION_HEIGHT is None.
         self.gov_lifecycle_tick(h)?;
         // 0) in-block double-seal evidence (§4.3): a release overlapping an earlier
-        //    release of the same miner with a DIFFERENT root confiscates and both
-        //    entries are dropped from the release set (the caller's validate_seal
-        //    already rejects overlaps against PRIOR blocks' sealed ranges)
+        //    release of the same miner with a DIFFERENT root confiscates the miner
+        //    and the LATER, conflicting entry is dropped from the release set (the
+        //    earlier entry was already admitted — the old comment said "both
+        //    dropped", which was never what this code did). The caller's
+        //    validate_seal already rejects overlaps against PRIOR blocks' ranges.
         let mut releases: Vec<SealRelease> = Vec::with_capacity(seal_releases.len());
         for r in seal_releases {
             let conflict = releases.iter().any(|p| {
@@ -530,7 +539,7 @@ impl StateV03 {
                     && r.first <= p.last
             });
             if conflict {
-                let total = self.slash_double_seal(&r.miner_addr, h);
+                let total = self.slash_double_seal(&r.miner_addr, h)?;
                 println!(
                     "DoubleSeal confiscation at h={h}: miner={} burned={total}",
                     hexs(&r.miner_addr)
@@ -579,28 +588,19 @@ impl StateV03 {
         // order. No activation gate needed: before the activation height the
         // map is structurally empty (creates are refused), so this is a
         // no-op there.
-        let mut htlc_refunded_now: u64 = 0;
-        let expired: Vec<[u8; 32]> = self
-            .htlc
+        // NC-3: a REFUND tx in THIS block must find its entry — the sweep
+        // runs BEFORE the txs, so an entry it removed could never be
+        // refunded by the tx ("unknown or settled htlc hash" ⇒ every block
+        // carrying a REFUND was unrepresentable). The sweep now YIELDS the
+        // hashes this block's refund txs target; the refund path performs
+        // the same full refund (balance + counter + removal), so the money
+        // and the deterministic state face are unchanged.
+        let refund_targets: std::collections::BTreeSet<[u8; 32]> = txs
             .iter()
-            .filter(|(_, e)| h >= e.timeout)
-            .map(|(k, _)| *k)
+            .filter(|t| t.kind == TX_KIND_HTLC_REFUND)
+            .filter_map(|t| t.htlc.as_ref().map(|f| f.hash))
             .collect();
-        for hh in expired {
-            if let Some(e) = self.htlc.remove(&hh) {
-                let cur = self.balances.entry(e.from).or_insert(0);
-                *cur = cur
-                    .checked_add(e.amount)
-                    .ok_or_else(|| "balance overflow (htlc refund sweep)".to_string())?;
-                htlc_refunded_now = htlc_refunded_now
-                    .checked_add(e.amount)
-                    .ok_or_else(|| "htlc_refunded counter overflow".to_string())?;
-            }
-        }
-        self.htlc_refunded = self
-            .htlc_refunded
-            .checked_add(htlc_refunded_now)
-            .ok_or_else(|| "htlc_refunded counter overflow".to_string())?;
+        self.sweep_htlc_expired(h, &refund_targets)?;
         // 3) releases + sealed-range recording
         for r in &releases {
             let mut released: u64 = 0;
@@ -679,8 +679,14 @@ impl StateV03 {
                 .or_default()
                 .push((h, coinbase_miner));
         }
-        self.coinbase_miner_total += coinbase_miner;
-        self.coinbase_stake_total += coinbase_stake;
+        self.coinbase_miner_total = self
+            .coinbase_miner_total
+            .checked_add(coinbase_miner)
+            .ok_or_else(|| "coinbase_miner_total overflow".to_string())?;
+        self.coinbase_stake_total = self
+            .coinbase_stake_total
+            .checked_add(coinbase_stake)
+            .ok_or_else(|| "coinbase_stake_total overflow".to_string())?;
         let total_locked: u64 = self.locked.values().sum();
         let mut paid = 0u64;
         if total_locked > 0 {
@@ -706,9 +712,48 @@ impl StateV03 {
             }
         }
         let carry = coinbase_stake.saturating_sub(paid);
-        self.pool += carry;
+        self.pool = self
+            .pool
+            .checked_add(carry)
+            .ok_or_else(|| "pool carry overflow".to_string())?;
         // tips are miner income outside the 350 share — now credited inside
         // apply_tx's projection (batch 34i M1); nothing accumulates here.
+        Ok(())
+    }
+
+    /// NC-3: the lazy HTLC timeout sweep. Entries at/after their timeout
+    /// return their full amount to the creator — EXCEPT the hashes a REFUND
+    /// tx in the same block targets: those stay for the refund path (which
+    /// performs the identical refund), so a REFUND-carrying block is
+    /// representable. Deterministic (BTreeMap order); the counter is the
+    /// checked GEN-5 boundary.
+    fn sweep_htlc_expired(
+        &mut self,
+        h: u64,
+        refund_targets: &std::collections::BTreeSet<[u8; 32]>,
+    ) -> Result<(), String> {
+        let mut htlc_refunded_now: u64 = 0;
+        let expired: Vec<[u8; 32]> = self
+            .htlc
+            .iter()
+            .filter(|(k, e)| h >= e.timeout && !refund_targets.contains(*k))
+            .map(|(k, _)| *k)
+            .collect();
+        for hh in expired {
+            if let Some(e) = self.htlc.remove(&hh) {
+                let cur = self.balances.entry(e.from).or_insert(0);
+                *cur = cur
+                    .checked_add(e.amount)
+                    .ok_or_else(|| "balance overflow (htlc refund sweep)".to_string())?;
+                htlc_refunded_now = htlc_refunded_now
+                    .checked_add(e.amount)
+                    .ok_or_else(|| "htlc_refunded counter overflow".to_string())?;
+            }
+        }
+        self.htlc_refunded = self
+            .htlc_refunded
+            .checked_add(htlc_refunded_now)
+            .ok_or_else(|| "htlc_refunded counter overflow".to_string())?;
         Ok(())
     }
 
@@ -820,7 +865,10 @@ impl StateV03 {
             proj.pubkeys.entry(t.from).or_insert_with(|| pk.clone());
         }
         // fee burn (§6.2) also inside the projection
-        proj.fee_burned_total += base_charge;
+        proj.fee_burned_total = proj
+            .fee_burned_total
+            .checked_add(base_charge)
+            .ok_or_else(|| "fee_burned_total overflow".to_string())?;
         // batch 34i M1: the tip is the miner's income OUTSIDE the escrow
         // share — credited inside this projection so a later tx's failure
         // takes it with the rest of the block (atomicity). tip == 0 credits
@@ -1600,14 +1648,14 @@ mod tests {
         // DoubleSeal confiscation
         st.balances.insert(miner_b, 5_000);
         st.locked.insert(miner_b, 7_000);
-        let total = st.slash_double_seal(&miner_b, 70);
+        let total = st.slash_double_seal(&miner_b, 70).unwrap();
         assert_eq!(total, 12_000);
         assert_eq!(
             st.slashed_double_seal.get(&miner_b).copied(),
             Some((12_000, 70))
         );
         assert_eq!(
-            st.slash_double_seal(&miner_b, 70),
+            st.slash_double_seal(&miner_b, 70).unwrap(),
             0,
             "idempotent at same height"
         );
@@ -3046,7 +3094,7 @@ mod gov_state_tests {
             .unwrap();
         assert_eq!(st.locked_since.get(&alice).copied(), Some(20));
         st.balances.insert(alice, 0);
-        let burned = st.slash_double_seal(&alice, 21);
+        let burned = st.slash_double_seal(&alice, 21).unwrap();
         assert_eq!(burned, 777);
         assert_eq!(
             st.locked_since.get(&alice).copied(),
@@ -4593,6 +4641,45 @@ mod htlc_apply_tests {
         assert_eq!(st.balances[&a], 1_000_000);
         assert_eq!(st.htlc_refunded, 1_000);
         st.htlc_conservation_v03().unwrap();
+    }
+
+    /// NC-3: a REFUND tx in the SAME block must find its entry. The lazy
+    /// sweep runs before the txs and used to remove every entry at/after
+    /// its timeout, so the refund then died on "unknown or settled" and any
+    /// REFUND-carrying block was unrepresentable. The sweep now yields the
+    /// hashes this block's refund txs target; the refund path performs the
+    /// identical full refund (money and counters unchanged).
+    #[test]
+    fn refund_tx_in_the_same_block_survives_the_timeout_sweep() {
+        let mut st = htlc_state();
+        let (a, b) = (addr(1), addr(2));
+        apply_ok(&mut st, 5, &create(a, 0, b, 700, 20, 0x51)); // timeout in (15, …]
+        let hash = sha(&h32(0x51));
+        // h=20 is the refund window: the sweep must yield this hash
+        let targets: std::collections::BTreeSet<[u8; 32]> = [hash].into();
+        st.sweep_htlc_expired(20, &targets).expect("sweep runs");
+        assert!(
+            st.htlc.contains_key(&hash),
+            "the targeted entry survives the sweep for the refund path"
+        );
+        let before = st.balances[&a];
+        apply_ok(&mut st, 20, &refund(a, 1, 0x51));
+        assert!(!st.htlc.contains_key(&hash), "the refund consumes the entry");
+        assert_eq!(st.balances[&a], before + 700, "full amount returns to the creator");
+        assert_eq!(st.htlc_refunded, 700);
+        st.htlc_conservation_v03().unwrap();
+
+        // control: with NO refund target the lazy sweep still refunds the
+        // expired entry without any tx (unchanged behavior)
+        apply_ok(&mut st, 20, &create(a, 2, b, 300, 40, 0x52));
+        let before = st.balances[&a];
+        st.sweep_htlc_expired(40, &std::collections::BTreeSet::new())
+            .expect("sweep runs");
+        assert!(!st.htlc.contains_key(&sha(&h32(0x52))), "untargeted entry swept");
+        assert_eq!(st.balances[&a], before + 300);
+        assert_eq!(st.htlc_refunded, 1_000);
+        st.htlc_conservation_v03().unwrap();
+        println!("==== 单18 REPORT [nc-3-htlc-refund] targeted entry refunds in-block ====");
     }
 
     #[test]

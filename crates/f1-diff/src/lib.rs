@@ -891,7 +891,10 @@ impl DiffHarness {
     pub fn slash_offender(&mut self, addr: &[u8; 33], h: u64, label: &str) -> u64 {
         self.reconcile(&format!("{label} h={h} pre"));
         self.check_conservation(&format!("{label} h={h} pre"));
-        let a = self.actual.slash_double_seal(addr, h);
+        let a = self
+            .actual
+            .slash_double_seal(addr, h)
+            .expect("double-seal slash overflow (actual)");
         let s = self.shadow.slash_double_seal(addr, h);
         assert_eq!(
             a, s,

@@ -209,27 +209,11 @@ pub fn sk_permissions_ok(path: &std::path::Path) -> Result<(), String> {
     }
 }
 
-pub fn seed_random() -> Vec<u8> {
-    let mut h = Sha256::new();
-    h.update(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-            .to_le_bytes(),
-    );
-    h.update(std::process::id().to_le_bytes());
-    h.update(
-        std::env::current_exe()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-    );
-    let mut tail = [0u8; 16];
-    let tick = std::time::Instant::now().elapsed().as_nanos().to_le_bytes();
-    tail.copy_from_slice(&tick);
-    h.update(tail);
-    h.finalize().to_vec()
-}
+// 34zA2 C-1: `seed_random` (clock + pid + exe-path hashed into a 32-byte
+// "seed") used to live here. It was never a CSPRNG — the production call
+// sites all moved to `getrandom` — and keeping a weak-entropy helper under
+// an attractive name is a trap, so it is REMOVED. Key generation wants
+// `getrandom::fill` (OS CSPRNG); deterministic tests use fixed seeds.
 
 pub fn addr_of_sk(sk: &[u8]) -> Result<(String, Vec<u8>), String> {
     reject_all_zero(sk).map_err(|e| e.to_string())?;

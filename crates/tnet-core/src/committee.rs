@@ -69,7 +69,7 @@ pub fn select_committee(
     height: u64,
     k: usize,
     min_stake: u64,
-) -> Vec<[u8; 33]> {
+) -> Result<Vec<[u8; 33]>, String> {
     // (1) eligibility filter; BTreeMap iteration = address byte order
     let members: Vec<([u8; 33], u128)> = locked
         .iter()
@@ -77,11 +77,11 @@ pub fn select_committee(
         .map(|(a, &w)| (*a, w as u128))
         .collect();
     if members.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     // (5) k >= n → the whole table (still sorted by address)
     if k >= members.len() {
-        return members.into_iter().map(|(a, _)| a).collect();
+        return Ok(members.into_iter().map(|(a, _)| a).collect());
     }
     // (3) the per-block draw
     let seed = committee_seed(prev_hash, height);
@@ -97,6 +97,16 @@ pub fn select_committee(
     let mut out: Vec<[u8; 33]> = Vec::with_capacity(k);
     for _ in 0..k {
         let total: u128 = alive.iter().map(|(_, w)| w).sum();
+        // NC-6: min_stake = 0 with an all-zero weight table makes `total`
+        // zero — the old `r % total` panicked. A zero-modulus draw is a
+        // typed refusal, never a panic.
+        if total == 0 {
+            return Err(
+                "committee draw: total eligible weight is zero (every eligible stake is \
+                 zero) — refusing a zero-modulus draw"
+                    .into(),
+            );
+        }
         let lo = rng.next_u64() as u128;
         let hi = rng.next_u64() as u128;
         let r = (hi << 64) | lo; // full-width draw, then the reduction
@@ -113,7 +123,7 @@ pub fn select_committee(
     }
     // (6) the committee is a set — output order is the address order
     out.sort_unstable();
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -138,15 +148,18 @@ mod tests {
     fn committee_selection_is_deterministic() {
         let t = table(&[(1, 100), (2, 200), (3, 300), (4, 400)]);
         let prev = [7u8; 32];
-        let first = select_committee(&t, &prev, 42, 2, 0);
+        let first = select_committee(&t, &prev, 42, 2, 0).expect("draw");
         assert_eq!(first.len(), 2);
         for _ in 0..10 {
-            assert_eq!(select_committee(&t, &prev, 42, 2, 0), first);
+            assert_eq!(
+                select_committee(&t, &prev, 42, 2, 0).expect("draw"),
+                first
+            );
         }
         // a different height draws differently (the seed moves); if it ever
         // equals the h=42 draw that is coincidence, not drift — the test
         // pins reproducibility, not novelty
-        let other = select_committee(&t, &prev, 43, 2, 0);
+        let other = select_committee(&t, &prev, 43, 2, 0).expect("draw");
         let _ = other;
     }
 
@@ -158,7 +171,7 @@ mod tests {
         let prev = [9u8; 32];
         let mut seen = std::collections::HashSet::new();
         for h in 0..512u64 {
-            for a in select_committee(&t, &prev, h, 1, 0) {
+            for a in select_committee(&t, &prev, h, 1, 0).expect("draw") {
                 seen.insert(a);
             }
         }
@@ -171,7 +184,7 @@ mod tests {
         let t = table(&[(1, 100), (2, 200), (3, 300), (4, 400), (5, 500)]);
         let prev = [3u8; 32];
         for h in 0..64u64 {
-            let c = select_committee(&t, &prev, h, 4, 0);
+            let c = select_committee(&t, &prev, h, 4, 0).expect("draw");
             assert_eq!(c.len(), 4);
             let set: std::collections::HashSet<_> = c.iter().collect();
             assert_eq!(set.len(), 4, "h={h}: committee members must be distinct");
@@ -184,7 +197,7 @@ mod tests {
         let t = table(&[(1, 1_000_000_000), (2, 999_999_999)]);
         let prev = [5u8; 32];
         for h in 0..64u64 {
-            let c = select_committee(&t, &prev, h, 2, VOUCH_MIN_STAKE_TESTNET);
+            let c = select_committee(&t, &prev, h, 2, VOUCH_MIN_STAKE_TESTNET).expect("draw");
             assert_eq!(c.len(), 1, "only the 1-tVIDI member is eligible");
             assert_eq!(c[0], addr(1));
         }
@@ -195,11 +208,11 @@ mod tests {
     fn committee_k_at_least_n_takes_everyone() {
         let t = table(&[(3, 10), (1, 20), (2, 30)]);
         let prev = [1u8; 32];
-        let c = select_committee(&t, &prev, 7, 5, 0);
+        let c = select_committee(&t, &prev, 7, 5, 0).expect("draw");
         assert_eq!(c, vec![addr(1), addr(2), addr(3)], "sorted, everyone");
         // k == n as well
         assert_eq!(
-            select_committee(&t, &prev, 7, 3, 0),
+            select_committee(&t, &prev, 7, 3, 0).expect("draw"),
             vec![addr(1), addr(2), addr(3)]
         );
     }
@@ -208,10 +221,14 @@ mod tests {
     #[test]
     fn committee_empty_registry_is_empty() {
         let t = table(&[]);
-        assert!(select_committee(&t, &[0u8; 32], 1, 2, 0).is_empty());
+        assert!(select_committee(&t, &[0u8; 32], 1, 2, 0)
+            .expect("empty registry draws empty")
+            .is_empty());
         // everyone filtered out by min_stake: same shape
         let t2 = table(&[(1, 5)]);
-        assert!(select_committee(&t2, &[0u8; 32], 1, 2, 1_000_000_000).is_empty());
+        assert!(select_committee(&t2, &[0u8; 32], 1, 2, 1_000_000_000)
+            .expect("filtered-out members draw empty")
+            .is_empty());
     }
 
     /// Weight proportion: a fixed 3:1 table over 4096 deterministic heights
@@ -224,7 +241,7 @@ mod tests {
         let n = 4096u64;
         let mut a = 0usize;
         for h in 0..n {
-            let c = select_committee(&t, &prev, h, 1, 0);
+            let c = select_committee(&t, &prev, h, 1, 0).expect("draw");
             assert_eq!(c.len(), 1);
             if c[0] == addr(1) {
                 a += 1;
@@ -253,10 +270,35 @@ mod tests {
         );
         let prev = [0x0Bu8; 32];
         for h in 0..16u64 {
-            let c = select_committee(&t, &prev, h, 2, 0);
+            let c = select_committee(&t, &prev, h, 2, 0).expect("draw");
             assert_eq!(c.len(), 2, "h={h}: draw survives a >u64::MAX total");
             let set: std::collections::HashSet<_> = c.iter().collect();
             assert_eq!(set.len(), 2);
         }
+    }
+
+    /// NC-6: min_stake = 0 with an ALL-ZERO weight table made the draw's
+    /// `r % total` a division by zero (panic). It is now a typed refusal;
+    /// the k>=n whole-table face still answers (no draw), and a mixed table
+    /// still draws (zero-weight members are simply unreachable).
+    #[test]
+    fn committee_zero_weight_table_is_a_typed_refusal() {
+        let t = table(&[(1, 0), (2, 0), (3, 0)]);
+        let err = select_committee(&t, &[0x0Cu8; 32], 5, 2, 0)
+            .expect_err("a zero-modulus draw must refuse typed");
+        assert!(
+            err.contains("total eligible weight is zero"),
+            "the refusal names the zero total: {err}"
+        );
+        // k >= n short-circuits to the whole table before any draw
+        let all = select_committee(&t, &[0x0Cu8; 32], 5, 3, 0).expect("whole table");
+        assert_eq!(all, vec![addr(1), addr(2), addr(3)]);
+        // a mixed table still draws; the zero-weight member is unreachable
+        let mixed = table(&[(1, 0), (2, 10)]);
+        for h in 0..16u64 {
+            let c = select_committee(&mixed, &[0x0Cu8; 32], h, 1, 0).expect("draw");
+            assert_eq!(c, vec![addr(2)], "only the weighted member is drawable");
+        }
+        println!("==== 单18 REPORT [nc-6-zero-weights] typed refusal, no panic ====");
     }
 }

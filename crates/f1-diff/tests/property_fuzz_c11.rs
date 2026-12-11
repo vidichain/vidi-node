@@ -709,7 +709,10 @@ fn c11_state_machine_property_fuzz() {
                     let addr = run.tab[who].addr;
                     let take = gate(&repro, "offender-slash", step, || {
                         let t1 = run.hz.slash_offender(&addr, h, "c11");
-                        let t2 = run.replay.slash_double_seal(&addr, h);
+                        let t2 = run
+                            .replay
+                            .slash_double_seal(&addr, h)
+                            .expect("replay slash overflow");
                         assert_eq!(
                             t1, t2,
                             "offender slash totals diverge main vs replay"
@@ -893,7 +896,10 @@ fn c11_state_machine_property_fuzz() {
                                 let offender = addr;
                                 gate(&repro, "doubleseal-offender-slash", step, || {
                                     let t1 = run.hz.slash_offender(&offender, h, "c11");
-                                    let t2 = run.replay.slash_double_seal(&offender, h);
+                                    let t2 = run
+                                        .replay
+                                        .slash_double_seal(&offender, h)
+                                        .expect("replay slash overflow");
                                     assert_eq!(
                                         t1, t2,
                                         "offender slash totals diverge main vs replay"

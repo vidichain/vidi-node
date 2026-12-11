@@ -132,6 +132,19 @@ pub fn tx_id(tx: &Tx) -> String {
     hex(&h.finalize())
 }
 
+/// NC-7: the checked twin of [`tx_id`]. The v0.2 face is FROZEN — `tx_id`
+/// keeps hashing a malformed sig hex as empty bytes (its shape is part of
+/// the historical audit surface) — but every ACCEPTANCE/VERIFY path uses
+/// this function: a tx whose sig is not hex is a typed refusal, never a
+/// silently different id feeding a tx_root comparison.
+pub fn tx_id_checked(tx: &Tx) -> Result<String, String> {
+    let sig = hex_to_bytes(&tx.sig).map_err(|e| format!("tx sig hex: {e}"))?;
+    let mut h = Sha256::new();
+    h.update(canonical_preimage(tx).as_bytes());
+    h.update(sig);
+    Ok(hex(&h.finalize()))
+}
+
 pub fn verify_tx_sig(tx: &Tx) -> Result<(), String> {
     let pk = hex_to_bytes(&tx.from)?;
     let sig = hex_to_bytes(&tx.sig)?;
@@ -370,5 +383,37 @@ mod tests {
         .is_err());
         assert!(addr_valid("vidi1short").is_err());
         assert!(addr_valid("").is_err());
+    }
+
+    /// NC-7: the frozen `tx_id` keeps its shape, but the checked twin used
+    /// by acceptance refuses a malformed sig hex typed instead of hashing
+    /// empty bytes. For a well-formed sig the two agree byte for byte.
+    #[test]
+    fn tx_id_checked_refuses_malformed_sig_hex() {
+        let seed = [7u8; 32];
+        let (sk, pk) = crate::keys::keypair_from_seed(&seed);
+        let mut tx = Tx {
+            kind: TxKind::Send,
+            from: hex(&pk),
+            to: hex(&[0u8; 33]),
+            amount: 1,
+            nonce: 0,
+            sig: String::new(),
+        };
+        tx.sig = hex(&crate::keys::sign_v02(&sk, canonical_preimage(&tx).as_bytes()).unwrap());
+        assert_eq!(tx_id_checked(&tx).unwrap(), tx_id(&tx), "valid ids agree");
+        for bad in ["zz".to_string(), "abc".to_string(), "0g".repeat(10)] {
+            let mut b = tx.clone();
+            b.sig = bad.into();
+            let err = tx_id_checked(&b).expect_err("malformed sig hex must refuse");
+            assert!(err.contains("tx sig hex"), "{err}");
+            // the frozen face itself is unchanged (empty-sig hash)
+            assert_eq!(tx_id(&b), {
+                let mut h = Sha256::new();
+                h.update(canonical_preimage(&b).as_bytes());
+                hex(&h.finalize())
+            });
+        }
+        println!("==== 单18 REPORT [nc-7-tx-id] checked twin typed, frozen face intact ====");
     }
 }

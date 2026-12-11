@@ -1391,6 +1391,36 @@ fn convert_ledger(target: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// 34zA2 R-3: the first offset after `from` where a COMPLETE VLDG record
+/// decodes, if any. A "truncated" decode error is only a torn FINAL record
+/// when NO complete record follows it; a flipped length field in a MID-FILE
+/// record asks for more bytes than remain (the same error text) while the
+/// later records are intact. This scan distinguishes the two structurally
+/// instead of trusting the error text, so mid-file corruption stays
+/// fail-closed instead of being silently truncated as a "tail". Bounded:
+/// more candidates than the cap is itself refused (never an unbounded scan).
+const MAX_RECORD_CANDIDATES: usize = 1024;
+fn find_complete_record_after(raw: &[u8], from: usize) -> Result<Option<usize>, String> {
+    let mut candidates = 0usize;
+    let mut i = from;
+    while i + 4 <= raw.len() {
+        if raw[i..i + 4] == tnet_core::ledger_vldg::LEDGER_MAGIC {
+            candidates += 1;
+            if candidates > MAX_RECORD_CANDIDATES {
+                return Err(format!(
+                    "more than {MAX_RECORD_CANDIDATES} VLDG-magic candidates after byte \
+                     {from} — refusing to guess (fail-closed)"
+                ));
+            }
+            if tnet_core::ledger_vldg::decode_record(&raw[i..]).is_ok() {
+                return Ok(Some(i));
+            }
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
 fn load_chain(data: &Path, mode: Mode) -> Chain {
     // batch 34f: sweep marker crash-residue on EVERY boot path (ledger,
     // marker, empty) — placed first so no branch can skip it
@@ -1443,7 +1473,23 @@ fn load_chain(data: &Path, mode: Mode) -> Chain {
             }
             Err(e) => {
                 if e.contains("truncated") {
-                    torn_tail = Some((off, e));
+                    // R-3: a "truncated" error is only a torn FINAL record
+                    // when nothing complete follows it. If a full record
+                    // decodes later (a flipped length field made this one
+                    // LOOK truncated), that is mid-file corruption — panic
+                    // fail-closed rather than silently truncating the
+                    // intact records after it.
+                    match find_complete_record_after(&raw, (off as usize) + 1) {
+                        Ok(Some(next)) => panic!(
+                            "ledger record at byte {off} failed: {e}, but a complete record \
+                             decodes at byte {next} — a mid-file failure is fail-closed (the \
+                             crash window only ever covers the final record)"
+                        ),
+                        Ok(None) => torn_tail = Some((off, e)),
+                        Err(why) => panic!(
+                            "ledger record at byte {off} failed: {e}; {why}"
+                        ),
+                    }
                 } else {
                     panic!(
                         "ledger record at byte {off} failed: {e} (a mid-file failure is fail-closed — the crash window only ever covers the final record)"
@@ -2940,7 +2986,7 @@ fn replay_row(
     // not leave the confiscation in the prefix state.
     let mut proj = c.state.clone();
     for off in &offenders {
-        proj.slash_double_seal(off, block.header.height);
+        proj.slash_double_seal(off, block.header.height)?;
     }
     // batch 34i M2b: the fee schedule rides the boot replay too — the same
     // header is rejected live AND at restart (a pre-activation data dir
@@ -3636,7 +3682,7 @@ fn state_transition(
     // §4.3: slash offenders BEFORE advancing (zeroed balances are then credited
     // only by surviving releases — deterministic for every implementation)
     for off in offenders {
-        let burned = proj.slash_double_seal(off, b.header.height);
+        let burned = proj.slash_double_seal(off, b.header.height)?;
         // N-1 (batch 11): the CROSS-BLOCK confiscation was silent on this
         // path — only the in-block evidence path logged. One line per event,
         // matching the in-block face; the replay path keeps its own separate
@@ -3710,14 +3756,22 @@ fn observe_participation_with(c: &mut Chain, b: &BlockV03, vouch_active: bool) {
         return;
     }
     let h = b.header.height;
-    // (1) this height's expected committee, off the pre-block view
-    let committee = select_committee(
+    // (1) this height's expected committee, off the pre-block view. NC-6:
+    // the draw can refuse typed (a zero-modulus table); this face is
+    // advisory, so it skips the height loudly instead of panicking.
+    let committee = match select_committee(
         &c.state.locked,
         &c.tip_hash(),
         h,
         VOUCH_K_TESTNET,
         VOUCH_MIN_STAKE_TESTNET,
-    );
+    ) {
+        Ok(committee) => committee,
+        Err(e) => {
+            eprintln!("vidid-genesis: committee draw skipped at h={h}: {e}");
+            return;
+        }
+    };
     for a in &committee {
         let p = c.vouch_participation.entry(*a).or_default();
         p.expected = p.expected.saturating_add(1);
@@ -11745,15 +11799,15 @@ mod e5_status_tests {
         a[1] = 0xB2;
         st.balances.insert(a, 5_000);
         st.locked.insert(a, 0);
-        assert_eq!(st.slash_double_seal(&a, 10), 5_000);
+        assert_eq!(st.slash_double_seal(&a, 10).unwrap(), 5_000);
         assert_eq!(slashing_counters(&st), (1, 5_000));
         // idempotent per height: the same event re-recorded moves nothing
-        assert_eq!(st.slash_double_seal(&a, 10), 0);
+        assert_eq!(st.slash_double_seal(&a, 10).unwrap(), 0);
         assert_eq!(slashing_counters(&st), (1, 5_000));
         // a second event at a new height REPLACES the address's row (latest
         // confiscation wins — the documented recorded-state semantics)
         st.balances.insert(a, 700);
-        assert_eq!(st.slash_double_seal(&a, 11), 700);
+        assert_eq!(st.slash_double_seal(&a, 11).unwrap(), 700);
         assert_eq!(slashing_counters(&st), (1, 700));
         // the OTHER reason map adds its own row (vidi-verify counts both maps)
         st.slashed.insert(a, (123, 12));

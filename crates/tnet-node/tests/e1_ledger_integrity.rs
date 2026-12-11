@@ -424,7 +424,53 @@ fn e1_ledger_torn_tail_index_refusal_and_self_heal() {
         "e1: the panic must name the checksum failure: {combined}"
     );
 
+    // (c) R-3: a flipped LENGTH field inside a MID-FILE record. Its decode
+    // fails "truncated" — the same text a torn FINAL record produces — but
+    // the later records are intact. Classification must be structural (a
+    // complete record follows), so the boot panics fail-closed instead of
+    // silently truncating the good tail as a "torn record".
+    let dir4 = unique_temp_dir("midlen");
+    fs::create_dir_all(&dir4).unwrap();
+    let mut record_offsets: Vec<usize> = Vec::new();
+    {
+        let mut o = 0usize;
+        while o < good_ledger.len() {
+            record_offsets.push(o);
+            let (_, used) = ledger_vldg::decode_record(&good_ledger[o..]).expect("records decode");
+            o += used;
+        }
+    }
+    assert!(record_offsets.len() >= 3, "need a middle record to corrupt");
+    let mut lenflip = good_ledger.clone();
+    let mid_off = record_offsets[1];
+    lenflip[mid_off + 6..mid_off + 14].copy_from_slice(&(u64::MAX / 2).to_le_bytes());
+    fs::write(ledger_of(&dir4), &lenflip).unwrap();
+    let mut args4 = args.clone();
+    for i in 0..args4.len() - 1 {
+        if args4[i] == "--data" {
+            args4[i + 1] = dir4.to_string_lossy().into_owned();
+        }
+    }
+    let (ok, out5, err5) = spawn_refused(exe, &args4, &dir4, "midlen");
+    assert!(!ok, "e1: a mid-file flipped length must refuse to start (stdout: {out5})");
+    let combined = format!("{out5}{err5}");
+    assert!(
+        combined.contains("a mid-file failure is fail-closed")
+            && combined.contains("a complete record decodes at byte"),
+        "e1: the R-3 structural refusal must name the following complete record: {combined}"
+    );
+    assert!(
+        !combined.contains("LEDGER TAIL QUARANTINE"),
+        "e1: mid-file corruption must not be misread as a torn tail: {combined}"
+    );
+    assert_eq!(
+        fs::read(ledger_of(&dir4)).expect("ledger readable"),
+        lenflip,
+        "e1: a refused boot must leave the ledger bytes untouched"
+    );
+
     fs::remove_dir_all(&dir).ok();
     fs::remove_dir_all(&dir2).ok();
     fs::remove_dir_all(&dir3).ok();
+    fs::remove_dir_all(&dir4).ok();
 }
