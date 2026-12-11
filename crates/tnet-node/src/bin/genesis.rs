@@ -1,4 +1,4 @@
-//! vidid-genesis — v0.3 testnet node (genesis plan A3b, 2026-11-17).
+//! vidid-genesis — v0.3 testnet node (genesis plan of 2026-11-17).
 //!
 //! Modes (all explicit — the has-peers heuristic is GONE):
 //! - `--mode ordering`: THE acceptance authority. Validates (cheap layer + GPU
@@ -8,11 +8,11 @@
 //! - `--mode follower`: never accepts Hits from the network, never originates a
 //!   Blk. Syncs from its single ordering peer. A local miner hit is forwarded;
 //!   only when the ordering peer is unreachable does the hit degrade to a local
-//!   acceptance (charter §4 ruling A), reconciled by the authority override on
+//!   acceptance per the charter ruling, reconciled by the authority override on
 //!   reconnect.
 //! - `--mode solo`: an ordering point that refuses peers entirely.
 //! - `--mode archive`: ordering with explicit full retention (loud startup log).
-//! - `--mode pruned`: the lossy retention profile (34z-18) — checkpoint-cadence
+//! - `--mode pruned`: the lossy retention profile — checkpoint-cadence
 //!   body compaction past a 128-block retention window, a rolling snapshot
 //!   marker, fail-closed boot (a pruned ledger requires its marker) and typed
 //!   pruned faces on body requests. Archive stays the full profile; the pruned
@@ -24,7 +24,7 @@
 //! Hello = varint(chain_id)+u8(wire ver)+u8(role), chain_id/wire mismatch
 //! disconnects (never a silent downgrade).
 //!
-//! The v0.2 dev binary (`vidid-test`) was retired in batch 34c (2026-11-20);
+//! The v0.2 dev binary (`vidid-test`) was retired (2026-11-20);
 //! frozen-chain audit lives in vidi-verify/vidi-scan/vidi-index over the
 //! frozen tnet-core library faces (tx/stake/validate/wire).
 
@@ -37,11 +37,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-// batch 34a: chunked-snapshot staging hashes parts against the transfer
+// Chunked-snapshot staging hashes parts against the transfer
 // manifest (transport layer only — consensus bytes stay in tnet-core).
 use sha2::{Digest, Sha256};
 
-// D2/E7 (second batch, 2026-11-18): module-first files wired into the bin.
+// Second wave (2026-11-18): module-first files wired into the bin.
 // stateproof: read-only per-account state proofs ({"stateproof"} verb);
 // limits: pure resource-limit primitives (rpc accept cap, line size, submit
 // rate, hit clock-skew observation). Both live one level up from src/bin/.
@@ -53,10 +53,10 @@ mod snapshot;
 mod cone;
 #[path = "../header_relay.rs"]
 mod header_relay;
-// E6 wave1 (34zW35): gossip-plane TLS 1.3 + pinned peers
+// Gossip-plane TLS 1.3 + pinned peers
 #[path = "../transport_tls.rs"]
 mod transport_tls;
-// E6 wave2 (34zW35 §2.2): DNS seed TXT bootstrap + eclipse defenses
+// DNS seed TXT bootstrap + eclipse defenses
 #[path = "../dns_seed.rs"]
 mod dns_seed;
 #[path = "../vouch_buffer.rs"]
@@ -67,37 +67,37 @@ mod limits;
 // registration — pure, shared with the integration tests via this wiring.
 #[path = "../first_spend.rs"]
 mod first_spend;
-/// Fleet test helpers (the batch14 binding fleet). Declared at the crate
+/// Fleet test helpers (the binding fleet). Declared at the crate
 /// root FILE so the #[path] resolves against a real on-disk directory: a
 /// `#[path]` inside an INLINE module resolves against rustc's synthetic
 /// `src/bin/<mod>/` directory, which does not exist on disk — Linux rustc
 /// walks the literal OS path and fails on the first missing component
 /// (Windows rustc tolerates THAT case, but the root-level path must still
-/// be a real climb: src/bin/ → ../../ = crates/tnet-node/. Found by the
-/// first 221 fleet build, 2026-11-30).
+/// be a real climb: src/bin/ → ../../ = crates/tnet-node/. Found in the
+/// first fleet build, 2026-11-30).
 #[cfg(test)]
 #[path = "../../tests/common/mod.rs"]
 mod fleet;
 
-/// E7: submit-verb rate limiter, per peer IP (120/min — a spam backstop,
+/// Submit-verb rate limiter, per peer IP (120/min — a spam backstop,
 /// generous against honest use).
 static SUBMIT_RATE: std::sync::OnceLock<Mutex<limits::RateLimiter>> = std::sync::OnceLock::new();
 
-/// P1-3 (batch 13): gossip MSG_TXS rate limiter, per peer IP (120/min — the
+/// Gossip MSG_TXS rate limiter, per peer IP (120/min — the
 /// same magnitude as the rpc submit backstop). The rpc face is capped by
 /// SUBMIT_RATE; the raw gossip wire is not, so a flood that skips the rpc
 /// entirely would otherwise hit admit_tx_locked — and with it the chain
 /// lock — once per frame, unbounded.
 static GOSSIP_TXS_RATE: std::sync::OnceLock<Mutex<limits::RateLimiter>> = std::sync::OnceLock::new();
 
-/// P1-3: one gossip MSG_TXS admission against the per-peer-ip window cap.
+/// One gossip MSG_TXS admission against the per-peer-ip window cap.
 /// False = over cap: the caller answers a typed NAK, scores the peer, and
 /// the frame never reaches the admission gate (or the chain lock).
 fn gossip_txs_rate_admit(peer: SocketAddr) -> bool {
     gossip_txs_rate_admit_key(peer.ip().to_string().as_bytes())
 }
 
-/// P1-3: the same gate over an explicit key (the follower's single uplink
+/// The same gate over an explicit key (the follower's single uplink
 /// channel keys on a fixed tag — one connection, so the window cap there is
 /// a per-connection cap by construction).
 fn gossip_txs_rate_admit_key(key: &[u8]) -> bool {
@@ -109,21 +109,21 @@ fn gossip_txs_rate_admit_key(key: &[u8]) -> bool {
         .admit(now, key)
 }
 
-/// 34u-2b-i: gossip MSG_VOUCH rate limiter, per peer IP (120/min — the same
+/// Gossip MSG_VOUCH rate limiter, per peer IP (120/min — the same
 /// magnitude as the MSG_TXS backstop; at 4,692 B/frame that is ~564 KB/min
 /// per peer). Every admitted frame takes the chain lock (verify + buffer),
 /// so the raw wire must be capped before it gets there.
 static GOSSIP_VOUCH_RATE: std::sync::OnceLock<Mutex<limits::RateLimiter>> =
     std::sync::OnceLock::new();
 
-/// 34u-2b-i: one gossip MSG_VOUCH admission against the per-peer-ip window
+/// One gossip MSG_VOUCH admission against the per-peer-ip window
 /// cap. False = over cap: the caller answers a typed NAK, scores the peer
 /// (VouchRateExcess), and the frame never reaches the verify/buffer gate.
 fn gossip_vouch_rate_admit(peer: SocketAddr) -> bool {
     gossip_vouch_rate_admit_key(peer.ip().to_string().as_bytes())
 }
 
-/// 34u-2b-i: the same gate over an explicit key (the follower's single
+/// The same gate over an explicit key (the follower's single
 /// uplink channel keys on a fixed tag — one connection, so the window cap
 /// there is a per-connection cap by construction).
 fn gossip_vouch_rate_admit_key(key: &[u8]) -> bool {
@@ -135,7 +135,7 @@ fn gossip_vouch_rate_admit_key(key: &[u8]) -> bool {
         .admit(now, key)
 }
 
-// P2-7 (batch 13, B lane): the {"snapshot"} / {"cone"} verbs replay the whole
+// The {"snapshot"} / {"cone"} verbs replay the whole
 // chain under the chain lock, so each carries (a) its own per-peer-IP E7 rate
 // limiter (60/min — a spam backstop, generous against honest sync traffic and
 // far above the live fuzz corpora) and (b) a strictly-keyed result cache. A
@@ -153,7 +153,7 @@ static SNAPSHOT_CACHE: std::sync::OnceLock<Mutex<Vec<(HeavyCacheKey, serde_json:
 static CONE_CACHE: std::sync::OnceLock<Mutex<Vec<(HeavyCacheKey, serde_json::Value)>>> =
     std::sync::OnceLock::new();
 
-/// P2-7: cache probe for the heavy read verbs. Strict equality on the whole
+/// Cache probe for the heavy read verbs. Strict equality on the whole
 /// key; the cache mutex is a leaf lock (taken only here, never around
 /// anything that takes the chain lock back).
 fn heavy_cache_get(
@@ -164,7 +164,7 @@ fn heavy_cache_get(
     g.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
 }
 
-/// P2-7: cache insert (bounded, oldest evicted; an equal key refreshes).
+/// Cache insert (bounded, oldest evicted; an equal key refreshes).
 fn heavy_cache_put(
     cache: &std::sync::OnceLock<Mutex<Vec<(HeavyCacheKey, serde_json::Value)>>>,
     key: HeavyCacheKey,
@@ -182,7 +182,7 @@ fn heavy_cache_put(
     g.push((key, value));
 }
 
-/// P2-7: injective byte encoding of PARSED cone queries for the cache key —
+/// Injective byte encoding of PARSED cone queries for the cache key —
 /// per query: addr (33B) || field tag (1B) || field payload (u64 LE). Two
 /// different parsed query sets can never collide into one key.
 fn cone_queries_cache_key(queries: &[cone::ConeQuery]) -> Vec<u8> {
@@ -239,7 +239,7 @@ use tnet_core::wire_bin::{
 #[path = "../logrotate.rs"]
 mod logrotate;
 
-// E4/E5 module surface (batch 6): peer scoring + node metrics. Same pattern
+// Module surface: peer scoring + node metrics. Same pattern
 // as logrotate: src/-level files anchored by an explicit path attribute
 // (autobins=false keeps them from ever being discovered as targets).
 #[path = "../peer_score.rs"]
@@ -250,7 +250,7 @@ mod metrics;
 const MAX_LEDGER_TXS: usize = MAX_TXS;
 const CONN_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// V2-1/V2-2 (2026-11-18): the hit channel emits `{"hitp":...}` progress
+/// Hit-channel heartbeat (2026-11-18): the hit channel emits `{"hitp":...}` progress
 /// lines while the acceptance chain (GPU verify delegation) runs, so the
 /// miner's reply wait can tell "verifying" from "connection lost". Off by
 /// default (`TN_HIT_HEARTBEAT=1` at the deploy window) — an old miner reads
@@ -258,7 +258,7 @@ const CONN_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// miner upgrade consumes it and re-arms its quiet deadline.
 const HIT_HEARTBEAT_SECS: Duration = Duration::from_secs(5);
 
-/// V2-2/V2-3 (2026-11-18): the verify-delegation answer is read as a LINE
+/// Verify-delegation line loop (2026-11-18): the verify-delegation answer is read as a LINE
 /// LOOP — `{"vrb":...}` heartbeats re-arm the quiet deadline, the `{"vr":...}`
 /// answer returns, silence longer than TN_VERIFY_QUIET_SECS (default below)
 /// is a Transport error and walks the endpoint chain. The default must cover
@@ -273,32 +273,31 @@ const MAX_CONNECTIONS: usize = 16;
 /// Max blocks carried in one BLKS answer.
 const SYNC_WINDOW: u64 = 64;
 const MEMPOOL_CAP: usize = 4096;
-/// 34z-16: runtime WAL compaction knob — the mempool.wal size above which
+/// Runtime WAL compaction knob — the mempool.wal size above which
 /// the block-commit path compacts the WAL down to its live set (the same
 /// atomic rewrite the boot replay has always done). User-adjustable knob,
-/// recommended default from the 34z-13 survey (§3 option c, §4 open
-/// question 2); node-local disk hygiene only, never a consensus input.
+/// recommended default from the compaction survey; node-local disk hygiene
+/// only, never a consensus input.
 const WAL_COMPACT_CAP_BYTES: u64 = 64 * 1024 * 1024;
-/// 34z-16 hysteresis: after a compaction ATTEMPT (success or failure), no
+/// Compaction hysteresis: after a compaction ATTEMPT (success or failure), no
 /// further attempt until the file has grown this far past the size seen at
-/// that attempt (cap/2, same 34z-13 provenance as the cap). Without it, a
+/// that attempt (cap/2, same survey provenance as the cap). Without it, a
 /// live set that itself sits near the cap would re-compact — and on failure
 /// re-log — every single block.
 const WAL_COMPACT_HYSTERESIS_BYTES: u64 = WAL_COMPACT_CAP_BYTES / 2;
 
-/// 34z-18 pruned retention knobs (34z-11 design page §2.3; dispatcher-picked
-/// defaults, user-tunable like the WAL compaction cap above). The checkpoint-
+/// Pruned retention knobs (defaults picked from the design notes,
+/// user-tunable like the WAL compaction cap above). The checkpoint-
 /// cadence compaction fires only when the prunable body bytes reach the max
 /// of an absolute floor and a fraction of the current ledger file (integer
 /// num/den arithmetic — no floats on any consensus-adjacent path).
-/// Source: 34z-11 §2.3 threshold `max(4 MiB, 25% file)`.
+/// Threshold: `max(4 MiB, 25% file)`.
 const PRUNED_COMPACT_MIN_BYTES: u64 = 4 * 1024 * 1024;
 const PRUNED_COMPACT_MIN_FRACTION_NUM: u64 = 1;
 const PRUNED_COMPACT_MIN_FRACTION_DEN: u64 = 4;
-/// 34z-18: the disk retention window — records above tip−W stay FULL, records
+/// The disk retention window — records above tip−W stay FULL, records
 /// below it become head-only at the checkpoint-cadence compaction. Pinned to
-/// the RAM tail window (one window, one beat — the 34z-11 open-question-1
-/// recommendation the dispatcher adopted): every in-RAM consumer looks back
+/// the RAM tail window (one window, one beat): every in-RAM consumer looks back
 /// at most TAIL_WINDOW heights, so a body decode through a ledger offset can
 /// never cross a head-only record. The compile-time dominance assert on
 /// TAIL_WINDOW rides on this identity.
@@ -418,7 +417,7 @@ impl Mode {
     }
 }
 
-/// The tail-body decode window (34z-10): the last TAIL_WINDOW committed
+/// The tail-body decode window: the last TAIL_WINDOW committed
 /// block faces ride in RAM so the template/vouch/BLKS/tail-catch-up faces
 /// never touch the disk. Beyond the window, bodies are decoded on demand
 /// through the ledger offset (append-only — offsets never move). The
@@ -436,7 +435,7 @@ const _: () = assert!(
     "TAIL_WINDOW must dominate every in-RAM body lookback (vouch +2, BLKS window)"
 );
 
-/// One accepted block, HEAD-ONLY in RAM (34z-10): the header, its hash, the
+/// One accepted block, HEAD-ONLY in RAM: the header, its hash, the
 /// honest gpu flag, the block's byte offset in the ledger record file (the
 /// on-demand body-read face — append-only, offsets never move), and the
 /// body weight the fee schedule steps on (stamped at commit from the block
@@ -449,7 +448,7 @@ struct Row {
     gpu_verified: bool,
     ledger_offset: u64,
     body_weight: u64,
-    /// 34z-18: the block's body bytes are NOT on this node (the ledger
+    /// The block's body bytes are NOT on this node (the ledger
     /// record was compacted to head-only). The header/hash remain the full
     /// commitment; body requests get the typed pruned face.
     head_only: bool,
@@ -458,20 +457,20 @@ struct Row {
 struct Chain {
     rows: Vec<Row>,
     hashes: Vec<[u8; 32]>,
-    /// 34z-10: the tail body cache — the last TAIL_WINDOW committed faces
+    /// The tail body cache — the last TAIL_WINDOW committed faces
     /// (height, canonical face bytes). Bounded constant, never grows with
     /// chain length; beyond-window faces decode on demand through the row's
     /// ledger offset.
     body_cache: std::collections::VecDeque<(u64, Vec<u8>)>,
     state: StateV03,
     mempool: Vec<TxV03>,
-    /// 34u-2a: the bounded, verified vouch receive buffer behind the
+    /// The bounded, verified vouch receive buffer behind the
     /// `{"vouch"}` RPC. Node-local runtime cache — NOT consensus state:
-    /// nothing reads it until 34u-2b wires template feeding, and pruning is
+    /// nothing reads it until template feeding wires in, and pruning is
     /// advisory (an entry past TTL is dead weight, never a correctness
     /// input). Verified-before-stored by `check_vouch_one`; bounded by cap.
     vouch_buffer: vouch_buffer::VouchBuffer,
-    /// P1-3 (batch 13): incremental tx_id index over `mempool`. Admission
+    /// Incremental tx_id index over `mempool`. Admission
     /// dedupe used to rescan the whole pool (one body re-encode + hash per
     /// pooled tx per submit, O(pool) under the chain lock). Maintained at
     /// EVERY pool mutation site: insert (admission), remove (template
@@ -479,48 +478,48 @@ struct Chain {
     /// Pure cache — the pool vec stays authoritative; the index is exact at
     /// every point any read path touches it.
     mempool_ids: HashSet<[u8; 32]>,
-    /// D1: Some(h) once a state snapshot was installed at checkpoint h
-    /// (fast-sync) or a pruned boot joined through its marker. Since 34z-24
-    /// this flag no longer blanket-refuses continuing blocks: acceptance is
+    /// Some(h) once a state snapshot was installed at checkpoint h
+    /// (fast-sync) or a pruned boot joined through its marker. This flag no
+    /// longer blanket-refuses continuing blocks: acceptance is
     /// gated by the constructive discriminator instead (the retarget epoch
     /// history must be held — see the accept_phase1_with gate), so a
     /// marker-booted pruned node (every row on disk) accepts and mines,
     /// while a tail-only replica (rows start at the snapshot checkpoint+1)
-    /// still refuses. Since 34z-28 a CAUGHT-UP replica (the tail aligned
+    /// still refuses. A CAUGHT-UP replica (the tail aligned
     /// with the ordering's announced tip across CATCHUP_TIP_CONFIRMATIONS
     /// TIP exchanges — see Chain::catchup) is promoted: the discriminator
     /// applies the anchor-coverage semantics (boundaries at or below the
     /// pinned snapshot anchor covered by the anchor binding, above it held
     /// rows) and the schedule comes from the anchored splice. Block
-    /// catch-up past a replica's snapshot remains header-relay work (D4).
+    /// catch-up past a replica's snapshot remains header-relay work.
     snapshot_at: Option<u64>,
-    /// D4+D1 glue: the checkpoint header facts (height/hash/ts/bits) the
+    /// Checkpoint glue: the header facts (height/hash/ts/bits) the
     /// tail catch-up binds to — supplied by the serving node's {"snapshot"}
     /// response (it holds the row) and pinned into the marker at install, so
     /// every boot re-binds the tail identically. The anchor is as trusted as
     /// the envelope itself: both arrive in one fetch from one source (the
     /// honest non-checkpoint boundary — no extra trust is invented here).
     snapshot_anchor: Option<SnapshotAnchor>,
-    /// Batch 34i M2a: the fee-schedule carry-in for a SNAPSHOT-booted chain —
+    /// The fee-schedule carry-in for a SNAPSHOT-booted chain —
     /// the anchor face's header.base_fee and its body weight (the anchor face
     /// is an empty-body carrier, so the weight is 0 today, recorded for
     /// forward compatibility). Zero on ledger-booted chains: the schedule
     /// check reads the last retained row instead. FEES_ACTIVE=false keeps
-    /// both dormant until M2b.
+    /// both dormant until the fee era goes live.
     fee_prev_base: u64,
     fee_prev_weight: u64,
-    /// Batch 34k M2 (34g §2, D-g2): hash → height over the HELD rows — the
+    /// Hash → height over the HELD rows — the
     /// pure in-memory cache behind {"block":{"hash":…}}. Rebuilt at boot by
     /// the ledger replay (replay_row), kept exact at the only live row
     /// insertion site (commit_row); a reorg rebuilds the whole chain through
     /// load_chain, so rolled-back hashes drop out with their rows. Never
-    /// persisted (the .idx philosophy: pure cache, boot-time rebuild —
-    /// D-g2 ruling) and it indexes only rows this node HOLDS: a
+    /// persisted (the .idx philosophy: pure cache, boot-time rebuild) and it
+    /// indexes only rows this node HOLDS: a
     /// snapshot-booted chain does not map its anchor (the anchor is not a
     /// held row; below-horizon by-height queries already answer the typed
     /// miss, and the by-hash face stays consistent with that).
     hash_to_height: HashMap<[u8; 32], u64>,
-    /// 34j-C1c: node-local vouch participation observation — NOT consensus
+    /// Node-local vouch participation observation — NOT consensus
     /// state, never enters StateV03/state_root. Committee selection is
     /// client/relay policy (committee.rs): the chain cannot judge "who owed a
     /// vouch", so this is a LOCAL quality signal for ops only. At each live
@@ -537,7 +536,7 @@ struct Chain {
     /// here is dead while `vouches_active_at` is false (shipped height None).
     expected_committees: BTreeMap<u64, Vec<[u8; 33]>>,
     vouch_participation: BTreeMap<[u8; 33], Participation>,
-    /// 34z-37 (pack report): node-local record of the running-pack digest each
+    /// Pack report: node-local record of the running-pack digest each
     /// miner CLAIMS, keyed by address — pure observation, the same cache
     /// philosophy as [`Chain::vouch_participation`]: not consensus state,
     /// never enters StateV03/state_root, not rebuilt by ledger replay, fresh
@@ -549,27 +548,27 @@ struct Chain {
     /// verified the miner actually RUNS the claimed pack). Bounded:
     /// least-recently-seen evicts past [`PACK_REPORT_CAP`].
     pack_reports: BTreeMap<[u8; 33], PackReport>,
-    /// 34z-18: this node runs the pruned retention profile — bodies outside
+    /// This node runs the pruned retention profile — bodies outside
     /// the tail window are dropped at checkpoint cadence, a rolling snapshot
     /// marker is maintained, and boot requires that marker (head-only
     /// prefixes cannot replay from genesis). Set once at boot from the mode;
     /// every pruned-only behavior gates on it, the archive paths never see
     /// it true.
     pruned: bool,
-    /// 34z-18 (D-g4): the earliest FULL-record height — every block below it
+    /// The earliest FULL-record height — every block below it
     /// is head-only on this node. `1` on a fresh history (nothing pruned
     /// yet); `0` is the archive-only init value and unreachable after a
     /// pruned boot. Surfaced as the additive `status.pruned_before` key;
     /// never a consensus input.
     pruned_before: u64,
-    /// 34z-18: running total of body bytes that compaction WOULD drop if it
+    /// Running total of body bytes that compaction WOULD drop if it
     /// ran now (per-full-record saving = face len − header face len,
     /// accumulated at boot over the ledger walk and on the commit path by
-    /// the 34z-24 lagging counter — see `prunable_pending`; decremented
+    /// the lagging commit-path counter — see `prunable_pending`; decremented
     /// exactly during a compaction rewrite). The compaction threshold knob
     /// reads this — zero content scans on the hot path.
     prunable_body_bytes: u64,
-    /// 34z-24: the lagging-commit accumulator. The body cache holds exactly
+    /// The lagging-commit accumulator. The body cache holds exactly
     /// TAIL_WINDOW faces, so the record a commit pops sits AT the cut
     /// (h == tip−128) and the boot-time predicate (`h < cut`) excludes it;
     /// counting a pop immediately would diverge from the boot walk by one
@@ -582,7 +581,7 @@ struct Chain {
     /// first compaction); `Some` therefore means "the next commit will fold
     /// this" on both paths, and only ever occurs on a pruned chain.
     prunable_pending: Option<(u64, u64)>,
-    /// 34z-28: fast-sync replica promotion state — pure in-memory node-local
+    /// Fast-sync replica promotion state — pure in-memory node-local
     /// observation, the same cache philosophy as the tables below: never
     /// persisted, fresh at every boot (a restart clears the flag and the TIP
     /// cadence re-judges within one confirmation window; until then the
@@ -590,13 +589,13 @@ struct Chain {
     catchup: CatchupState,
 }
 
-/// 34z-28: the replica-side catch-up promotion tracker (see
+/// The replica-side catch-up promotion tracker (see
 /// [`Chain::catchup`]). CATCHUP_TIP_CONFIRMATIONS = the consecutive
 /// same-tip TIP-exchange confirmations required before the anchor-coverage
 /// semantics engage — a named constant, never a scattered magic number.
 const CATCHUP_TIP_CONFIRMATIONS: u32 = 2;
 
-/// 34z-28 ②: the caught-up promotion state of a fast-sync replica. The
+/// The caught-up promotion state of a fast-sync replica. The
 /// completion contract: the held tail equals the ordering's announced tip
 /// (pagination converged), every checkpoint-root assertion on the way
 /// passed — that one is STRUCTURAL, catchup_apply exits the process on any
@@ -627,7 +626,7 @@ struct SnapshotAnchor {
     bits: u8,
 }
 
-/// 34j-C1c: per-address observed vouch participation (see
+/// Per-address observed vouch participation (see
 /// [`Chain::vouch_participation`]). `missed` = expected − vouched is derived
 /// at display and never stored.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -643,19 +642,19 @@ struct Participation {
     last_height: u64,
 }
 
-/// 34j-C1c: the participation table's address cap — the bound that keeps the
+/// The participation table's address cap — the bound that keeps the
 /// observation O(1) in memory even under pathological stake churn (entries
 /// are only ever created by committee draws, but churning stakers could
 /// otherwise grow the map without limit). At cap, the least-recently-active
 /// rows evict (see [`Participation::last_height`]).
 const VOUCH_PARTICIPATION_CAP: usize = 4096;
 
-/// 34z-37 (pack report): one address's self-reported running-pack claim (see
+/// Pack report: one address's self-reported running-pack claim (see
 /// [`Chain::pack_reports`]). `first_seen_h` is the row's birth height (the
 /// first attributable claim from this address) and never moves; a CHANGED
 /// digest (the miner swapped packs) replaces the claim and only `last_seen_h`
 /// moves — staleness reads off `last_seen_h` at display, nothing more is
-/// stored (the 34j-C1c rule: derive at display, store the minimum).
+/// stored (the rule: derive at display, store the minimum).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PackReport {
     /// the 64-hex wq digest of the pack the miner claims to run (the signed
@@ -669,7 +668,7 @@ struct PackReport {
     last_seen_h: u64,
 }
 
-/// 34z-37: the pack-report table's address cap — the same bound philosophy
+/// The pack-report table's address cap — the same bound philosophy
 /// as [`VOUCH_PARTICIPATION_CAP`] (entries are only ever created by
 /// attributable verify responses, but a churning fleet could otherwise grow
 /// the map without limit). At cap, the least-recently-seen rows evict (ties
@@ -680,7 +679,7 @@ impl Chain {
     /// Tip height read off the last held block's own header — NOT the row
     /// count. For a full chain the two coincide (rows start at height 1);
     /// for a fast-sync replica the rows start at the snapshot checkpoint+1,
-    /// so only the header carries the truth (D4 catch-up).
+    /// so only the header carries the truth (header-relay catch-up).
     fn tip_height(&self) -> u64 {
         match self.rows.last() {
             Some(r) => r.header.height,
@@ -700,7 +699,7 @@ impl Chain {
     fn anchor(&self) -> [u8; 32] {
         genesis_anchor().unwrap_or([0u8; 32])
     }
-    /// Batch 34k M2: the by-hash face of the block index (pure cache read;
+    /// The by-hash face of the block index (pure cache read;
     /// only hashes of HELD rows can hit — see the field doc).
     fn height_of_hash(&self, hash: &[u8; 32]) -> Option<u64> {
         self.hash_to_height.get(hash).copied()
@@ -712,23 +711,23 @@ impl Chain {
 /// faithfulness: releases + double-seal slashes are recomputed identically).
 struct ChainView<'a> {
     anchor: [u8; 32],
-    // 34z-26: the `hashes` mirror was removed — its only consumers (the
-    // seal-lookup closures) now read rows' own hashes with a derived base
-    // (24 OPEN①); rows are the self-describing single source.
+    // The `hashes` mirror was removed — its only consumers (the
+    // seal-lookup closures) now read rows' own hashes with a derived base;
+    // rows are the self-describing single source.
     rows: &'a [Row],
     pubkeys: &'a BTreeMap<[u8; 33], Vec<u8>>,
     sealed_ranges: &'a BTreeMap<[u8; 33], Vec<SealedRange>>,
     /// outstanding escrow entries per miner — the anchored below-horizon
     /// recount basis on a fast-sync replica (checkpoint state_root covers it)
     escrow: &'a BTreeMap<[u8; 33], Vec<(u64, u64)>>,
-    /// D1 fast-sync row horizon (0 = full chain): heights <= horizon are not
+    /// Fast-sync row horizon (0 = full chain): heights <= horizon are not
     /// held as rows. On a replica hashes[0] is the checkpoint anchor hash and
     /// rows[i] is height horizon+1+i, so the seal closures map heights through
     /// the horizon; on a full chain the historical absolute indexing applies.
     horizon: u64,
 }
 
-/// The v0.3 ledger: append-only VLDG binary records (batch 34z-9 — the A3
+/// The v0.3 ledger: append-only VLDG binary records (the interim JSONL
 /// interim JSONL face is gone from the node; one-time conversion via
 /// `--convert-ledger`, and the auditor still reads historical JSONL
 /// archives through tnet-core's `ledger_vldg::decode_v03_jsonl_row`). One
@@ -770,10 +769,10 @@ struct WalInner {
     /// writes and keeps tombstones targeted (never a del for an id the WAL
     /// does not hold).
     live: HashSet<String>,
-    /// Batch 34b: successful wal fsyncs since construction — the fsync-count
+    /// Successful wal fsyncs since construction — the fsync-count
     /// test hook (one group write = one fsync) and cheap observability.
     fsyncs: u64,
-    /// 34z-16: the file size (bytes) seen at the LAST runtime compaction
+    /// The file size (bytes) seen at the LAST runtime compaction
     /// attempt — success or failure. 0 = never attempted. The hysteresis
     /// floor: no further attempt until the file grows past
     /// floor + WAL_COMPACT_HYSTERESIS_BYTES (rate-limits retries and stops
@@ -815,15 +814,15 @@ impl MempoolWal {
 
     /// Persist one del (tombstone) record. A del for an id the WAL does not
     /// hold is a no-op — block txs that were never pooled write nothing.
-    /// Degenerate form of [`MempoolWal::append_dels`] (batch 34b). Test-only
-    /// since 34b: every product write path goes through the group form.
+    /// Degenerate form of [`MempoolWal::append_dels`]. Test-only:
+    /// every product write path goes through the group form.
     #[cfg(test)]
     fn append_del(&self, id_hex: &str) -> Result<(), String> {
         self.append_dels(std::slice::from_ref(&id_hex.to_string()))
     }
 
     /// Persist a GROUP of del (tombstone) records as one buffered write +
-    /// ONE fsync (batch 34b, design A道-tombstone组提交-2026-11-19): K pool
+    /// ONE fsync (group-commit design, 2026-11-19): K pool
     /// consumption/eviction fsyncs become 1. Non-live ids are filtered —
     /// per-element semantics identical to [`MempoolWal::append_del`]. The
     /// group fsync completes BEFORE any live-set mutation, so the crash
@@ -850,14 +849,14 @@ impl MempoolWal {
         Ok(())
     }
 
-    /// 34z-16: WAL file size via metadata — no content read. The path is
+    /// WAL file size via metadata — no content read. The path is
     /// immutable for the life of the struct, so the stat itself needs no
     /// lock; None = the file does not exist (nothing ever appended).
     fn size_bytes(&self) -> Option<u64> {
         std::fs::metadata(&self.path).ok().map(|m| m.len())
     }
 
-    /// 34z-16 runtime threshold compaction (survey 34z-13 §3 option c):
+    /// Runtime threshold compaction (the surveyed design option):
     /// compact the WAL down to the live set once it outgrows `cap`, with
     /// `hysteresis` rate-limiting. Called from the block-commit path AFTER
     /// the tombstones and the pool retain, with the CHAIN LOCK HELD — the
@@ -1008,7 +1007,7 @@ fn wal_write_line(g: &mut WalInner, path: &Path, line: &str) -> Result<(), Strin
 /// Rewrite the WAL in place to `body` (the live adds), atomically: write the
 /// tmp, fsync it, rename over the original. THE one compaction writer —
 /// shared by the boot replay (which compacts to the replayed live set) and
-/// the runtime threshold compaction (34z-16, which compacts to the pool).
+/// the runtime threshold compaction (which compacts to the pool).
 /// On failure the caller keeps the original file and keeps appending to it;
 /// the tmp may then linger as crash residue, swept loudly at the next boot
 /// (same hygiene rule as the snapshot marker sweep).
@@ -1023,7 +1022,7 @@ fn wal_compact_atomic(path: &Path, body: String) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|e| format!("rename: {e}"))
 }
 
-/// Boot hygiene for the WAL compaction tmp (34z-16, same rule as the
+/// Boot hygiene for the WAL compaction tmp (same rule as the
 /// snapshot marker sweep): a crash mid-compaction can leave
 /// `mempool.wal.tmp` behind — residue, never the WAL (the final file is only
 /// ever renamed into place, so the WAL itself is never torn). Sweep it
@@ -1173,7 +1172,7 @@ fn replay_mempool_wal_at(path: &Path, cap: usize) -> (Vec<TxV03>, Arc<MempoolWal
 /// Admission-surface checks for one replayed add record: canonical decode,
 /// genesis fee rule, duplicate tx_id, remaining pool capacity. Ok = (id_hex, tx).
 ///
-/// Batch 34k M1: DELIBERATELY no fee floor here. The WAL records the fact
+/// DELIBERATELY no fee floor here. The WAL records the fact
 /// "this tx was admitted under the floor of its time"; replay must stay
 /// tip/floor-INDEPENDENT — at restart the floor may have moved (blocks
 /// landed, the schedule walked), and a replay that re-checked the CURRENT
@@ -1228,7 +1227,7 @@ fn fresh_replay_chain() -> Chain {
     }
 }
 
-/// One-time A3-JSONL → VLDG conversion (batch 34z-9, dispatcher ruling):
+/// One-time legacy-JSONL → VLDG conversion:
 /// stop the node, then `vidid-genesis --convert-ledger <data-dir | genesis_ledger.jsonl>`.
 /// Returns `Err` for every policy refusal (mixed-format guard, missing
 /// legacy file, non-UTF-8, rows that do not replay) so the CLI wrapper can
@@ -1268,7 +1267,7 @@ fn convert_ledger(target: &Path) -> Result<(), String> {
     let mut old_chain = fresh_replay_chain();
     let mut records: Vec<Vec<u8>> = Vec::new();
     let mut offsets: Vec<u64> = Vec::new();
-    // 34z-18 fix (found by the new idx CONTENT check): the index must carry
+    // Fix (found by the new idx CONTENT check): the index must carry
     // the VLDG record offsets, not the legacy file's line offsets — the old
     // code pushed the JSONL byte positions here, which every boot then
     // silently repaired by rebuilding the index (the size-only check could
@@ -1391,7 +1390,7 @@ fn convert_ledger(target: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 34zA2 R-3: the first offset after `from` where a COMPLETE VLDG record
+/// The first offset after `from` where a COMPLETE VLDG record
 /// decodes, if any. A "truncated" decode error is only a torn FINAL record
 /// when NO complete record follows it; a flipped length field in a MID-FILE
 /// record asks for more bytes than remain (the same error text) while the
@@ -1422,23 +1421,23 @@ fn find_complete_record_after(raw: &[u8], from: usize) -> Result<Option<usize>, 
 }
 
 fn load_chain(data: &Path, mode: Mode) -> Chain {
-    // batch 34f: sweep marker crash-residue on EVERY boot path (ledger,
+    // Sweep marker crash-residue on EVERY boot path (ledger,
     // marker, empty) — placed first so no branch can skip it
     sweep_snapshot_marker_tmp(data);
-    // 34z-18: the compaction's tmp residue gets the same sweep (the atomic
+    // The compaction's tmp residue gets the same sweep (the atomic
     // compaction can only ever leave .tmp files behind, never torn bytes)
     sweep_ledger_compact_tmp(data);
     let path = ledger_path(data);
-    // 34z-18 pruned dispatch (34z-11 §3.2): the pruned boot is a different
+    // Pruned dispatch: the pruned boot is a different
     // retention profile, NOT a fallback — snapshot install, pruned ledger
-    // boot (marker + head-only prefix + tail replay), or the §5 refusal.
+    // boot (marker + head-only prefix + tail replay), or the fail-closed refusal.
     // Every archive-path behavior below this point is byte-unchanged.
     if mode == Mode::Pruned {
         return load_chain_pruned(data, &path);
     }
     let mut c = fresh_replay_chain();
     if !path.exists() {
-        // D1 fast-sync boot: a snapshot marker with no ledger restores the
+        // Fast-sync boot: a snapshot marker with no ledger restores the
         // checkpoint state (re-verified against its pinned root every time —
         // the marker is data, not trust)
         if snapshot_marker_path(data).exists() {
@@ -1448,7 +1447,7 @@ fn load_chain(data: &Path, mode: Mode) -> Chain {
         let _ = rebuild_ledger_index(data, &[]);
         return c;
     }
-    // 34z-9: the ledger is VLDG binary records, read in TWO passes so a
+    // The ledger is VLDG binary records, read in TWO passes so a
     // refusing boot never mutates anything.
     //
     // Pass 1 — the structural walk: record boundaries only (codec decode,
@@ -1473,7 +1472,7 @@ fn load_chain(data: &Path, mode: Mode) -> Chain {
             }
             Err(e) => {
                 if e.contains("truncated") {
-                    // R-3: a "truncated" error is only a torn FINAL record
+                    // A "truncated" error is only a torn FINAL record
                     // when nothing complete follows it. If a full record
                     // decodes later (a flipped length field made this one
                     // LOOK truncated), that is mid-file corruption — panic
@@ -1499,9 +1498,9 @@ fn load_chain(data: &Path, mode: Mode) -> Chain {
             }
         }
     }
-    // 34z-9 dispatch, hardened in 34z-18: a present-but-mismatched .idx
+    // A present-but-mismatched .idx
     // refuses the boot BEFORE anything is mutated (fail-closed, named
-    // recovery: delete the .idx and reboot). 34z-18 adds a CONTENT check on
+    // recovery: delete the .idx and reboot). A CONTENT check rides on
     // top of the size check — see `check_ledger_index`; it is what turns a
     // crash between the compaction's two renames into the same named
     // recovery instead of a silent stale-offset misread. A healthy boot
@@ -1589,7 +1588,7 @@ fn load_chain(data: &Path, mode: Mode) -> Chain {
         c.rows.len(),
         c.tip_height()
     );
-    // 34z-10: the window invariant is compile-time pinned; the const assert
+    // The window invariant is compile-time pinned; the const assert
     // below turns any future constant drift into a compile error instead of
     // a silent under-sized boot.
     const {
@@ -1606,7 +1605,7 @@ fn load_chain(data: &Path, mode: Mode) -> Chain {
     c
 }
 
-/// 34z-18: sweep ledger compaction tmp residue on EVERY boot path (the same
+/// Sweep ledger compaction tmp residue on EVERY boot path (the same
 /// idiom as the marker tmp sweep — the atomic compaction can only ever leave
 /// `.vldg.tmp` / `.vldg.idx.tmp` files behind, never torn bytes at the final
 /// paths, and neither residue may linger or be mistaken for the real thing).
@@ -1627,7 +1626,7 @@ fn sweep_ledger_compact_tmp(data: &Path) {
     }
 }
 
-/// 34z-9 dispatch, hardened in 34z-18: a present-but-mismatched .idx refuses
+/// A present-but-mismatched .idx refuses
 /// the boot BEFORE anything is mutated (fail-closed, named recovery: delete
 /// the .idx and reboot). The check now compares SIZE (one u64 per record)
 /// AND CONTENT (the walked offsets vs the stored entries) — the content
@@ -1676,7 +1675,7 @@ fn check_ledger_index(data: &Path, idx_offsets: &[u64]) {
     }
 }
 
-/// The §5 fail-closed boot refusal, verbatim (factored so the pin test can
+/// The fail-closed boot refusal, verbatim (factored so the pin test can
 /// hold the exact face; the wrapper prints it and exits non-zero).
 fn pruned_boot_refusal_text(marker_path: &Path) -> String {
     format!(
@@ -1687,7 +1686,7 @@ fn pruned_boot_refusal_text(marker_path: &Path) -> String {
     )
 }
 
-/// 34z-18 pruned boot dispatch (34z-11 §3.2). The pruned retention profile's
+/// The pruned boot dispatch. The pruned retention profile's
 /// boot matrix, in order:
 /// - ledger + marker → the pruned ledger boot ([`pruned_boot_build`]): the
 ///   state comes from the marker's snapshot envelope, the head-only prefix
@@ -1699,7 +1698,7 @@ fn pruned_boot_refusal_text(marker_path: &Path) -> String {
 ///   flagged `pruned` — the standard pruned join.
 /// - neither → a fresh pruned node participates from genesis (nothing to
 ///   prune yet; markers and compaction engage from the first checkpoint).
-/// - ledger WITHOUT marker → the §5 fail-closed refusal, exit non-zero: a
+/// - ledger WITHOUT marker → the fail-closed refusal, exit non-zero: a
 ///   head-only prefix cannot replay from genesis, and guessing is the one
 ///   thing this node never does.
 fn load_chain_pruned(data: &Path, path: &Path) -> Chain {
@@ -1720,7 +1719,7 @@ fn load_chain_pruned(data: &Path, path: &Path) -> Chain {
         return c;
     }
     if !marker_path.exists() {
-        // 34z-11 §5 fail-closed table, verbatim; exit non-zero
+        // The fail-closed refusal, verbatim; exit non-zero
         eprintln!("{}", pruned_boot_refusal_text(&marker_path));
         std::process::exit(2);
     }
@@ -1848,12 +1847,12 @@ fn first_record_height(
     }
 }
 
-/// 34z-18: build the pruned chain from ledger bytes + a parsed marker. PURE —
+/// Build the pruned chain from ledger bytes + a parsed marker. PURE —
 /// no disk mutation, no process exits: the boot wrapper applies the
 /// quarantine policy and the compaction's double-verification calls this on
 /// its tmp bytes and demands a clean, exactly-reproducing result.
 ///
-/// The boot contract (34z-11 §3.2):
+/// The boot contract:
 /// 1. the structural walk — identical discipline to the archive boot (a
 ///    truncated FINAL record is the crash boundary; ANY other decode failure
 ///    is fail-closed);
@@ -2052,7 +2051,7 @@ fn pruned_boot_build(
             header = blk.header;
             weight = body_weight(&blk.body.txs)?;
             head_only = false;
-            // 34z-24 (red-fix): the prefix walk lands rows directly, so
+            // Regression fix: the prefix walk lands rows directly, so
             // without a cache fill a marker-joined boot would leave the
             // tail cache empty and the lagging fold's "the cache holds
             // exactly TAIL_WINDOW faces — the pop sits at the cut"
@@ -2193,7 +2192,7 @@ fn pruned_boot_build(
     c.pruned = true;
     c.pruned_before = earliest_full;
     c.prunable_body_bytes = prunable;
-    // 34z-24 (case A, the seam park): the predicate above excludes the
+    // The seam park: the predicate above excludes the
     // at-cut record h == cut exactly like the commit path's pop does — and
     // nothing else would ever count it (the cache starts ABOVE the cut, at
     // cut+1..tip), so a later compaction walking h<cut would debit a saving
@@ -2210,14 +2209,14 @@ fn pruned_boot_build(
     Ok((c, offsets, quarantine))
 }
 
-/// D1 snapshot marker: written by the {"snapshot_apply"} verb on a replica,
+/// Snapshot marker: written by the {"snapshot_apply"} verb on a replica,
 /// read at startup. Carries the full envelope so the state is re-verified
 /// (checksum, canonical encoding, pinned root) on every boot.
 fn snapshot_marker_path(data: &Path) -> PathBuf {
     data.join("snapshot_state.json")
 }
 
-/// Batch 34f (F2, from the batch-32f protocol table): the marker write is
+/// The marker write is
 /// ATOMIC — `<marker>.tmp` (create+truncate) → write_all → sync_all → drop →
 /// rename onto the final path. BOTH marker paths (single-shot apply and
 /// chunked commit) go through this ONE function; a crash mid-write can only
@@ -2261,7 +2260,7 @@ pub fn write_snapshot_marker_atomic(marker: &Path, record: &[u8]) -> Result<(), 
     std::fs::rename(&tmp, marker).map_err(|e| format!("marker rename: {e}"))
 }
 
-/// Boot hygiene for the atomic marker (batch 34f): a crash mid-marker-write
+/// Boot hygiene for the atomic marker: a crash mid-marker-write
 /// can leave `snapshot_state.tmp` behind — residue, never a marker (the
 /// final path is only ever renamed into place). Sweep it loudly so it can
 /// neither be mistaken for a marker nor linger. Called from BOTH boot paths
@@ -2364,7 +2363,7 @@ fn install_snapshot_marker(data: &Path) -> Chain {
              the marker was tampered or written by a mixed version (fail-closed)"
         );
     }
-    // 34zA2 R-2: the marker's envelope root must be the root the anchor
+    // The marker's envelope root must be the root the anchor
     // header committed; None or a different root is a torn/mixed marker and
     // boot refuses instead of mounting a state no header promised.
     if carrier.header.state_root != Some(root) {
@@ -2395,7 +2394,7 @@ fn install_snapshot_marker(data: &Path) -> Chain {
         mempool_ids: HashSet::new(),
         snapshot_at: Some(dec.height),
         vouch_buffer: Default::default(),
-        // batch 34i M2a: the schedule's carry-in comes from the ANCHOR FACE
+        // The schedule's carry-in comes from the ANCHOR FACE
         // (the only header a snapshot-booted chain retains): its base_fee and
         // its body weight — the face is an empty-body carrier, so the weight
         // is 0 today; recorded for forward compatibility.
@@ -2425,13 +2424,13 @@ fn install_snapshot_marker(data: &Path) -> Chain {
         vouch_participation: BTreeMap::new(),
         pack_reports: BTreeMap::new(),
         hash_to_height: HashMap::new(),
-        // 34z-28: a fresh snapshot install starts UNCAUGHT (the flag fires
+        // A fresh snapshot install starts UNCAUGHT (the flag fires
         // only after the tail converges and the TIP exchanges confirm it)
         catchup: Default::default(),
     }
 }
 
-/// 34z-18: the ROLLING marker write — the atomic discipline of
+/// The ROLLING marker write — the atomic discipline of
 /// [`write_snapshot_marker_atomic`] (tmp → write → fsync → rename) minus the
 /// refuse-overwrite gate: a pruned node rewrites its marker at every
 /// checkpoint by design. This divergence from the one-install contract is
@@ -2458,7 +2457,7 @@ fn replace_snapshot_marker(marker: &Path, record: &[u8]) -> Result<(), String> {
     std::fs::rename(&tmp, marker).map_err(|e| format!("marker rename: {e}"))
 }
 
-/// 34z-18: the pruned node's own checkpoint marker (34z-11 §3.2 — "the only
+/// The pruned node's own checkpoint marker ("the only
 /// genuinely new file"). At every STATE_ROOT_EVERY commit the node snapshots
 /// its post-block state into the EXISTING VSNAP1 envelope format and rolls
 /// the marker forward with [`replace_snapshot_marker`]. Zero new format: the
@@ -2500,7 +2499,7 @@ fn pruned_write_marker(c: &Chain, data: &Path, b: &BlockV03) -> Result<(), Strin
     replace_snapshot_marker(&snapshot_marker_path(data), marker.to_string().as_bytes())
 }
 
-/// 34z-18: the checkpoint-cadence ledger compaction (34z-11 §2.3). Called
+/// The checkpoint-cadence ledger compaction. Called
 /// from commit_row under the chain lock, AFTER the checkpoint marker is
 /// written: records below the retention cut re-encode as head-only (body
 /// bytes dropped), the tail copies verbatim, and the whole rewrite goes
@@ -2510,7 +2509,7 @@ fn pruned_write_marker(c: &Chain, data: &Path, b: &BlockV03) -> Result<(), Strin
 /// pass-3 discipline, upgraded), then rename. Threshold: the running
 /// `prunable_body_bytes` counter vs max(min_bytes, frac_num/frac_den of the
 /// file) — zero content scans on the hot path; the counter is accumulated
-/// at boot over the ledger walk and on the commit path by the 34z-24
+/// at boot over the ledger walk and on the commit path by the
 /// lagging accumulator (each popped cache record parks its saving and the
 /// next commit folds it in once the cut has passed it — the exact mirror of
 /// the boot predicate's `h < cut` entry moment). Every failure before the
@@ -2592,7 +2591,7 @@ fn pruned_compact_if_due(
         };
         let h = base + new_offsets.len() as u64;
         new_offsets.push(out.len() as u64);
-        // 红线断言 (34g §, design §2.3): a record may only be pruned below
+        // Red-line assertion: a record may only be pruned below
         // tip − W. Cutting into the retention window (and thereby into the
         // reorg depth and every in-RAM lookback) is a structural bug — panic,
         // never act.
@@ -2738,7 +2737,7 @@ fn pruned_compact_if_due(
     true
 }
 
-// ---------------- chunked snapshot staging (batch 34a, candidate A) ----------------
+// ---------------- chunked snapshot staging ----------------
 //
 // Replica-side transfer staging: chunks land in
 // snapshot_parts/{height}-{root}-{chunk_root}/ as fsynced .part files, the
@@ -2892,7 +2891,7 @@ fn load_staged_manifest(
     Ok(manifest)
 }
 
-/// Common put-path bounds (batch 34a P0 fix): `total` must sit inside the
+/// Common put-path bounds: `total` must sit inside the
 /// count cap and `index` inside it, enforced BEFORE any manifest indexing —
 /// a total=0 (or out-of-range index) request is a typed refusal, never a
 /// `manifest[0]` panic on the unauthenticated rpc face.
@@ -2912,7 +2911,7 @@ fn chunk_put_bounds(total: u64, index: u64) -> Result<(), String> {
 /// Replay ONE ledger line into the chain. All failure paths return Err —
 /// the caller decides panic (mid-file) vs quarantine (final line).
 fn replay_ledger_line(c: &mut Chain, line: &str) -> Result<(), String> {
-    // 34z-9: this is now the CONVERSION path only (`--convert-ledger`'s
+    // This is now the CONVERSION path only (`--convert-ledger`'s
     // reference replay of a legacy JSONL archive) — the node's boot never
     // parses JSON rows. The row judgment lives in tnet-core's
     // `ledger_vldg::decode_v03_jsonl_row` (one implementation, shared with
@@ -2951,7 +2950,7 @@ fn replay_row(
     if !prev_ok {
         return Err("prev mismatch".into());
     }
-    // 34zA4 flip: the binding audit ENFORCES by default — violations reject
+    // The binding audit ENFORCES by default — violations reject
     // the replayed row; TN_REPLAY_ENFORCE=0 keeps the report-only face.
     let reasons = audit_unit_bindings_report(&block, hash);
     if let Some(reject) = replay_enforcement_decision(replay_enforce_enabled(), &reasons) {
@@ -2977,18 +2976,18 @@ fn replay_row(
     };
     let (releases, offenders) =
         validate_body_seals(&block, &view).map_err(|e| format!("seal replay failed: {e}"))?;
-    // batch 34i M1: advance a CLONE — a rejected block (including the
+    // Advance a CLONE — a rejected block (including the
     // tail-quarantined last line) must leave the replayed prefix state
     // untouched; committing per-tx effects straight into c.state would let a
     // quarantined block keep its first txs' fee/tip/burn effects at boot.
-    // The double-seal slash is INSIDE the clone for the same reason (M2a):
+    // The double-seal slash is INSIDE the clone for the same reason:
     // a block with in-block evidence that is later rejected at advance must
     // not leave the confiscation in the prefix state.
     let mut proj = c.state.clone();
     for off in &offenders {
         proj.slash_double_seal(off, block.header.height)?;
     }
-    // batch 34i M2b: the fee schedule rides the boot replay too — the same
+    // The fee schedule rides the boot replay too — the same
     // header is rejected live AND at restart (a pre-activation data dir
     // replayed by a fee-activated node fails loudly HERE, which is the
     // documented "old chains are audit-only" contract, not a silent accept)
@@ -3001,14 +3000,14 @@ fn replay_row(
         &releases,
     )
     .map_err(|e| format!("state advance failed: {e}"))?;
-    // batch 34i M1: same fee_burned claim check as live acceptance — a
+    // Same fee_burned claim check as live acceptance — a
     // restart must refuse a lying header exactly like the live path
     check_header_fee_burned(&block.header, &block.body.txs)
         .map_err(|e| format!("fee_burned replay check failed: {e}"))?;
     c.state = proj;
     c.hashes.push(hash);
-    // batch 34k M2: the by-hash index rides every row the replay builds —
-    // this is the boot-time rebuild path (D-g2: rebuilt, never persisted)
+    // The by-hash index rides every row the replay builds —
+    // this is the boot-time rebuild path (rebuilt, never persisted)
     c.hash_to_height.insert(hash, block.header.height);
     let weight = body_weight(&block.body.txs)?;
     let height = block.header.height;
@@ -3020,21 +3019,21 @@ fn replay_row(
         body_weight: weight,
         head_only: false,
     });
-    // 34z-10: the face rides into the tail cache — boot fills it here (pass
+    // The face rides into the tail cache — boot fills it here (pass
     // 2 has every block in hand), so the node serves window faces without
     // waiting for its first live block.
     push_body_cache(c, height, face.to_vec());
     Ok(())
 }
 
-/// D1: rebuild the state at height `upto` by replaying the first `upto`
+/// Rebuild the state at height `upto` by replaying the first `upto`
 /// accepted rows in memory (snapshot serve at h < tip). Same code path as
 /// the ledger replay, so the served state is bit-identical to what a node
 /// at that height would have held.
 fn replay_rows_upto(data: &Path, rows: &[Row], upto: u64) -> Result<StateV03, String> {
     let mut c = fresh_replay_chain();
     for row in rows.iter().take(upto as usize) {
-        // 34z-10: bodies are no longer in RAM — decode each row's body on
+        // Bodies are no longer in RAM — decode each row's body on
         // demand through its ledger offset (the snapshot serve is a rare
         // operation; the cost is the same full replay it always was).
         let face = read_face_at_offset(data, row.ledger_offset)?;
@@ -3062,7 +3061,7 @@ fn append_ledger(data: &Path, hash: &[u8; 32], gpu: bool, face: &[u8]) -> Result
         .append(true)
         .open(&ledger)
         .map_err(|e| format!("ledger open: {e}"))?;
-    // E1: the byte offset of the record we are about to write becomes the
+    // The byte offset of the record we are about to write becomes the
     // height->offset index entry; fsync both files before returning so a
     // crash cannot leave the ledger and its index disagreeing about a block.
     let offset = f
@@ -3083,10 +3082,10 @@ fn append_ledger(data: &Path, hash: &[u8; 32], gpu: bool, face: &[u8]) -> Result
     Ok(offset)
 }
 
-/// E1: sidecar height->offset index over the append-only ledger — one
+/// Sidecar height->offset index over the append-only ledger — one
 /// little-endian u64 per height, height h = entry h-1. Fsynced on every
 /// append; its byte-length is validated against the ledger at every boot
-/// (34z-9: a present-but-mismatched index refuses the boot — fail-closed
+/// (a present-but-mismatched index refuses the boot — fail-closed
 /// with a named recovery; a missing index is simply rebuilt).
 fn ledger_index_path(data: &Path) -> PathBuf {
     ledger_path(data).with_extension("vldg.idx")
@@ -3126,15 +3125,15 @@ fn validate_body_seals(
     let mut releases = Vec::new();
     let mut offenders = Vec::new();
     for sl in &b.body.seals {
-        // GEN-3 + batch-9 horizon mapping, 34z-26 revision: heights are never
+        // The horizon mapping rule: heights are never
         // indexed blindly, and the row array's base is DERIVED from what the
-        // array actually starts at — never assumed. A D1 fast-sync install
+        // array actually starts at — never assumed. A fast-sync install
         // holds tail-relative rows (rows[0] = horizon+1); a marker-booted
         // pruned chain holds FULL-height rows (rows[0] = the ledger base,
-        // typically 1). The 34z-24 lookups baked the replica shape in and
+        // typically 1). The earlier lookups baked the replica shape in and
         // misindexed every marker-boot lookup to None, so seals straddling
         // the horizon lost their above-horizon recount and fail-closed
-        // rejected the boot (24 OPEN①). The lookups below derive the base
+        // rejected the boot. The lookups below derive the base
         // per array and keep the height filter — a lookup miss is still a
         // typed None (fail-closed), never a silent pass; the below-horizon
         // side keeps reconciling from the anchored escrow records (see
@@ -3196,7 +3195,7 @@ fn accept_phase1(
     accept_phase1_with(c, b, target_check, vouches_active_at(b.header.height))
 }
 
-/// TEST SEAM (batch 34v): accept_phase1 with the vouch activation verdict
+/// TEST SEAM: accept_phase1 with the vouch activation verdict
 /// INJECTED instead of read from `VOUCH_ACTIVATION_HEIGHT`. The shipped
 /// constant is None, so the positive path — acceptance of a block that
 /// really carries vouches — has never executed; launch day must not be its
@@ -3210,14 +3209,13 @@ fn accept_phase1_with(
     target_check: bool,
     vouch_active: bool,
 ) -> Result<(Vec<SealRelease>, Vec<[u8; 33]>), String> {
-    // D1 + 34z-24 + 34z-28: acceptance builds a continuing block onto the
+    // Acceptance builds a continuing block onto the
     // local tip, which needs (a) the tip state, (b) the tip hash for prev,
     // and (c) the retarget epoch timestamps the bits check walks below. A
     // tail-only fast-sync replica lacks (c) for pre-checkpoint epochs and
     // still refuses loudly; a marker-booted PRUNED node holds every row plus
     // the tip state, so all three inputs are exact and acceptance is
-    // honestly available on it. 34z-28 completes the replica side: a
-    // CAUGHT-UP replica (the promotion flag — tail aligned with the
+    // honestly available on it. A CAUGHT-UP replica (the promotion flag — tail aligned with the
     // ordering's announced tip across CATCHUP_TIP_CONFIRMATIONS TIP
     // exchanges) reads (c) through the anchor-coverage semantics —
     // boundaries at or below the pinned snapshot anchor are covered by the
@@ -3263,7 +3261,7 @@ fn accept_phase1_with(
     let prev_ts = c.rows.last().map(|r| r.header.ts).unwrap_or(0);
     validate_ts_v03(&b.header, prev_ts, now_s())?;
     let exp_bits = if anchor_cover.is_some() {
-        // 34z-28: the caught-up replica's schedule is the anchored splice —
+        // The caught-up replica's schedule is the anchored splice —
         // the genesis walk would fabricate pre-anchor epochs from
         // unwrap_or(0) zeros, exactly what the discriminator exists to
         // prevent. A None here means a needed row is missing (the transient
@@ -3276,7 +3274,7 @@ fn accept_phase1_with(
         })?
     } else {
         bits_for_height_v03(b.header.height, |hh| {
-            // GEN-3: height-checked — a full chain answers every hh ≤ tip; a
+            // Height-checked: a full chain answers every hh ≤ tip; a
             // fast-sync replica answers only its held tail (it never validates
             // against history it does not hold)
             row_at(c, hh).map(|r| r.header.ts).unwrap_or(0)
@@ -3342,7 +3340,7 @@ fn accept_phase1_with(
     if b.header.unit.seed != pow_seed_v03(&b.header, b.header.unit.nonce)? {
         return Err("unit.seed does not recompute from the envelope (binding failure)".into());
     }
-    // N-1 bindings (batch 13, P0): the PoW unit's three LOCAL derivations —
+    // The PoW unit's three LOCAL derivations —
     // the v0.2 cheap layer had them, the v0.3 acceptance face lacked them,
     // which let an empty unit (zero toks, self-consistent digests) through.
     // Aligned byte-for-byte with the miner's construction face (pinned by
@@ -3371,7 +3369,7 @@ fn accept_phase1_with(
     if !vouch_active && !b.body.vouches.is_empty() {
         return Err("vouches are fail-closed to zero until vouches activate".into());
     }
-    // Production verify path (batch 34u-1; runs only AT/AFTER the activation
+    // Production verify path (runs only AT/AFTER the activation
     // height — dead code until `VOUCH_ACTIVATION_HEIGHT` is set). pk_of is
     // the state registry; hash_at is a two-step prev-walk — exactly
     // VOUCH_WINDOW deep, NOT heights into `c.hashes` (tail-relative on a
@@ -3421,7 +3419,7 @@ fn accept_phase1_with(
     validate_body_seals(b, &view)
 }
 
-/// N-1 (batch 13, P0): the PoW unit's three LOCAL derivations, extracted for
+/// The PoW unit's three LOCAL derivations, extracted for
 /// direct testing. The v0.2 cheap layer had them; the v0.3 acceptance face
 /// lacked them, which let an empty unit (zero toks, self-consistent digests)
 /// through. Aligned byte-for-byte with the miner's construction face (pinned
@@ -3471,8 +3469,8 @@ fn verify_unit_bindings(
     Ok(())
 }
 
-// ---------------- 34zV2 (V2): replay binding audit ----------------
-// 34zA4 flip (ruled 2026-12-01): the audit ENFORCES by default — a replayed
+// ---------------- replay binding audit ----------------
+// Enforcement flip (ruled 2026-12-01): the audit ENFORCES by default — a replayed
 // block that violates any cheap binding is rejected from the replayed prefix.
 // TN_REPLAY_ENFORCE=0 is the emergency escape hatch back to the old
 // report-only face (read once at the first replayed row, logged at boot).
@@ -3555,7 +3553,7 @@ fn unit_binding_violations(b: &BlockV03) -> Vec<String> {
 /// conversion): the same cheap bindings live acceptance enforces, re-asked
 /// against the replayed prefix. Violations print a loud line and bump the
 /// counters; ENFORCEMENT of the returned reasons lives at the caller
-/// (34zA4 flip: on by default, TN_REPLAY_ENFORCE=0 escape hatch).
+/// (on by default; TN_REPLAY_ENFORCE=0 escape hatch).
 fn audit_unit_bindings_report(b: &BlockV03, hash: [u8; 32]) -> Vec<String> {
     use std::sync::atomic::Ordering::Relaxed;
     let reasons = unit_binding_violations(b);
@@ -3577,7 +3575,7 @@ fn audit_unit_bindings_report(b: &BlockV03, hash: [u8; 32]) -> Vec<String> {
 fn replay_binding_audit_note_boot() {
     use std::sync::atomic::Ordering::Relaxed;
     println!(
-        "replay binding audit: {} row(s) audited, {} violation(s), {} reject(s) (enforce={}; 34zA4 flip)",
+        "replay binding audit: {} row(s) audited, {} violation(s), {} reject(s) (enforce={})",
         REPLAY_AUDIT_ROWS.load(Relaxed),
         REPLAY_AUDIT_VIOLATIONS.load(Relaxed),
         REPLAY_AUDIT_REJECTS.load(Relaxed),
@@ -3595,7 +3593,7 @@ fn replay_binding_audit_counts() -> (u64, u64) {
     )
 }
 
-/// The previous block's body weight — Σ tx_weight, checked (batch 34i M2a:
+/// The previous block's body weight — Σ tx_weight, checked (the
 /// the adjustment schedule's `W_prev` input, shared by the node check and
 /// the `{"status"}` fee face).
 fn body_weight(txs: &[TxV03]) -> Result<u64, String> {
@@ -3620,14 +3618,14 @@ fn fee_next_height(c: &Chain) -> u64 {
     }
 }
 
-/// Batch 34i M2b fix ①: the producer's fee intake face — the current base
+/// The producer's fee intake face — the current base
 /// fee (tip header; the anchor carry-in on a snapshot-booted chain) and the
 /// fee the schedule DEMANDS for the next height via `expected_base_fee`
 /// (NOT the raw adjustment: on a tip-0 chain the next height is h=1, whose
-/// consensus face is FEE_BASE_INITIAL — the M2a bug made a wallet read 0,
+/// consensus face is FEE_BASE_INITIAL — the original staging bug made a wallet read 0,
 /// sign fee 0, and the launch chain's first tx die at acceptance).
 fn fee_intake_face(c: &Chain) -> (u64, u64) {
-    // 34z-10: the tip weight rides the row (stamped at commit through the
+    // The tip weight rides the row (stamped at commit through the
     // single body_weight formula — overflow refuses the block at commit, so
     // the field is always a plain u64 here)
     let (current, w) = match c.rows.last() {
@@ -3638,10 +3636,10 @@ fn fee_intake_face(c: &Chain) -> (u64, u64) {
     (current, expected_base_fee(fee_next_height(c), current, w))
 }
 
-/// Batch 34i M2a: the header's base_fee must follow the adjustment schedule
+/// The header's base_fee must follow the adjustment schedule
 /// (§6.2): h=1 carries FEE_BASE_INITIAL; h>=2 adjusts from the previous
 /// block's base_fee and body weight. Gated on FEES_ACTIVE — the schedule
-/// bites when fees activate (M2b); with fees inactive every header carries
+/// bites when fees activate; with fees inactive every header carries
 /// base_fee 0 and the check is skipped. The previous face is ALWAYS
 /// available: from the last retained row, or — on a snapshot-booted chain
 /// with no rows — from the anchor face recorded at boot
@@ -3673,7 +3671,7 @@ fn state_transition(
     releases: &[SealRelease],
     offenders: &[[u8; 33]],
 ) -> Result<(), String> {
-    // Lane B (2026-11-18): same-block first-spend registration — the precheck
+    // Same-block first-spend registration (2026-11-18) — the precheck
     // mirrors apply_tx's per-tx sequential registry (see first_spend.rs): a
     // registering tx makes `from` spendable WITHOUT a pk for the txs after it
     // in this same block. The old snapshot-only resolution rejected blocks the
@@ -3683,7 +3681,7 @@ fn state_transition(
     // only by surviving releases — deterministic for every implementation)
     for off in offenders {
         let burned = proj.slash_double_seal(off, b.header.height)?;
-        // N-1 (batch 11): the CROSS-BLOCK confiscation was silent on this
+        // The CROSS-BLOCK confiscation was silent on this
         // path — only the in-block evidence path logged. One line per event,
         // matching the in-block face; the replay path keeps its own separate
         // loop and stays silent (no boot spam), while the {status} counters
@@ -3701,7 +3699,7 @@ fn state_transition(
         b.header.base_fee,
         releases,
     )?;
-    // batch 34i M1: the header's fee_burned claim must equal the applied
+    // The header's fee_burned claim must equal the applied
     // base charges — scaffold while FEES_ACTIVE is false (0 == 0), bites at
     // activation. A lying header is rejected here AND in boot replay.
     check_header_fee_burned(&b.header, &b.body.txs)?;
@@ -3718,8 +3716,8 @@ fn state_transition(
     Ok(())
 }
 
-/// 34j-C1c production entry: the activation verdict comes from the shipped
-/// gate (`vouches_active_at`); tests inject the verdict (34v seam doctrine).
+/// Production entry: the activation verdict comes from the shipped
+/// gate (`vouches_active_at`); tests inject the verdict (test-seam doctrine).
 /// Called from [`commit_row`] ONLY — the single live commit choke point, so
 /// the rpc/gossip accept path and the reorg apply loop observe exactly once
 /// per committed block. The follower catch-up face commits through
@@ -3730,10 +3728,10 @@ fn observe_participation(c: &mut Chain, b: &BlockV03) {
     observe_participation_with(c, b, vouches_active_at(b.header.height))
 }
 
-/// TEST SEAM (34j-C1c): the observation body with an injected activation
+/// TEST SEAM: the observation body with an injected activation
 /// verdict — production delegates with the shipped gate's verdict, tests
 /// inject `true` to first-run the positive path while
-/// `VOUCH_ACTIVATION_HEIGHT` stays None (same shape as the 34v seams).
+/// `VOUCH_ACTIVATION_HEIGHT` stays None (same shape as the other seams).
 ///
 /// Reads the PRE-block view: the caller invokes before `c.state` and
 /// `c.hashes` swap/push, so the draw uses the parent tip hash and the
@@ -3848,7 +3846,7 @@ fn commit_row(
         })
         .filter_map(|m| tx_id_v03(m).ok())
         .collect();
-    // Batch 34b: the whole consumption tombstones as ONE buffered write +
+    // The whole consumption tombstones as ONE buffered write +
     // one fsync (was one fsync per tx). Failure is loud at the group level
     // and non-fatal — every id in the group shares the same
     // resurrect-until-next-template-eviction window as before.
@@ -3861,10 +3859,10 @@ fn commit_row(
         );
     }
     for id in &consumed {
-        // P1-3: mined-in txs leave the incremental tx_id index with the pool.
+        // Mined-in txs leave the incremental tx_id index with the pool.
         c.mempool_ids.remove(id);
     }
-    // 34j-C1c: node-local vouch participation observation — reads the
+    // Node-local vouch participation observation — reads the
     // PRE-block view (state and tip hash both swap below), and only after
     // the ledger append has succeeded, so a failed append leaves no ghost
     // counts (the tables are advisory cache, but the house rule holds: a
@@ -3877,7 +3875,7 @@ fn commit_row(
             .iter()
             .any(|t| t.from == m.from && t.nonce == m.nonce)
     });
-    // 34z-16: runtime WAL threshold compaction (survey 34z-13 §3 option c) —
+    // Runtime WAL threshold compaction —
     // a cheap metadata stat per commit; the rewrite only fires past the cap,
     // HERE where the tombstones and the retain above have made the pool
     // equal the WAL live set. The chain lock is held (accept_block and the
@@ -3885,14 +3883,14 @@ fn commit_row(
     // house lock rule is what admits a runtime compaction at all. Reorg
     // commits ride the same choke point.
     wal.runtime_compact_if_due(&c.mempool, WAL_COMPACT_CAP_BYTES, WAL_COMPACT_HYSTERESIS_BYTES);
-    // 34z-18/34z-26: pruned retention upkeep at the checkpoint cadence — the
-    // rolling marker (§3.2: the snapshot at THIS height must be on disk
+    // Pruned retention upkeep at the checkpoint cadence — the
+    // rolling marker (the snapshot at THIS height must be on disk
     // before compaction may cross it) writes HERE, before the block's
     // hash/row land; the threshold compaction itself runs AFTER those pushes
-    // (34z-26: the on-disk ledger already contains this checkpoint record at
+    // (the on-disk ledger already contains this checkpoint record at
     // compaction time — the tmp-verification boot includes it, so the
     // in-memory chain must include it too, or the reproduce check compares
-    // a chain one block behind and refuses every attempt, 24 OPEN②; push-
+    // a chain one block behind and refuses every attempt; push-
     // first also puts the in-flight row INSIDE the compaction's offset
     // remap, whose append-time offset goes stale the moment the rewrite
     // shifts the tail). Both steps loud non-fatal: a failed marker leaves
@@ -3912,7 +3910,7 @@ fn commit_row(
         compact_due = true;
     }
     c.hashes.push(hash);
-    // batch 34k M2: the by-hash index tracks the live commit (the only
+    // The by-hash index tracks the live commit (the only
     // non-replay row insertion site)
     c.hash_to_height.insert(hash, b.header.height);
     c.rows.push(Row {
@@ -3923,11 +3921,11 @@ fn commit_row(
         body_weight: body_weight(&b.body.txs)?,
         head_only: false,
     });
-    // 34z-10: the face rides into the tail cache at commit (block in hand)
+    // The face rides into the tail cache at commit (block in hand)
     push_body_cache(c, b.header.height, face);
-    // 34z-26: the compaction runs after the pushes — see the checkpoint
-    // block above for the ordering rationale (24 OPEN② + the in-flight
-    // offset remap)
+    // The compaction runs after the pushes — see the checkpoint
+    // block above for the ordering rationale (the reproduce check plus the
+    // in-flight offset remap)
     if compact_due {
         pruned_compact_if_due(
             c,
@@ -3937,7 +3935,7 @@ fn commit_row(
             PRUNED_COMPACT_MIN_FRACTION_DEN,
         );
     }
-    // 34u-2a: the tip advanced — drop vouch-buffer entries whose target fell
+    // The tip advanced — drop vouch-buffer entries whose target fell
     // out of the TTL horizon (node-local cache upkeep, never a correctness
     // input; cheap at the cap of 1024). Live commit only: the replay path
     // replays into a fresh, empty buffer.
@@ -3977,7 +3975,7 @@ fn accept_block(
     let (mut proj, releases, offenders) = {
         let c = lock_ok(chain);
         let (releases, offenders) = accept_phase1(&c, b, !skip_gpu)?;
-        // batch 34i M2a: the fee schedule rides the cheap gates (under the
+        // The fee schedule rides the cheap gates (under the
         // lock, before any expensive step)
         check_fee_schedule(&c, b)?;
         (c.state.clone(), releases, offenders)
@@ -3995,7 +3993,7 @@ fn accept_block(
             &mut pack_obs,
             metrics,
         );
-        // 34z-37: attributable pack claims fold under the lock BEFORE the
+        // Attributable pack claims fold under the lock BEFORE the
         // verdict lands — a recorded claim survives a final GPU reject (the
         // claim is about the pack, not the verdict). The stamp height is the
         // candidate's own height, the exact value the verify request carried.
@@ -4004,7 +4002,7 @@ fn accept_block(
             fold_pack_reports(&mut c, pack_obs, b.header.height);
         }
         gpu.map_err(|o| match o {
-            // 34zV2 (V4): FinalReject carries the pinned attributable text
+            // FinalReject carries the pinned attributable text
             // verbatim; Pending is the honest stall — a DISTINCT operator
             // face, same fail-closed hit verdict (the block is not judged).
             VerifyOutcome::FinalReject(r) => r,
@@ -4033,8 +4031,8 @@ fn skip_gpu_env() -> bool {
 /// downstream:
 /// - **Transport**: the endpoint call returned `Err` (connect failure / read
 ///   timeout / response decode / heartbeat-quiet window). The endpoint CHAIN
-///   is walked in order (V2-3, 2026-11-18): hit-carried primary, then the
-///   submitting miner's `--verify-map` endpoint (34z-35 修法② — in a tunneled
+///   is walked in order (2026-11-18): hit-carried primary, then the
+///   submitting miner's `--verify-map` endpoint (in a tunneled
 ///   topology the SUBMITTING miner recomputes its own block), then the
 ///   configured `--miner-rpc`, then the extra `--verify-pool` endpoints,
 ///   deduped. Before the pool this had exactly one fallback that in the live
@@ -4043,15 +4041,15 @@ fn skip_gpu_env() -> bool {
 /// - **Semantic**: `Ok(resp)` body checks below (`vr.ok` / toks / logits_digest /
 ///   prompt_sha divergence). Never falls back — the hitting miner is the honest
 ///   recomputer of its own block, so a semantic reject is final (recorded
-///   trust-anchor decision; the structural fix is committee verification, D1).
-/// - **Attribution** (34z-35 修法③): a response may carry `pk`+`sig` — an
+///   trust-anchor decision; the structural fix is committee verification).
+/// - **Attribution**: a response may carry `pk`+`sig` — an
 ///   ML-DSA-87 signature over the shared vr preimage (tnet-core keys::
 ///   vr_sig_*). A signature that fails to verify (or a pk that does not bind
 ///   to the hit's miner address) is a typed FINAL reject — a verdict that
 ///   cannot be attributed is never trusted. An UNSIGNED response is accepted
-///   at committee=1 (wire-compat window: pre-34z-35 miners) and carries NO
+///   at committee=1 (wire-compat window: legacy pre-committee miners) and carries NO
 ///   VOTE at committee>=2.
-/// - **Committee** (34z-35 修法①, dispatcher ruling R1; 34zV1 V1):
+/// - **Committee**:
 ///   committee=1 is the legacy serial delegation, byte-identical behavior
 ///   (the production default). committee=N>=2 collects N signed PASS votes
 ///   from DISTINCT SIGNING KEYS — never from distinct endpoint strings,
@@ -4065,14 +4063,14 @@ fn skip_gpu_env() -> bool {
 ///   Any SIGNED reject vote is a final, attributable rejection. Two PASS
 ///   votes that disagree (impossible under bit-exact recompute) are the
 ///   divergence sentinel — a loud final reject.
-/// - **Pack claim** (34z-37, additive): a response may carry a signed
+/// - **Pack claim** (additive): a response may carry a signed
 ///   `vr.pack` claim (the miner's running-pack fingerprint). Attributable
 ///   claims are lifted into the caller's observation sink and folded into
 ///   [`Chain::pack_reports`] — extraction is read-only and NEVER alters the
 ///   verdict path: an absent or unverifiable claim is a silent skip (the
 ///   observation face is not the enforcement face).
 ///
-/// 34zV2 (V4): the typed gpu_recompute outcome — this boundary is never
+/// The typed gpu_recompute outcome — this boundary is never
 /// string-matched downstream.
 /// - [`VerifyOutcome::FinalReject`] carries the pinned legacy text of an
 ///   ATTRIBUTABLE rejection (a signed reject vote, an attribution failure,
@@ -4115,12 +4113,12 @@ fn gpu_recompute(
         // Legacy chain (committee=1): unchanged, byte-identical.
         verify_endpoints_for(hit_verify_rpc, &hit_miner, verify_map, miner_rpc, verify_pool)
     } else {
-        // 34zV1 (V1): configured verifier endpoints first, self-nomination last.
+        // Committee chain: configured verifier endpoints first, self-nomination last.
         verify_endpoints_committee(hit_verify_rpc, verify_map, miner_rpc, verify_pool)
     };
     if verify_committee <= 1 {
         // Legacy serial path (committee=1): one response wins, but it must be
-        // ATTRIBUTABLE (34zA2 R-1): a signature is required and must verify
+        // ATTRIBUTABLE: a signature is required and must verify
         // (typed final reject otherwise). The old wire-compat window — an
         // unsigned ok counted as the winning verdict — made the delegated
         // GPU check not attributable at all.
@@ -4135,12 +4133,12 @@ fn gpu_recompute(
             println!("verify delegate: {role} {ep} h={}", b.header.height);
             match rpc_call_verify(ep, &req) {
                 Ok(r) => {
-                    // 34zA2 R-1: the legacy committee=1 winner must carry an
+                    // The legacy committee=1 winner must carry an
                     // attributable verdict — an unsigned ok is refused here.
                     check_vr_signature(&r, b, expected_pk_for(ep, verify_map), true)
                         .map_err(VerifyOutcome::FinalReject)?;
                     record_receipt_metric(metrics, &r);
-                    // 34z-37: attribution passed — lift the pack claim if the
+                    // Attribution passed — lift the pack claim if the
                     // response carries one (the claim is about the pack, not
                     // the verdict; recorded after the verdict's attribution
                     // gate per the same trust boundary)
@@ -4174,7 +4172,7 @@ fn gpu_recompute(
     }
 
     // Committee path (N >= 2): signed PASS votes from DISTINCT SIGNING KEYS
-    // (34zV1 V1: keys, not endpoints — one key behind two endpoints is one
+    // (keys, not endpoints — one key behind two endpoints is one
     // voice; two votes from one key can never make a quorum). The chain is
     // configured-verifier-first ([`verify_endpoints_committee`]); the hit's
     // self-nomination is last.
@@ -4182,7 +4180,7 @@ fn gpu_recompute(
     let mut vote_pks: Vec<Vec<u8>> = Vec::new();
     let mut next = 0usize;
     let mut last_err = String::new();
-    // Liveness bookkeeping (34zV1 V1③): the CONFIGURED set is everything
+    // Liveness bookkeeping: the CONFIGURED set is everything
     // except the hit's self-nomination. Every member dead = a loud degraded
     // mode, never a silent stall.
     let configured: Vec<String> =
@@ -4229,7 +4227,7 @@ fn gpu_recompute(
                         .map_err(VerifyOutcome::FinalReject)?
                     {
                         Vote::Pass(v) => {
-                            // 34zV1 (V1): count DISTINCT SIGNING KEYS. A second
+                            // Count DISTINCT SIGNING KEYS. A second
                             // endpoint answering with an already-counted key is
                             // a duplicate voice — observed, but not a vote.
                             if !note_vote_signer(&mut vote_pks, &resp) {
@@ -4246,10 +4244,10 @@ fn gpu_recompute(
                                 verify_committee,
                                 vote_pks.len()
                             );
-                            // 34z-37: attribution passed inside classify_vote —
+                            // Attribution passed inside classify_vote —
                             // lift the pack claim too (verdict-independent fact)
                             record_pack_claim(pack_sink, &resp, b, &ep, verify_map);
-                            // 34z-61 (K8): receipt coverage (attributed recompute)
+                            // Receipt coverage (attributed recompute)
                             record_receipt_metric(metrics, &resp);
                             votes.push(v);
                         }
@@ -4274,7 +4272,7 @@ fn gpu_recompute(
         next += batch.len();
     }
     if votes.len() < verify_committee {
-        // 34zV1 (V1③): fail loud. If every configured verifier endpoint is
+        // Fail loud. If every configured verifier endpoint is
         // dead, the committee cannot exist — say so in the log AND in the
         // error, and flag it on the metrics face. Never a silent stall.
         if !configured.is_empty()
@@ -4339,14 +4337,14 @@ enum Vote {
     Unsigned,
 }
 
-/// The attribution layer (34z-35 修法③, rebinding 34z-40 案A): with
-/// `require_sig == true` an absent `sig` is a typed refusal — 34zA2 R-1: the
+/// The attribution layer (with endpoint key rebinding): with
+/// `require_sig == true` an absent `sig` is a typed refusal — the
 /// production default committee=1 made an unsigned `{"vr":{"ok":true}}` the
 /// winning verdict, so the delegated check was not attributable at all. With
 /// `require_sig == false` absent `sig` stays Ok (committee mode classifies it
 /// as a non-vote itself; wire-compat window preserved). A present `sig` must
 /// verify against the expected key — `Some(reg)`: byte-equal to the
-/// endpoint's REGISTERED pk (cross-miner verification; the 34z-35 pk==hit-miner
+/// endpoint's REGISTERED pk (cross-miner verification; the pk==hit-miner
 /// rule made committee-N structurally unreachable across miners and
 /// mis-bound votes killed whole hits), `None`: the legacy self-bind to the
 /// hit's miner address (= the old behavior, byte-for-byte, unregistered/
@@ -4438,13 +4436,13 @@ fn check_vr_signature(
             "vr signature invalid: the verdict is not attributable to the claimed key".into(),
         );
     }
-    // 34z-61 (K8): a signed recompute receipt, if carried, must verify under the
-    // SAME attributed key. Absent = a pre-K8 endpoint (graceful, wire-compat).
+    // A signed recompute receipt, if carried, must verify under the
+    // SAME attributed key. Absent = a legacy endpoint (graceful, wire-compat).
     check_vr_receipt(resp, b, &pk)?;
     Ok(())
 }
 
-/// 34z-61 (K8): verify a recompute receipt carried on `vr.receipt`, if any.
+/// Verify a recompute receipt carried on `vr.receipt`, if any.
 /// The receipt binds (endpoint_addr, height, seed, miner, toks, logits, pow, ok)
 /// reconstructed from the header — the receipt is a challenge artifact: its
 /// fields let a third party re-run the recompute. Absent receipt = Ok (legacy
@@ -4484,7 +4482,7 @@ fn check_vr_receipt(
     Ok(())
 }
 
-/// 34z-61 (K8): record receipt coverage into the node metrics (status face).
+/// Record receipt coverage into the node metrics (status face).
 /// `received` carries the receipt's attested logits digest as the "last receipt"
 /// marker; `missing` is the legacy-endpoint path. Never affects acceptance.
 fn record_receipt_metric(metrics: &Arc<Mutex<metrics::NodeMetrics>>, resp: &serde_json::Value) {
@@ -4497,7 +4495,7 @@ fn record_receipt_metric(metrics: &Arc<Mutex<metrics::NodeMetrics>>, resp: &serd
     }
 }
 
-/// 34zV1 (V1): the signing key of an attributed response (its `vr.pk`,
+/// The signing key of an attributed response (its `vr.pk`,
 /// already verified by [`check_vr_signature`] inside [`classify_vote`]).
 /// Committee votes are counted by THIS key, never by endpoint: one key
 /// behind two endpoints is one voice.
@@ -4505,7 +4503,7 @@ fn vote_signer_pk(resp: &serde_json::Value) -> Option<Vec<u8>> {
     tnet_core::tx::hex_to_bytes(resp["vr"]["pk"].as_str()?).ok()
 }
 
-/// 34zV1 (V1): register a PASS vote's signer key. Returns false when that
+/// Register a PASS vote's signer key. Returns false when that
 /// key was already counted (a duplicate operator/endpoint) or the response
 /// carries no decodable pk (impossible after attribution; fail-closed).
 fn note_vote_signer(vote_pks: &mut Vec<Vec<u8>>, resp: &serde_json::Value) -> bool {
@@ -4552,7 +4550,7 @@ fn classify_vote(
 
 /// The pinned legacy three-way verdict comparison (toks / logits_digest /
 /// prompt_sha against the block header) — byte-identical texts with the
-/// pre-34z-35 serial path.
+/// legacy pre-committee serial path.
 fn compare_verdict_against_header(
     resp: &serde_json::Value,
     b: &BlockV03,
@@ -4579,7 +4577,7 @@ fn compare_verdict_against_header(
     Ok(())
 }
 
-/// 34z-40 (案A): one --verify-map registration. `pk` is the ONLY key that
+/// One --verify-map registration. `pk` is the ONLY key that
 /// may sign for `endpoint`; the map's addr key is self-checked against the
 /// pk at parse time (`addr_of_pk(pk) == addr`, else exit 2), so a
 /// mis-registered key cannot even boot.
@@ -4589,7 +4587,7 @@ struct VerifyMapEntry {
     endpoint: String,
 }
 
-/// 34z-40 (案A): the key a response from `ep` must carry — the registered pk
+/// The key a response from `ep` must carry — the registered pk
 /// when the endpoint is in the verify map, None (= legacy self-bind) when it
 /// is not. Linear scan: the map is bounded by CLI validation to a handful of
 /// entries; an index would outlive its justification.
@@ -4603,7 +4601,7 @@ fn expected_pk_for<'a>(
         .map(|e| e.pk.as_slice())
 }
 
-/// 34z-37 (pack report): one attributable running-pack claim lifted off a
+/// Pack report: one attributable running-pack claim lifted off a
 /// verify response (channel A: the additive `vr.pack` key). The height is
 /// NOT carried here — every claim in one recompute rides the same request,
 /// and the fold stamps it from `b.header.height`, the exact value the
@@ -4614,14 +4612,14 @@ struct PackObservation {
     digest_hex: String,
 }
 
-/// 34z-37: extract and verify a signed pack report from a verify response.
+/// Extract and verify a signed pack report from a verify response.
 /// The claim must verify under ML-DSA-87 against the SAME attribution the
 /// verdict used — the endpoint's registered pk when it is in the verify
 /// map, else the legacy self-bind (the response's own `vr.pk` must derive
 /// the hit miner's address; the same two-form rule [`check_vr_signature`]
 /// applies). The height is the request's own height, so a report signed for
 /// any other height fails here — an old report cannot replay as fresh.
-/// Absent key = a pre-34z-37 miner (or an unattributable response): None,
+/// Absent key = a legacy miner without the pack face (or an unattributable response): None,
 /// no error, zero accept-path effect of any kind — the pack face is pure
 /// observation, never enforcement (a claim that fails verification is worth
 /// exactly nothing and is dropped silently).
@@ -4660,7 +4658,7 @@ fn pack_observation_of(
     })
 }
 
-/// 34z-37: extract → record → one honest log line. Called ONLY at sites
+/// Extract → record → one honest log line. Called ONLY at sites
 /// that already passed attribution (legacy: after [`check_vr_signature`];
 /// committee: the signed Pass/Reject arms of [`classify_vote`] — an unsigned
 /// response records nothing, per the same vote-rights rule). A claim that
@@ -4682,7 +4680,7 @@ fn record_pack_claim(
     }
 }
 
-/// 34z-37: fold attributable pack claims into the L1 table (caller holds the
+/// Fold attributable pack claims into the node-local table (caller holds the
 /// chain lock). The row reads "the pack this address currently claims to
 /// run": a changed digest replaces the claim; `last_seen_h` moves to this
 /// fold's height in both cases; the row's birth height never moves. Bounded
@@ -4715,7 +4713,7 @@ fn fold_pack_reports(c: &mut Chain, obs: Vec<PackObservation>, h: u64) {
     }
 }
 
-/// V2-3 endpoint chain (pure, unit-tested): hit-carried primary, the
+/// Legacy endpoint chain (pure, unit-tested): hit-carried primary, the
 /// configured fallback, then the pool extras — deduped in first-occurrence
 /// order (an endpoint that is both primary and fallback gets tried once).
 #[cfg(test)]
@@ -4737,7 +4735,7 @@ fn verify_endpoints(
     out
 }
 
-/// 34z-35 修法②: the chain with the SUBMITTING miner's configured endpoint
+/// The chain with the SUBMITTING miner's configured endpoint
 /// spliced in right after the self-nomination primary. An empty map (or a
 /// miner not in the map) yields byte-identical legacy order through
 /// [`verify_endpoints`]. The splice is deduped by first occurrence like every
@@ -4768,7 +4766,7 @@ fn verify_endpoints_for(
     out
 }
 
-/// 34zV1 (V1): committee-mode endpoint chain. Operations-configured
+/// Committee-mode endpoint chain. Operations-configured
 /// verifier endpoints come FIRST — every `--verify-map` registration (the
 /// operator's verifier set, sorted by endpoint so the chain is deterministic
 /// across HashMap iteration order), then `--miner-rpc`, then `--verify-pool`
@@ -4810,7 +4808,7 @@ fn verify_endpoints_committee(
     out
 }
 
-/// V2-3b self-nomination allowlist: the host half of a `host:port` endpoint
+/// Self-nomination allowlist: the host half of a `host:port` endpoint
 /// string. IPv6 bracket literals are stripped; everything downstream is an
 /// EXACT string comparison — no parsing, no DNS (the same zero-new-parse
 /// stance as the nomination shape check, so no new DoS surface either).
@@ -4826,16 +4824,16 @@ fn host_of_endpoint(ep: &str) -> &str {
     }
 }
 
-/// V2-3b: is a nominee endpoint's host in the allowlist? Host-level, exact
-/// string: same host on a different port IS in the set (honest residual,
-/// decision card §4 row 8 — port-level matching is deliberately not built).
+/// Is a nominee endpoint's host in the allowlist? Host-level, exact
+/// string: same host on a different port IS in the set (honest residual;
+/// port-level matching is deliberately not built).
 /// The caller has already run the shape check.
 fn nominee_allowed(allow: &[String], nominee: &str) -> bool {
     let host = host_of_endpoint(nominee);
     allow.iter().any(|a| a == host)
 }
 
-/// V2-3b: the allowlist seed, computed ONCE at boot (restart-only changes,
+/// The allowlist seed, computed ONCE at boot (restart-only changes,
 /// no hot reload): hosts(--miner-rpc) first, then each --verify-pool entry,
 /// then each --verify-allow-host entry. First-occurrence dedup, empty hosts
 /// skipped. Never empty in practice — --miner-rpc always has a value (its
@@ -4860,7 +4858,7 @@ fn build_verify_allow_hosts(
     allow
 }
 
-/// V2-2/V2-3 verify-delegation call: reads a LINE LOOP instead of one line.
+/// Verify-delegation call: reads a LINE LOOP instead of one line.
 /// `{"vrb":...}` heartbeats re-arm the quiet deadline (the endpoint is alive
 /// and recomputing); the `{"vr":...}` answer returns; unrelated lines are
 /// ignored (wire-forward tolerant). Silence longer than TN_VERIFY_QUIET_SECS
@@ -4868,7 +4866,7 @@ fn build_verify_allow_hosts(
 /// for the full 600s budget (the h=116 wedge), while the default (90s)
 /// still covers the slowest honest silent verify (cuda 56.6s) so
 /// pre-heartbeat miners are never cut mid-recompute.
-/// Batch 9 M3: the verify RPC reads from a PEER-CONTROLLED endpoint — one
+/// The verify RPC reads from a PEER-CONTROLLED endpoint — one
 /// line must never balloon our buffer without bound. The cap is PER LINE (a
 /// fresh take each read): generous enough to tolerate the pinned hostile
 /// garbage drills (2 MiB junk lines are read and skipped), strict enough that
@@ -4945,11 +4943,11 @@ struct GossipCtx {
     data: PathBuf,
     mode: Mode,
     miner_rpc: String,
-    /// V2-3: extra verify endpoints (--verify-pool, comma-separated) walked
+    /// Extra verify endpoints (--verify-pool, comma-separated) walked
     /// after the primary/--miner-rpc when the transport fails. Empty = the
-    /// pre-V2 two-endpoint behavior.
+    /// legacy two-endpoint behavior.
     verify_pool: Vec<String>,
-    /// V2-3b self-nomination allowlist: the hosts a hit's advertised
+    /// Self-nomination allowlist: the hosts a hit's advertised
     /// verify_rpc may name (host-level, exact string, no DNS). Seeded once at
     /// boot from hosts(--miner-rpc) ∪ hosts(--verify-pool) ∪
     /// hosts(--verify-allow-host); never empty because --miner-rpc always has
@@ -4957,22 +4955,22 @@ struct GossipCtx {
     /// with one loud line — never a rejection of the hit itself. Restart-only
     /// changes (no hot reload).
     verify_allow_hosts: Vec<String>,
-    /// 34z-35 (修法②), 34z-40 (案A): miner address -> registered verify
+    /// Miner address -> registered verify
     /// endpoint + THE ONLY key that may sign for it. The hit's OWN miner gets
     /// its configured endpoint spliced right after the self-nomination
     /// primary, so in a tunneled topology the SUBMITTING miner recomputes its
-    /// own block (the 34z-34 §4 "A recomputes B's block" mis-attribution goes
-    /// to zero). 案A binding: a registered endpoint signs with its registered
-    /// key (cross-miner votes are legal — the 34z-35 pk==hit-miner rule made
+    /// own block (the "A recomputes B's block" mis-attribution goes
+    /// to zero). The binding rule: a registered endpoint signs with its registered
+    /// key (cross-miner votes are legal — the old pk==hit-miner rule made
     /// committee-N structurally unreachable); unregistered endpoints fall
     /// back to the legacy self-bind. Empty map = byte-identical legacy chain
     /// order AND legacy binding.
     verify_map: std::collections::HashMap<[u8; 33], VerifyMapEntry>,
-    /// 34z-35 (修法①): verify committee size N (--verify-committee). The
-    /// PRODUCTION DEFAULT is 2 (34zA2 R-1 owner flip 2026-12-11: independence
+    /// Verify committee size N (--verify-committee). The
+    /// PRODUCTION DEFAULT is 2 (owner flip 2026-12-11: independence
     /// is the point — one self-nominated signer is not a check). An explicit
     /// --verify-committee 1 keeps the legacy serial delegation, byte-identical
-    /// behavior with the signed-verdict requirement (c2d72d5: unsigned is a
+    /// behavior with the signed-verdict requirement (unsigned is a
     /// typed refusal there). Committee mode requires SIGNED votes from
     /// DISTINCT keys; unsigned responses carry no vote.
     verify_committee: usize,
@@ -4981,37 +4979,37 @@ struct GossipCtx {
     wal: Arc<MempoolWal>,
     /// follower side: the single ordering uplink writer
     uplink: Arc<Mutex<Option<Arc<Mutex<transport_tls::GossipWriter>>>>>,
-    /// E6 wave1: gossip-plane TLS server face (None = plaintext mode, the
+    /// Gossip-plane TLS server face (None = plaintext mode, the
     /// testnet default until --tls / the mainnet flip)
     tls_server: Option<Arc<rustls::ServerConfig>>,
-    /// E6 wave1: client face for outbound dials (None when TLS is off)
+    /// TLS client face for outbound dials (None when TLS is off)
     tls_client: Option<Arc<transport_tls::TlsClientFace>>,
     /// ordering side: (peer addr, writer) for every live gossip connection
     fans: FanTable,
-    /// E5 {"status"} only: the gossip bind address when this mode binds one
+    /// {"status"} only: the gossip bind address when this mode binds one
     /// (solo/follower never do -> None). Read-only projection, never mutated.
     gossip_addr: Option<String>,
-    /// E4: per-peer behavior scores, bans and throttle verdicts (peer_score).
+    /// Per-peer behavior scores, bans and throttle verdicts (peer_score).
     /// Keyed by a per-IP PeerId (FNV-1a of the peer IP string, port excluded);
     /// consulted at gossip connection admission, broadcast fan-out and the
     /// follower's reconnect gate. Lock-order leaf: never held while taking
     /// another lock.
     scores: Arc<Mutex<peer_score::PeerScore>>,
-    /// E5: node metrics (counters, verify histogram, gauges) surfaced through
+    /// Node metrics (counters, verify histogram, gauges) surfaced through
     /// {"status"}. Same leaf discipline as `scores`.
     metrics: Arc<Mutex<metrics::NodeMetrics>>,
-    /// E4: the follower's current ordering uplink scoring identity (None when
+    /// The follower's current ordering uplink scoring identity (None when
     /// no uplink is connected or its address is not parseable).
     uplink_peer: Arc<Mutex<Option<peer_score::PeerId>>>,
-    /// E8 (batch 8): live ACCEPTED gossip sockets, total — admission counts
+    /// Live ACCEPTED gossip sockets, total — admission counts
     /// every accepted connection, not just registered fans, so handshake-
     /// window connections are no longer invisible to the cap.
     gossip_conns: Arc<AtomicUsize>,
-    /// E8: the same count broken out per peer IP (the per-address cap).
+    /// The same count broken out per peer IP (the per-address cap).
     gossip_conns_per_addr: Arc<Mutex<HashMap<IpAddr, usize>>>,
 }
 
-/// RAII fan registration (GEN-8): the slot exists exactly as long as the
+/// RAII fan registration: the slot exists exactly as long as the
 /// connection thread — clean exit and panic unwind both release it.
 struct FanGuard {
     fans: FanTable,
@@ -5038,7 +5036,7 @@ impl Drop for FanGuard {
     }
 }
 
-/// E8 (batch 8): an accepted gossip connection's admission slot — total and
+/// An accepted gossip connection's admission slot — total and
 /// per-IP. RAII like FanGuard: a handshake failure drops the guard in the
 /// listener iteration; a live connection releases the slot when its
 /// connection thread ends (clean exit or panic unwind). Same accounting
@@ -5065,14 +5063,14 @@ impl Drop for GossipConnGuard {
     }
 }
 
-/// Height-checked row lookup (GEN-3): a full chain holds rows at heights
+/// Height-checked row lookup: a full chain holds rows at heights
 /// 1..=n, so rows[h-1] is the block at h — but a fast-sync replica holds
 /// only the tail (its rows start at the snapshot checkpoint + 1), where
 /// absolute indexing both panics past the vec and silently mis-answers
 /// inside it. The tip is always the last row on any chain shape; every
 /// other height must verify its own header. None means this node does not
 /// hold height h, whatever its tip says.
-/// 34z-10: the on-demand body face — seek to the row's ledger offset, read
+/// The on-demand body face — seek to the row's ledger offset, read
 /// the record's 14-byte fixed prefix for its length, read the rest, decode
 /// through the shared codec (checksum re-verified on every read).
 fn read_face_at_offset(data: &Path, offset: u64) -> Result<Vec<u8>, String> {
@@ -5091,7 +5089,7 @@ fn read_face_at_offset(data: &Path, offset: u64) -> Result<Vec<u8>, String> {
         eprintln!("vidid-genesis: ledger prefix len is not 8B — internal invariant");
         std::process::exit(2);
     }));
-    // 34zA2 S-4 (consumer side): the record must fit in the file. Without
+    // Consumer-side bounds check: the record must fit in the file. Without
     // this gate a tampered face_len wraps RECORD_FIXED + face_len - 14 and
     // vec![0u8; rest_len] panics or allocates wildly BEFORE decode_record's
     // own bounds gate can run.
@@ -5129,10 +5127,10 @@ fn read_face_at_offset(data: &Path, offset: u64) -> Result<Vec<u8>, String> {
     Ok(rec.face)
 }
 
-/// Push a face into the bounded tail cache (34z-10) — commit and boot both
+/// Push a face into the bounded tail cache — commit and boot both
 /// land here; the window never grows with the chain.
 fn push_body_cache(c: &mut Chain, height: u64, face: Vec<u8>) {
-    // 34z-24 lagging accumulator, fold step: the record parked by the
+    // Lagging accumulator, fold step: the record parked by the
     // PREVIOUS commit now sits strictly below the moving cut (this call
     // site runs after the row landed, so tip = the committing height and
     // cut = tip − 128; the parked record's h = previous tip − 128 < cut).
@@ -5159,7 +5157,7 @@ fn push_body_cache(c: &mut Chain, height: u64, face: Vec<u8>) {
             );
             std::process::exit(2);
         });
-        // 34z-24: do NOT count this record now — the cache holds exactly
+        // Do NOT count this record now — the cache holds exactly
         // TAIL_WINDOW faces, so the popped record sits exactly AT the cut
         // (h == tip − 128) and the boot predicate `h < cut` excludes it.
         // Park its saving; the NEXT call's fold step counts it once the cut
@@ -5190,7 +5188,7 @@ fn push_body_cache(c: &mut Chain, height: u64, face: Vec<u8>) {
 /// window cache still serves, beyond it the miss is typed and honest.
 fn face_of_height(data: &Path, c: &Chain, h: u64) -> Result<Vec<u8>, String> {
     let row = row_at(c, h).ok_or_else(|| format!("height {h} not held"))?;
-    // 34z-18 (§5 fail-closed table, verbatim face): a head-only row's bytes
+    // The fail-closed table, verbatim face: a head-only row's bytes
     // on disk are the HEADER — returning them as a body face would be a
     // soft lie. Every body consumer gets the typed refusal; the flag is
     // checked BEFORE the cache and the offset (defense in depth: no path
@@ -5223,8 +5221,8 @@ fn row_at(c: &Chain, h: u64) -> Option<&Row> {
         .filter(|r| r.header.height == h)
 }
 
-/// 34z-28: the height-checked row lookup for the constructive gates'
-/// boundary walk — the 34z-26 derived-base pattern (the seal closures set
+/// The height-checked row lookup for the constructive gates'
+/// boundary walk — the derived-base pattern (the seal closures set
 /// it): the index derives from the rows' OWN first height, not the
 /// height-1 assumption [`row_at`] makes. A full chain's rows start at
 /// height 1, so the answers are bit-identical with row_at there; a caught-up
@@ -5232,7 +5230,7 @@ fn row_at(c: &Chain, h: u64) -> Option<&Row> {
 /// genuinely answer (row_at's index would typed-miss every mid-tail height).
 /// The height filter keeps every miss typed — fail-closed: a wrong
 /// derivation can never answer a height the rows do not actually hold.
-/// [`row_at`] itself is untouched (34z-28 task order: the shared lookup
+/// [`row_at`] itself is untouched (the shared lookup
 /// stays as-is; only the promotion-side walk derives its base).
 fn tail_row_at(c: &Chain, h: u64) -> Option<&Row> {
     if h == 0 {
@@ -5247,7 +5245,7 @@ fn tail_row_at(c: &Chain, h: u64) -> Option<&Row> {
         .filter(|r| r.header.height == h)
 }
 
-/// 34z-24: the constructive mining/acceptance discriminator shared by the
+/// The constructive mining/acceptance discriminator shared by the
 /// template gate and the snapshot acceptance gate. The retarget closure
 /// (bits_for_height_v03) walks EVERY EPOCH2_BLOCKS boundary from genesis
 /// reading per-epoch timestamps; a node that cannot answer a boundary with a
@@ -5258,7 +5256,7 @@ fn tail_row_at(c: &Chain, h: u64) -> Option<&Row> {
 /// compaction never drops a ts), false for a tail-only fast-sync replica
 /// whose rows start at the snapshot checkpoint+1.
 ///
-/// 34z-28: `anchor_cover` = Some(anchor height) engages the anchor-coverage
+/// `anchor_cover` = Some(anchor height) engages the anchor-coverage
 /// semantics for a CAUGHT-UP replica (the promotion flag plus a pinned
 /// snapshot anchor): boundaries at or below the anchor are covered by the
 /// anchor binding — the schedule splice (see [`anchored_bits`]) replaces the
@@ -5283,7 +5281,7 @@ fn retarget_epoch_history_held(c: &Chain, upto: u64, anchor_cover: Option<u64>) 
     None
 }
 
-/// 34z-28 ①: the caught-up replica's retarget schedule — the anchor splice.
+/// The caught-up replica's retarget schedule — the anchor splice.
 /// The standard [`bits_for_height_v03`] walk replays every epoch adjustment
 /// from genesis, reading boundary ts values a snapshot replica does not
 /// hold (its rows start at anchor+1): under the anchor-coverage semantics
@@ -5344,7 +5342,7 @@ fn anchored_bits(c: &Chain, h: u64) -> Option<u32> {
     Some(bits as u32)
 }
 
-/// 34z-28 ③: the catch-up progress field both honest refusal texts carry —
+/// The catch-up progress field both honest refusal texts carry —
 /// held-tail height over the ordering's last announced tip. Observability
 /// only: the refusal BEHAVIOR is byte-for-byte the historical one, the text
 /// just says where the replica actually is.
@@ -5362,7 +5360,7 @@ fn catchup_progress_field(c: &Chain) -> String {
     format!("catch-up in progress (rows {rows_last}/{peer_tip})")
 }
 
-/// 34z-28: the coverage-aware retarget gate + schedule face of
+/// The coverage-aware retarget gate + schedule face of
 /// build_template, factored out so the pins drive the exact production gate
 /// without a GossipCtx. Coverage engages only for a caught-up replica with
 /// a pinned anchor; the schedule under coverage is the anchored splice, the
@@ -5398,12 +5396,12 @@ fn template_retarget_gate(c: &Chain, h: u64) -> Result<u32, String> {
 }
 
 /// The {"block"} face response for a HELD height — the single body both the
-/// by-height path and the 34k M2 by-hash path resolve through (one surface,
+/// by-height path and the by-hash path resolve through (one surface,
 /// no drift).
 fn block_face_response(data: &Path, c: &Chain, h: u64) -> serde_json::Value {
     match row_at(c, h) {
         Some(row) => {
-            // 34z-18 (§5 row 3, the dispatcher-approved option): a head-only
+            // A head-only
             // height serves its HEADER face honestly labeled — the header is
             // the block's full commitment (hash = sha256(header)), the body
             // bytes are not on this node, and `"pruned": true` says so.
@@ -5471,7 +5469,7 @@ fn recv_frame<R: Read>(r: &mut BufReader<R>) -> Result<Option<(u8, Vec<u8>)>, St
 /// TCP segment, in which case the next frame already sits in this reader's
 /// internal buffer. The connection loop reads from this same reader, so the
 /// pipelined frame survives; a locally-dropped BufReader would silently
-/// swallow it (the batch-6 handshake-pipelining fix, regression-tested).
+/// swallow it (the handshake-pipelining fix, regression-tested).
 fn gossip_handshake(
     mut io: transport_tls::GossipLink,
     my_role: u8,
@@ -5506,7 +5504,7 @@ fn tip_payload(c: &Chain) -> Vec<u8> {
 }
 
 /// Ordering-side: push a freshly accepted block to every live follower; dead
-/// writers are dropped as a side effect of the broadcast (E4: throttled peers
+/// writers are dropped as a side effect of the broadcast (throttled peers
 /// are skipped by push_to_accept_peers).
 fn broadcast_block(ctx: &GossipCtx, b: &BlockV03) {
     let face = match encode_block_v03(b) {
@@ -5522,18 +5520,18 @@ fn broadcast_block(ctx: &GossipCtx, b: &BlockV03) {
 
 /// Ordering-side: push one tx (standalone canonical wire form) to every live
 /// fan. Receivers dedupe by tx_id, so replays and loops die at the first
-/// pooled copy (E4: throttled peers are skipped by push_to_accept_peers).
+/// pooled copy (throttled peers are skipped by push_to_accept_peers).
 fn broadcast_tx(ctx: &GossipCtx, face: &[u8]) {
     let f = frame(MSG_TXS, face);
     push_to_accept_peers(ctx, &f);
 }
 
-/// Ordering-side: push one verified vouch face (34u-2b-i) to every live fan
+/// Ordering-side: push one verified vouch face to every live fan
 /// EXCEPT `except` (the peer it arrived from — a vouch re-delivered to its
 /// source would bounce forever between two mutually-fanned orderings if
 /// both relayed blindly; the buffer's key dedup is the second belt).
 /// Receivers re-verify through `vouch_rx_core`, so a replay dies at the
-/// first buffered copy; throttled peers are skipped (E4), like TXS fan-out.
+/// first buffered copy; throttled peers are skipped, like TXS fan-out.
 fn broadcast_vouch(ctx: &GossipCtx, face: &[u8], except: Option<SocketAddr>) {
     let f = frame(MSG_VOUCH, face);
     push_to_accept_peers_except(ctx, &f, except);
@@ -5561,7 +5559,7 @@ fn push_to_accept_peers_except(ctx: &GossipCtx, f: &[u8], except: Option<SocketA
 
 /// Resolve a vouch target hash against the two carriable ancestors — the
 /// ONE resolution shared by the `{"vouch"}` RPC and the MSG_VOUCH gossip
-/// inbound (34u-2b-i), so the two faces cannot drift. `None` = not an
+/// inbound, so the two faces cannot drift. `None` = not an
 /// ancestor this node can carry against.
 fn resolve_vouch_target(c: &Chain, block_hash: [u8; 32]) -> Option<u64> {
     let tip = c.tip_height();
@@ -5586,7 +5584,7 @@ fn vouch_target_err(c: &Chain, block_hash: &[u8; 32]) -> &'static str {
 }
 
 /// Verify one decoded vouch against THIS chain and take it into the
-/// bounded buffer (34u-2a). The single verify+store shared by the RPC and
+/// bounded buffer. The single verify+store shared by the RPC and
 /// the gossip inbound. Caller holds the chain lock.
 fn vouch_verify_and_buffer(
     c: &mut Chain,
@@ -5612,7 +5610,7 @@ fn vouch_verify_and_buffer(
 }
 
 /// Outcome of one inbound vouch face (`{"vouch"}` RPC and MSG_VOUCH gossip
-/// share it — 34u-2b-i).
+/// share it).
 #[derive(Debug, PartialEq, Eq)]
 enum VouchRxOutcome {
     /// Verified into the buffer; `count` is the buffered entry count after
@@ -5628,7 +5626,7 @@ enum VouchRxOutcome {
     Inactive,
 }
 
-/// One inbound vouch face, node-side (34u-2b-i): the SAME criteria set for
+/// One inbound vouch face, node-side: the SAME criteria set for
 /// the `{"vouch"}` RPC and the MSG_VOUCH gossip relay. `active` is the
 /// activation verdict for the carrying height — the callers pass
 /// `vouches_active_at(tip + 1)`; tests inject explicit verdicts (the
@@ -5664,9 +5662,9 @@ fn vouch_rx_core(c: &mut Chain, active: bool, payload: &[u8]) -> VouchRxOutcome 
 /// cap rejects never touch the WAL).
 fn admit_tx_locked(c: &mut Chain, wal: &MempoolWal, face: &[u8]) -> Result<Option<String>, String> {
     let t = decode_tx_v03(face)?;
-    // 34j-B1: gov txs are refused at the DOOR while governance is inactive —
+    // Gov txs are refused at the DOOR while governance is inactive —
     // ahead of the fee gate and the pool, so a GOV face can never pool as
-    // doomed weight (the 34k M1 junk-in-pool argument). The height face is
+    // doomed weight (junk-in-pool). The height face is
     // the one this tx would first be mined at (same face the fee floor
     // reads). GOV_ACTIVATION_HEIGHT=None keeps every height inactive.
     if matches!(
@@ -5676,7 +5674,7 @@ fn admit_tx_locked(c: &mut Chain, wal: &MempoolWal, face: &[u8]) -> Result<Optio
     {
         return Err("gov txs are fail-closed to zero until governance activates".into());
     }
-    // 34z-HTLC §4: htlc txs are refused at the DOOR while below the activation
+    // HTLC txs are refused at the DOOR while below the activation
     // height — ahead of the fee gate and the pool (same intake face and the
     // same doctrine as the gov gate above: a doomed face can never pool as
     // weight). HTLC_ACTIVATION_HEIGHT=None keeps every height inactive.
@@ -5697,7 +5695,7 @@ fn admit_tx_locked(c: &mut Chain, wal: &MempoolWal, face: &[u8]) -> Result<Optio
     }
     let id = tx_id_v03(&t)?;
     let id_hex = hexs(&id);
-    // P1-3 (batch 13): the dedupe check reads the incremental tx_id index
+    // The dedupe check reads the incremental tx_id index
     // (O(1) hash lookup) instead of rescanning the pool with one body-hash
     // per pooled tx — that rescan ran under the chain lock on every submit.
     // The index is rebuilt at boot from the WAL restore and kept exact at
@@ -5705,7 +5703,7 @@ fn admit_tx_locked(c: &mut Chain, wal: &MempoolWal, face: &[u8]) -> Result<Optio
     if c.mempool_ids.contains(&id) {
         return Ok(None);
     }
-    // Batch 34k M1: the fee-era admission floor. A tx whose fee cannot pay
+    // The fee-era admission floor. A tx whose fee cannot pay
     // the NEXT height's base charge (base_fee x tx_weight) is refused at the
     // door — without this, fee=0 txs pool freely, the MEMPOOL_CAP fills with
     // junk that only dies at assemble/accept, and every junk admission pays
@@ -5723,7 +5721,7 @@ fn admit_tx_locked(c: &mut Chain, wal: &MempoolWal, face: &[u8]) -> Result<Optio
             return Err(format!("fee floor overflow: base {next_base} x weight {w}"));
         };
         if t.fee < required {
-            // 34k-fix F1: the error face quotes the CLIENT-usable minimum —
+            // The error face quotes the CLIENT-usable minimum —
             // the fixed-point charge (the fee's own varint growth absorbed),
             // not `required`, which was computed at the submitted fee's
             // weight and would under-price the re-signed tx by one varint
@@ -5741,13 +5739,13 @@ fn admit_tx_locked(c: &mut Chain, wal: &MempoolWal, face: &[u8]) -> Result<Optio
     if c.mempool.len() >= MEMPOOL_CAP {
         return Err(format!("mempool at cap ({MEMPOOL_CAP}); tx rejected"));
     }
-    // 34z-52 (刀-B): apply-ability preflight at the door. Until this batch a
+    // Apply-ability preflight at the door. Before this gate a
     // tx that could never apply was admitted with `ok`, then silently evicted
     // by the template's doomed-arm — from the submitter's view it simply
-    // vanished (the 34z-50 G4 session hit this class three times). Two cheap
+    // vanished (a ledger-replica test session hit this class three times). Two cheap
     // STATIC checks move the observed classes to a loud submit-time reject;
-    // the template dooming stays as the belt (with its reason now logged,
-    // 刀-A) for everything a static check cannot model.
+    // the template dooming stays as the belt (with its reason now logged)
+    // for everything a static check cannot model.
     //
     //  (a) nonce reconciliation. The chain's next nonce for the sender is the
     //      floor: a lower nonce can never apply (stale), and a (from, nonce)
@@ -5755,7 +5753,7 @@ fn admit_tx_locked(c: &mut Chain, wal: &MempoolWal, face: &[u8]) -> Result<Optio
     //      the chain then refuses the second with the same nonce). GAPS are
     //      deliberately admitted (nonce > chain next + pooled): a sender may
     //      legitimately pipeline nonces, and if the gap never fills the tail
-    //      still dooms at template time — now with the 刀-A reason line.
+    //      still dooms at template time — now with the logged reason line.
     //  (b) AMOUNT coverage. The spendable amount must fit the CURRENT
     //      balance: SEND/LOCK pay `amount`, UNLOCK pays 0 (its amount comes
     //      out of the locked map), BATCH pays the op total. GOV kinds skip
@@ -5770,12 +5768,12 @@ fn admit_tx_locked(c: &mut Chain, wal: &MempoolWal, face: &[u8]) -> Result<Optio
     //      deliberately NOT part of the inequality either: the charge lands
     //      at acceptance, and a later release may fund it. Admission cannot
     //      prove future solvency; those residual classes stay in the dooming
-    //      belt (刀-A reason line) instead of a wrong door.
-    //      HONEST BOUNDARY (dispatch 34z-52 ruling, narrowed per the first
+    //      belt (with the logged reason line) instead of a wrong door.
+    //      HONEST BOUNDARY (narrowed per the first
     //      full gate): this is a per-tx check against the state balance — a
     //      sender with several pooled txs can still commit the SAME balance
     //      across them (no cumulative pool-spend model), and the tail of
-    //      such a burst may still doom at template time (刀-A 日志可见).
+    //      such a burst may still doom at template time (the reason lands in the log).
     let chain_next = c.state.nonces.get(&t.from).copied().unwrap_or(0);
     if t.nonce < chain_next {
         return Err(format!(
@@ -5868,7 +5866,7 @@ fn template_placeholder_miner() -> [u8; 33] {
 /// out already includes them. Err = a seal was rejected or a tx failed. Ok
 /// carries the projected state PLUS the draft fee face it validated
 /// (base_fee, fee_burned) — the template echoes that face verbatim, one
-/// computation, no second guess (batch 34i M2b review P2-3).
+/// computation, no second guess (review finding).
 #[allow(clippy::too_many_arguments)]
 fn template_transition(
     c: &Chain,
@@ -5881,7 +5879,7 @@ fn template_transition(
     seals: &[SealV03],
     vouches: &[VouchV03],
 ) -> Result<(StateV03, u64, u64), String> {
-    // batch 34i M2b: the draft header's base_fee is the SCHEDULE's demand for
+    // The draft header's base_fee is the SCHEDULE's demand for
     // this height (FEES_ACTIVE-gated; 0 while fees are off), and fee_burned
     // claims exactly the Σ base charges of the txs riding in this draft —
     // check_header_fee_burned (inside state_transition) verifies the claim.
@@ -5921,7 +5919,7 @@ fn template_transition(
             vouches: vouches.to_vec(),
         },
     )?;
-    // 34u-2b-ii byte truth: the body must actually ENCODE under
+    // Byte truth: the body must actually ENCODE under
     // MAX_BLOCK_BYTES (encode_body enforces the cap; assemble alone does
     // not). Seals and vouches are pinned, txs yield — the existing prefix
     // binary search stays exactly as it is, this just feeds the byte truth
@@ -5931,7 +5929,7 @@ fn template_transition(
     // verifying whatever a miner assembles.
     encode_block_v03(&draft)?;
     let (releases, offenders) = validate_body_seals(&draft, view)?;
-    // batch 34i M2a: the template preview validates the SAME schedule face —
+    // The template preview validates the SAME schedule face —
     // a template the node cannot accept is never served
     check_fee_schedule(c, &draft)?;
     let mut proj = c.state.clone();
@@ -5996,7 +5994,7 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
     let h = c.tip_height() + 1;
     let prev = c.tip_hash();
     let prev_ts = c.rows.last().map(|r| r.header.ts).unwrap_or(0);
-    // GEN-3 + 34z-24 + 34z-28: refuse only the shapes that would fabricate a
+    // Refuse only the shapes that would fabricate a
     // retarget schedule — a tail-only fast-sync replica (honest refusal with
     // the catch-up progress field); archive and marker-booted pruned nodes
     // hold every epoch ts and mine honestly; a CAUGHT-UP replica mines on
@@ -6021,7 +6019,7 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
         println!("template: seal rejected at h={h}: {e}");
         return serde_json::json!({ "err": e });
     }
-    // 34u-2b-ii: the carrying vouch set — buffered entries whose target is
+    // The carrying vouch set — buffered entries whose target is
     // h-1 or h-2, signer-deduped (the h-1 endorsement wins), signer-sorted,
     // capped at MAX_VOUCHES and the vouch byte budget. EMPTY while the
     // height is not activated: the assemble gate would refuse any vouch
@@ -6039,7 +6037,7 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
     // failing tx. Seals are already gate-cleared, so failures below are
     // tx-caused.
     //
-    // P1-3 (batch 13): the OLD shape re-ran the full transition once per
+    // The OLD shape re-ran the full transition once per
     // prefix length (worst case: one full transition per bad head tx, all
     // under the chain lock) and evicted exactly ONE doomed tx per template
     // request — a pool seeded with MEMPOOL_CAP junk that fails the
@@ -6107,13 +6105,13 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
                         }
                         Err(e) => {
                             keep.pop();
-                            // 34z-52 (刀-A): a doomed tx's transition reason was
+                            // A doomed tx's transition reason was
                             // previously swallowed whole (`Err(_)`) — the tx
                             // vanished from the pool with no trace on the NODE
                             // side either. Keep the eviction (the belt below),
                             // but say why, so the silent-loss class at least has
                             // an operator-visible rope (the submission-side
-                            // loud face lands in admit_tx_locked, 刀-B).
+                            // loud face lands in admit_tx_locked).
                             println!("template: doomed h={h}: {e}");
                             if let Ok(id) = tx_id_v03(tx) {
                                 doomed.push(id);
@@ -6128,7 +6126,7 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
         // S2 WAL: every eviction must survive a restart — tombstone before
         // the pool mutation. Failure is loud and non-fatal: the replayed tx
         // would fail the same transition and be evicted again.
-        // Batch 34b: the batch evicts as ONE buffered write + one fsync.
+        // The batch evicts as ONE buffered write + one fsync.
         println!(
             "template: batch-evicted {} doomed tx(s) at h={h} (pinned prefix {})",
             evicted.len(),
@@ -6145,7 +6143,7 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
         let evict: HashSet<[u8; 32]> = evicted.iter().copied().collect();
         c.mempool
             .retain(|m| tx_id_v03(m).map(|x| !evict.contains(&x)).unwrap_or(true));
-        // P1-3: evicted txs leave the incremental tx_id index with the pool.
+        // Evicted txs leave the incremental tx_id index with the pool.
         for id in &evicted {
             c.mempool_ids.remove(id);
         }
@@ -6160,7 +6158,7 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
     } else {
         None
     };
-    // batch 34i M2b (review P2-3): the template ECHOES the draft fee face the
+    // The template ECHOES the draft fee face the
     // transition already validated (template_transition returns it) — one
     // computation, no second guess with silent unwrap_or(0) fallbacks. The
     // None arm is unreachable in practice: the seal gate above proved the
@@ -6199,7 +6197,7 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
         "prev_ts": prev_ts,
         "state_root": state_root_hex,
         "txs": txs_hex,
-        // batch 34i M2b: the schedule's demand for this height and the header's
+        // The schedule's demand for this height and the header's
         // fee_burned claim (Σ base_fee × tx_weight over the selected txs) — the
         // miner echoes both into its header, byte-exact
         "base_fee": draft_base_fee,
@@ -6207,7 +6205,7 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
         // seals that actually participated in the state root — empty when the
         // request carries none (byte-exact encode_seal_v03 faces)
         "seals_echo": seals_echo,
-        // 34u-2b-ii: the verified vouches riding this draft (byte-exact
+        // The verified vouches riding this draft (byte-exact
         // encode_vouch_v03 faces; the miner carries them into its body
         // face-for-face). Always an array; empty until vouches activate.
         "vouches_echo": vouches_echo,
@@ -6226,7 +6224,7 @@ fn ordering_conn_loop(
     peer: SocketAddr,
     ctx: GossipCtx,
 ) {
-    // The reader arrives from gossip_handshake (batch-6 pipelining fix: it may
+    // The reader arrives from gossip_handshake (handshake-pipelining fix: it may
     // already hold frames sent inside the handshake's TCP segment). The idle
     // timeout lives on the socket both faces share.
     let _ = r.get_ref().set_read_timeout(Some(GOSSIP_IDLE_TIMEOUT));
@@ -6255,7 +6253,7 @@ fn ordering_conn_loop(
             }
             MSG_GET => {
                 let from = read_varint(&payload, &mut 0usize, "GET height").unwrap_or(0);
-                // (answer, typed NAK reason — 34z-18 D-g3: a range touching a
+                // (answer, typed NAK reason — a range touching a
                 // pruned height NAKs with b"pruned"; frame shapes unchanged,
                 // the payload is the free-byte face)
                 let (answer, nak_reason): (Option<Vec<u8>>, Option<&[u8]>) = {
@@ -6269,7 +6267,7 @@ fn ordering_conn_loop(
                         let mut bad = false;
                         let mut reason: Option<&[u8]> = None;
                         for h in from..=end {
-                            // GEN-3: height-checked — this node answers only the
+                            // Height-checked: this node answers only the
                             // heights it actually holds (a fast-sync replica's
                             // tail never mis-answers by index; it NAKs honestly)
                             let Some(row) = row_at(&c, h) else {
@@ -6279,7 +6277,7 @@ fn ordering_conn_loop(
                                 bad = true;
                                 break;
                             };
-                            // 34z-18: a pruned height inside the range — NAK the
+                            // A pruned height inside the range — NAK the
                             // WHOLE range (serving a partial range would be a
                             // soft answer; fail-closed: the peer re-asks an
                             // archive node for those heights)
@@ -6328,7 +6326,7 @@ fn ordering_conn_loop(
                     match accept_and_measure(&ctx, None, &b) {
                         Ok(_) => {
                             broadcast_block(&ctx, &b);
-                            // E4: a relayed hit that survives the full
+                            // A relayed hit that survives the full
                             // acceptance chain is a verified contribution.
                             score_event(&ctx, peer, peer_score::ScoreEvent::GoodBlock);
                         }
@@ -6344,7 +6342,7 @@ fn ordering_conn_loop(
                     }
                 }
                 Err(e) => {
-                    // E4/E5: an undecodable hit is unambiguously the peer's
+                    // An undecodable hit is unambiguously the peer's
                     // payload fault (cheapest scored class); the metric lands
                     // under decode_failed.
                     {
@@ -6372,7 +6370,7 @@ fn ordering_conn_loop(
                 // insert fan it out to every live peer (the sender included —
                 // their tx_id dedupe makes the echo a no-op); duplicates are
                 // silent so a broadcast can never loop; rejects only log.
-                // P1-3 (batch 13): per-peer-ip window cap first — the rpc
+                // Per-peer-ip window cap first — the rpc
                 // submit face is capped by SUBMIT_RATE but the raw wire is
                 // not, and every admitted frame takes the chain lock. An
                 // over-cap frame draws a typed NAK plus a score event and
@@ -6403,7 +6401,7 @@ fn ordering_conn_loop(
                 }
             }
             MSG_VOUCH => {
-                // 34u-2b-i: a relayed vouch face. Rate cap first (same
+                // A relayed vouch face. Rate cap first (same
                 // magnitude as MSG_TXS — every admitted frame takes the
                 // chain lock for verify+buffer), then the SAME receive core
                 // the {"vouch"} RPC uses. ONLY a FRESH verified face relays
@@ -6455,8 +6453,8 @@ fn ordering_conn_loop(
 }
 
 /// Ordering-family gossip listener. The listener is bound by main BEFORE
-/// this thread spawns (batch 15 M2): a bind failure kills the process with a
-/// typed line, it can no longer leave a live-but-deaf node (batch 14 soak:
+/// this thread spawns: a bind failure kills the process with a
+/// typed line, it can no longer leave a live-but-deaf node (a soak run:
 /// in-thread bind expect panicked only the thread on WSAEADDRINUSE).
 fn run_gossip_listener(ctx: GossipCtx, listener: TcpListener) {
     let addr = listener
@@ -6471,7 +6469,7 @@ fn run_gossip_listener(ctx: GossipCtx, listener: TcpListener) {
             Err(_) => continue,
         };
         let sock = sock;
-        // E4: a currently-banned peer is refused at accept, before any
+        // A currently-banned peer is refused at accept, before any
         // handshake work. The ban is per-IP, so a fresh source port does not
         // re-admit; unknown peers are neutral (Accept) and pass.
         if matches!(
@@ -6481,7 +6479,7 @@ fn run_gossip_listener(ctx: GossipCtx, listener: TcpListener) {
             eprintln!("peer-score: refusing connection from banned peer {peer}");
             continue;
         }
-        // E8 (batch 8): per-address admission on top of the total cap, same
+        // Per-address admission on top of the total cap, same
         // paradigm as the rpc face. The OLD cap counted REGISTERED FANS, so
         // connections sitting in (or dying in) the handshake were invisible
         // to it — a per-IP flood of handshake-only connections could fill
@@ -6489,7 +6487,7 @@ fn run_gossip_listener(ctx: GossipCtx, listener: TcpListener) {
         // ACCEPTED socket, and the slot is returned the moment the socket
         // is gone (handshake failure or connection-thread exit).
         let ip = peer.ip();
-        // P2-4 (batch 13, B lane): check-then-act closed, same shape as the
+        // Check-then-act closed, same shape as the
         // rpc face. The old two-phase shape read both counters under the
         // per-addr lock, dropped it, THEN incremented total and per-addr in
         // two later lock holds — two concurrent accepts could both pass the
@@ -6526,10 +6524,10 @@ fn run_gossip_listener(ctx: GossipCtx, listener: TcpListener) {
             ip: Some(ip),
         };
         let ctx = ctx.clone();
-        // E6 wave1: TLS mode wraps the accepted socket BEFORE the hello
+        // TLS mode wraps the accepted socket BEFORE the hello
         // handshake (transport first, protocol gate unchanged). A TLS
-        // failure drops the connection — there is no plaintext fallback
-        // (S7/D-e1); the conn_guard below returns the slot on either path.
+        // failure drops the connection — there is no plaintext fallback;
+        // the conn_guard below returns the slot on either path.
         let link = match ctx.tls_server.as_ref() {
             Some(cfg) => match transport_tls::server_handshake(sock, cfg) {
                 Ok(s) => transport_tls::GossipLink::Server(Arc::new(Mutex::new(s))),
@@ -6556,11 +6554,11 @@ fn run_gossip_listener(ctx: GossipCtx, listener: TcpListener) {
             }
             Ok((r, _, _, peer_role)) => {
                 println!("gossip: peer {peer} connected role={peer_role}");
-                // P2-5 note (batch 13): a failed writer handle must not take
+                // A failed writer handle must not take
                 // the listener down — the handle is extracted BEFORE the
                 // handshake above and a failure `continue`s there, so this
                 // arm only runs with a live writer in hand.
-                // GEN-8: registration rides a RAII guard owned by the
+                // Registration rides a RAII guard owned by the
                 // connection thread — a panic in the loop (or anywhere below)
                 // unwinds through the guard and the fan slot is released.
                 // Without it, every panic permanently leaks a slot and 16
@@ -6577,7 +6575,7 @@ fn run_gossip_listener(ctx: GossipCtx, listener: TcpListener) {
     }
 }
 
-/// E6 wave2 layer 2 probe: dial one candidate (TLS per the client face),
+/// Candidate tip probe: dial one candidate (TLS per the client face),
 /// run the hello handshake, read the FIRST post-hello frame — the ordering
 /// side announces its tip there (frame_shape pin) — then close. The probe
 /// trusts nothing: its (height, hash) only feeds the reconciliation group.
@@ -6589,7 +6587,7 @@ fn probe_candidate_tip(
     let link = match tls {
         Some(face) => {
             if face.enforcement == transport_tls::PinEnforcement::RefuseDial {
-                return Err("no --pin on a TLS-only network (Q1 fail-closed)".to_string());
+                return Err("no --pin on a TLS-only network (fail-closed)".to_string());
             }
             let s = transport_tls::client_handshake(sock, &face.config)?;
             transport_tls::GossipLink::Client(Arc::new(Mutex::new(s)))
@@ -6660,9 +6658,9 @@ fn unix_now_s() -> u64 {
         .unwrap_or(0)
 }
 
-// ---------------- E4/E5 wiring (batch 6) ----------------
+// ---------------- peer scoring + metrics wiring ----------------
 
-/// E4: stable per-IP scoring identity — FNV-1a over the peer IP string, port
+/// Stable per-IP scoring identity — FNV-1a over the peer IP string, port
 /// excluded (a ban must survive the client picking a fresh source port). A
 /// hash collision at testnet scale fails benign: two colliding IPs would
 /// share one score floor, never bypass one.
@@ -6675,7 +6673,7 @@ fn peer_id_of(a: SocketAddr) -> peer_score::PeerId {
     peer_score::PeerId(h)
 }
 
-/// E4: record one scored event for a gossip peer; loud on every verdict
+/// Record one scored event for a gossip peer; loud on every verdict
 /// transition (throttle/ban) so enforcement is observable in the logs.
 fn score_event(ctx: &GossipCtx, peer: SocketAddr, event: peer_score::ScoreEvent) {
     let verdict = lock_ok(&ctx.scores).apply(peer_id_of(peer), event, unix_now_s());
@@ -6690,7 +6688,7 @@ fn score_event(ctx: &GossipCtx, peer: SocketAddr, event: peer_score::ScoreEvent)
     }
 }
 
-/// E4: same, against the follower's current ordering uplink (a no-op when the
+/// Same, against the follower's current ordering uplink (a no-op when the
 /// uplink has no parseable scoring identity). A banned uplink keeps serving
 /// the live connection until it dies naturally — the enforcement point is the
 /// connector's reconnect gate below it.
@@ -6711,7 +6709,7 @@ fn score_uplink_event(ctx: &GossipCtx, event: peer_score::ScoreEvent) {
     }
 }
 
-/// E4: map a relay-gate refusal to its peer-fault class. Structural header
+/// Map a relay-gate refusal to its peer-fault class. Structural header
 /// lies score malformed; binding lies (anchor/parent) are the heaviest class;
 /// false-work claims their own classes. Claim/transport shapes with NO block
 /// evidence (fetch failures, over/short responses, absurd gaps, tip-behind,
@@ -6743,7 +6741,7 @@ fn relay_error_event(e: &header_relay::RelayError) -> Option<peer_score::ScoreEv
     Some(peer_score::ScoreEvent::BadBlock { reason })
 }
 
-/// E4: fan a frame out to every live fan whose verdict is Accept. Throttled
+/// Fan a frame out to every live fan whose verdict is Accept. Throttled
 /// peers stay REGISTERED (their GET/TIP pull path keeps working — a follower
 /// on push-withhold still converges via its own TIP cadence) but get no free
 /// push bandwidth; banned peers can never be in the list (refused at accept).
@@ -6775,7 +6773,7 @@ fn refresh_gauges(ctx: &GossipCtx) {
     m.set_mempool_size(pool);
 }
 
-/// E5-measured wrapper around the acceptance choke point (batch 6): every
+/// Measured wrapper around the acceptance choke point: every
 /// acceptance attempt from any face records its wall-clock duration into the
 /// verify-latency histogram and its outcome into the accept/reject counters.
 /// Rejection classification is string-based ON PURPOSE: the choke point's
@@ -6813,7 +6811,7 @@ fn accept_and_measure(
     r
 }
 
-/// E5-measured admission gate (batch 6): the identical contract as
+/// Measured admission gate: the identical contract as
 /// admit_tx_locked (caller holds the chain lock), plus the tx counters and
 /// the mempool gauge on a fresh insert. An Ok(None) duplicate is counted
 /// under tx "duplicate" — the pool keeps its first copy, but the submission
@@ -6838,7 +6836,7 @@ fn admit_and_measure(
     r
 }
 
-/// E5: map the choke point's Err(String) onto the typed reject vocabulary.
+/// Map the choke point's Err(String) onto the typed reject vocabulary.
 /// Rules pin to the stable texts of accept_phase1 / state_transition /
 /// gpu_recompute / commit_row (those strings are consensus-relevant and
 /// change deliberately, never casually). Order matters: "state_root mismatch"
@@ -6897,9 +6895,9 @@ fn classify_block_reject(err: &str) -> metrics::BlockRejectReason {
     }
 }
 
-/// E5: the tx-admission vocabulary. Decode shapes (size cap, truncation,
+/// The tx-admission vocabulary. Decode shapes (size cap, truncation,
 /// varint faults) are DecodeFailed; the pool cap is PoolCap; everything else
-/// (fee fail-closed, the 34k M1 fee floor, WAL refusals — our disk, not the
+/// (fee fail-closed, the fee-era floor, WAL refusals — our disk, not the
 /// peer's fault) is Other.
 fn classify_tx_reject(err: &str) -> metrics::TxRejectReason {
     use metrics::TxRejectReason as R;
@@ -7120,7 +7118,7 @@ fn catchup_apply(ctx: &GossipCtx, blocks: &[BlockV03]) {
                 std::process::exit(2);
             }
         };
-        // 34z-10: catch-up rows are ephemeral (a marker-booted node holds no
+        // Catch-up rows are ephemeral (a marker-booted node holds no
         // ledger) — the NO_LEDGER sentinel, the face rides into the tail
         // cache from the block in hand
         let catchup_face = match encode_block_v03(b) {
@@ -7156,7 +7154,7 @@ fn catchup_apply(ctx: &GossipCtx, blocks: &[BlockV03]) {
         }
         last = h;
     }
-    // E4: a validated catch-up batch is the uplink serving verified blocks
+    // A validated catch-up batch is the uplink serving verified blocks
     score_uplink_event(ctx, peer_score::ScoreEvent::GoodBlock);
     println!(
         "gossip: catch-up applied h={first}..={last} (replica tip block {last}); live blocks \
@@ -7168,11 +7166,11 @@ fn catchup_apply(ctx: &GossipCtx, blocks: &[BlockV03]) {
 /// Follower TIP comparison (contract §4.2): ordering taller -> extend from my
 /// tip; same height different hash, or ordering LOWER (degraded local blocks) ->
 /// full branch pull; the ordering branch always wins (authority override).
-/// Fast-sync replica (D1+D4): the tail starts at the installed checkpoint's
+/// Fast-sync replica: the tail starts at the installed checkpoint's
 /// next height (or the announced tip's nearest checkpoint when that is further
 /// ahead — the replica may pin an older checkpoint than the tip's latest),
 /// via snapshot::sync_plan.
-/// 34z-28 ②: the replica-side TIP-driven promotion state machine — pure
+/// The replica-side TIP-driven promotion state machine — pure
 /// over the chain so the pins drive it without sockets (follower_on_tip is
 /// its only production caller). Completion contract: the held tail equals
 /// the ordering's announced tip (pagination converged) across
@@ -7236,7 +7234,7 @@ fn follower_on_tip(ctx: &GossipCtx, p_h: u64, p_hash: [u8; 32]) {
         // (its row count is not its block height — rows start at the
         // checkpoint). The ordering serves from there up to
         // min(tip, from + SYNC_WINDOW-1); pagination continues from the
-        // replica's new tip on the next TIP exchange. 34z-28: the promotion
+        // replica's new tip on the next TIP exchange. The promotion
         // tracker rides every received TIP frame, under the same lock.
         let next = {
             let mut c = lock_ok(&ctx.chain);
@@ -7328,8 +7326,8 @@ fn follower_on_blks(ctx: &GossipCtx, blocks: Vec<BlockV03>) {
                             })
                             .header.height
                     );
-                    // E4: the gate's typed refusal carries the fault class;
-                    // E5 books the batch under "other" (it never entered the
+                    // The gate's typed refusal carries the fault class;
+                    // the metric books the batch under "other" (it never entered the
                     // per-block accept path, so no per-block reason exists).
                     if let Some(ev) = relay_error_event(&e) {
                         score_uplink_event(ctx, ev);
@@ -7371,7 +7369,7 @@ fn follower_on_blks(ctx: &GossipCtx, blocks: Vec<BlockV03>) {
         }
     }
     // fork point = last height where the local and ordering hashes agree.
-    // GEN-2 precondition: a fork batch claims to be the whole branch from
+    // Fork-shape precondition: a fork batch claims to be the whole branch from
     // height 1, so its heights must be exactly 1..=n — anything else would
     // index the hash vecs past their end (a peer claiming heights
     // [1, 999999] panics the naive scan). Height-monotonic or refused.
@@ -7454,7 +7452,7 @@ fn follower_on_blks(ctx: &GossipCtx, blocks: Vec<BlockV03>) {
                     }
                     let ordering_tail = chain_work(&plan.apply).unwrap_or(0);
                     let local_h = c.tip_height();
-                    // 34z-10: bodies leave RAM at commit — the requeue
+                    // Bodies leave RAM at commit — the requeue
                     // decodes each rolled-back face through its ledger
                     // offset (rare operation; not chasing zero-decode)
                     let backlog: Vec<TxV03> = c.rows[(fork as usize)..]
@@ -7527,11 +7525,11 @@ fn execute_reorg(
     backlog: Vec<TxV03>,
     target_check: bool,
 ) -> Result<(), String> {
-    // N-6 (batch 12, charter FC-7): the apply wall clock — truncate + full
+    // The apply wall clock — truncate + full
     // rebuild + branch apply + requeue, timed end to end and reported in the
     // completion line. Numbers only, no budget line.
     let reorg_t0 = std::time::Instant::now();
-    // 34z-18: a pruned node cannot reorg across its snapshot marker or below
+    // A pruned node cannot reorg across its snapshot marker or below
     // its ledger base — the head-only prefix cannot replay state to a fork
     // point that predates the marker's snapshot. Fail-closed BEFORE the
     // truncate; restart re-syncs from the ordering point. The floor uses the
@@ -7551,7 +7549,7 @@ fn execute_reorg(
         }
     }
     let path = ledger_path(data);
-    // 34z-9: the ledger is VLDG records — keep the records up to the fork
+    // The ledger is VLDG records — keep the records up to the fork
     // HEIGHT verbatim (boundary walk with the shared codec; the old
     // read_to_string/lines face would die on binary). For an archive chain
     // (records = heights 1..tip) that is the first fork_height records,
@@ -7572,7 +7570,7 @@ fn execute_reorg(
         kept_n += 1;
     }
     let tmp = path.with_extension("vldg.reorg");
-    // P2-6 (batch 13, B lane): the rewrite previously relied on
+    // The rewrite previously relied on
     // std::fs::write + rename with NO fsync — a crash in the window could
     // leave the ledger on disk zero-length or half-written while the
     // in-memory chain had already committed the new branch. Aligned with the
@@ -7595,7 +7593,7 @@ fn execute_reorg(
         .map_err(|e| format!("ledger tmp sync: {e}"))?;
     drop(reorg_tmp);
     std::fs::rename(&tmp, &path).map_err(|e| format!("ledger rename: {e}"))?;
-    // 34z-9: the truncated ledger no longer matches the on-disk index (the
+    // The truncated ledger no longer matches the on-disk index (the
     // old flow's load_chain rebuilt it unconditionally, so the stale index
     // never mattered — the new mismatch-refusal boot would refuse right
     // here). Drop it: the boot rebuilds a missing index by contract.
@@ -7608,7 +7606,7 @@ fn execute_reorg(
         hashes: rebuilt.hashes,
         state: rebuilt.state,
         mempool: pool,
-        // P1-3: the taken pool's ids rebuild after the requeue below (the
+        // The taken pool's ids rebuild after the requeue below (the
         // apply loop between here and there only ever REMOVES from the
         // index, and removals on an empty set are exact no-ops)
         mempool_ids: HashSet::new(),
@@ -7617,24 +7615,24 @@ fn execute_reorg(
         pruned: rebuilt.pruned,
         pruned_before: rebuilt.pruned_before,
         prunable_body_bytes: rebuilt.prunable_body_bytes,
-        // 34z-24 (case A): the rebuild boots, and the boot parks the seam —
+        // The seam park: the rebuild boots, and the boot parks the seam —
         // copy it; a hard None would orphan the rebuilt chain's at-cut
         // record the same way
         prunable_pending: rebuilt.prunable_pending,
         vouch_buffer: Default::default(),
         fee_prev_base: rebuilt.fee_prev_base,
         fee_prev_weight: rebuilt.fee_prev_weight,
-        // batch 34k M2: the kept prefix's map from the rebuild — rolled-back
+        // The kept prefix's map from the rebuild — rolled-back
         // branch hashes drop out with their rows, the new branch re-enters
         // through commit_row below
-        // 34j-C1c: the observation tables reset with the rebuild — the
+        // The observation tables reset with the rebuild — the
         // rolled-back branch's draws drop out with it; the new branch
         // re-accumulates from its own commits (advisory signal, not state)
         expected_committees: BTreeMap::new(),
         vouch_participation: BTreeMap::new(),
         pack_reports: BTreeMap::new(),
         hash_to_height: rebuilt.hash_to_height,
-        // 34z-28: the promotion flag resets with the rebuild — the fork
+        // The promotion flag resets with the rebuild — the fork
         // resolution is exactly the authority-override face, and the TIP
         // cadence re-judges the new branch within one confirmation window
         catchup: Default::default(),
@@ -7642,7 +7640,7 @@ fn execute_reorg(
     for b in &plan.apply {
         let (releases, offenders) = accept_phase1(c, b, target_check)
             .map_err(|e| format!("reorg branch h={} rejected: {e}", b.header.height))?;
-        // batch 34i M2a: the schedule rides the reorg's cheap gates too
+        // The schedule rides the reorg's cheap gates too
         check_fee_schedule(c, b)?;
         let mut proj = c.state.clone();
         state_transition(&mut proj, b, &releases, &offenders)
@@ -7681,7 +7679,7 @@ fn execute_reorg(
             }
         }
     }
-    // P1-3: rebuild the incremental tx_id index over the requeued pool —
+    // Rebuild the incremental tx_id index over the requeued pool —
     // exact after this point, so admission dedupe never trusts a stale set.
     c.mempool_ids = c
         .mempool
@@ -7742,7 +7740,7 @@ fn follower_conn_loop(mut r: BufReader<transport_tls::GossipLink>, ctx: GossipCt
                         } else if b.header.height == my_h + 1 && b.header.prev == my_hash {
                             match accept_and_measure(&ctx, None, &b) {
                                 Ok(_) => {
-                                    // E4: the uplink served a verified block.
+                                    // The uplink served a verified block.
                                     score_uplink_event(&ctx, peer_score::ScoreEvent::GoodBlock);
                                 }
                                 Err(e) => {
@@ -7763,7 +7761,7 @@ fn follower_conn_loop(mut r: BufReader<transport_tls::GossipLink>, ctx: GossipCt
                         }
                     }
                     Err(e) => {
-                        // E4/E5: the uplink served undecodable bytes (its
+                        // The uplink served undecodable bytes (its
                         // fault, cheapest scored class) — score and count,
                         // stay connected.
                         {
@@ -7790,7 +7788,7 @@ fn follower_conn_loop(mut r: BufReader<transport_tls::GossipLink>, ctx: GossipCt
                                 else {
                                     return None;
                                 };
-                                // GEN-1: a wire-supplied u64 length can wrap a naive
+                                // A wire-supplied u64 length can wrap a naive
                                 // `pos + len` past usize — the wrap defeats the bounds
                                 // check and the slice panics. checked_add, fail-closed.
                                 let end = pos.checked_add(len as usize)?;
@@ -7808,7 +7806,7 @@ fn follower_conn_loop(mut r: BufReader<transport_tls::GossipLink>, ctx: GossipCt
                     match parsed {
                         Some(Some(blocks)) => follower_on_blks(&ctx, blocks),
                         _ => {
-                            // E4/E5: a malformed batch frame is the uplink's
+                            // A malformed batch frame is the uplink's
                             // payload fault (cheapest scored class).
                             {
                                 let mut m = lock_ok(&ctx.metrics);
@@ -7833,7 +7831,7 @@ fn follower_conn_loop(mut r: BufReader<transport_tls::GossipLink>, ctx: GossipCt
                     // tx relay from the ordering point: same admission gate as
                     // the RPC submit; a follower never re-broadcasts (it has no
                     // fans), so the chain of relays always ends here.
-                    // P1-3 (batch 13): the same window cap as the ordering
+                    // The same window cap as the ordering
                     // face, keyed by the single uplink channel (a follower
                     // holds exactly one, so a fixed key IS the per-connection
                     // cap here) — over-cap frames draw a typed NAK back to the
@@ -7859,7 +7857,7 @@ fn follower_conn_loop(mut r: BufReader<transport_tls::GossipLink>, ctx: GossipCt
                     }
                 }
                 MSG_VOUCH => {
-                    // 34u-2b-i: vouch relay from the ordering point — the
+                    // Vouch relay from the ordering point — the
                     // SAME receive core as the ordering face; a follower
                     // never re-broadcasts (it has no fans), so the relay
                     // chain always ends here. Inactive heights drop silently.
@@ -7903,11 +7901,11 @@ fn follower_conn_loop(mut r: BufReader<transport_tls::GossipLink>, ctx: GossipCt
 /// Follower connector: handshake, register the uplink, run the read loop,
 /// clear the uplink, back off, repeat forever.
 fn run_follower_connector(ctx: GossipCtx, peer: String) {
-    // E4: the uplink's scoring identity (per-IP). Unparseable addresses are
+    // The uplink's scoring identity (per-IP). Unparseable addresses are
     // connected as before but never scored.
     let uplink_id = peer.parse::<SocketAddr>().ok().map(peer_id_of);
     loop {
-        // E4: a banned ordering endpoint is not reconnected while its ban
+        // A banned ordering endpoint is not reconnected while its ban
         // lasts; the backoff keeps ticking so an expired ban resumes service.
         if let Some(id) = uplink_id {
             if let peer_score::Verdict::Ban { until_s } =
@@ -7918,8 +7916,8 @@ fn run_follower_connector(ctx: GossipCtx, peer: String) {
                 continue;
             }
         }
-        // E6 wave1: TLS dials wrap the socket before the hello handshake.
-        // Q1 gate rides the client face: a TLS-only (non-test) network with
+        // TLS dials wrap the socket before the hello handshake.
+        // The pin gate rides the client face: a TLS-only (non-test) network with
         // no --pin refuses to dial at all (fail-closed); the testnet
         // transition window warns once and proceeds; pins enforce.
         let link = if let Some(face) = ctx.tls_client.as_ref() {
@@ -8114,7 +8112,7 @@ fn cone_proof_from_json(v: &serde_json::Value) -> Result<cone::ConeProof, String
     })
 }
 
-/// 34j-C1c: one {"status"} row of the node-local vouch participation table
+/// One {"status"} row of the node-local vouch participation table
 /// (see [`Chain::vouch_participation`]). Gathered under the chain lock by
 /// the RPC shell in address-byte order; `missed` derives here at display —
 /// never stored anywhere.
@@ -8125,7 +8123,7 @@ struct ParticipationStatusRow {
     missed: u64,
 }
 
-/// 34z-37: one {"status"} row of the node-local pack-report table (see
+/// One {"status"} row of the node-local pack-report table (see
 /// [`Chain::pack_reports`]). Same shape philosophy as
 /// [`ParticipationStatusRow`]: gathered under the chain lock in address byte
 /// order, nothing derived or embellished — the row IS the signed claim, and
@@ -8137,12 +8135,11 @@ struct PackReportStatusRow {
     last_seen_h: u64,
 }
 
-/// 34z-37: the honest label that rides every {"status"} pack_reports segment
+/// The honest label that rides every {"status"} pack_reports segment
 /// — the claim is signed (attributable to a key) but SELF-REPORTED: the node
 /// never verified that the miner actually runs the claimed pack, and the
-/// coverage is the miners this node asked to verify. Wording per the 34z-37
-/// 刀② design doc §2/§5 (self-reported vs anchored are kept apart; the words
-/// never mix).
+/// coverage is the miners this node asked to verify (self-reported vs
+/// anchored are kept apart; the words never mix).
 const PACK_REPORTS_NOTE: &str = "self-reported and unverified: each digest is the miner's own signed claim about the pack it runs, not a node-verified fact; coverage = miners this node asked to verify; never a consensus input";
 
 /// Everything the {"status"} snapshot needs, gathered by the thin RPC shell
@@ -8152,14 +8149,14 @@ struct StatusInputs<'a> {
     mode: Mode,
     tip_height: u64,
     tip_hash: &'a [u8; 32],
-    /// 31b-a: the tip-or-below checkpoint's state root, taken from the
+    /// The tip-or-below checkpoint's state root, taken from the
     /// RETAINED headers only (zero recompute; None before the first
     /// checkpoint — headers carry it every 50 blocks). Rendered as
     /// hex-or-null; the keys are always present.
     state_root: Option<&'a [u8; 32]>,
     state_root_height: Option<u64>,
     mempool_len: usize,
-    /// 34z-16: mempool.wal size on disk (bytes) — observability for the
+    /// Mempool.wal size on disk (bytes) — observability for the
     /// runtime compaction knob. Additive key, always present; null before
     /// the WAL file exists. A metadata stat, never a consensus input.
     mempool_wal_bytes: Option<u64>,
@@ -8169,32 +8166,32 @@ struct StatusInputs<'a> {
     rpc_addr: &'a str,
     gossip_addr: Option<&'a str>,
     miner_rpc: &'a str,
-    /// E5 (batch 6): the metrics snapshot, rendered by the caller under the
+    /// The metrics snapshot, rendered by the caller under the
     /// metrics lock; the projection embeds it verbatim and stays pure.
     metrics: serde_json::Value,
-    /// N-1 (batch 11): slashing observability counters, derived from the
+    /// Slashing observability counters, derived from the
     /// state's own reason maps by the caller under the chain lock.
     slashing_events: u64,
     slashed_atoms_total: u64,
-    /// Batch 34i M2a: the producer's fee intake face — the tip header's
+    /// The producer's fee intake face — the tip header's
     /// base_fee and the NEXT one the schedule would set (from the tip's body
-    /// weight). FEES_ACTIVE=false keeps both at 0 until M2b.
+    /// weight). FEES_ACTIVE=false keeps both at 0 until the fee era activates.
     base_fee: u64,
     base_fee_next: u64,
-    /// 34j-C1c: the node-local vouch participation rows, gathered under the
+    /// The node-local vouch participation rows, gathered under the
     /// chain lock. Additive: empty until vouches activate.
     vouch_participation: Vec<ParticipationStatusRow>,
-    /// 34z-37: the node-local pack-report rows, gathered under the chain
+    /// The node-local pack-report rows, gathered under the chain
     /// lock. Additive: empty until a miner carries a signed pack claim on a
     /// verify response this node requested.
     pack_reports: Vec<PackReportStatusRow>,
-    /// 34z-18 (D-g4, additive key): the earliest FULL-record height — every
+    /// The earliest FULL-record height (additive key) — every
     /// block below it is head-only on this node. 0 = nothing pruned yet.
     /// Identity/observability only, never a consensus input.
     pruned_before: u64,
 }
 
-/// N-1 (batch 11): slashing counters DERIVED from the state's reason maps —
+/// Slashing counters DERIVED from the state's reason maps —
 /// incremented nowhere. The maps ARE the recorded history, with ONE row per
 /// address (insert/replace semantics: a repeat offender's row reflects the
 /// LATEST confiscation, so the totals are the recorded slashing state, not a
@@ -8247,18 +8244,18 @@ fn status_snapshot(i: &StatusInputs<'_>) -> serde_json::Value {
             // first checkpoint — headers carry the root every 50 blocks)
             "state_root": i.state_root.map(|r| hexs(r)),
             "state_root_height": i.state_root_height,
-            // batch 34i M2a: the producer's fee intake face — the current
+            // The producer's fee intake face — the current
             // base fee (tip header) and the NEXT one the schedule would set
             "base_fee": i.base_fee,
             "base_fee_next": i.base_fee_next,
             "uptime_secs": i.uptime_secs,
             "peers": i.peers,
             "mempool": i.mempool_len,
-            // 34z-16: disk face of the mempool WAL (bytes) — the runtime
+            // Disk face of the mempool WAL (bytes) — the runtime
             // compaction knob's observability key. Additive, always present,
             // null before the file exists; never a consensus input.
             "mempool_wal_bytes": i.mempool_wal_bytes,
-            // 34z-18 (D-g4): the pruned retention boundary — the earliest
+            // The pruned retention boundary — the earliest
             // FULL-record height; 0 = nothing pruned yet. Additive,
             // always present; identity/observability only.
             "pruned_before": i.pruned_before,
@@ -8273,7 +8270,7 @@ fn status_snapshot(i: &StatusInputs<'_>) -> serde_json::Value {
                 "events": i.slashing_events,
                 "atoms_total": i.slashed_atoms_total,
             },
-            // 34j-C1c: node-local vouch participation — additive key, rows
+            // Node-local vouch participation — additive key, rows
             // in address byte order, empty until vouches activate, missed
             // derived at display. An observation face, never a consensus
             // input.
@@ -8289,7 +8286,7 @@ fn status_snapshot(i: &StatusInputs<'_>) -> serde_json::Value {
                     })
                 })
                 .collect::<Vec<serde_json::Value>>(),
-            // 34z-37: node-local pack reports — additive segment, rows in
+            // Node-local pack reports — additive segment, rows in
             // address byte order, each row the miner's SIGNED claim about
             // the pack it runs. Self-reported and unverified by
             // construction; the note says so on every response (the
@@ -8316,17 +8313,17 @@ fn status_snapshot(i: &StatusInputs<'_>) -> serde_json::Value {
 /// Node RPC (contract §3): {"tip"} | {"hit"} | {"acct"} | {"pool"} |
 /// {"submit":{"tx":"<hex>"}} (T1-node tx entry) | {"template":{"seals":[...],
 /// "miner":"<hex66>"}} (T1-node miner template; seals/miner optional) |
-/// {"vouch":{"face":"<hex vouch face>"}} (34u-2a receive face; fail-closed
-/// until the activation height) | {"status":null} (E5 read-only snapshot). Hit
+/// {"vouch":{"face":"<hex vouch face>"}} (receive face; fail-closed
+/// until the activation height) | {"status":null} (read-only snapshot). Hit
 /// handling: ordering-family accepts through the choke point (then
 /// broadcasts); a follower forwards to its ordering peer when connected, and
 /// only degrades to a local acceptance when the uplink is dead.
 /// Node RPC accept loop. The listener is bound by main BEFORE this call
-/// (batch 15 M2, same fail-fast face as the gossip listener).
+/// (same fail-fast face as the gossip listener).
 /// `rpc_tls` selects the face: false = plaintext as always; true = every
-/// accepted connection TLS-handshakes first (E6 RPC TLS) — fail-closed, no
-/// plaintext fallback (D-e1). The config rides ctx.tls_server (same cert as
-/// gossip, C2).
+/// accepted connection TLS-handshakes first — fail-closed, no
+/// plaintext fallback. The config rides ctx.tls_server (same cert as
+/// gossip).
 fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls: bool) {
     let addr = listener
         .local_addr()
@@ -8334,27 +8331,27 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
         .unwrap_or_else(|_| "unknown".to_string());
     println!("node rpc listening on {addr}");
     let conns = Arc::new(AtomicUsize::new(0));
-    // E7: per-peer-ip live connection counts (admission + drop bookkeeping)
+    // Per-peer-ip live connection counts (admission + drop bookkeeping)
     let rpc_conns_per_addr = Arc::new(Mutex::new(HashMap::<IpAddr, usize>::new()));
     for st in listener.incoming() {
         let Ok(s) = st else { continue };
-        // E7 wiring (2026-11-18): per-address admission on top of the total
+        // Per-address admission (2026-11-18) on top of the total
         // cap. No per-address entry -> 0 current; unmappable peer (rare on a
         // bound TCP stream) -> 0, total cap still applies.
         let peer_ip: Option<IpAddr> = s.peer_addr().ok().map(|a| a.ip());
-        // P2-4 (batch 13, B lane): check-then-act closed. The old shape
+        // Check-then-act closed. The old shape
         // checked the total, then conn_admit under the per-addr lock, THEN
         // incremented total and per-addr in separate lock holds — concurrent
         // accepts could all pass and overshoot either cap. The verdict AND
         // both increments now run under ONE lock hold of the per-addr table
-        // (the admission serialization point); the pre-E7 total gate
+        // (the admission serialization point); the legacy total gate
         // (`conns.load() >= MAX_CONNECTIONS`) is subsumed — conn_admit
         // checks the total first with the same at-cap=refuse boundary.
         // Decrement side (the G guard) stays lock-free: a concurrent close
         // can only make the loaded total stale-HIGH, i.e. a conservative
         // refuse, never an overshoot. The former `.expect("rpc per-addr
         // table")` locks are now lock_ok — a poisoned table must not panic
-        // the accept loop into permanent deafness (P2-5 sweep).
+        // the accept loop into permanent deafness.
         let admit = {
             let mut per = lock_ok(&rpc_conns_per_addr);
             let from = peer_ip
@@ -8409,7 +8406,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
             }
             let _g = G(conns, peer_ip, per_conns);
             let _ = s.set_read_timeout(Some(CONN_READ_TIMEOUT));
-            // E6 RPC TLS (C1-B/C3): the TLS face handshakes HERE, per
+            // The TLS face handshakes HERE, per
             // connection, fail-closed — a refused handshake drops the conn
             // and never falls back to plaintext. GossipLink/GossipWriter
             // replace try_clone on the TLS side (a rustls session cannot be
@@ -8440,11 +8437,11 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
             let mut r = BufReader::new(link);
             loop {
                 let mut line = String::new();
-                // Batch 13 M2: the peer-controlled line is bounded WHILE
+                // The peer-controlled line is bounded WHILE
                 // READING (a fresh take per line, capacity = cap + 1 for the
                 // newline) — a newline-less stream can no longer balloon the
                 // buffer; it fills the take and the connection is dropped.
-                // The E7 strictly-greater boundary is preserved exactly: a
+                // The strictly-greater boundary is preserved exactly: a
                 // line whose length (with newline) is <= the cap completes
                 // the read with take-headroom left and passes size_admit;
                 // anything longer hits the take or the same size_admit as
@@ -8455,7 +8452,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                     Ok(_) => {}
                 }
                 let hit_cap = bounded.limit() == 0;
-                // E7 wiring (2026-11-18): the rpc line cap as a named limit
+                // The rpc line cap as a named limit
                 // (strictly-greater boundary preserved — 1 MiB max passes).
                 if hit_cap || limits::size_admit(line.len(), limits::RPC_LINE_MAX_BYTES).is_err() {
                     eprintln!("rpc: oversized request line dropped");
@@ -8463,7 +8460,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                 }
                 let req: serde_json::Value = match serde_json::from_str(line.trim()) {
                     Ok(v) => v,
-                    // GEN-4: a malformed line must still get one written reply —
+                    // A malformed line must still get one written reply —
                     // silence breaks the one-line-request/one-line-answer contract
                     // and hangs a client waiting for its answer.
                     Err(_) => {
@@ -8482,7 +8479,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                         })
                     }
                     Some(k) if k == "hit" => {
-                        // V2-2: while the acceptance chain (GPU verify
+                        // While the acceptance chain (GPU verify
                         // delegation) runs, emit `{"hitp":...}` progress lines
                         // so the miner's reply wait can tell "verifying" from
                         // "connection lost". Env-gated OFF by default: an old
@@ -8562,7 +8559,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                     // authoritative. Old miners omit the field
                                     // -> None -> today's behavior (wire
                                     // compatible both directions).
-                                    // V2-3b: after the shape check, the
+                                    // After the shape check, the
                                     // self-nomination allowlist decides WHO may
                                     // head this hit's verify chain. A nominee
                                     // whose host is outside the set degrades to
@@ -8872,7 +8869,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                         serde_json::json!({"pool": {"size": c.mempool.len(), "ids": ids, "txs": txs}})
                     }
                     Some(k) if k == "vouch" => {
-                        // 34u-2a receive face; 34u-2b-i: the SAME core as the
+                        // The SAME core as the
                         // MSG_VOUCH gossip relay (one criteria set, no
                         // drift), and a FRESH verified face now fans out to
                         // peers (the submit->MSG_TXS path's twin; duplicates
@@ -8923,12 +8920,12 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                         }
                     }
                     Some(k) if k == "block" => {
-                        // C4/P3-4: face of the block at height h — the chain-
+                        // Face of the block at height h — the chain-
                         // authoritative query surface (catch-up sync feeds on
                         // the same verb). Read-only, fail-closed bounds.
-                        // Batch 34k M2 (34g §2): the SAME face by HEADER HASH
+                        // The SAME face by HEADER HASH
                         // ({"block":{"hash":"<64 hex>"}}) — resolved through
-                        // the boot-rebuilt pure cache (hash_to_height, D-g2:
+                        // the boot-rebuilt pure cache (hash_to_height:
                         // never persisted). Only held rows are indexed, so a
                         // hash hit always lands on a row this node can serve;
                         // an unknown/bad hash is a typed err, and giving h
@@ -9002,7 +8999,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                         "err": "range cap 256 heights per query — page it"
                                     })
                                 } else {
-                                    // GEN-3 (audit follow-up): the requested range is
+                                    // Audit follow-up: the requested range is
                                     // clamped to the TIP, but a fast-sync replica's
                                     // rows are tail-relative — absolute slicing
                                     // panicked past its vec. Filter by the header's
@@ -9044,7 +9041,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                             let (state_root, state_root_height) =
                                 nearest_checkpoint_root(&c.rows);
                             let (base_fee, base_fee_next) = fee_intake_face(&c);
-                            // 34j-C1c: the participation rows gather under
+                            // The participation rows gather under
                             // this same lock, address byte order, missed
                             // derived at display
                             let vouch_participation: Vec<ParticipationStatusRow> = c
@@ -9057,7 +9054,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                     missed: p.expected.saturating_sub(p.vouched),
                                 })
                                 .collect();
-                            // 34z-37: the pack-report rows gather under the
+                            // The pack-report rows gather under the
                             // same lock, address byte order, the signed
                             // claim verbatim
                             let pack_reports: Vec<PackReportStatusRow> = c
@@ -9089,11 +9086,11 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                         } else {
                             lock_ok(&ctx.fans).len()
                         };
-                        // E5 (batch 6): the metrics snapshot rides the status
+                        // The metrics snapshot rides the status
                         // answer (rendered under the metrics lock here, so the
                         // projection itself stays pure).
                         let metrics_snapshot = lock_ok(&ctx.metrics).snapshot();
-                        // 34z-16: the WAL's disk face rides the status answer
+                        // The WAL's disk face rides the status answer
                         // too (metadata stat — no content read, no lock).
                         let mempool_wal_bytes = ctx.wal.size_bytes();
                         status_snapshot(&StatusInputs {
@@ -9165,7 +9162,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                     "leaf": hexs(&p.leaf),
                                     "index": p.index,
                                     "path": p.path.iter().map(|x| hexs(x)).collect::<Vec<_>>(),
-                                    // 34zA2 B-2: the leaf preimage inputs — the
+                                    // The leaf preimage inputs — the
                                     // client recomputes account_leaf(comp,key,value)
                                     // and refuses a genuine leaf of another account.
                                     "addr": hexs(&a),
@@ -9196,11 +9193,11 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                 serde_json::json!({"snapshot": {"ok": false,
                                     "err": "missing height"}})
                             })?;
-                            // P2-7 (batch 13, B lane): per-peer-IP rate gate
+                            // Per-peer-IP rate gate
                             // BEFORE the chain lock — this verb replays the
                             // whole chain while holding the chain lock, so
                             // unbounded repeats freeze the node (they queue
-                            // every acceptance behind a replay). Same E7 shape
+                            // every acceptance behind a replay). The same shape
                             // as submit (60/min, generous against honest sync
                             // traffic; only admitted events consume budget).
                             {
@@ -9232,7 +9229,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                     "err": format!("height {h} is not servable (tip {tip}, \
                                         installed snapshot {:?})", c.snapshot_at)}}));
                             }
-                            // P2-7 (batch 13, B lane): strictly-keyed result
+                            // Strictly-keyed result
                             // cache, probed after the refusals so their
                             // precedence is untouched. tip_hash pins the rows
                             // (state at h, anchor face, gpu flags all derive
@@ -9262,8 +9259,8 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                             {
                                 c.state.clone()
                             } else if c.snapshot_at.is_some() || c.pruned {
-                                // 34z-18: a pruned node joins the fast-sync
-                                // replicas on this face (§5 row 4 — same
+                                // A pruned node joins the fast-sync
+                                // replicas on this face (the same
                                 // typed refusal): below-tip states replay
                                 // through bodies it may not hold (head-only
                                 // prefix), so no soft answers — serve {tip}
@@ -9335,7 +9332,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                 "envelope": hexs(&envelope),
                                 "anchor": anchor_js,
                             }}));
-                            // P2-7: success answers are the only cached kind —
+                            // Success answers are the only cached kind —
                             // refusals stay cheap to recompute and their text
                             // must always track the live chain shape.
                             if let Ok(v) = &resp {
@@ -9416,7 +9413,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                             })?;
                             let a_ts = carrier.header.ts;
                             let a_bits = carrier.header.bits;
-                            // 34zA2 R-2: the envelope root must be the one the
+                            // The envelope root must be the one the
                             // anchor header COMMITTED. Without this the anchor
                             // triple can be fully self-consistent while its
                             // header commits a different (or missing) root —
@@ -9485,8 +9482,8 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                     "face": hexs(&a_face_raw),
                                 },
                             });
-                            // batch 34f: atomic marker write (tmp+fsync+rename,
-                            // one shared writer) — F2 from the 32f protocol table
+                            // Atomic marker write (tmp+fsync+rename,
+                            // one shared writer)
                             write_snapshot_marker_atomic(&marker, record.to_string().as_bytes())
                                 .map_err(|e| {
                                     serde_json::json!({"snapshot_apply": {"ok": false,
@@ -9519,7 +9516,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                         }
                     }
                     Some(k) if k == "snapshot_chunk" => {
-                        // Batch 34a (candidate A, user-ratified 2026-11-20):
+                        // Chunked serve (user-ratified 2026-11-20):
                         // transport-only chunked serve of the SAME checkpoint
                         // state the {"snapshot"} verb serves. The VSNAP1
                         // envelope format is untouched — chunks are byte
@@ -9578,8 +9575,8 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                             {
                                 c.state.clone()
                             } else if c.snapshot_at.is_some() || c.pruned {
-                                // 34z-18: a pruned node joins the fast-sync
-                                // replicas on this face (§5 row 4 — same
+                                // A pruned node joins the fast-sync
+                                // replicas on this face (the same
                                 // typed refusal): below-tip states replay
                                 // through bodies it may not hold (head-only
                                 // prefix), so no soft answers — serve {tip}
@@ -9688,7 +9685,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                         }
                     }
                     Some(k) if k == "snapshot_chunk_put" => {
-                        // Batch 34a T2: replica-side chunk staging. The
+                        // Replica-side chunk staging. The
                         // index-0 put MUST carry the manifest and is where
                         // the transfer anchor is verified (chunk_root =
                         // sha256(manifest ‖ root ‖ height)); every later put
@@ -9740,7 +9737,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                 serde_json::json!({"snapshot_chunk_put": {"ok": false,
                                     "err": "missing total"}})
                             })?;
-                            // P0 fix (batch 34a audit): total/index bounds
+                            // total/index bounds
                             // BEFORE any manifest indexing — a total=0 or
                             // out-of-range request is a typed refusal shared
                             // by both branches, never a panic.
@@ -9808,7 +9805,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                             sweep_stale_parts(&ctx.data);
                             let staged = staged_total_bytes(&ctx.data);
                             if staged + chunk.len() as u64 > limits::SNAPSHOT_PARTS_QUOTA_BYTES {
-                                // known residual (batch 34a delivery note):
+                                // Known residual (delivery note):
                                 // this clear is not serialized against a
                                 // concurrent commit's locked staging reads —
                                 // a raced commit gets a typed read failure
@@ -9941,7 +9938,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                         }
                     }
                     Some(k) if k == "snapshot_chunk_status" => {
-                        // Batch 34a T3: the resume query face. {height, root}
+                        // The resume query face. {height, root}
                         // (chunk_root optional for an exact match) ->
                         // {exists, chunk_root, total, have, missing}. Strictly
                         // read-only over the staging area (the lazy sweep may
@@ -10055,7 +10052,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                         }
                     }
                     Some(k) if k == "snapshot_chunk_commit" => {
-                        // Batch 34a T3: reassemble, verify EVERYTHING, install
+                        // Reassemble, verify EVERYTHING, install
                         // through the existing path. Order: single-install
                         // gates -> staging checks (manifest binding, complete
                         // index set, per-chunk hashes) -> reassembly -> the
@@ -10176,7 +10173,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                     serde_json::json!({"snapshot_chunk_commit": {"ok": false,
                                         "err": e}})
                                 })?;
-                            // P1 fix (batch 34a audit): the install height is
+                            // The install height is
                             // the ENVELOPE's own, never the request/directory
                             // name — a relabeled directory must not mount a
                             // state at a height it does not name (same layer
@@ -10223,7 +10220,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                             })?;
                             let a_ts = carrier.header.ts;
                             let a_bits = carrier.header.bits;
-                            // 34zA2 R-2: same root↔anchor-header binding as
+                            // The same root↔anchor-header binding as
                             // {"snapshot_apply"} — the envelope root must be
                             // the one the anchor header committed.
                             if carrier.header.state_root != Some(root) {
@@ -10260,7 +10257,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                             }
                             // marker: byte-identical format to the single-shot
                             // apply (same json literal, same shared atomic
-                            // writer — batch 34f)
+                            // writer — shared with the single-shot apply)
                             let record = serde_json::json!({
                                 "height": dec.height,
                                 "root": hexs(&dec.state_root),
@@ -10281,8 +10278,8 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                 serde_json::json!({"snapshot_chunk_commit": {"ok": false,
                                     "err": e}})
                             })?;
-                            // the installed height is the envelope's own (P1
-                            // fix): shadow the request height here — the
+                            // the installed height is the envelope's own:
+                            // shadow the request height here — the
                             // anchor triple below is the face-derived truth.
                             let h = dec.height;
                             let root_out = hexs(&dec.state_root);
@@ -10315,8 +10312,8 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                         }
                     }
                     Some(k) if k == "cone" => {
-                        // D3 wiring (2026-11-19): the light-client verification
-                        // cone over the D2 state-proof surface. prove resolves
+                        // The light-client verification
+                        // cone over the state-proof surface. prove resolves
                         // queries against the state at a CHECKPOINT height
                         // (the same state doctrine the {"snapshot"} verb
                         // applies — keep the two in lockstep); verify is
@@ -10334,7 +10331,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                 serde_json::json!({"cone": {"ok": false,
                                     "err": "missing height"}})
                             })?;
-                            // P2-7 (batch 13, B lane): per-peer-IP rate gate
+                            // Per-peer-IP rate gate
                             // BEFORE the chain lock, same as the {"snapshot"}
                             // verb — prove replays the whole chain under the
                             // chain lock; verify holds the lock too, so the
@@ -10373,7 +10370,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                             "err": format!("height {h} is not servable (tip {tip}, \
                                                 installed snapshot {:?})", c.snapshot_at)}}));
                                     }
-                                    // P2-7 (batch 13, B lane): strictly-keyed
+                                    // Strictly-keyed
                                     // prove cache, probed BEFORE the replay.
                                     // The queries parse runs opportunistically
                                     // here; a parse failure simply means no
@@ -10448,7 +10445,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                         "proofs": proofs.iter().map(cone_proof_to_json)
                                             .collect::<Vec<_>>(),
                                     }}));
-                                    // P2-7: success answers only, same doctrine
+                                    // Success answers only, same doctrine
                                     // as the {"snapshot"} cache.
                                     if let (Some(k), Ok(v)) = (&probe_key, &resp) {
                                         heavy_cache_put(&CONE_CACHE, k.clone(), v.clone());
@@ -10531,9 +10528,9 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
 fn main() {
     let mut data = PathBuf::from(".");
     let mut rpc_addr = "127.0.0.1:9211".to_string();
-    // E6 RPC TLS (34zW35 Q2/Q3, dispatcher-ruled C1-B): the testnet
+    // RPC TLS: the testnet
     // transition port — plaintext 9211 stays for the existing consumers
-    // while the TLS face rides 9213 until T3 cuts the plaintext one.
+    // while the TLS face rides 9213 until the transition ends.
     // Opt-in per node: the face binds only when --rpc-tls is given.
     // Mainnet has no transition face: RPC is TLS-only on --rpc itself.
     let mut rpc_tls_addr = "127.0.0.1:9213".to_string();
@@ -10543,27 +10540,27 @@ fn main() {
     let mut miner_rpc = "127.0.0.1:9222".to_string();
     let mut verify_pool: Vec<String> = Vec::new();
     let mut verify_allow_extra: Vec<String> = Vec::new();
-    // 34z-35: --verify-map "addr_hex=host:port,…" (修法②) and
-    // --verify-committee N (修法①). 34zA2 R-1 owner flip 2026-12-11: the
+    // --verify-map "addr_hex=pk_hex=host:port,…" and
+    // --verify-committee N. Owner flip 2026-12-11: the
     // production DEFAULT is 2 (two distinct signing keys before a hit is
     // accepted); --verify-committee 1 explicitly keeps the legacy serial
     // path (signed verdict still required).
     let mut verify_map: std::collections::HashMap<[u8; 33], VerifyMapEntry> = Default::default();
     let mut verify_committee: usize = 2;
     let mut peers: Vec<String> = vec![];
-    // E6 wave1: --tls forces the gossip plane onto TLS on the testnet (the
+    // --tls forces the gossip plane onto TLS on the testnet (the
     // transition-window switch); non-test networks are TLS-on by default
-    // (S7 — the flip enables TLS at the same commit). --pin <host>=<sha16>
+    // (the flip enables TLS at the same commit). --pin <host>=<sha16>
     // repeats; only the fingerprint half reaches the verifier.
     let mut tls_flag = false;
     let mut pins: Vec<String> = vec![];
-    // E6 wave2: --dns-seed overrides the built-in seed domain list (S6 TXT
+    // --dns-seed overrides the built-in seed domain list (TXT
     // form); DNS bootstrap runs only when NO --peer is given (additive —
     // static peers are never replaced)
     let mut dns_seeds: Vec<String> = vec![];
     let mut mode: Option<Mode> = None;
     let mut selftest = false;
-    // G11: build provenance. The release pipeline injects VIDI_BUILD_ID at
+    // Build provenance. The release pipeline injects VIDI_BUILD_ID at
     // compile time (git short hash); a plain local build reports "unknown".
     // The startup line keeps the historical "vidid-genesis v0.3 mode=" prefix
     // byte-for-byte (tests wait on it); new fields go at the tail only.
@@ -10623,7 +10620,7 @@ fn main() {
                     std::process::exit(2);
                 })
             }
-            // E6 RPC TLS (C1-B): address of the TLS RPC face on the testnet
+            // Address of the TLS RPC face on the testnet
             // transition window. Refused below unless TLS is actually on.
             "--rpc-tls" => {
                 rpc_tls_addr = args.next().unwrap_or_else(|| {
@@ -10645,7 +10642,7 @@ fn main() {
                     std::process::exit(2);
                 })
             }
-            // V2-3: extra verify endpoints, comma-separated, walked in order
+            // Extra verify endpoints, comma-separated, walked in order
             // after the primary/--miner-rpc on transport failures. Optional —
             // absent means today's two-endpoint behavior (wire compat).
             "--verify-pool" => {
@@ -10657,7 +10654,7 @@ fn main() {
                     .filter(|s| !s.is_empty())
                     .collect();
             }
-            // V2-3b: extra self-nomination allowlist hosts, comma-separated
+            // Extra self-nomination allowlist hosts, comma-separated
             // (same parse shape as --verify-pool: order-independent, empty
             // items ignored). Appended to the default seed (hosts of
             // --miner-rpc and --verify-pool) for ops setups whose honest
@@ -10672,10 +10669,10 @@ fn main() {
                     .filter(|s| !s.is_empty())
                     .collect();
             }
-            // 34z-35 修法②, 34z-40 (案A): per-miner registered verify
+            // Per-miner registered verify
             // endpoint + ITS KEY: `addr_hex=pk_hex=host:port,…`. The pk
             // segment is REQUIRED (no silent two-segment compat — a
-            // registration without its key would re-open the 34z-35 mis-bind
+            // registration without its key would re-open the mis-bind
             // deadlock under a config that looks registered). Parse shape
             // mirrors --verify-pool; a BAD entry is a boot-time typed exit 2
             // (same fail-closed class as TN_EXPECT_NETWORK) — a routing table
@@ -10730,7 +10727,7 @@ fn main() {
                         );
                         std::process::exit(2);
                     }
-                    // self-consistency (34z-40, dispatcher-approved): the
+                    // Self-consistency: the
                     // registered key must BE the key of the registered miner
                     // — a mismatched pair dies here, the earliest possible
                     // point, instead of failing every vote at runtime.
@@ -10755,7 +10752,7 @@ fn main() {
                     );
                 }
             }
-            // 34z-35 修法①: committee size. 1 = legacy serial delegation.
+            // Committee size. 1 = legacy serial delegation.
             "--verify-committee" => {
                 let raw = args.next().unwrap_or_default();
                 match raw.parse::<usize>() {
@@ -10770,7 +10767,7 @@ fn main() {
             }
             "--mode" => mode = Mode::parse(&args.next().unwrap_or_default()),
             "--selftest" => selftest = true,
-            // 34z-9: one-time legacy-JSONL → VLDG conversion (offline, stop
+            // One-time legacy-JSONL → VLDG conversion (offline, stop
             // the node first). Exits the process; never boots a chain.
             "--convert-ledger" => {
                 let target = args.next().unwrap_or_else(|| {
@@ -10799,7 +10796,7 @@ fn main() {
         run_selftest();
         return;
     }
-    // E6 wave2/wave3: zero --peer is LEGAL for a follower now — the DNS seed
+    // Zero --peer is LEGAL for a follower now — the DNS seed
     // bootstrap runs first, and a bootstrap that produces nothing refuses
     // typed at the spawn block below (eclipse defense layer 3). Two or more
     // manual peers stay ambiguous (one ordering point per follower) — refuse.
@@ -10825,16 +10822,16 @@ fn main() {
         println!(
             "pruned mode: checkpoint-cadence body compaction (retention window \
              {PRUNED_RETENTION_WINDOW}), rolling snapshot marker, fail-closed \
-             boot — bodies outside the window are not held (34z-18)"
+             boot — bodies outside the window are not held"
         );
     }
-    // Batch 34d: the compiled network identity is asserted at boot — the
+    // The compiled network identity is asserted at boot — the
     // node prints the single-source identity set, and if the operator pinned
     // an expected network (TN_EXPECT_NETWORK) that does not match this
     // build's NETWORK, the node REFUSES to start (typed exit 2, fail-closed
     // — a mismatched-network build never serves). This is a self-consistency
     // gate: it proves the build's compiled constant, not the operator's
-    // intent (see the batch 34d delivery note residual).
+    // intent.
     {
         if let Ok(want) = std::env::var("TN_EXPECT_NETWORK") {
             if want != tnet_core::keys::NETWORK {
@@ -10847,23 +10844,23 @@ fn main() {
             }
         }
         println!(
-            "network identity: NETWORK={} CHAIN_ID={} ctx_v03={} (single-source, batch 34d)",
+            "network identity: NETWORK={} CHAIN_ID={} ctx_v03={} (single-source)",
             tnet_core::keys::NETWORK,
             tnet_core::keys::CHAIN_ID,
             String::from_utf8_lossy(&tnet_core::keys::CTX_V03),
         );
     }
     let chain = Arc::new(Mutex::new(load_chain(&data, mode)));
-    // E5 {"status"} uptime origin: process-local monotonic clock, taken once
+    // {"status"} uptime origin: process-local monotonic clock, taken once
     // before any thread exists. Never persisted, never wall-clock-derived.
     let started = Instant::now();
-    // S2: restore the acknowledged-but-unmined txs from the WAL BEFORE any
+    // Restore the acknowledged-but-unmined txs from the WAL BEFORE any
     // rpc/gossip thread exists — a restart no longer silently drops the pool.
     let (restored_pool, wal) = replay_mempool_wal(&data);
     {
         let mut c = lock_ok(&chain);
         c.mempool = restored_pool;
-        // P1-3: seed the incremental tx_id index from the restored pool (one
+        // Seed the incremental tx_id index from the restored pool (one
         // body-hash per tx, once, at boot — never on the submit path).
         c.mempool_ids = c.mempool.iter().filter_map(|t| tx_id_v03(t).ok()).collect();
     }
@@ -10879,9 +10876,9 @@ fn main() {
             build_id,
         );
     }
-    // V2-3b: the self-nomination allowlist is a pure function of the boot
-    // flags — computed once here, never mutated, never hot-reloaded. 34z-35:
-    // the --verify-map endpoints join the allowlist seed (their hosts are
+    // The self-nomination allowlist is a pure function of the boot
+    // flags — computed once here, never mutated, never hot-reloaded. The
+    // --verify-map endpoints join the allowlist seed (their hosts are
     // honest verify endpoints BY CONFIGURATION, same class as the pool).
     let verify_allow_hosts =
         build_verify_allow_hosts(&miner_rpc, &verify_pool, &verify_allow_extra, &verify_map);
@@ -10892,14 +10889,14 @@ fn main() {
         verify_allow_hosts.len(),
         skip_gpu,
     );
-    // E6 wave1: TLS faces. Non-test networks are TLS-on by default (S7 —
-    // the mainnet flip enables TLS at the same commit); testnet opts in via
+    // TLS faces. Non-test networks are TLS-on by default (the
+    // mainnet flip enables TLS at the same commit); testnet opts in via
     // --tls. A TLS face failure is a boot error (exit 2), never a degraded
     // plaintext start.
     let tls_enabled = tls_flag || tnet_core::keys::NETWORK != "vidi/test";
-    // E6 RPC TLS: --rpc-tls is the testnet transition face only. It needs TLS
+    // --rpc-tls is the testnet transition face only. It needs TLS
     // actually on, and on a TLS-only network the standard --rpc port IS the
-    // TLS face already (Q3: mainnet has no transition face) — so the flag is
+    // TLS face already (mainnet has no transition face) — so the flag is
     // refused there rather than silently ignored.
     if rpc_tls_given {
         if !tls_enabled {
@@ -10960,11 +10957,11 @@ fn main() {
     };
     // gossip threads per mode (contract §1 binding rules)
     if mode.binds_gossip() {
-        // Batch 15 M2: fail-fast bind on the MAIN thread. The old shape bound
+        // Fail-fast bind on the MAIN thread. The old shape bound
         // inside the spawned thread (`expect` at the listener top) — an
         // occupied port panicked only the thread and left a live-but-deaf
-        // node (measured batch 14: WSAEADDRINUSE in rep-install-err.log while
-        // the process kept serving). A bind failure must kill the process.
+        // node (measured in a soak run: WSAEADDRINUSE in the install-error
+        // log while the process kept serving). A bind failure must kill the process.
         if !gossip_given {
             eprintln!(
                 "gossip: no --gossip given — falling back to default 127.0.0.1:9212 (single-machine setups only; production must pass an explicit address)"
@@ -10977,7 +10974,7 @@ fn main() {
                 std::process::exit(2);
             }
         };
-        // batch 34n stage 1: the status listeners face must name the port the
+        // The status listeners face must name the port the
         // bind actually DECIDED — under `--gossip 127.0.0.1:0` the request
         // string says port 0, and the clone below would otherwise freeze that
         // lie into every later status answer. The explicit-address case is
@@ -10994,7 +10991,7 @@ fn main() {
     if mode == Mode::Follower {
         let mut peers = peers.clone();
         if peers.is_empty() {
-            // E6 wave2: DNS seed bootstrap. ADDITIVE only — static --peer is
+            // DNS seed bootstrap. ADDITIVE only — static --peer is
             // never replaced and the fallback chain is never deleted; this
             // path runs exactly when no manual peer was given.
             let anchor16 = {
@@ -11085,7 +11082,7 @@ fn main() {
             );
         });
     }
-    // Batch 15 M2: fail-fast bind on the main thread — typed line + exit(2)
+    // Fail-fast bind on the main thread — typed line + exit(2)
     // on an occupied rpc port (the old in-function expect panicked with an
     // untyped exit 101; same crippled-deaf family as the gossip face).
     let rpc_listener = match TcpListener::bind(&rpc_addr) {
@@ -11095,15 +11092,15 @@ fn main() {
             std::process::exit(2);
         }
     };
-    // E6 RPC TLS (34zW35 Q2/Q3, dispatcher-ruled C1-B/C2/C3): the TLS RPC
-    // face shares the gossip cert/config (C2 — one fingerprint covers both
-    // planes) and requires TLS on (C3 — validated above). The transition
+    // The TLS RPC
+    // face shares the gossip cert/config (one fingerprint covers both
+    // planes) and requires TLS on (validated above). The transition
     // listener is OPT-IN per node: `--rpc-tls` binds it (fail-fast on an
     // occupied port), without the flag no TLS rpc face exists. A default-on
     // fixed 9213 collided between nodes on one host (caught by the parallel
-    // spawn suites) — the window stays operator-timed: the T2 runbook adds
-    // the flag fleet-wide, plaintext 9211 keeps serving until T3. Mainnet
-    // is TLS-only on the standard port with no transition face at all (S7).
+    // spawn suites) — the window stays operator-timed: the runbook adds
+    // the flag fleet-wide, plaintext 9211 keeps serving until the cut.
+    // Mainnet is TLS-only on the standard port with no transition face at all.
     if rpc_tls_given {
         let tls_rpc_listener = match TcpListener::bind(&rpc_tls_addr) {
             Ok(l) => l,
@@ -11143,7 +11140,7 @@ fn run_selftest() {
     });
     assert_eq!(
         hexs(&anchor),
-        // 34j-B2: the state tree gained the three GovParams leaves, so the
+        // The state tree gained the three GovParams leaves, so the
         // genesis header's state_root (the default-state root) moved the
         // anchor. Old value: f98598e1cb7c56345ebf65ecd689710f918a58eebe8c18c32eac968f940b4ace
         "7b222f342bdc5cef40eec1347ec3259da39537eb3230d1a20f77227d0d2f1db0",
@@ -11152,7 +11149,7 @@ fn run_selftest() {
     println!("vidid-genesis selftest: anchor OK");
 }
 
-// ---------------- S2 mempool WAL tests ----------------
+// ---------------- mempool WAL tests ----------------
 
 #[cfg(test)]
 mod s2_wal_tests {
@@ -11187,7 +11184,7 @@ mod s2_wal_tests {
     /// Deterministic test key + a real ML-DSA-87-signed zero-amount lock tx
     /// (passes admission, the template transition and block apply with zero
     /// balance). Returns the decoded tx, its canonical face hex and tx_id hex.
-    /// Batch 34k M1: the tx stamps the exact h=1-face charge (a fresh chain's
+    /// The tx stamps the exact h=1-face charge (a fresh chain's
     /// admission floor) before signing — the fee is preimage input. WAL-only
     /// consumers are unaffected (replay carries no floor).
     fn make_signed_lock0(seed: [u8; 32], nonce: u64) -> (TxV03, String, String) {
@@ -11237,7 +11234,7 @@ mod s2_wal_tests {
         let (_t_good, good_face, good_id) = make_signed_lock0(seeded(11), 0);
         // the 5th line is structurally decodable but rejected by an admission
         // rule: a DUPLICATE of the good add above (same tx_id — the
-        // replay_check_add dup rule). (34i M2b: the old fee-gated line leaned
+        // replay_check_add dup rule). (The old fee-gated line leaned
         // on the compile-time FEES_ACTIVE gate, which the flip retires; the
         // duplicate exercises the same "decodable but dropped" shape under
         // either constant.)
@@ -11314,10 +11311,10 @@ mod s2_wal_tests {
         let mut r = BufReader::new(s);
         let mut resp = String::new();
         let n = r.read_line(&mut resp);
-        // 34m: drain to EOF before dropping - the node then closes first, so
+        // Drain to EOF before dropping - the node then closes first, so
         // this client never lands in TIME_WAIT on its ephemeral port (Windows
         // reuses the same source port for the next connect to the same node
-        // port -> WSAEADDRINUSE under gate pressure; 34l-fix doctrine).
+        // port -> WSAEADDRINUSE under gate pressure; established doctrine).
         {
             use std::io::Read as _;
             loop {
@@ -11381,7 +11378,7 @@ mod s2_wal_tests {
     /// The schedule face for a drill chain: the base fee the block at
     /// `height` carries (the walk from the h=1 initial through underweight
     /// bodies) and the fee_burned claim over `txs`. FEES_ACTIVE-gated so the
-    /// same code runs under either constant. (batch 34i M2b)
+    /// same code runs under either constant.
     fn drill_fee_face(height: u64, txs: &[TxV03]) -> (u64, u64) {
         if !FEES_ACTIVE {
             return (0, 0);
@@ -11510,12 +11507,12 @@ mod s2_wal_tests {
         let rpc = "127.0.0.1:19810";
         let ready = std::time::Instant::now() + Duration::from_secs(30);
 
-        // funding identity (batch 34i M2b): tx0's sender S doubles as the
+        // Funding identity: tx0's sender S doubles as the
         // preamble miner — a fresh key has NO balance, and a fee-bearing tx
         // debits base_fee × weight from the sender's balance, which only a
         // seal-released coinbase escrow can fund. S mines two empty blocks,
         // the h=3 seal releases their escrow, and the h=4 block carries the
-        // stamped tx0. tx1/tx2 (make_signed_lock0, 34k M1: h=1-face fee
+        // stamped tx0. tx1/tx2 (make_signed_lock0, h=1-face fee
         // stamps) only ever ride the pool (submit -> WAL -> restore), never
         // a block.
         let (s_sk, s_pk) = keys::keypair_from_seed(&seeded(41));
@@ -11534,7 +11531,7 @@ mod s2_wal_tests {
                 first_pk: Some(s_pk.clone()),
                 sig: vec![],
             };
-            // batch 34k M1: stamp the ADMISSION face before signing — the
+            // Stamp the ADMISSION face before signing — the
             // fee is preimage input and the submit happens on the EMPTY
             // chain, whose floor is the h=1 schedule demand (FEE_BASE_INITIAL
             // x weight). The h=4 landing charge is lower (the schedule decays
@@ -11610,7 +11607,7 @@ mod s2_wal_tests {
 
         // seal release: the h=3 seal covers S's h1..h2 escrow, funding S's
         // balance (two coinbase miner shares) comfortably past tx0's stamped
-        // fee — the h=1-face admission stamp (34k M1) is a few orders of
+        // fee — the h=1-face admission stamp is a few orders of
         // magnitude under the released escrow
         let seal = make_drill_seal(&s_sk, &s_pk, &s_addr, &hashes);
         {
@@ -11673,9 +11670,9 @@ mod e5_status_tests {
             state_root: None,
             state_root_height: None,
             mempool_len: 5,
-            // 34z-16: the WAL disk face — additive, always-present key
+            // The WAL disk face — additive, always-present key
             mempool_wal_bytes: Some(16_430),
-            // 34z-18 (D-g4): the pruned retention boundary — additive key
+            // The pruned retention boundary — additive key
             pruned_before: 7,
             peers: 2,
             uptime_secs: 3601,
@@ -11689,16 +11686,16 @@ mod e5_status_tests {
             // FEES_ACTIVE=false: the pre-activation intake face is all zeros
             base_fee: 0,
             base_fee_next: 0,
-            // 34j-C1c: the participation face is additive — empty by default
+            // The participation face is additive — empty by default
             vouch_participation: vec![],
-            // 34z-37: the pack-report face is additive — empty by default
+            // The pack-report face is additive — empty by default
             pack_reports: vec![],
         }
     }
 
     #[test]
     fn status_carries_the_slashing_counters() {
-        // N-1: the projection renders the derived counters verbatim under
+        // The projection renders the derived counters verbatim under
         // "slashing" — zero-clean state and a struck state alike.
         let mut i = synthetic(Mode::Ordering);
         assert_eq!(
@@ -11718,18 +11715,18 @@ mod e5_status_tests {
         );
     }
 
-    /// Batch 34i M2b fix ①: `base_fee_next` must be the schedule's demand
+    /// `base_fee_next` must be the schedule's demand
     /// for the NEXT HEIGHT — on a tip-0 (empty) chain that is h=1, whose
     /// consensus face is FEE_BASE_INITIAL=1000, NEVER the raw adjustment of
-    /// a zero base (the M2a bug: a wallet reading 0 would sign fee 0 and
+    /// a zero base (the original staging bug: a wallet reading 0 would sign fee 0 and
     /// the first tx of the launch chain would die at acceptance).
     #[test]
     fn status_base_fee_next_on_an_empty_chain_is_the_h1_initial() {
-        // batch 34i M2b fix ①: `base_fee_next` must be the schedule's demand
+        // `base_fee_next` must be the schedule's demand
         // for the NEXT HEIGHT. On a tip-0 (empty) chain that next height is
         // h=1, whose consensus face is FEE_BASE_INITIAL=1000 — NEVER the raw
-        // adjustment of a zero base (next(0,0)=0), which is what the M2a
-        // bug made wallets read.
+        // adjustment of a zero base (next(0,0)=0), which is what the original
+        // staging bug made wallets read.
         let empty = Chain {
             rows: vec![],
             hashes: vec![],
@@ -11829,10 +11826,10 @@ mod e5_status_tests {
         assert_eq!(s["uptime_secs"], 3601);
         assert_eq!(s["peers"], 2);
         assert_eq!(s["mempool"], 5);
-        assert_eq!(s["mempool_wal_bytes"], 16_430, "34z-16 additive key");
+        assert_eq!(s["mempool_wal_bytes"], 16_430, "additive key");
         assert_eq!(
             s["pruned_before"], 7,
-            "34z-18 additive key: the retention boundary renders verbatim"
+            "additive key: the retention boundary renders verbatim"
         );
         assert_eq!(s["gpu"]["test_skip_gpu"], false);
         assert_eq!(s["listeners"]["rpc"], "127.0.0.1:9211");
@@ -11844,7 +11841,7 @@ mod e5_status_tests {
 
     #[test]
     fn status_mempool_wal_bytes_additive_null_before_first_file() {
-        // 34z-16: the key is ALWAYS present (house style: keys always
+        // The key is ALWAYS present (house style: keys always
         // present, value null before the WAL file exists) and carries the
         // byte size once the file does.
         let mut i = synthetic(Mode::Ordering);
@@ -11914,7 +11911,7 @@ mod e5_status_tests {
 
     #[test]
     fn status_carries_the_metrics_snapshot_verbatim() {
-        // E5 (batch 6): the caller-rendered metrics snapshot must pass
+        // The caller-rendered metrics snapshot must pass
         // through the projection untouched — no reshaping, no key churn.
         let m = serde_json::json!({
             "blocks": {"accept_total": 3, "reject_total": 1},
@@ -11933,7 +11930,7 @@ mod e5_status_tests {
 
     #[test]
     fn status_carries_the_vouch_participation_rows() {
-        // 34j-C1c: the node-local participation face renders one additive
+        // The node-local participation face renders one additive
         // row per observed address (address byte order upstream, missed
         // derived at display); the default face is an empty array, never
         // omitted.
@@ -11973,7 +11970,7 @@ mod e5_status_tests {
 
     #[test]
     fn status_key_set_is_stable_with_the_state_root_pair() {
-        // 31b-a: the two new keys are ALWAYS present (null before the first
+        // The two state-root keys are ALWAYS present (null before the first
         // checkpoint — never omitted), and the top-level key set does not
         // churn.
         let i = synthetic(Mode::Ordering);
@@ -11994,19 +11991,19 @@ mod e5_status_tests {
             "listeners",
             "metrics",
             "slashing",
-            // 34j-C1c: the node-local participation face joins the set —
+            // The node-local participation face joins the set —
             // additive only, the pre-existing fourteen keep their names and
             // order (metrics_tests precedent: keys are added, none renamed)
             "vouch_participation",
-            // 34z-16: the mempool WAL's disk face joins the set — additive,
+            // The mempool WAL's disk face joins the set — additive,
             // null before the file exists (same always-present rule as the
             // state_root pair)
             "mempool_wal_bytes",
-            // 34z-18 (D-g4): the pruned retention boundary joins the set —
+            // The pruned retention boundary joins the set —
             // additive, always present (identity key, never a consensus
             // input)
             "pruned_before",
-            // 34z-37: the node-local pack-report segment joins the set —
+            // The node-local pack-report segment joins the set —
             // additive, always present ({note, rows}), self-reported and
             // labeled as such on every response
             "pack_reports",
@@ -12017,12 +12014,12 @@ mod e5_status_tests {
                 st.keys().collect::<Vec<_>>()
             );
         }
-        // 34j-C1c/34z-16/34z-18/34z-37: the participation face, the WAL disk
+        // The participation face, the WAL disk
         // face, the pruned boundary and the pack-report segment join the key
         // set (18 keys) — additive, the pre-existing keys keep their names
         // and order
         assert_eq!(st.len(), 18, "exactly these keys, no churn");
-        // 34z-18: the boundary renders verbatim from the input
+        // The boundary renders verbatim from the input
         assert_eq!(
             v.pointer("/status/pruned_before")
                 .and_then(serde_json::Value::as_u64),
@@ -12240,9 +12237,9 @@ mod e4_e5_wiring_tests {
             R::Other
         );
         assert_eq!(classify_tx_reject("WAL append failed: disk full"), R::Other);
-        // batch 34k M1: the fee floor stays an honest Other (same family as
+        // The fee floor stays an honest Other (same family as
         // the fee fail-closed) — no metrics-face change for one error text
-        // (34k-fix F1: the string is the REAL message shape — next base,
+        // (the string is the REAL message shape — next base,
         // submitted-fee weight label, client-usable minimum)
         assert_eq!(
             classify_tx_reject(
@@ -12320,7 +12317,7 @@ mod v2_verify_chain_tests {
             verify_endpoints(None, "127.0.0.1:2", &pool),
             vec!["127.0.0.1:2", "127.0.0.1:1"]
         );
-        // empty pool: today's pre-V2 two-endpoint behavior (fallback only)
+        // Empty pool: the legacy two-endpoint behavior (fallback only)
         assert_eq!(
             verify_endpoints(Some("127.0.0.1:7"), "127.0.0.1:9", &[]),
             vec!["127.0.0.1:7", "127.0.0.1:9"]
@@ -12382,7 +12379,7 @@ mod n1_unit_binding_tests {
         assert_eq!(verify_unit_bindings(&honest_unit()), Ok(()));
     }
 
-    /// 34zV2 (V2): the report-only replay audit flags exactly the broken
+    /// The report-only replay audit flags exactly the broken
     /// bindings — a production-legal unit audits clean; a transplanted
     /// prompt_sha, a stale envelope seed, and a below-target digest surface.
     fn mined_honest_unit() -> UnitV03 {
@@ -12467,7 +12464,7 @@ mod n1_unit_binding_tests {
         );
     }
 
-    /// 34zA4 flip: the escape hatch parses exactly — only the literal "0"
+    /// The escape hatch parses exactly — only the literal "0"
     /// disables enforcement; unset/anything-else enforces. The value is
     /// process-global, so only the pure parser is under test here (the
     /// live-actor path reads the env once via replay_enforce_enabled()).
@@ -12491,7 +12488,7 @@ mod n1_unit_binding_tests {
         );
     }
 
-    /// 34zA4 flip: the rejection face exists only when enforcement is on AND
+    /// The rejection face exists only when enforcement is on AND
     /// violations are non-empty; the face names the audit and carries the
     /// reasons verbatim (the replay_row caller prefixes h=<height> <hash8>).
     #[test]
@@ -12567,7 +12564,7 @@ mod n1_unit_binding_tests {
         assert!(err.contains("exactly 4"), "typed: {err}");
     }
 
-    // ---- batch 14 A lane: binding boundary matrix (typed, zero-panic) ----
+    // ---- binding boundary matrix (typed, zero-panic) ----
 
     /// hex -> [u8;32] (parse, never arithmetic on the text).
     fn h32(v: &str) -> [u8; 32] {
@@ -12755,9 +12752,9 @@ mod n1_unit_binding_tests {
     }
 }
 
-// ---------------- batch 14 A lane: binding-boundary fleet live-fire ----------------
+// ---------------- binding-boundary fleet live-fire ----------------
 
-/// One fleet drill (batch 14 A lane): the SAME synthetic face is submitted to
+/// One fleet drill: the SAME synthetic face is submitted to
 /// the REAL node twice — once under the test skip switch (accepted, the drill
 /// path) and once with the switch absent (production face: cheap target gate,
 /// envelope seed binding and all three unit bindings enforced). The unit
@@ -12767,7 +12764,7 @@ mod n1_unit_binding_tests {
 /// verifier endpoint exists in this drill). Ports are ephemeral, reserved
 /// under the fleet contract; FleetLock arbitrates across cargo invocations.
 #[cfg(test)]
-mod batch14_binding_fleet_tests {
+mod binding_fleet_tests {
     // fleet lives at the crate root (see the declaration there): an inline
     // module's synthetic directory breaks #[path] on Linux rustc.
     use super::fleet;
@@ -12802,7 +12799,7 @@ mod batch14_binding_fleet_tests {
                 bits: START_BITS as u8,
                 miner: template_placeholder_miner(),
                 state_root: None,
-                // batch 34i M2b: the header fee face follows the same
+                // The header fee face follows the same
                 // schedule the accept path demands (0 in the legacy era)
                 base_fee: fleet::drill_block_base_fee(1),
                 fee_burned: 0,
@@ -12870,10 +12867,10 @@ mod batch14_binding_fleet_tests {
         let mut r = BufReader::new(s);
         let mut resp = String::new();
         let n = r.read_line(&mut resp);
-        // 34m: drain to EOF before dropping - the node then closes first, so
+        // Drain to EOF before dropping - the node then closes first, so
         // this client never lands in TIME_WAIT on its ephemeral port (Windows
         // reuses the same source port for the next connect to the same node
-        // port -> WSAEADDRINUSE under gate pressure; 34l-fix doctrine).
+        // port -> WSAEADDRINUSE under gate pressure; established doctrine).
         {
             use std::io::Read as _;
             loop {
@@ -12944,7 +12941,7 @@ mod batch14_binding_fleet_tests {
 
     #[test]
     fn binding_boundaries_live_fire_through_the_hit_face() {
-        let _fleet = fleet::FleetLock::acquire("batch14-a14-binding-fleet");
+        let _fleet = fleet::FleetLock::acquire("binding-fleet");
         let exe = std::env::current_exe().expect("current_exe");
         let build_dir = exe.parent().unwrap().parent().unwrap().to_path_buf();
         let bin = build_dir.join(if cfg!(windows) {
@@ -12958,7 +12955,7 @@ mod batch14_binding_fleet_tests {
             bin.display()
         );
         let work = std::env::temp_dir().join(format!(
-            "batch14-a14-binding-fleet-{}",
+            "binding-fleet-{}",
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
@@ -13074,7 +13071,7 @@ mod batch14_binding_fleet_tests {
             // the honest unit: every binding passes at the production face —
             // the block walks all of phase 1 and dies at the GPU transport
             // (this drill runs no verifier endpoint), never at a binding.
-            // 34zA2 R-1 default flip: the production default is committee=2,
+            // Default flip: the production default is committee=2,
             // so the transport death now surfaces as the typed committee
             // quorum/liveness face (the legacy committee=1 wording requires
             // the explicit flag).
@@ -13093,7 +13090,7 @@ mod batch14_binding_fleet_tests {
     }
 }
 
-// V2-3b self-nomination allowlist: pure-logic unit tests. The integration
+// Self-nomination allowlist: pure-logic unit tests. The integration
 // drills (nominee dropped loud line, --verify-allow-host end to end, black-box
 // adjudication) live in tests/verify_allow_host_tests.rs.
 #[cfg(test)]
@@ -13171,7 +13168,7 @@ mod verify_allow_host_tests {
         assert!(nominee_allowed(&allow, "verify.example:12345"));
     }
 
-    // ---- batch 25 boundary pins: current behavior nailed. Several of these
+    // ---- boundary pins: current behavior nailed. Several of these
     // forms are UNREACHABLE through the live gate (the extraction shape check
     // refuses them upstream) — pinned anyway so a future shape-check
     // loosening cannot silently change allowlist semantics. ----
@@ -13357,7 +13354,7 @@ mod mempool_wal_idempotency_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// F1 (batch 33a): a failed boot read (invalid UTF-8 here) must leave the
+    /// A failed boot read (invalid UTF-8 here) must leave the
     /// WAL file byte-for-byte intact — empty pool, no compaction, no tmp
     /// residue. The original bytes stay on disk for forensics/manual repair.
     /// Positive control (successful read still compacts) is pinned by
@@ -13392,7 +13389,7 @@ mod mempool_wal_idempotency_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // ---------------- 34z-16: runtime WAL threshold compaction ----------------
+    // ---------------- runtime WAL threshold compaction ----------------
     //
     // The compactor reads only METADATA (size), never content, so every test
     // here controls the size deterministically by padding the seeded file
@@ -13709,7 +13706,7 @@ mod snapshot_chunk_wire_tests {
 
     #[test]
     fn chunk_put_bounds_refuse_degenerate_totals_without_panicking() {
-        // P0 regression (batch 34a audit): a put with total=0 and an empty
+        // Regression pin: a put with total=0 and an empty
         // manifest used to reach `manifest[0]` and panic on the
         // unauthenticated rpc face. The bounds check must refuse typed
         // BEFORE any manifest indexing, for BOTH branches of the put.
@@ -13734,7 +13731,7 @@ mod snapshot_chunk_wire_tests {
     }
 }
 
-/// Batch 34b (A道 tombstone group commit): the group write is ONE buffered
+/// Tombstone group commit: the group write is ONE buffered
 /// write + ONE fsync; per-element semantics (live filter, unknown-id no-op,
 /// batch live removal) match append_del exactly; a torn group tail replays
 /// as prefix-applies + loud-skip with zero new replay code; the fsync
@@ -13863,7 +13860,7 @@ mod mempool_wal_group_tests {
         assert_eq!(
             wal.fsync_count(),
             33,
-            "K dels in one group = 1 fsync (was K: the batch-34b saving)"
+            "K dels in one group = 1 fsync (was K: the group-commit saving)"
         );
         let (pool, _w) = replay_mempool_wal_at(&path, MEMPOOL_CAP);
         assert_eq!(pool.len(), 0, "the group tombstoned everything");
@@ -13899,7 +13896,7 @@ mod mempool_wal_group_tests {
     }
 }
 
-/// Batch 34f (F2): the atomic marker writer's own contract — the final path
+/// The atomic marker writer's own contract — the final path
 /// never holds torn bytes, no `.tmp` residue survives a successful write,
 /// and an existing marker is refused (never silently overwritten).
 #[cfg(test)]
@@ -13968,7 +13965,7 @@ mod snapshot_marker_atomic_tests {
     }
 }
 
-/// Batch 34i M2a: the LIVE-acceptance-side schedule KAT — a chain of blocks
+/// The LIVE-acceptance-side schedule KAT — a chain of blocks
 /// whose headers follow the adjustment schedule passes `check_fee_schedule`
 /// at every height, a deviation at ANY height is typed-rejected, and the
 /// snapshot-anchored carry-in (no rows) is honored, never skipped.
@@ -14010,14 +14007,14 @@ mod fee_schedule_tests {
         (blk, row)
     }
 
-    /// Temporarily re-enable the schedule (the M2b flip shape): the gate is
+    /// Temporarily re-enable the schedule (the scoped-override shape): the gate is
     /// `FEES_ACTIVE`, so the KAT pins the check's behavior under a scoped
     /// const override via the same code path production takes.
     #[test]
     fn schedule_kat_over_heights_and_deviation_rejected() {
-        // NOTE (batch 34i M2a): with FEES_ACTIVE=false the check is a no-op,
+        // NOTE: with FEES_ACTIVE=false the check is a no-op,
         // so this KAT asserts the PURE schedule the check will enforce — the
-        // same table the M2b flip turns on. Heights 1..=6 with the header
+        // same table the fee-era flip turns on. Heights 1..=6 with the header
         // base fees the schedule demands.
         let want = |h: u64, prev: u64, w: u64| expected_base_fee(h, prev, w);
         let mut prev = 0u64;
@@ -14065,7 +14062,7 @@ mod fee_schedule_tests {
             hash_to_height: HashMap::new(),
             catchup: Default::default(),
         };
-        // batch 34i M2b flip: the check is LIVE. The schedule's demand at
+        // The fee-era flip: the check is LIVE. The schedule's demand at
         // h=51 walks from the carry-in base (1000 underweight -> 875); the
         // honest face passes and any deviation is typed-rejected — the
         // carry-in is honored, never skipped.
@@ -14084,7 +14081,7 @@ mod fee_schedule_tests {
     }
 }
 
-/// Batch 34k M1 — the mempool admission fee floor. In-crate unit face: the
+/// The mempool admission fee floor. In-crate unit face: the
 /// floor tracks `fee_intake_face` (never a second schedule), dedupe wins
 /// over the floor, the WAL never sees a floored tx, and the WAL replay
 /// stays floor-independent (a restart must not renege on the pool the
@@ -14199,8 +14196,8 @@ mod mempool_fee_floor_tests {
     }
 
     /// The exact charge at `base` — the fee's own varint length feeds
-    /// tx_weight, so the value iterates to the fixed point (the 34i lesson:
-    /// a single pass at `base x weight(fee=0)` underpays by the varint
+    /// tx_weight, so the value iterates to the fixed point (the fee-era
+    /// lesson: a single pass at `base x weight(fee=0)` underpays by the varint
     /// growth and the floor rightly refuses it).
     fn fee_at(base: u64, seed_byte: u8, amount: u64) -> u64 {
         let (_t0, _id, _face) = signed_send_with_fee(seed_byte, amount, 0);
@@ -14222,7 +14219,7 @@ mod mempool_fee_floor_tests {
         admit_tx_locked(c, &wal, face)
     }
 
-    /// 34z-52: the admission preflight checks balance coverage, so the
+    /// The admission preflight checks balance coverage, so the
     /// fee-floor tests that expect an ADMIT must fund the sender first —
     /// their subject stays the floor gate, the balance gate just needs to
     /// not shadow it. Generous amount: these txs spend 1_000–2_000 atoms.
@@ -14233,7 +14230,7 @@ mod mempool_fee_floor_tests {
 
     /// The empty-chain floor IS the h=1 schedule face: FEE_BASE_INITIAL x
     /// weight, named in the typed error with fee, the client-usable MINIMUM
-    /// (the varint-absorbed fixed point — 34k-fix F1) and next height.
+    /// (the varint-absorbed fixed point) and next height.
     #[test]
     fn fee_floor_on_an_empty_chain_is_the_h1_face() {
         let dir = floor_dir("h1");
@@ -14246,7 +14243,7 @@ mod mempool_fee_floor_tests {
         let err = admit(&mut c, &face, &dir).unwrap_err();
         assert!(err.contains("fee floor"), "typed marker missing: {err}");
         assert!(err.contains(&format!("fee {}", t.fee)), "fee missing: {err}");
-        // 34k-fix F1: the message quotes the CLIENT-usable minimum (the
+        // The message quotes the CLIENT-usable minimum (the
         // fixed point), which strictly exceeds the naive required — the
         // fee's own varint growth is absorbed, so a client filling
         // `required` would be rejected a second time
@@ -14276,7 +14273,7 @@ mod mempool_fee_floor_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 34k-fix F1 loop closure: a client that fills the quoted `minimum`,
+    /// Loop closure: a client that fills the quoted `minimum`,
     /// re-signs and resubmits is ADMITTED — the guidance number is usable,
     /// not decorative.
     #[test]
@@ -14345,7 +14342,7 @@ mod mempool_fee_floor_tests {
         // the refusal is purely the one missing atom
         let exact = fee_at(7_000, 0x31, 1_000);
         let (tb, _ida, face_below) = signed_send_with_fee(0x31, 1_000, exact - 1);
-        // 34k-fix F1: the message guides with the client-usable MINIMUM at
+        // The message guides with the client-usable MINIMUM at
         // the risen floor, not the submitted-fee-weight `required`
         let min_rise = tnet_core::v03::min_fee_at(7_000, &tb).expect("min at the risen floor");
         let err = admit(&mut c, &face_below, &dir).unwrap_err();
@@ -14364,7 +14361,7 @@ mod mempool_fee_floor_tests {
 
     /// THE replay pin: a tx admitted under the h=1 floor restores from the
     /// WAL even once the live floor has risen past its fee — replay records
-    /// the fact of admission, it does not re-price it (34k M1, the
+    /// the fact of admission, it does not re-price it (the
     /// tip-independence contract documented on replay_check_add).
     #[test]
     fn wal_replay_does_not_renege_on_a_risen_floor() {
@@ -14392,7 +14389,7 @@ mod mempool_fee_floor_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 34l L2: the floor at a VARINT STEP. Two fees straddling 16383/16384
+    /// The floor at a VARINT STEP. Two fees straddling 16383/16384
     /// carry different weights, so the SAME base draws different `required`
     /// values (the floor prices the submitted fee's true weight) — and the
     /// message's `minimum`, quoted from either rejection, sits inside its
@@ -14448,7 +14445,7 @@ mod mempool_fee_floor_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The pre-activation admission rule's live faces: since the 34i flip
+    /// The pre-activation admission rule's live faces: since the fee-era flip
     /// the `!FEES_ACTIVE && t.fee != 0` arm is compile-time dead, so what is
     /// runtime-pinned today is that replay_check_add restores BOTH a zero-fee
     /// and a nonzero-fee add without any floor (paired with
@@ -14468,11 +14465,11 @@ mod mempool_fee_floor_tests {
         assert_eq!(got1, id1);
     }
 
-    // ---- 34z-52: admission preflight (silent-loss defect cluster) ----
-    // The three anchors from the 34z-50 G4 session (an over-balance send and
-    // a pooled nonce twin both admitted with `ok`, then silently doomed at
-    // template time) now fail LOUDLY at the door; the template dooming stays
-    // as the belt with its reason logged (刀-A).
+    // ---- admission preflight (silent-loss defect cluster) ----
+    // The three anchors from a ledger-replica test session (an over-balance
+    // send and a pooled nonce twin both admitted with `ok`, then silently
+    // doomed at template time) now fail LOUDLY at the door; the template
+    // dooming stays as the belt with its reason logged.
 
     /// Anchor class 1: a REGISTERED send that cannot cover its amount is
     /// refused at submission with the numbers named — not admitted-then-doomed.
@@ -14502,7 +14499,7 @@ mod mempool_fee_floor_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 34z-52 contract pin: a zero-amount LOCK with a real fee and zero
+    /// Contract pin: a zero-amount LOCK with a real fee and zero
     /// balance — the s2/mempool drills' `make_signed_lock0` shape — is a
     /// SANCTIONED pool entry (the charge lands at acceptance; a later release
     /// may fund it). The amount-scoped coverage gate must NOT refuse it; a
@@ -14582,10 +14579,10 @@ mod mempool_fee_floor_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Honest boundary pin (dispatch 34z-52 ruling): GAP nonces are
+    /// Honest boundary pin: GAP nonces are
     /// deliberately ADMITTED — a sender may pipeline ahead of the chain —
     /// and if the gap never fills, the template dooms the tail WITH the
-    /// 刀-A reason line. This test pins the admission half of that
+    /// logged reason line. This test pins the admission half of that
     /// documented residual class.
     #[test]
     fn gap_nonce_is_admitted_by_design() {
@@ -14607,7 +14604,7 @@ mod mempool_fee_floor_tests {
     }
 }
 
-/// Batch 34k M2 — the hash→height block index. In-crate face: the map is
+/// The hash→height block index. In-crate face: the map is
 /// exact at the two row-insertion sites (replay_row, commit_row) and the
 /// accessor answers exactly the held rows.
 #[cfg(test)]
@@ -14738,7 +14735,7 @@ mod vouch_gossip_tests {
         }
     }
 
-    /// 34zV2 (V2): run the report-only binding audit over a REAL ledger.
+    /// Run the report-only binding audit over a REAL ledger.
     /// Skipped unless `TN_REAL_LEDGER` names a `genesis_ledger.vldg`; an
     /// honest production chain must audit with ZERO violations (the flip to
     /// enforcement is ruled only after this passes on the live ledger).
@@ -14778,7 +14775,7 @@ mod vouch_gossip_tests {
         );
     }
 
-    /// 34u-2b-i: the receive core's judgments with the activation verdict
+    /// The receive core's judgments with the activation verdict
     /// injected — the shipped `VOUCH_ACTIVATION_HEIGHT` stays None and no
     /// test flips it. Gossip inbound drops with the SAME texts the
     /// `{"vouch"}` RPC answers, because they are ONE code path. The
@@ -14836,7 +14833,7 @@ mod vouch_gossip_tests {
         );
     }
 
-    /// 34u-2b-i: the relay NEVER echoes the frame back to the peer it
+    /// The relay NEVER echoes the frame back to the peer it
     /// arrived from — the loop-safety invariant for mutually-fanned
     /// orderings. A loopback fan receives the broadcast when it is not the
     /// source, and nothing at all when it IS.
@@ -14915,7 +14912,7 @@ mod vouch_gossip_tests {
     }
 }
 
-/// Batch 34v — the vouch positive path's FIRST execution: blocks that really
+/// The vouch positive path's FIRST execution: blocks that really
 /// carry vouches, assembled and accepted through the two verdict-injected
 /// seams while the shipped `VOUCH_ACTIVATION_HEIGHT` stays None. The chains
 /// here are built by the boot replay path (replay_row), so fees, seeds and
@@ -15179,10 +15176,10 @@ mod vouch_acceptance_tests {
     }
 }
 
-/// Batch 34j-C1c — the node-local vouch participation observation. Hand-held
+/// The node-local vouch participation observation. Hand-held
 /// fixtures (pre-block stake table + held-row hash index) drive
-/// `observe_participation_with` with an injected activation verdict (34v
-/// seam doctrine) because the shipped `VOUCH_ACTIVATION_HEIGHT` stays None.
+/// `observe_participation_with` with an injected activation verdict
+/// (test-seam doctrine) because the shipped `VOUCH_ACTIVATION_HEIGHT` stays None.
 /// Every path here is advisory by construction: nothing feeds consensus,
 /// state_root, or any anchor. The structural trailing-height lag is honored
 /// in the tests: a committee drawn for the CURRENT height cannot have its
@@ -15504,7 +15501,7 @@ mod vouch_participation_tests {
     }
 }
 
-/// 34j-B1: governance tx kinds are refused EVERYWHERE while governance is
+/// Governance tx kinds are refused EVERYWHERE while governance is
 /// inactive — the state-machine apply gate (production `state_transition`,
 /// the same function the live acceptance path runs) and the mempool
 /// admission door — each with the same verbatim text.
@@ -15647,7 +15644,7 @@ mod gov_tx_tests {
         // PROPOSE rides an otherwise-empty h=2 block. Phase 1 (cheap layers:
         // roots, envelope, fee/vouch gates, signature resolution) ACCEPTS the
         // well-formed block — the tx dies at the STATE machine, which is
-        // exactly where the 34j-B1 gate lives: state_transition ->
+        // exactly where the gate lives: state_transition ->
         // advance_block_v03 -> apply_tx refuses before any fee/nonce
         // judgment, with the node's verbatim text.
         let (c, _hashes) = chain_with_blocks(1);
@@ -15684,7 +15681,7 @@ mod gov_tx_tests {
     }
 
     /// The admission door refuses the same faces BEFORE they can pool (the
-    /// 34k M1 junk-in-pool argument): decode succeeds, the gate fires ahead
+    /// junk-in-pool argument): decode succeeds, the gate fires ahead
     /// of the fee gate, and the mempool stays empty.
     #[test]
     fn gov_tx_admission_refused_while_inactive() {
@@ -15742,9 +15739,9 @@ mod gov_tx_tests {
         t
     }
 
-    /// 34z-HTLC §4: the admission door refuses htlc txs while below the
+    /// The admission door refuses htlc txs while below the
     /// activation height — ahead of the fee gate and the pool (the same
-    /// 34k M1 junk-in-pool argument as the gov twin above); the mempool
+    /// junk-in-pool argument as the gov twin above); the mempool
     /// stays empty.
     #[test]
     fn htlc_tx_admission_refused_while_inactive() {
@@ -15765,8 +15762,8 @@ mod gov_tx_tests {
 
     /// The CHALLENGE kind rides the same fail-closed door while governance
     /// is inactive: phase 1 accepts the well-formed block, the state gate
-    /// refuses with the 34j-B1 text (34j-C1a ships the wire face and the
-    /// pure evidence check; the application is 34j-C1b).
+    /// refuses with the same fail-closed text (the wire face and the
+    /// pure evidence check ship together; the application rides the state gate).
     #[test]
     fn gov_challenge_rejected_while_inactive() {
         // build genuine equivocation evidence: one signer, two same-height
@@ -15881,7 +15878,7 @@ mod gov_tx_tests {
 
 #[cfg(test)]
 mod vldg_ledger_tests {
-    //! 34z-9: the VLDG ledger face — record/boot duality, conversion tool
+    //! The VLDG ledger face — record/boot duality, conversion tool
     //! guards, and the red-line pin: the format switch must be invisible to
     //! consensus (per-height state roots identical across the legacy-row and
     //! VLDG-record replays).
@@ -15959,7 +15956,7 @@ mod vldg_ledger_tests {
     fn vldg_replay_matches_legacy_rows_bit_for_bit() {
         // one honest chain, two serializations; the per-height state roots,
         // tips and hashes must be identical across the legacy-row and
-        // VLDG-record replays — the 34z-9 red line in one pin.
+        // VLDG-record replays — the format-switch red line in one pin.
         let mut prev = genesis_anchor().expect("anchor");
         let mut legacy = String::new();
         let mut records: Vec<Vec<u8>> = Vec::new();
@@ -16101,7 +16098,7 @@ mod vldg_ledger_tests {
 
 #[cfg(test)]
 mod vldg_tail_window_tests {
-    //! 34z-10 Tier 1: head-only rows + the bounded tail body cache. Pins:
+    //! Tier 1: head-only rows + the bounded tail body cache. Pins:
     //! the boot-serves-without-a-new-block face, the window boundary (cache
     //! hit vs on-demand ledger decode return the SAME bytes), and the
     //! snapshot serve's on-demand decode path.
@@ -16257,9 +16254,9 @@ mod vldg_tail_window_tests {
 
 #[cfg(test)]
 mod pruned_node_tests {
-    //! 34z-18: the pruned retention profile's acceptance face. Pins: the
+    //! The pruned retention profile's acceptance face. Pins: the
     //! boot EQUALITY with the archive replay (snapshot + head-only prefix +
-    //! tail replay = the same chain, bit for bit), the §5 fail-closed faces
+    //! tail replay = the same chain, bit for bit), the fail-closed faces
     //! verbatim, the compaction flip + double verification + offset remap +
     //! boot-after-compaction, the torn-tail quarantine parity with the
     //! archive boot, the pruned reorg refusal, and the marker-join install.
@@ -16699,7 +16696,7 @@ mod pruned_node_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    // ---- 34z-24 pins: the lagging prunable counter + the gate splits ----
+    // ---- pins: the lagging prunable counter + the gate splits ----
 
     /// The boot walk's counter and the commit-side lagging accumulator must
     /// agree bit-exactly: the record a commit pops sits AT the cut (the
@@ -16771,7 +16768,8 @@ mod pruned_node_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// Pin 1 + 3 + 5 (the漏抓路径 — the shape the 34z-18 pin set never
+    /// Pin 1 + 3 + 5 (the previously-missed path — the shape the first
+    /// pin set never
     /// covered): a FRESH pruned node boots with counter 0, and the
     /// commit-side accumulator must grow it past a tuned-down threshold
     /// WITHOUT any restart, at which point the checkpoint-cadence compaction
@@ -16805,7 +16803,7 @@ mod pruned_node_tests {
         assert_eq!(c.tip_height(), 140);
         assert!(
             c.prunable_body_bytes > 0,
-            "34z-24: the lagging counter accrued on live commits alone"
+            "the lagging counter accrued on live commits alone"
         );
         // the tuned-down threshold fires (product floor stays a knob param)
         assert!(
@@ -16920,7 +16918,7 @@ mod pruned_node_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// 34z-28 pin 1 (the caught-up promotion, both directions): a tail-only
+    /// Pin 1 (the caught-up promotion, both directions): a tail-only
     /// replica is refused by BOTH constructive gates with the catch-up
     /// progress field; driving the production state machine (catchup_on_tip
     /// — follower_on_tip's only callee) with two consecutive confirmed TIP
@@ -17009,7 +17007,7 @@ mod pruned_node_tests {
         );
     }
 
-    /// 34z-28 pin 2 (the anchor-coverage truth table + the anchored splice's
+    /// Pin 2 (the anchor-coverage truth table + the anchored splice's
     /// bit-exactness): coverage applies ONLY to the boundaries at or below
     /// the anchor; a boundary inside (anchor, tip] is row-verified exactly
     /// as before and refuses when the row is missing; beyond the held tail
@@ -17227,11 +17225,11 @@ mod pruned_node_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// 34z-26 pin (the horizon-lookup pair, 24 OPEN①): a marker-booted
+    /// Pin (the horizon-lookup pair): a marker-booted
     /// pruned chain whose boot tail carries a seal STRADDLING the marker
     /// horizon. The rows above the horizon are HELD (marker boots keep
     /// full-height rows), and the below-horizon heights are anchored escrow
-    /// facts — the reconciliation must count both. The 34z-24
+    /// facts — the reconciliation must count both. The earlier
     /// horizon-relative lookups answered None for the above-horizon side
     /// (rows misindexed by the tail-relative assumption) and fail-closed
     /// rejected the boot; derived-base lookups reconcile. Reject side: a
@@ -17380,11 +17378,11 @@ mod pruned_node_tests {
         std::fs::remove_dir_all(&dir2).ok();
     }
 
-    /// 34z-26 pin (24 OPEN②): a FRESH pruned chain driven through the real
+    /// Pin: a FRESH pruned chain driven through the real
     /// commit path accrues the lagging counter past the REAL threshold
     /// (max(4MiB, ledger/4) — the hardcoded checkpoint consts) and the
     /// checkpoint-cadence compaction must SUCCEED: the ledger shrinks and
-    /// pruned_before advances past 1. The 24 live-fire reached the same
+    /// pruned_before advances past 1. The live-fire drill reached the same
     /// shape and hit two "tmp boot does not reproduce the live chain"
     /// refusals instead (attempts fired, both failed the reproduce check).
     /// 44 signed self-sends per block fund themselves from the miner's
@@ -17570,7 +17568,7 @@ mod pruned_node_tests {
         assert!(
             c.pruned_before > 1,
             "the fresh chain's compaction must SUCCEED (ledger shrink + \
-             pruned_before advance) — 24 OPEN② is the refusal of exactly \
+             pruned_before advance) — the historical refusal is exactly \
              this face; blocks_pushed={blocks_pushed} peak_ledger={peak_ledger}"
         );
         let (lf, _idx, _wf, _mf) = (
@@ -17620,9 +17618,9 @@ mod pruned_node_tests {
 }
 
 
-// ---------------- 34z-35 verify committee + vr signature pins ----------------
+// ---------------- verify committee + vr signature pins ----------------
 
-/// 34z-37 (pack report): the node-side observation face, mirrored on the
+/// Pack report: the node-side observation face, mirrored on the
 /// vouch_participation tests (structure) and the verify_committee_sig_tests
 /// (response shapes). The helpers here are mod-private copies — the sig
 /// tests' builders are mod-private by the same precedent.
@@ -17735,7 +17733,7 @@ mod pack_report_tests {
         m
     }
 
-    /// Missing key = a pre-34z-37 miner: None on both attribution forms,
+    /// Missing key = a legacy miner without the pack face: None on both attribution forms,
     /// zero errors, zero rows.
     #[test]
     fn missing_pack_key_is_graceful() {
@@ -17975,7 +17973,7 @@ mod verify_committee_sig_tests {
 
     /// A test block whose miner IS the test key's address (binding needs the
     /// pk->addr identity to hold end to end). Local minimal assembly — the
-    /// `batch14_binding_fleet_tests::base_block` helper is mod-private.
+    /// `binding fleet tests`'s base_block helper is mod-private.
     fn miner_block(miner_addr: [u8; 33]) -> BlockV03 {
         let mut blk = assemble_block(
             &AssembleParams {
@@ -18113,7 +18111,7 @@ mod verify_committee_sig_tests {
         ));
     }
 
-    /// Construction self-caught defect (34z-35 §3 note): an UNSIGNED response
+    /// Construction self-caught defect (design review note): an UNSIGNED response
     /// — pass OR reject — carries NO vote in committee mode. A fake unsigned
     /// rejection must not regain the single-point veto the committee exists
     /// to dilute.
@@ -18153,7 +18151,7 @@ mod verify_committee_sig_tests {
         ));
     }
 
-    /// 34zA2 R-1: the production default committee=1 requires an attributable
+    /// The production default (an explicit committee=1) requires an attributable
     /// verdict — an unsigned `{"vr":{"ok":true}}` is a typed refusal whose
     /// text tells the operator how to proceed. Committee mode keeps the old
     /// classification (an unsigned answer is simply not a vote).
@@ -18204,7 +18202,7 @@ mod verify_committee_sig_tests {
         }
     }
 
-    /// 34z-35 修法②: the submitting miner's mapped endpoint splices in right
+    /// The submitting miner's mapped endpoint splices in right
     /// after the self-nomination primary; dedup is first-occurrence.
     #[test]
     fn verify_endpoints_for_splices_the_submitter() {
@@ -18255,7 +18253,7 @@ mod verify_committee_sig_tests {
         assert_eq!(legacy, mapped, "map miss = legacy chain, byte-identical");
     }
 
-    /// 34zV1 (V1①): committee chain = configured verifier endpoints first
+    /// Committee chain: configured verifier endpoints first
     /// (map registrations sorted, then --miner-rpc, then the pool), the hit's
     /// self-nomination LAST; a self-nomination that is also configured is
     /// not duplicated.
@@ -18295,7 +18293,7 @@ mod verify_committee_sig_tests {
         );
     }
 
-    /// 34zV1 (V1②): votes count DISTINCT SIGNING KEYS, not endpoints — the
+    /// Votes count DISTINCT SIGNING KEYS, not endpoints — the
     /// same key answering from a second endpoint is not a second vote, a
     /// different key is.
     #[test]
@@ -18342,7 +18340,7 @@ mod verify_committee_sig_tests {
         );
     }
 
-    /// 34z-40 (案A) test helper: routing tests use placeholder key bytes
+    /// Test helper: routing tests use placeholder key bytes
     /// (only the signature pins need real ML-DSA keys).
     fn map_entry(pk: &[u8], ep: &str) -> VerifyMapEntry {
         VerifyMapEntry {
@@ -18351,9 +18349,9 @@ mod verify_committee_sig_tests {
         }
     }
 
-    /// 案A core face: a REGISTERED endpoint signs with its OWN key for
+    /// Core rebinding face: a REGISTERED endpoint signs with its OWN key for
     /// another miner's hit — cross-miner verification is legal again (the
-    /// 34z-35 pk==hit-miner rule is what deadlocked committee-2 in the
+    /// old pk==hit-miner rule is what deadlocked committee-2 in the
     /// maintenance window: every cross vote was a typed mis-bind kill).
     #[test]
     fn registered_peer_vote_passes() {
@@ -18395,7 +18393,7 @@ mod verify_committee_sig_tests {
 
     /// The honest self-vote passes BOTH forms: registered-with-own-pk and
     /// unregistered (the legacy self-bind fallback = old behavior, the
-    /// 旧票⊂新票 invariant of the 案A rebinding).
+    /// old-ticket ⊂ new-ticket invariant of the rebinding).
     #[test]
     fn self_vote_passes_registered_and_unregistered() {
         let (sk_a, pk_a) = keys::keypair_from_seed(&[0xB6u8; 32]);
