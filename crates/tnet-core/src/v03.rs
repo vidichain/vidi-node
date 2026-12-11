@@ -5,7 +5,8 @@
 // compliance with the License.
 //! Block v0.3 — header/body binary face (genesis Step 1, FINAL spec 2026-11-17).
 //!
-//! Spec: mainnet genesis spec v0.3, 2026-11-17 (internal doc; v0.3 FINAL). Wire top level:
+//! Spec: mainnet genesis spec v0.3, 2026-11-17 (internal doc, not published;
+//! v0.3 FINAL — semantics pinned in-repo by tests and anchors). Wire top level:
 //!
 //! ```text
 //! block_wire = header_len varint || header || body_id(32B) || body_len varint || body

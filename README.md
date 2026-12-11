@@ -31,6 +31,10 @@ current deploy-time default is a single endpoint. This is the honest ceiling of
 delegated verification: answers are attributable and the work is independently
 re-runnable — it is not trustless.
 
+Section references (spec §N) cite the internal mainnet genesis spec v0.3
+(2026-11-17, not published); every referenced semantic is pinned in this
+repository by tests, KATs and the census/fingerprint anchors.
+
 ## Layout
 
 | path | contents |
