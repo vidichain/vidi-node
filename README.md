@@ -1,51 +1,99 @@
-# vidi-node — node and consensus
+# vidi-node — the node and consensus library of the VIDI chain
 
-The node side of the VIDI fair-launch project: the `vidid-genesis`
-v0.3 testnet node and the `tnet-core` consensus library. The retired v0.2
-dev node (`vidid-test`) was removed on 2026-11-20; the paused
-v0.2 chain keeps being audited by [`vidi-verify`](https://github.com/vidichain/vidi-verify) through
-the frozen `tnet-core` library faces. The wallet CLI lives
-in the sibling [`vidi-wallet`](https://github.com/vidichain/vidi-wallet) repo; the kernel/GPU stack
-lives in [`vidi-kernels`](https://github.com/vidichain/vidi-kernels).
+This repository holds the two programs that make VIDI a chain: **`tnet-core`**,
+the library that defines the rules (what a valid block is, how fees and
+rewards are computed, how the state changes), and **`vidid-genesis`**, the node
+binary that runs those rules — accepting blocks, serving clients, and
+delegating the GPU work of verification. Read this file top to bottom and you
+know what the chain is and how to run one.
 
-Proven on the live public testnet (v0.3 is the current chain; the earlier
-v0.2 chain is paused): multi-peer gossip relay, submit-confirm
-block settlement (miners never commit locally; race losers are dropped
-naturally), light client sync (v0.2 chain: cheap-layer batches anchored by
-the block hash chain; v0.3 serves light clients through state proofs and the
-verification cone), per-request panic isolation, poisoned-lock recovery,
-binary build fingerprints, and a bit-granular difficulty retarget (v2,
-height-gated).
+## 1. The idea in plain words
 
-## Verification trust model
+VIDI is a fair-launch coin whose proof-of-work is **real int8 language-model
+inference** (the math lives in [`vidi-kernels`](https://github.com/vidichain/vidi-kernels);
+the miner lives in [`vidi-mine`](https://github.com/vidichain/vidi-mine)). A
+block claims "this GPU work was done and produced these exact outputs". The
+node's job is to decide — for every claim — whether that is true, without
+trusting the claimant:
 
-A block's inference is re-computed by a GPU verifier endpoint; the accepting
-node compares the endpoint's signed result against the block's committed tokens
-and logits digest. The accepting node itself does not re-run the model. Safety
-therefore rests on at least one queried endpoint honestly recomputing; with
-`committee>=2`, an acceptance requires N distinct endpoints' signed PASS votes.
-Endpoint signatures bind *who* answered, not that the answer was recomputed — a
-malicious endpoint that echoes the block's committed values would pass a node
-that trusts it. Operators who run their own verifier get self-verification; the
-current deploy-time default is a single endpoint. This is the honest ceiling of
-delegated verification: answers are attributable and the work is independently
-re-runnable — it is not trustless.
+1. **Cheap layers first.** Structure, heights, signatures, fee schedules,
+   difficulty targets — everything checkable without a GPU is checked before
+   anything expensive happens.
+2. **The expensive layer is re-computed, not trusted.** The inference is
+   re-run by independent GPU verifier endpoints (the verify committee); a
+   block is accepted only when enough distinct, signature-attributed
+   endpoints vote PASS on the same tokens and digests.
+3. **Everything is fail-closed.** A parse failure, a timeout, a quorum miss,
+   a torn ledger record — every anomaly refuses loudly rather than guessing.
+   Verification quorum below the committee size means a block is *not*
+   accepted, never "accepted anyway".
+
+Rewards are fixed by the protocol, not by this code's opinion: 70% of every
+block goes to the miner, 30% to stakers, 0% to developers — permanently. The
+coinbase is *derived from the block height*, not carried in the block, so
+there is nothing in a block a lying miner could inflate.
+
+## 2. How a block is born
+
+```
+miner finds a hit ──► submits to a node (RPC "hit", or gossip MSG_HIT)
+                          │
+                          ▼
+            cheap validation (phase 1): structure · heights ·
+            signatures · fee schedule · difficulty target
+                          │ pass
+                          ▼
+        GPU verify delegation: the node dials its configured
+        verifier endpoints and re-runs the inference; each
+        endpoint answers with a SIGNED verdict
+                          │
+                          ▼
+        quorum: ≥ N distinct signer keys vote PASS on the
+        same outputs (divergent votes = typed alarm, not silence)
+                          │ pass
+                          ▼
+        commit: ledger append (fsync) BEFORE any memory swap,
+        index double-fsync, mempool settlement, gossip relay
+```
+
+Every arrow that can fail, fails closed: a slow or dead endpoint walks the
+endpoint chain; quorum that never completes leaves the block honestly
+unjudged (the miner retries; nothing is struck in error).
+
+## 3. The crates
+
+| crate | one-line role |
+|---|---|
+| `crates/tnet-core/` | **The rules.** Block format, canonical serialization, coinbase split (70/30), staking state machine, difficulty retarget v1/v2, governance, wire codecs, text KATs (`vectors/tnet-core/`, compile-time `include_str!`) |
+| `crates/tnet-node/` | **The machine.** The `vidid-genesis` binary: gossip, binary ledger (VLDG), RPC, the GPU-verify service, snapshots, state proofs |
+| `crates/f1-diff/` | **The shadow.** An independent differential-test ledger (broader shadow of the state folds + a global conservation identity that goes negative loudly if value is ever minted); test-only, never linked into the node |
+| `crates/tnet-second-impl/` | **The second opinion.** A deliberately naive per-account re-derivation of the state folds, built standalone (not a workspace member) and cross-checked against `tnet-core` by differential testing — the full-ledger shadow lives in `f1-diff` |
+| `crates/bench-cpu/` | CPU measurement harness (synthetic data, no chain, no network) |
+
+`tnet-core` depends on `pow2-pcg64` from the sibling
+[`vidi-kernels`](https://github.com/vidichain/vidi-kernels) workspace — a
+relative path inside the development monorepo, a git dependency pinned by tag
+in the published standalone repos.
+
+## 4. Verification trust model (the honest ceiling)
+
+A block's inference is re-computed by GPU verifier endpoints; the accepting
+node compares the endpoints' signed results against the block's committed
+tokens and logits digest. The accepting node itself does not re-run the model.
+Safety therefore rests on at least one queried endpoint honestly recomputing;
+with `committee>=2`, acceptance requires N distinct endpoints' signed PASS
+votes. Endpoint signatures bind *who* answered, not that the answer was
+recomputed — a malicious endpoint that echoes the block's committed values
+would pass a node that trusts it. Operators who run their own verifier get
+self-verification; the deploy-time default is a single endpoint. This is the
+honest ceiling of delegated verification: answers are attributable and the
+work is independently re-runnable — it is not trustless.
 
 Section references (spec §N) cite the internal mainnet genesis spec v0.3
 (2026-11-17, not published); every referenced semantic is pinned in this
 repository by tests, KATs and the census/fingerprint anchors.
 
-## Layout
-
-| path | contents |
-|---|---|
-| `crates/tnet-core/` | block format + canonical KV-LF serialization + cheap validation + coinbase (70/30 staking split) + staking state machine (lock/unlock/slashing) + difficulty retarget v1/v2 + text KATs (`vectors/tnet-core/`, compile-time `include_str!` dependencies) |
-| `crates/tnet-node/` | `vidid-genesis` (the v0.3 testnet node: gossip / ledger / RPC / miner GPU-verify service / snapshot & state-proof serving). The retired v0.2 dev binary (`vidid-test`) was removed on 2026-11-20; the frozen v0.2 faces stay in `tnet-core` for chain-audit replay |
-| `crates/tnet-second-impl/` | independent second implementation of the state folds — a published audit asset, differentially cross-checked against `tnet-core` |
-
-## Operating the node (vidid-genesis)
-
-### Quickstart: a scratch node in one minute
+## 5. Quick start: a scratch node in one minute
 
 ```sh
 cargo build -p tnet-node --bin vidid-genesis
@@ -61,6 +109,8 @@ join followers to it with `--peer` (see `--gossip` below) — the same boot
 line the [`vidi-wallet`](https://github.com/vidichain/vidi-wallet) and [`vidi-sdk`](https://github.com/vidichain/vidi-sdk)
 quickstarts use. The flag and environment tables below are the full
 operating surface.
+
+## 6. Operating the node (vidid-genesis)
 
 Boot flags (each takes a value unless noted):
 
@@ -83,7 +133,7 @@ Environment doors (all optional; unset = defaults):
 | `TN_TEST_SKIP_GPU` | run the GPU-verify stack in its CPU-only test gate (replica drills and CI; production nodes never set this) |
 | `TN_REPLAY_ENFORCE` | replay binding enforcement — `0` is a **report-only escape hatch** (violations are logged, not rejected; use it to re-open a test datadir on a restarted tree). Unset/other = enforced: a replayed row that violates its binding rejects the replay. The boot line announces the resolved face |
 | `TN_EXPECT_NETWORK` | expected network id — refuse to start (fail-closed) if the chain answers with a different one |
-| `TN_VERIFY_QUIET_SECS` | verifier-endpoint read timeout in seconds (the quiet window before an endpoint is judged dead) |
+| `TN_VERIFY_QUIET_SECS` | verifier-endpoint read timeout in seconds (the quiet window before an endpoint is judged dead; a total per-call budget backs it up, so a slow-drip endpoint cannot hold acceptance forever) |
 | `TN_HIT_HEARTBEAT` | presence enables the hit-heartbeat thread (verify-recompute liveness line) |
 | `TN_REAL_LEDGER` | audit face: scan the live ledger for binding violations, report-only |
 
@@ -103,18 +153,39 @@ There is no `--help` flag: an unknown argument is refused loudly by name
 (`vidid-genesis: unknown arg …`, exit 2) — the flag table above is the
 authoritative surface.
 
-## Build and test
+## 7. The fail-closed faces (what makes the node a node)
+
+1. **Durability order is enforced, not hoped for.** Ledger append fsyncs
+   before any memory swap; the mempool WAL fsyncs before pool mutation; the
+   per-block index write fsyncs after the ledger (data before index). A torn
+   final ledger record is quarantined byte-exactly to `.vldg.corrupt` and the
+   chain truncates to the verified prefix — mid-file corruption instead
+   refuses the boot loudly.
+2. **Peers cannot move state.** Relay gates run before any state change;
+   every candidate block is applied to a cloned projection and committed only
+   after every gate passes; fork batches must be contiguous before indexing;
+   reorg depth is capped.
+3. **Wire inputs are bounded before they are parsed.** Transport caps first
+   (frame, line, chunk, block size), counts are checked against headers,
+   unknown kinds/tags/flags fail closed with named errors — pinned
+   exhaustively by hostile-input drills and fuzz corpora.
+4. **Votes are counted by signer key, not endpoint.** Duplicate PASS from one
+   key at two endpoints is observed but never counted; verdicts cannot replay
+   across heights (the height is inside the signature preimage).
+5. **Unbounded growth has no place to hide.** Mempool, peer tables,
+   participation and pack tables, snapshot staging, caches — every
+   accumulator is capped with deterministic eviction.
+
+## 8. Build and test
 
 ```sh
 cargo test --release
 ```
 
 The workspace builds from a fresh clone — the text KATs are committed and no
-model weights or generated vectors are needed.
-
-Cross-workspace note: `tnet-core` depends on `pow2-pcg64` from the sibling
-`vidi-kernels` workspace — a relative path inside the development monorepo,
-a git dependency pinned by tag in the published standalone repos.
+model weights or generated vectors are needed. The differential crates run
+standalone: `cargo test -p f1-diff` and, from its own directory,
+`cargo test -p tnet-second-impl`.
 
 Testnet tokens have no value.
 
@@ -126,7 +197,7 @@ Apache-2.0 — see [`LICENSE`](LICENSE).
 — including in closed-source and commercial products — without publishing your
 own changes. In return, keep the attribution visible: ship the
 [`LICENSE`](LICENSE) alongside the code, keep the copyright/SPDX notices in the
-source files, and mark files you changed. You do
+source files, keep the `NOTICE` contents, and mark files you changed. You do
 not have to credit VIDI in your product UI or marketing; the obligation
 attaches to the distributed code. You may not use the VIDI name or logo as if
 your product were official.
