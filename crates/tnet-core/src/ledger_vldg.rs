@@ -114,23 +114,39 @@ pub fn decode_record(buf: &[u8]) -> Result<(LedgerRecord, usize), String> {
     if buf[5] & !3 != 0 {
         return Err(format!("unknown ledger record flag bits: {:#04x}", buf[5]));
     }
-    let face_len =
-        u64::from_le_bytes(buf[6..14].try_into().expect("len is 8 bytes")) as usize;
-    let total = RECORD_FIXED + face_len;
-    if buf.len() < total {
-        return Err(format!(
-            "record truncated: {0} B on disk < full record {total} B",
-            buf.len()
-        ));
-    }
-    let body = &buf[..total - 32];
-    let expect = &buf[total - 32..total];
+    let face_len_raw = u64::from_le_bytes(buf[6..14].try_into().expect("len is 8 bytes"));
+    // 34zA2 S-4 / NC-1: bound the face before ANY arithmetic. A record's face
+    // cannot be larger than the buffer it arrived in. Without this single
+    // gate a forged face_len wraps three ways — the `RECORD_FIXED + face_len`
+    // total, the `total - 32` checksum subtraction, and the `46 + face_len`
+    // slice — each a panic after the checksum gate had already passed.
+    let avail = buf.len() - RECORD_FIXED; // buf.len() >= RECORD_FIXED, checked above
+    let face_len = usize::try_from(face_len_raw)
+        .ok()
+        .filter(|&n| n <= avail)
+        .ok_or_else(|| {
+            format!(
+                "record truncated: face_len {face_len_raw} B exceeds the {avail} B available \
+                 after the fixed prefix"
+            )
+        })?;
+    let total = RECORD_FIXED
+        .checked_add(face_len)
+        .ok_or_else(|| "record length overflow".to_string())?;
+    let body_end = total
+        .checked_sub(32)
+        .ok_or_else(|| "record length underflow".to_string())?;
+    let body = &buf[..body_end];
+    let expect = &buf[body_end..total];
     let got = Sha256::digest(body);
     if got.as_slice() != expect {
         return Err("record checksum mismatch (sha256 over record prefix)".into());
     }
     let hash: [u8; 32] = buf[14..46].try_into().expect("hash is 32 bytes");
-    let face = buf[46..46 + face_len].to_vec();
+    let face = buf
+        .get(46..body_end)
+        .ok_or_else(|| "record face slice out of bounds".to_string())?
+        .to_vec();
     let head_only = buf[5] & 2 == 2;
     if head_only {
         // 34z-18 head-only self-verification: the face is the bare header and
@@ -279,6 +295,37 @@ mod tests {
             .contains("truncated"));
         assert!(decode_record(&bytes[..10]).unwrap_err().contains("truncated"));
         let _ = rec;
+    }
+
+    #[test]
+    fn forged_face_len_is_typed_not_a_panic() {
+        // 34zA2 S-4 / NC-1: a checksum-valid record whose length field claims
+        // more than the buffer holds. The old code wrapped the total
+        // (RECORD_FIXED + face_len), the total-32 subtraction and the
+        // 46+face_len slice — three panic paths after the checksum gate had
+        // already passed. The single face_len bound must turn every one into
+        // a typed refusal. u64::MAX-76 is the NC-1 value (total wraps to 1).
+        for len in [
+            u64::MAX,
+            u64::MAX - 76,
+            (RECORD_FIXED as u64) + 10,
+            u64::MAX / 2,
+        ] {
+            let face = vec![3u8; 16];
+            let mut bytes = encode_record(&[0xAA; 32], false, &face);
+            bytes[6..14].copy_from_slice(&len.to_le_bytes());
+            // re-seal the checksum so the refusal is the length gate, never
+            // the checksum gate
+            let n = bytes.len();
+            let sum = Sha256::digest(&bytes[..n - 32]);
+            bytes[n - 32..].copy_from_slice(&sum);
+            let e = decode_record(&bytes).unwrap_err();
+            assert!(e.contains("face_len"), "typed length refusal, got: {e}");
+            assert!(
+                e.contains("truncated"),
+                "the refusal keeps the truncated wording: {e}"
+            );
+        }
     }
 
     #[test]

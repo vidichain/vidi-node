@@ -5006,11 +5006,37 @@ fn read_face_at_offset(data: &Path, offset: u64) -> Result<Vec<u8>, String> {
     if pre[0..4] != tnet_core::ledger_vldg::LEDGER_MAGIC {
         return Err(format!("ledger record magic mismatch at offset {offset}"));
     }
-    let face_len = u64::from_le_bytes(pre[6..14].try_into().unwrap_or_else(|_| {
+    let face_len_raw = u64::from_le_bytes(pre[6..14].try_into().unwrap_or_else(|_| {
         eprintln!("vidid-genesis: ledger prefix len is not 8B — internal invariant");
         std::process::exit(2);
-    })) as usize;
-    let rest_len = tnet_core::ledger_vldg::RECORD_FIXED + face_len - 14;
+    }));
+    // 34zA2 S-4 (consumer side): the record must fit in the file. Without
+    // this gate a tampered face_len wraps RECORD_FIXED + face_len - 14 and
+    // vec![0u8; rest_len] panics or allocates wildly BEFORE decode_record's
+    // own bounds gate can run.
+    let file_len = f
+        .metadata()
+        .map_err(|e| format!("ledger stat: {e}"))?
+        .len();
+    let after_prefix = offset
+        .checked_add(14)
+        .ok_or_else(|| format!("ledger offset {offset} + 14 overflows"))?;
+    let avail = file_len.saturating_sub(after_prefix);
+    if face_len_raw > avail {
+        return Err(format!(
+            "ledger record at {offset}: face_len {face_len_raw} B exceeds the {avail} B \
+             remaining in the file"
+        ));
+    }
+    let face_len = usize::try_from(face_len_raw).map_err(|_| {
+        format!("ledger record at {offset}: face_len {face_len_raw} does not fit usize")
+    })?;
+    let total = tnet_core::ledger_vldg::RECORD_FIXED
+        .checked_add(face_len)
+        .ok_or_else(|| format!("ledger record at {offset}: length overflow"))?;
+    let rest_len = total
+        .checked_sub(14)
+        .ok_or_else(|| format!("ledger record at {offset}: length underflow"))?;
     let mut rest = vec![0u8; rest_len];
     f.read_exact(&mut rest)
         .map_err(|e| format!("ledger record read at {offset}: {e}"))?;
