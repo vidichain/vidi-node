@@ -4056,10 +4056,11 @@ fn gpu_recompute(
         verify_endpoints_committee(hit_verify_rpc, verify_map, miner_rpc, verify_pool)
     };
     if verify_committee <= 1 {
-        // Legacy serial path (committee=1): byte-identical to the pre-34z-35
-        // delegation — one response wins — plus the 34z-35 attribution layer:
-        // a CARRIED signature must verify (typed final reject on failure); an
-        // unsigned response is accepted through the wire-compat window.
+        // Legacy serial path (committee=1): one response wins, but it must be
+        // ATTRIBUTABLE (34zA2 R-1): a signature is required and must verify
+        // (typed final reject otherwise). The old wire-compat window — an
+        // unsigned ok counted as the winning verdict — made the delegated
+        // GPU check not attributable at all.
         let mut last_err = String::new();
         let mut resp: Option<serde_json::Value> = None;
         for (i, ep) in endpoints.iter().enumerate() {
@@ -4071,7 +4072,9 @@ fn gpu_recompute(
             println!("verify delegate: {role} {ep} h={}", b.header.height);
             match rpc_call_verify(ep, &req) {
                 Ok(r) => {
-                    check_vr_signature(&r, b, expected_pk_for(ep, verify_map))
+                    // 34zA2 R-1: the legacy committee=1 winner must carry an
+                    // attributable verdict — an unsigned ok is refused here.
+                    check_vr_signature(&r, b, expected_pk_for(ep, verify_map), true)
                         .map_err(VerifyOutcome::FinalReject)?;
                     record_receipt_metric(metrics, &r);
                     // 34z-37: attribution passed — lift the pack claim if the
@@ -4273,23 +4276,37 @@ enum Vote {
     Unsigned,
 }
 
-/// The attribution layer (34z-35 修法③, rebinding 34z-40 案A): absent `sig` =
-/// Ok (wire-compat window); present `sig` must verify against the expected
-/// key — `Some(reg)`: byte-equal to the endpoint's REGISTERED pk (cross-miner
-/// verification; the 34z-35 pk==hit-miner rule made committee-N structurally
-/// unreachable across miners and mis-bound votes killed whole hits), `None`:
-/// the legacy self-bind to the hit's miner address (= the old behavior,
-/// byte-for-byte, unregistered/fallback form). Either way the signature is
-/// over the full verdict (a lying vote is attributable to its key). The
-/// shared-preimage field set is built HERE — ok=true requires the four
-/// verdict fields to decode (fail-closed); ok=false is bound by the request +
-/// ok alone (zeroed slots on both sides through the SAME builder).
+/// The attribution layer (34z-35 修法③, rebinding 34z-40 案A): with
+/// `require_sig == true` an absent `sig` is a typed refusal — 34zA2 R-1: the
+/// production default committee=1 made an unsigned `{"vr":{"ok":true}}` the
+/// winning verdict, so the delegated check was not attributable at all. With
+/// `require_sig == false` absent `sig` stays Ok (committee mode classifies it
+/// as a non-vote itself; wire-compat window preserved). A present `sig` must
+/// verify against the expected key — `Some(reg)`: byte-equal to the
+/// endpoint's REGISTERED pk (cross-miner verification; the 34z-35 pk==hit-miner
+/// rule made committee-N structurally unreachable across miners and
+/// mis-bound votes killed whole hits), `None`: the legacy self-bind to the
+/// hit's miner address (= the old behavior, byte-for-byte, unregistered/
+/// fallback form). Either way the signature is over the full verdict (a
+/// lying vote is attributable to its key). The shared-preimage field set is
+/// built HERE — ok=true requires the four verdict fields to decode
+/// (fail-closed); ok=false is bound by the request + ok alone (zeroed slots
+/// on both sides through the SAME builder).
 fn check_vr_signature(
     resp: &serde_json::Value,
     b: &BlockV03,
     expected_pk: Option<&[u8]>,
+    require_sig: bool,
 ) -> Result<(), String> {
     let Some(sig_hex) = resp["vr"]["sig"].as_str() else {
+        if require_sig {
+            return Err(
+                "vr response carries no signature — refused: committee=1 requires an \
+                 attributable verdict (give the verify endpoint a signing key, or run \
+                 with --verify-committee 2)"
+                    .into(),
+            );
+        }
         return Ok(());
     };
     let Some(pk_hex) = resp["vr"]["pk"].as_str() else {
@@ -4455,7 +4472,7 @@ fn classify_vote(
 ) -> Result<Vote, String> {
     let signed = resp["vr"]["sig"].as_str().is_some();
     if signed {
-        check_vr_signature(resp, b, expected_pk)?;
+        check_vr_signature(resp, b, expected_pk, false)?;
     } else {
         return Ok(Vote::Unsigned);
     }
@@ -18031,6 +18048,37 @@ mod verify_committee_sig_tests {
         });
         assert!(matches!(
             classify_vote(&unsigned_pass, &blk, None).expect("classify"),
+            Vote::Unsigned
+        ));
+    }
+
+    /// 34zA2 R-1: the production default committee=1 requires an attributable
+    /// verdict — an unsigned `{"vr":{"ok":true}}` is a typed refusal whose
+    /// text tells the operator how to proceed. Committee mode keeps the old
+    /// classification (an unsigned answer is simply not a vote).
+    #[test]
+    fn committee_one_refuses_unsigned_verdict() {
+        let (sk, pk) = keys::keypair_from_seed(&[0xA8u8; 32]);
+        let addr = addr_bytes_of_pk(&pk);
+        let blk = miner_block(addr);
+        let unsigned = serde_json::json!({
+            "vr": {"ok": true, "err": null, "toks": blk.header.unit.toks.clone(),
+                   "logits_digest": hexs(&blk.header.unit.logits_digest),
+                   "pow_digest": hexs(&blk.header.unit.pow_digest),
+                   "prompt_sha": hexs(&blk.header.unit.prompt_sha)}
+        });
+        let err = check_vr_signature(&unsigned, &blk, None, true)
+            .expect_err("committee=1 must refuse an unsigned verdict");
+        assert!(
+            err.contains("no signature") && err.contains("--verify-committee 2"),
+            "the refusal must be actionable: {err}"
+        );
+        // the same verdict, signed by the hit miner, still passes
+        let signed = signed_response(&sk, &pk, &blk, true, None);
+        check_vr_signature(&signed, &blk, None, true).expect("signed verdict passes");
+        // committee mode unchanged: unsigned = no vote, never a hard failure
+        assert!(matches!(
+            classify_vote(&unsigned, &blk, None).expect("classify"),
             Vote::Unsigned
         ));
     }

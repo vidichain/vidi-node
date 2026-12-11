@@ -290,20 +290,19 @@ fn spawn_fake_miner(cfg: Arc<Mutex<FakeCfg>>) -> FakeMiner {
             if req_c.fetch_add(1, Ordering::SeqCst) == usize::MAX {
                 break;
             }
-            let mut reader = BufReader::new(stream.try_clone().expect("vah: fake try_clone"));
-            let mut line = String::new();
-            if reader.read_line(&mut line).is_err() || line.is_empty() {
-                continue;
+            let mut req_line = String::new();
+            {
+                let mut reader = BufReader::new(stream.try_clone().expect("vah: fake try_clone"));
+                if reader.read_line(&mut req_line).is_err() || req_line.is_empty() {
+                    continue;
+                }
             }
+            let req: Value = serde_json::from_str(req_line.trim()).unwrap_or(Value::Null);
             let cfg = cfg_t.lock().expect("vah: cfg lock").clone();
-            let resp = serde_json::json!({"vr": {
-                "ok": true,
-                "err": Value::Null,
-                "toks": cfg.toks,
-                "logits_digest": if cfg.ld.is_empty() { Value::Null } else { Value::from(cfg.ld.clone()) },
-                "pow_digest": Value::Null,
-                "prompt_sha": if cfg.ps.is_empty() { Value::Null } else { Value::from(cfg.ps.clone()) },
-            }});
+            // 34zA2 R-1: the verdict must be attributable — sign it with the
+            // drill-key keypair (the block miner is that key's address).
+            let (sk, pk) = drill_keypair();
+            let resp = signed_vr(&req, &cfg.toks, &cfg.ld, &cfg.ps, &sk, &pk);
             let mut w = stream;
             let _ = w.write_all(format!("{resp}\n").as_bytes());
             let _ = w.flush();
@@ -389,18 +388,7 @@ fn build_hit_block(
                 h.update(salt.to_le_bytes());
                 h.finalize()
             });
-            let pd_hex = to_hex(&{
-                use sha2::{Digest, Sha256};
-                let mut h = Sha256::new();
-                h.update(b"vidi/test/v0/fx/v1|");
-                h.update(format!("vidi/test/v0/pow/v1|{ld_hex}").as_bytes());
-                h.update(b"|int64|(4,)|");
-                for t in &toks_vec {
-                    h.update(t.to_le_bytes());
-                }
-                h.update(b";");
-                h.finalize()
-            });
+            let pd_hex = pow_digest_of(&ld_hex, &toks_vec);
             if check_target_v2(&pd_hex, START_BITS as usize) {
                 break (ld_hex, pd_hex);
             }
@@ -444,14 +432,78 @@ fn base_toks() -> [i64; 4] {
     [11, 22, 33, 44]
 }
 
-/// Fixed 33-byte miner address (fc6 convention: version byte + filler).
+/// 34zA2 R-1: committee=1 refuses unsigned verdicts now, so the drill miner
+/// is a real keypair — the block's miner field is that key's address and the
+/// honest fake signs the verdict with it.
+fn drill_keypair() -> (Vec<u8>, Vec<u8>) {
+    tnet_core::keys::keypair_from_seed(&[0xB2u8; 32])
+}
+
 fn drill_miner() -> [u8; 33] {
-    let mut miner = [0u8; 33];
-    miner[0] = 0x01;
-    for b in miner.iter_mut().skip(1) {
-        *b = 0xB2;
+    let (_sk, pk) = drill_keypair();
+    tnet_core::v03::addr_bytes_of_pk(&pk)
+}
+
+/// The test fixture pow_digest formula (fixture domain) — the same bytes
+/// the block builder mines and the verifier signs over.
+fn pow_digest_of(ld_hex: &str, toks: &[i64]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"vidi/test/v0/fx/v1|");
+    h.update(format!("vidi/test/v0/pow/v1|{ld_hex}").as_bytes());
+    h.update(b"|int64|(4,)|");
+    for t in toks {
+        h.update(t.to_le_bytes());
     }
-    miner
+    h.update(b";");
+    to_hex(&h.finalize())
+}
+
+/// A signed `{"vr":…}` verdict over the request's block fields (34zA2 R-1).
+fn signed_vr(
+    req: &Value,
+    toks: &[i64],
+    ld: &str,
+    ps: &str,
+    sk: &[u8],
+    pk: &[u8],
+) -> Value {
+    let v = &req["verify"];
+    let seed_b = hex_to_bytes(v["seed"].as_str().unwrap_or("")).unwrap_or_default();
+    let miner_b = hex_to_bytes(v["miner"].as_str().unwrap_or("")).unwrap_or_default();
+    let nonce = v["nonce"].as_u64().unwrap_or(0);
+    let height = v["height"].as_u64().unwrap_or(0);
+    let pd = pow_digest_of(ld, toks);
+    let mut vr = serde_json::json!({
+        "ok": true,
+        "err": Value::Null,
+        "toks": toks,
+        "logits_digest": ld,
+        "pow_digest": pd,
+        "prompt_sha": ps,
+    });
+    if seed_b.len() == 32 && miner_b.len() == 33 {
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(&seed_b);
+        let mut miner = [0u8; 33];
+        miner.copy_from_slice(&miner_b);
+        let fields = tnet_core::keys::VrSignFields {
+            seed: &seed,
+            nonce,
+            height,
+            miner: &miner,
+            ok: true,
+            toks,
+            logits_digest_hex: ld,
+            pow_digest_hex: pd.as_str(),
+            prompt_sha_hex: ps,
+        };
+        if let Ok(sig) = tnet_core::keys::vr_sig_sign(sk, &fields) {
+            vr["pk"] = Value::from(to_hex(pk));
+            vr["sig"] = Value::from(to_hex(&sig));
+        }
+    }
+    serde_json::json!({ "vr": vr })
 }
 
 struct Rig {

@@ -279,13 +279,14 @@ fn spawn_endpoint(cfg: EpCfg) -> EpHandle {
             }
             let Ok(stream) = stream else { break };
             req_c.fetch_add(1, Ordering::SeqCst);
+            let mut req_line = String::new();
             {
                 let mut reader = BufReader::new(stream.try_clone().expect("ep try_clone"));
-                let mut line = String::new();
-                if reader.read_line(&mut line).is_err() || line.is_empty() {
+                if reader.read_line(&mut req_line).is_err() || req_line.is_empty() {
                     continue;
                 }
             }
+            let req: Value = serde_json::from_str(req_line.trim()).unwrap_or(Value::Null);
             let mut w = stream;
             for l in &cfg.lines {
                 std::thread::sleep(Duration::from_millis(cfg.delay_ms));
@@ -297,14 +298,10 @@ fn spawn_endpoint(cfg: EpCfg) -> EpHandle {
             if let Some(cell) = &cfg.honest {
                 let a = cell.lock().expect("answer lock").clone();
                 if let Some(a) = a {
-                    let resp = json!({"vr": {
-                        "ok": true,
-                        "err": Value::Null,
-                        "toks": a.toks,
-                        "logits_digest": a.ld,
-                        "pow_digest": Value::Null,
-                        "prompt_sha": a.ps,
-                    }});
+                    // 34zA2 R-1: an unsigned ok is now a typed refusal, so the
+                    // honest endpoint signs with the drill-key keypair.
+                    let (sk, pk) = drill_keypair();
+                    let resp = signed_vr(&req, &a.toks, &a.ld, &a.ps, true, &sk, &pk);
                     let _ = w.write_all(format!("{resp}\n").as_bytes());
                     let _ = w.flush();
                     answered = true;
@@ -343,13 +340,79 @@ fn giant_json_line(mib: usize) -> Vec<u8> {
 
 // ---------------- honest block builder (verify-delegated shape) ----------------
 
+/// 34zA2 R-1: the honest fake must SIGN its verdict (committee=1 refuses
+/// unsigned answers now), so the drill miner is a real keypair — the block's
+/// miner field is that key's address and the response carries its pk/sig.
+fn drill_keypair() -> (Vec<u8>, Vec<u8>) {
+    tnet_core::keys::keypair_from_seed(&[0xB2u8; 32])
+}
+
 fn drill_miner() -> [u8; 33] {
-    let mut miner = [0u8; 33];
-    miner[0] = 0x01;
-    for b in miner.iter_mut().skip(1) {
-        *b = 0xB2;
+    let (_sk, pk) = drill_keypair();
+    tnet_core::v03::addr_bytes_of_pk(&pk)
+}
+
+/// The test fixture pow_digest formula (fixture domain) — the same bytes
+/// the block builder mines and the verifier signs over.
+fn pow_digest_of(ld_hex: &str, toks: &[i64]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"vidi/test/v0/fx/v1|");
+    h.update(format!("vidi/test/v0/pow/v1|{ld_hex}").as_bytes());
+    h.update(b"|int64|(4,)|");
+    for t in toks {
+        h.update(t.to_le_bytes());
     }
-    miner
+    h.update(b";");
+    to_hex(&h.finalize())
+}
+
+/// A signed `{"vr":…}` verdict over the request's block fields (34zA2 R-1).
+fn signed_vr(
+    req: &Value,
+    toks: &[i64],
+    ld: &str,
+    ps: &str,
+    ok: bool,
+    sk: &[u8],
+    pk: &[u8],
+) -> Value {
+    let v = &req["verify"];
+    let seed_b = hex_to_bytes(v["seed"].as_str().unwrap_or("")).unwrap_or_default();
+    let miner_b = hex_to_bytes(v["miner"].as_str().unwrap_or("")).unwrap_or_default();
+    let nonce = v["nonce"].as_u64().unwrap_or(0);
+    let height = v["height"].as_u64().unwrap_or(0);
+    let pd = if ok { pow_digest_of(ld, toks) } else { String::new() };
+    let mut vr = json!({
+        "ok": ok,
+        "err": if ok { Value::Null } else { Value::from("simulated rejection") },
+        "toks": if ok { Value::from(toks.to_vec()) } else { Value::Null },
+        "logits_digest": if ok { Value::from(ld.to_string()) } else { Value::Null },
+        "pow_digest": if ok { Value::from(pd.clone()) } else { Value::Null },
+        "prompt_sha": if ok { Value::from(ps.to_string()) } else { Value::Null },
+    });
+    if seed_b.len() == 32 && miner_b.len() == 33 {
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(&seed_b);
+        let mut miner = [0u8; 33];
+        miner.copy_from_slice(&miner_b);
+        let fields = tnet_core::keys::VrSignFields {
+            seed: &seed,
+            nonce,
+            height,
+            miner: &miner,
+            ok,
+            toks: if ok { toks } else { &[] },
+            logits_digest_hex: if ok { ld } else { "" },
+            pow_digest_hex: if ok { pd.as_str() } else { "" },
+            prompt_sha_hex: if ok { ps } else { "" },
+        };
+        if let Ok(sig) = tnet_core::keys::vr_sig_sign(sk, &fields) {
+            vr["pk"] = Value::from(to_hex(pk));
+            vr["sig"] = Value::from(to_hex(&sig));
+        }
+    }
+    json!({ "vr": vr })
 }
 
 /// Build one v0.3 block whose cheap layers are fully honest (seed recompute,
@@ -410,18 +473,7 @@ fn build_hit_block(
                 h.update(salt.to_le_bytes());
                 h.finalize()
             });
-            let pd_hex = to_hex(&{
-                use sha2::{Digest, Sha256};
-                let mut h = Sha256::new();
-                h.update(b"vidi/test/v0/fx/v1|");
-                h.update(format!("vidi/test/v0/pow/v1|{ld_hex}").as_bytes());
-                h.update(b"|int64|(4,)|");
-                for t in &toks_vec {
-                    h.update(t.to_le_bytes());
-                }
-                h.update(b";");
-                h.finalize()
-            });
+            let pd_hex = pow_digest_of(&ld_hex, &toks_vec);
             if check_target_v2(&pd_hex, START_BITS as usize) {
                 break (ld_hex, pd_hex);
             }
