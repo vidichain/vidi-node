@@ -394,6 +394,17 @@ pub fn sk_permissions_ok(path: &std::path::Path) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
+        // existence first: every gate below spawns tools whose failures on a
+        // MISSING file are indistinguishable from real ACL trouble — the
+        // SDDL gate would quote "no DACL" (powershell -Command exits 0 on a
+        // Get-Acl miss) and icacls would exit 2, and the operator would be
+        // diagnosing ACLs on a key that was never written.
+        if !path.exists() {
+            return Err(format!(
+                "key file {} does not exist — the permission gate inspects the                  file itself; generate it first (run the miner once, or keygen)",
+                path.display()
+            ));
+        }
         // PRIMARY: judge ACEs by SID via Get-Acl's SDDL face (locale-
         // independent and complete — trustee names resolved by
         // LookupAccountSid localize, "Jeder" on German Windows, so name
