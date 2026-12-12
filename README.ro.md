@@ -3,9 +3,9 @@
 
 # vidi-node — nodul și biblioteca de consens ale lanțului VIDI
 
-Acest depozit păstrează cele două programe care fac din VIDI un lanț: **`tnet-core`**, biblioteca care definește regulile (ce este un bloc valid, cum se calculează comisioanele și recompensele, cum se schimbă starea), și **`vidid-genesis`**, binarul nodului care rulează acele reguli — acceptă blocuri, deservește clienți și delegă munca GPU a verificării. Citiți acest fișier de sus în jos și știți ce este lanțul și cum să rulați unul.
+Acest depozit păstrează cele două programe care fac din VIDI un lanț: **`tnet-core`**, biblioteca care definește regulile (ce este un bloc valid, cum se calculează comisioanele și recompensele, cum se schimbă starea), și **`vidid-genesis`**, binarul nodului care rulează acele reguli — acceptă blocuri, deservește clienți și delegă munca GPU a verificării. Citit de sus în jos, acest fișier descrie ce este lanțul și cum se rulează unul.
 
-## 1. Ideea în cuvinte simple
+## 1. Conceptul de bază
 
 VIDI este o monedă cu lansare corectă al cărei proof-of-work este **inferență int8 reală a unui model lingvistic** (matematica trăiește în [`vidi-kernels`](https://github.com/vidichain/vidi-kernels); minerul trăiește în [`vidi-mine`](https://github.com/vidichain/vidi-mine)). Un bloc afirmă: „munca GPU aceasta a fost făcută și a produs exact aceste ieșiri". Munca nodului este să decidă — pentru fiecare afirmație — dacă este adevărată, fără a avea încredere în cel care afirmă:
 
@@ -47,7 +47,7 @@ Fiecare săgeată care poate eșua eșuează închis: un endpoint lent sau mort 
 | `crates/tnet-core/` | **Regulile.** Formatul blocului, serializarea canonică, împărțirea coinbase (70/30), mașina de stări a stakingului, retarget de dificultate v1/v2, guvernanța, codecurile wire, KAT-urile text (`vectors/tnet-core/`, compile-time `include_str!`) |
 | `crates/tnet-node/` | **Mașina.** Binarul `vidid-genesis`: gossip, registrul binar (VLDG), RPC, serviciul de verificare GPU, snapshot-urile, dovezile de stare |
 | `crates/f1-diff/` | **Umbra.** Un registru independent de testare diferențială (o umbră mai largă a fold-urilor stării + o identitate globală de conservare care merge zgomotos în negativ dacă valoare este vreodată bătută); doar pentru teste, nu este niciodată legat în nod |
-| `crates/tnet-second-impl/` | **A doua opinie.** O re-derivare intenționat de naive per-cont a fold-urilor stării, construită standalone (nu este membru al workspace-ului) și verificată încrucișat contra `tnet-core` prin testare diferențială — umbra registrului complet trăiește în `f1-diff` |
+| `crates/tnet-second-impl/` | **A doua implementare.** O re-derivare intenționat de naive per-cont a fold-urilor stării, construită standalone (nu este membru al workspace-ului) și verificată încrucișat contra `tnet-core` prin testare diferențială — umbra registrului complet trăiește în `f1-diff` |
 | `crates/bench-cpu/` | Harness de măsurare CPU (date sintetice, fără lanț, fără rețea) |
 
 `tnet-core` depinde de `pow2-pcg64` din workspace-ul vecin [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) — o cale relativă în interiorul monorepo-ului de dezvoltare, o dependență git fixată prin tag în depozitele standalone publicate.
@@ -106,13 +106,13 @@ Aranjamentul datadirului (relativ la `--data`):
 
 RPC este același protocol newline-JSON pe care îl vorbește SDK — `tip` / `acct` / `pool` / `submit` / `template` / `status` plus verbul de acceptare `hit` orientat spre miner; un tur al clientului — în [`vidi-sdk`](https://github.com/vidichain/vidi-sdk). Nu există flag `--help`: un argument necunoscut este refuzat zgomotos pe nume (`vidid-genesis: unknown arg …`, exit 2) — tabelul de flag-uri de mai sus este suprafața autoritativă.
 
-## 7. Fețele fail-closed (ce face nodul un nod)
+## 7. Fețele fail-closed
 
 1. **Ordinea durabilității este aplicată, nu sperată.** Adăugarea în registru face fsync înainte de orice înlocuire în memorie; WAL-ul mempoolului face fsync înainte de mutarea pool-ului; scrierea indexului per bloc face fsync după registru (datele înaintea indexului). O înregistrare finală sfâșiată a registrului este carantinată octet cu octet în `.vldg.corrupt` și lanțul se trunchiază la prefixul verificat — corupția la mijlocul fișierului refuză în schimb pornirea zgomotos.
 2. **Peer-ii nu pot muta starea.** Porțile de relay rulează înaintea oricărei schimbări de stare; fiecare bloc candidat este aplicat pe o proiecție clonată și comis doar după ce fiecare poartă trece; loturile fork trebuie să fie contigue înainte de indexare; adâncimea reorg este plafonată.
 3. **Intrările de wire sunt mărginite înainte de a fi parsate.** Mai întâi plafoanele transportului (dimensiunile cadru, linie, bucată, bloc), contorurile sunt verificate contra antetelor, tipurile/tag-urile/flag-urile necunoscute eșuează închis cu erori numite — fixate exhaustiv de exerciții cu intrări ostile și corpora fuzz.
 4. **Voturile sunt numărate după cheia semnatarului, nu după endpoint.** Un PASS duplicat de la aceeași cheie la două endpoint-uri este observat dar niciodată numărat; verdicturile nu pot fi re-rulate între înălțimi (înălțimea este în interiorul preimage-ului semnăturii).
-5. **Creșterea ne mărginită nu are unde să se ascundă.** Mempool-ul, tabelele de peer-i, tabelele de participare și de pachete, staging-ul snapshot-urilor, cache-urile — fiecare acumulator este plafonat cu eliminare deterministă.
+5. **Creșterea ne mărginită este prevenită.** Mempool-ul, tabelele de peer-i, tabelele de participare și de pachete, staging-ul snapshot-urilor, cache-urile — fiecare acumulator este plafonat cu eliminare deterministă.
 
 ## 8. Construire și testare
 

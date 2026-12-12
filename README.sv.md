@@ -7,10 +7,10 @@ Detta förråd innehåller de två programmen som gör VIDI till en kedja: **`tn
 biblioteket som definierar reglerna (vad ett giltigt block är, hur avgifter och
 belöningar beräknas, hur tillståndet ändras), och **`vidid-genesis`**, nodbinären
 som kör dessa regler — den tar emot block, betjänar klienter och delegerar
-GPU-arbetet i verifieringen. Läs den här filen uppifrån och ner så vet du vad
+GPU-arbetet i verifieringen. Läst uppifrån och ner täcker den här filen vad
 kedjan är och hur man kör en.
 
-## 1. Idén i enkla ord
+## 1. Kärnbegreppet
 
 VIDI är ett mynt med rättvis lansering vars proof-of-work är **verklig int8-
 språkmodellinferens** (matematiken bor i [`vidi-kernels`](https://github.com/vidichain/vidi-kernels);
@@ -70,7 +70,7 @@ lämnar blocket hederligt odömt (minern försöker igen; inget stryks i fel).
 | `crates/tnet-core/` | **Reglerna.** Blockformat, kanonisk serialisering, coinbase-delning (70/30), staking-tillståndsmaskin, svårighetsretarget v1/v2, styrning, wire-codecs, text-KAT:er (`vectors/tnet-core/`, inlästa med `include_str!` vid kompilering) |
 | `crates/tnet-node/` | **Maskinen.** Binären `vidid-genesis`: gossip, binär liggare (VLDG), RPC, GPU-verifieringstjänsten, snapshots, tillståndsbevis |
 | `crates/f1-diff/` | **Skuggan.** En oberoende differentiell testliggare (en bredare skugga av tillståndsfolderna + en global bevarandeidentitet som går högljutt negativ om värde någonsin präglas); endast för test, länkas aldrig in i noden |
-| `crates/tnet-second-impl/` | **Den andra åsikten.** En medvetet naiv per-konto-rederivering av tillståndsfolderna, byggd fristående (inte en workspace-medlem) och korskontrollerad mot `tnet-core` genom differentiell testning — hela liggarens skugga bor i `f1-diff` |
+| `crates/tnet-second-impl/` | **Den andra implementeringen.** En medvetet naiv per-konto-rederivering av tillståndsfolderna, byggd fristående (inte en workspace-medlem) och korskontrollerad mot `tnet-core` genom differentiell testning — hela liggarens skugga bor i `f1-diff` |
 | `crates/bench-cpu/` | CPU-mätharness (syntetisk data, ingen kedja, inget nätverk) |
 
 `tnet-core` är beroende av `pow2-pcg64` från syster-workspacet
@@ -129,7 +129,7 @@ Uppstartflaggor (var och en tar ett värde om inget annat anges):
 | `--convert-ledger` | konverterings-ansiktet för äldre liggare |
 | `--version` / `-V` | skriv ut byggets versionsrad |
 
-Miljödörrar (alla valfria; oansatt = standard):
+Miljövariabler (alla valfria; oansatt = standard):
 
 | variabel | betydelse |
 |---|---|
@@ -156,7 +156,7 @@ en klientgenomgång. Det finns ingen `--help`-flagga: ett okänt argument vägra
 högljutt med namn (`vidid-genesis: unknown arg …`, exit 2) — flaggtabellen
 ovan är den auktoritativa ytan.
 
-## 7. De fail-closed-ansiktena (det som gör noden till en nod)
+## 7. De fail-closed-ansiktena
 
 1. **Beständighetsordningen verkställs, inte hoppas på.** Liggartillägg
    fsyncas innan minnet byts; mempool-WAL:en fsyncas innan poolen muteras;
@@ -175,7 +175,7 @@ ovan är den auktoritativa ytan.
 4. **Röster räknas per signerarnyckel, inte per slutpunkt.** Dubbel PASS från
    en nyckel vid två slutpunkter observeras men räknas aldrig; domer kan inte
    replayas över höjder (höjden ligger i signaturpreimagen).
-5. **Ogränsad tillväxt har ingenstans att gömma sig.** Mempool,
+5. **Ogränsad tillväxt förhindras.** Mempool,
    peer-tabeller, deltagar- och pack-tabeller, snapshot-staging, cacher —
    varje ackumulator takas med deterministisk utkastning.
 

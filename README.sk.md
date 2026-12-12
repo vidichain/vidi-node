@@ -3,9 +3,9 @@
 
 # vidi-node — uzol a knižnica konsenzusu reťazca VIDI
 
-Tento repozitár uchováva dva programy, ktoré robia z VIDI reťaz: **`tnet-core`**, knižnicu definujúcu pravidlá (čo je platný blok, ako sa počítajú poplatky a odmeny, ako sa mení stav), a **`vidid-genesis`**, binárku uzla, ktorá tieto pravidlá vykonáva — prijíma bloky, obsluhuje klientov a deleguje GPU prácu verifikácie. Prečítajte tento súbor od začiatku do konca a viete, čo je reťaz a ako spustiť vlastnú.
+Tento repozitár uchováva dva programy, ktoré robia z VIDI reťaz: **`tnet-core`**, knižnicu definujúcu pravidlá (čo je platný blok, ako sa počítajú poplatky a odmeny, ako sa mení stav), a **`vidid-genesis`**, binárku uzla, ktorá tieto pravidlá vykonáva — prijíma bloky, obsluhuje klientov a deleguje GPU prácu verifikácie. Prečítaný od začiatku do konca, tento súbor opisuje, čo je reťaz a ako spustiť vlastnú.
 
-## 1. Myšlienka v jednoduchých slovách
+## 1. Základný koncept
 
 VIDI je fair-launch coin, ktorej proof-of-work je **skutočná int8 inferencia jazykového modelu** (matematika žije v [`vidi-kernels`](https://github.com/vidichain/vidi-kernels); miner žije v [`vidi-mine`](https://github.com/vidichain/vidi-mine)). Blok tvrdí: „táto GPU práca bola vykonaná a vyprodukovala presne tieto výstupy". Úlohou uzla je rozhodnúť — pre každé tvrdenie — či je to pravda, bez dôvery tvrdiacemu:
 
@@ -47,7 +47,7 @@ Každá šípka, ktorá môže zlyhať, zlyháva uzavreto: pomalý alebo mŕtvy 
 | `crates/tnet-core/` | **Pravidlá.** Formát bloku, kanonická serializácia, rozdelenie coinbase (70/30), stavový automat stakingu, retarget obtiažnosti v1/v2, governance, wire kodeky, textové KAT (`vectors/tnet-core/`, compile-time `include_str!`) |
 | `crates/tnet-node/` | **Stroj.** Binárka `vidid-genesis`: gossip, binárny ledger (VLDG), RPC, služba GPU-verifikácie, snapshoty, dôkazy stavu |
 | `crates/f1-diff/` | **Tieň.** Nezávislý ledger diferenciálnych testov (širší tieň foldov stavu + globálna identita zachovania, ktorá hlasno zájde do záporu, keby bola hodnota kedykoľvek vyrazená); iba na testy, nikdy sa nelinkuje do uzla |
-| `crates/tnet-second-impl/` | **Druhý názor.** Zámerne naivné opätovné odvodenie foldov stavu na účet, postavené samostatne (nie je členom workspace) a krížovou kontrolou zladené s `tnet-core` — tieň plného ledgera žije v `f1-diff` |
+| `crates/tnet-second-impl/` | **Druhá implementácia.** Zámerne naivné opätovné odvodenie foldov stavu na účet, postavené samostatne (nie je členom workspace) a krížovou kontrolou zladené s `tnet-core` — tieň plného ledgera žije v `f1-diff` |
 | `crates/bench-cpu/` | Merací harness CPU (syntetické dáta, bez reťaze, bez siete) |
 
 `tnet-core` závisí od `pow2-pcg64` zo susedného workspace [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) — relatívna cesta vnútri vývojového monorepa a git závislosť pribitá tagom vo zverejnených samostatných repozitároch.
@@ -106,13 +106,13 @@ Usporiadanie datadiru (relatívne k `--data`):
 
 RPC je ten istý newline-JSON protokol, ktorým hovorí SDK — `tip` / `acct` / `pool` / `submit` / `template` / `status` plus prijímajúce sloveso `hit` pre minerov; prechod klienta — v [`vidi-sdk`](https://github.com/vidichain/vidi-sdk). Príznak `--help` neexistuje: neznámy argument sa hlasno odmieta menovite (`vidid-genesis: unknown arg …`, exit 2) — tabuľka príznakov vyššie je autoritatívny povrch.
 
-## 7. Mechanizmy zlyhávajúce uzavreto (čo robí uzol uzlom)
+## 7. Mechanizmy zlyhávajúce uzavreto
 
 1. **Poradie odolnosti sa vynucuje, nespolieha sa naň.** Dopis do ledgera robí fsync pred akoukoľvek zámenou v pamäti; WAL mempoolu robí fsync pred mutáciou poolu; zápis indexu na blok robí fsync po ledgeri (dáta pred indexom). Roztrhaný posledný záznam ledgera sa karanténuje bajt po bajte do `.vldg.corrupt` a reťaz sa oreže na overenú predponu — poškodenie v strede súboru namiesto toho hlasno odmietne štart.
 2. **Peeri nemôžu hýbať stavom.** Brány preposielania bežia pred akoukoľvek zmenou stavu; každý kandidátsky blok sa aplikuje na klonovanú projekciu a uloží sa až po prejdení všetkých brán; fork dávky musia byť súvislé pred indexovaním; hĺbka reorga je obmedzená.
 3. **Wire vstupy sa ohraničujú skôr, než sa parsujú.** Najprv limity transportu (veľkosti frámu, riadku, kúsku, bloku), počty sa kontrolujú proti hlavičkám, neznáme kind/tag/flag zlyhávajú uzavreto s pomenovanými chybami — vyčerpávajúco pribité cvičeniami s nepriateľským vstupom a fuzz korpusmi.
 4. **Hlasy sa počítajú podľa kľúča podpisujúceho, nie podľa endpointu.** Zdvojený PASS od jedného kľúča na dvoch endpointoch je pozorovaný, ale nikdy nepočítaný; verdikty sa nemôžu replajovať cez výšky (výška je vo vnútri preimage podpisu).
-5. **Neobmedzený rast nemá kde sa skryť.** Mempool, tabuľky peerov, tabuľky účasti a pakov, staging snapshotov, cache — každý akumulátor je obmedzený deterministickým vyraďovaním.
+5. **Neobmedzený rast je vylúčený.** Mempool, tabuľky peerov, tabuľky účasti a pakov, staging snapshotov, cache — každý akumulátor je obmedzený deterministickým vyraďovaním.
 
 ## 8. Build a testy
 

@@ -3,9 +3,9 @@
 
 # vidi-node — la bibliothèque de nœud et de consensus de la chaîne VIDI
 
-Ce dépôt contient les deux programmes qui font de VIDI une chaîne : **`tnet-core`**, la bibliothèque qui définit les règles (ce qu'est un bloc valide, comment les frais et les récompenses sont calculés, comment l'état change), et **`vidid-genesis`**, le binaire de nœud qui exécute ces règles — il accepte les blocs, sert les clients et délègue le travail GPU de la vérification. Lisez ce fichier de haut en bas et vous saurez ce qu'est la chaîne et comment en exécuter une.
+Ce dépôt contient les deux programmes qui font de VIDI une chaîne : **`tnet-core`**, la bibliothèque qui définit les règles (ce qu'est un bloc valide, comment les frais et les récompenses sont calculés, comment l'état change), et **`vidid-genesis`**, le binaire de nœud qui exécute ces règles — il accepte les blocs, sert les clients et délègue le travail GPU de la vérification. Lu de haut en bas, ce fichier décrit ce qu'est la chaîne et comment en exécuter une.
 
-## 1. L'idée en mots simples
+## 1. Concept central
 
 VIDI est une pièce à lancement équitable dont la preuve de travail est une **véritable inférence int8 de modèle de langage** (les mathématiques vivent dans [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) ; le miner vit dans [`vidi-mine`](https://github.com/vidichain/vidi-mine)). Un bloc affirme « ce travail GPU a été effectué et a produit exactement ces sorties ». Le travail du nœud est de décider — pour chaque claim — si c'est vrai, sans faire confiance à celui qui l'affirme :
 
@@ -47,7 +47,7 @@ Chaque flèche qui peut échouer échoue de façon close : un point de terminais
 | `crates/tnet-core/` | **Les règles.** Format de bloc, sérialisation canonique, partage de coinbase (70/30), machine à états de staking, retarget de difficulté v1/v2, gouvernance, codecs wire, KATs texte (`vectors/tnet-core/`, `include_str!` à la compilation) |
 | `crates/tnet-node/` | **La machine.** Le binaire `vidid-genesis` : gossip, registre binaire (VLDG), RPC, le service de vérification GPU, instantanés, preuves d'état |
 | `crates/f1-diff/` | **L'ombre.** Un registre de tests différentiels indépendant (une ombre plus large des replis d'état + une identité de conservation globale qui passe bruyamment au négatif si de la valeur est jamais créée) ; test uniquement, jamais lié dans le nœud |
-| `crates/tnet-second-impl/` | **Le deuxième avis.** Une re-dérivation délibérément naïve par compte des replis d'état, construite en autonome (pas un membre du workspace) et contre-vérifiée contre `tnet-core` par tests différentiels — l'ombre du registre complet vit dans `f1-diff` |
+| `crates/tnet-second-impl/` | **La deuxième implémentation.** Une re-dérivation délibérément naïve par compte des replis d'état, construite en autonome (pas un membre du workspace) et contre-vérifiée contre `tnet-core` par tests différentiels — l'ombre du registre complet vit dans `f1-diff` |
 | `crates/bench-cpu/` | Harnais de mesure CPU (données synthétiques, pas de chaîne, pas de réseau) |
 
 `tnet-core` dépend de `pow2-pcg64` de l'espace de travail sœur [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) — un chemin relatif dans le monorepo de développement, une dépendance git épinglée par tag dans les dépôts autonomes publiés.
@@ -84,7 +84,7 @@ Drapeaux de démarrage (chacun prend une valeur sauf mention contraire) :
 | `--convert-ledger` | face de conversion du registre hérité |
 | `--version` / `-V` | affiche la ligne de version du build |
 
-Portes d'environnement (toutes optionnelles ; non définie = défauts) :
+Variables d'environnement (toutes optionnelles ; non définie = défauts) :
 
 | variable | signification |
 |---|---|
@@ -106,13 +106,13 @@ Disposition du datadir (relatif à `--data`) :
 
 Le RPC est le même protocole newline-JSON que parle le SDK — `tip` / `acct` / `pool` / `submit` / `template` / `status` plus le verbe d'acceptation côté miner `hit` ; voir [`vidi-sdk`](https://github.com/vidichain/vidi-sdk) pour une visite guidée côté client. Il n'y a pas de drapeau `--help` : un argument inconnu est refusé bruyamment, en le nommant (`vidid-genesis: unknown arg …`, code de sortie 2) — la table des drapeaux plus haut est la surface faisant autorité.
 
-## 7. Les faces fail-closed (ce qui fait du nœud un nœud)
+## 7. Les faces fail-closed
 
 1. **L'ordre de durabilité est imposé, pas espéré.** L'ajout au registre fsyncé avant tout échange de mémoire ; la WAL du mempool fsyncée avant toute mutation du pool ; l'écriture d'index par bloc fsyncée après le registre (données avant index). Un dernier enregistrement de registre déchiré est mis en quarantaine à l'octet près dans `.vldg.corrupt` et la chaîne tronque au préfixe vérifié — une corruption au milieu du fichier refuse au contraire le démarrage bruyamment.
 2. **Les pairs ne peuvent pas déplacer l'état.** Les portes de relais s'exécutent avant tout changement d'état ; chaque bloc candidat est appliqué à une projection clonée et n'est commis qu'après que chaque porte est passée ; les lots de fork doivent être contigus avant l'indexation ; la profondeur de reorg est plafonnée.
 3. **Les entrées wire sont bornées avant d'être analysées.** Le transport plafonne d'abord (taille de trame, de ligne, de bloc de chunk, de bloc), les comptes sont vérifiés contre les en-têtes, les genres/balises/drapeaux inconnus échouent de façon close avec des erreurs nommées — épinglés de façon exhaustive par des exercices d'entrées hostiles et des corpus de fuzz.
 4. **Les votes sont comptés par clé de signataire, pas par point de terminaison.** Un PASS dupliqué d'une même clé à deux points de terminaison est observé mais jamais compté ; les verdicts ne peuvent pas être rejoués entre hauteurs (la hauteur est dans le préimage de la signature).
-5. **La croissance non bornée n'a nulle part où se cacher.** Mempool, tables de pairs, tables de participation et de pack, mise en scène des instantanés, caches — chaque accumulateur est plafonné avec éviction déterministe.
+5. **La croissance non bornée est empêchée.** Mempool, tables de pairs, tables de participation et de pack, mise en scène des instantanés, caches — chaque accumulateur est plafonné avec éviction déterministe.
 
 ## 8. Construire et tester
 

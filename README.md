@@ -6,10 +6,10 @@ This repository holds the two programs that make VIDI a chain: **`tnet-core`**,
 the library that defines the rules (what a valid block is, how fees and
 rewards are computed, how the state changes), and **`vidid-genesis`**, the node
 binary that runs those rules — accepting blocks, serving clients, and
-delegating the GPU work of verification. Read this file top to bottom and you
-know what the chain is and how to run one.
+delegating the GPU work of verification. Read top to bottom, this file
+covers what the chain is and how to run one.
 
-## 1. The idea in plain words
+## 1. Core concept
 
 VIDI is a fair-launch coin whose proof-of-work is **real int8 language-model
 inference** (the math lives in [`vidi-kernels`](https://github.com/vidichain/vidi-kernels);
@@ -69,7 +69,7 @@ unjudged (the miner retries; nothing is struck in error).
 | `crates/tnet-core/` | **The rules.** Block format, canonical serialization, coinbase split (70/30), staking state machine, difficulty retarget v1/v2, governance, wire codecs, text KATs (`vectors/tnet-core/`, compile-time `include_str!`) |
 | `crates/tnet-node/` | **The machine.** The `vidid-genesis` binary: gossip, binary ledger (VLDG), RPC, the GPU-verify service, snapshots, state proofs |
 | `crates/f1-diff/` | **The shadow.** An independent differential-test ledger (broader shadow of the state folds + a global conservation identity that goes negative loudly if value is ever minted); test-only, never linked into the node |
-| `crates/tnet-second-impl/` | **The second opinion.** A deliberately naive per-account re-derivation of the state folds, built standalone (not a workspace member) and cross-checked against `tnet-core` by differential testing — the full-ledger shadow lives in `f1-diff` |
+| `crates/tnet-second-impl/` | **The second implementation.** A deliberately naive per-account re-derivation of the state folds, built standalone (not a workspace member) and cross-checked against `tnet-core` by differential testing — the full-ledger shadow lives in `f1-diff` |
 | `crates/bench-cpu/` | CPU measurement harness (synthetic data, no chain, no network) |
 
 `tnet-core` depends on `pow2-pcg64` from the sibling
@@ -128,7 +128,7 @@ Boot flags (each takes a value unless noted):
 | `--convert-ledger` | legacy ledger conversion face |
 | `--version` / `-V` | print the build version line |
 
-Environment doors (all optional; unset = defaults):
+Environment variables (all optional; unset = defaults):
 
 | variable | meaning |
 |---|---|
@@ -155,7 +155,7 @@ There is no `--help` flag: an unknown argument is refused loudly by name
 (`vidid-genesis: unknown arg …`, exit 2) — the flag table above is the
 authoritative surface.
 
-## 7. The fail-closed faces (what makes the node a node)
+## 7. The fail-closed faces
 
 1. **Durability order is enforced, not hoped for.** Ledger append fsyncs
    before any memory swap; the mempool WAL fsyncs before pool mutation; the
@@ -174,7 +174,7 @@ authoritative surface.
 4. **Votes are counted by signer key, not endpoint.** Duplicate PASS from one
    key at two endpoints is observed but never counted; verdicts cannot replay
    across heights (the height is inside the signature preimage).
-5. **Unbounded growth has no place to hide.** Mempool, peer tables,
+5. **Unbounded growth is prevented.** Mempool, peer tables,
    participation and pack tables, snapshot staging, caches — every
    accumulator is capped with deterministic eviction.
 

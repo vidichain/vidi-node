@@ -3,9 +3,9 @@
 
 # vidi-node — la biblioteca de nodo y consenso de la cadena VIDI
 
-Este repositorio contiene los dos programas que hacen de VIDI una cadena: **`tnet-core`**, la librería que define las reglas (qué es un bloque válido, cómo se calculan las comisiones y las recompensas, cómo cambia el estado), y **`vidid-genesis`**, el binario de nodo que ejecuta esas reglas — acepta bloques, atiende clientes y delega el trabajo de GPU de la verificación. Lee este archivo de arriba abajo y sabrás qué es la cadena y cómo ejecutar una.
+Este repositorio contiene los dos programas que hacen de VIDI una cadena: **`tnet-core`**, la librería que define las reglas (qué es un bloque válido, cómo se calculan las comisiones y las recompensas, cómo cambia el estado), y **`vidid-genesis`**, el binario de nodo que ejecuta esas reglas — acepta bloques, atiende clientes y delega el trabajo de GPU de la verificación. Leído de arriba abajo, este archivo describe qué es la cadena y cómo ejecutar una.
 
-## 1. La idea en palabras sencillas
+## 1. Concepto central
 
 VIDI es una moneda de lanzamiento justo cuya prueba de trabajo es **inferencia int8 real de un modelo de lenguaje** (la matemática vive en [`vidi-kernels`](https://github.com/vidichain/vidi-kernels); el minero vive en [`vidi-mine`](https://github.com/vidichain/vidi-mine)). Un bloque afirma "este trabajo de GPU se hizo y produjo exactamente estas salidas". El trabajo del nodo es decidir — para cada afirmación — si eso es cierto, sin fiarse del que la afirma:
 
@@ -47,7 +47,7 @@ Cada flecha que puede fallar, falla cerrada: un punto final lento o muerto recor
 | `crates/tnet-core/` | **Las reglas.** Formato de bloque, serialización canónica, reparto de coinbase (70/30), máquina de estados de staking, retarget de dificultad v1/v2, gobernanza, codecs de wire, KATs de texto (`vectors/tnet-core/`, `include_str!` en tiempo de compilación) |
 | `crates/tnet-node/` | **La máquina.** El binario `vidid-genesis`: gossip, ledger binario (VLDG), RPC, el servicio de verificación GPU, snapshots, pruebas de estado |
 | `crates/f1-diff/` | **La sombra.** Un ledger de pruebas diferenciales independiente (una sombra más amplia de los folds de estado + una identidad global de conservación que se pone negativa ruidosamente si algún día se acuña valor); solo para tests, nunca enlazado en el nodo |
-| `crates/tnet-second-impl/` | **La segunda opinión.** Una re-derivación deliberadamente ingenua por cuenta de los folds de estado, construida standalone (no es miembro del workspace) y contrastada contra `tnet-core` mediante tests diferenciales — la sombra del ledger completo vive en `f1-diff` |
+| `crates/tnet-second-impl/` | **La segunda implementación.** Una re-derivación deliberadamente ingenua por cuenta de los folds de estado, construida standalone (no es miembro del workspace) y contrastada contra `tnet-core` mediante tests diferenciales — la sombra del ledger completo vive en `f1-diff` |
 | `crates/bench-cpu/` | Arnés de medición de CPU (datos sintéticos, sin cadena, sin red) |
 
 `tnet-core` depende de `pow2-pcg64` del workspace hermano [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) — una ruta relativa dentro del monorepo de desarrollo, una dependencia de git fijada por tag en los repos standalone publicados.
@@ -84,7 +84,7 @@ Flags de arranque (cada uno toma un valor salvo los marcados):
 | `--convert-ledger` | cara de conversión del ledger legado |
 | `--version` / `-V` | imprime la línea de versión del build |
 
-Puertas de entorno (todas opcionales; sin valor = valores por defecto):
+Variables de entorno (todas opcionales; sin valor = valores por defecto):
 
 | variable | significado |
 |---|---|
@@ -106,13 +106,13 @@ Distribución del datadir (relativa a `--data`):
 
 El RPC es el mismo protocolo newline-JSON que habla el SDK — `tip` / `acct` / `pool` / `submit` / `template` / `status` más el verbo de aceptación orientado al minero `hit`; consulta [`vidi-sdk`](https://github.com/vidichain/vidi-sdk) para un recorrido de cliente. No hay flag `--help`: un argumento desconocido se rechaza ruidosamente, por su nombre (`vidid-genesis: unknown arg …`, código de salida 2) — la tabla de flags de arriba es la superficie autoritativa.
 
-## 7. Las caras fail-closed (lo que hace del nodo un nodo)
+## 7. Las caras fail-closed
 
 1. **El orden de durabilidad se exige, no se espera.** El append al ledger hace fsync antes de cualquier intercambio de memoria; la WAL del mempool hace fsync antes de la mutación del pool; la escritura de índice por bloque hace fsync después del ledger (datos antes de índice). Un último registro de ledger roto se pone en cuarentena byte a byte en `.vldg.corrupt` y la cadena se trunca al prefijo verificado — la corrupción a mitad de archivo, en cambio, se niega al arranque ruidosamente.
 2. **Los peers no pueden mover el estado.** Las compuertas de relay corren antes de cualquier cambio de estado; cada bloque candidato se aplica sobre una proyección clonada y solo se compromete después de que todas las compuertas pasen; los lotes de fork deben ser contiguos antes de indexar; la profundidad de reorg está acotada.
 3. **Las entradas de wire se acotan antes de parsearse.** El transporte recorta primero (tamaño de frame, de línea, de chunk, de bloque), los conteos se comprueban contra cabeceras, los tipos/tags/flags desconocidos fallan de forma cerrada con errores con nombre — fijados exhaustivamente por drills de entradas hostiles y corpus de fuzz.
 4. **Los votos se cuentan por clave de firmante, no por punto final.** Un PASS duplicado de una misma clave en dos puntos finales se observa pero nunca se cuenta; los veredictos no se pueden repetir entre alturas (la altura va dentro del preimage de la firma).
-5. **El crecimiento sin límites no tiene dónde esconderse.** Mempool, tablas de peers, tablas de participación y de pack, preparación de snapshots, cachés — cada acumulador está acotado con expulsión determinista.
+5. **El crecimiento sin límites se previene.** Mempool, tablas de peers, tablas de participación y de pack, preparación de snapshots, cachés — cada acumulador está acotado con expulsión determinista.
 
 ## 8. Construir y probar
 

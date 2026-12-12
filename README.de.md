@@ -3,9 +3,9 @@
 
 # vidi-node — die Node- und Konsensbibliothek der VIDI-Blockchain
 
-Dieses Repository enthält die beiden Programme, die aus VIDI eine Chain machen: **`tnet-core`**, die Bibliothek, die die Regeln definiert (was ein gültiger Block ist, wie Gebühren und Belohnungen berechnet werden, wie sich der State ändert), und **`vidid-genesis`**, die Node-Binary, die diese Regeln ausführt — sie nimmt Blöcke an, bedient Clients und delegiert die GPU-Arbeit der Verifikation. Lies diese Datei von oben nach unten, und du weißt, was die Chain ist und wie man eine betreibt.
+Dieses Repository enthält die beiden Programme, die aus VIDI eine Chain machen: **`tnet-core`**, die Bibliothek, die die Regeln definiert (was ein gültiger Block ist, wie Gebühren und Belohnungen berechnet werden, wie sich der State ändert), und **`vidid-genesis`**, die Node-Binary, die diese Regeln ausführt — sie nimmt Blöcke an, bedient Clients und delegiert die GPU-Arbeit der Verifikation. Von oben nach unten gelesen, beschreibt diese Datei, was die Chain ist und wie man eine betreibt.
 
-## 1. Die Idee in einfachen Worten
+## 1. Kernkonzept
 
 VIDI ist eine Fair-Launch-Coin, deren Proof-of-Work **echte int8-Sprachmodell-Inferenz** ist (die Mathematik lebt in [`vidi-kernels`](https://github.com/vidichain/vidi-kernels); der Miner lebt in [`vidi-mine`](https://github.com/vidichain/vidi-mine)). Ein Block behauptet „diese GPU-Arbeit wurde geleistet und hat genau diese Ausgaben produziert“. Die Aufgabe des Nodes ist es, für jede Behauptung zu entscheiden — ohne dem Behauptenden zu vertrauen:
 
@@ -47,7 +47,7 @@ Jeder Pfeil, der scheitern kann, scheitert fail-closed: ein langsamer oder toter
 | `crates/tnet-core/` | **Die Regeln.** Blockformat, kanonische Serialisierung, Coinbase-Split (70/30), Staking-State-Machine, Difficulty-Retarget v1/v2, Governance, Wire-Codecs, Text-KATs (`vectors/tnet-core/`, zur Compile-Zeit `include_str!`) |
 | `crates/tnet-node/` | **Die Maschine.** Die `vidid-genesis`-Binary: Gossip, binärer Ledger (VLDG), RPC, der GPU-Verify-Dienst, Snapshots, State-Proofs |
 | `crates/f1-diff/` | **Der Schatten.** Ein unabhängiger Differential-Test-Ledger (ein breiterer Schatten der State-Folds plus eine globale Erhaltungs-Identität, die laut negativ ausschlägt, falls jemals Wert geschöpft wird); nur für Tests, nie in den Node gelinkt |
-| `crates/tnet-second-impl/` | **Die zweite Meinung.** Eine absichtlich naive Re-Derivation der State-Folds pro Konto, standalone gebaut (kein Workspace-Member) und per Differential-Testing gegen `tnet-core` abgeglichen — der Full-Ledger-Schatten lebt in `f1-diff` |
+| `crates/tnet-second-impl/` | **Die zweite Implementierung.** Eine absichtlich naive Re-Derivation der State-Folds pro Konto, standalone gebaut (kein Workspace-Member) und per Differential-Testing gegen `tnet-core` abgeglichen — der Full-Ledger-Schatten lebt in `f1-diff` |
 | `crates/bench-cpu/` | CPU-Mess-Harness (synthetische Daten, keine Chain, kein Netzwerk) |
 
 `tnet-core` hängt von `pow2-pcg64` aus dem Schwester-Workspace [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) ab — ein relativer Pfad im Entwicklungs-Monorepo, eine per Tag gepinnte Git-Abhängigkeit in den veröffentlichten Standalone-Repos.
@@ -84,7 +84,7 @@ Boot-Flags (jedes nimmt einen Wert, sofern nicht anders vermerkt):
 | `--convert-ledger` | Legacy-Ledger-Konvertierungs-Face |
 | `--version` / `-V` | gibt die Build-Versionszeile aus |
 
-Umgebungs-Türen (alle optional; ungesetzt = Defaults):
+Umgebungsvariablen (alle optional; ungesetzt = Defaults):
 
 | Variable | Bedeutung |
 |---|---|
@@ -106,13 +106,13 @@ Datadir-Layout (relativ zu `--data`):
 
 Das RPC ist dasselbe Newline-JSON-Protokoll, das auch das SDK spricht — `tip` / `acct` / `pool` / `submit` / `template` / `status` plus das Miner-seitige `hit`-Annahme-Verb; siehe [`vidi-sdk`](https://github.com/vidichain/vidi-sdk) für einen Client-Rundgang. Es gibt kein `--help`-Flag: ein unbekanntes Argument wird laut und namentlich abgewiesen (`vidid-genesis: unknown arg …`, Exit 2) — die Flag-Tabelle oben ist die autoritative Oberfläche.
 
-## 7. Die Fail-closed-Faces (was den Node zum Node macht)
+## 7. Die Fail-closed-Faces
 
 1. **Die Durability-Reihenfolge wird erzwungen, nicht erhofft.** Der Ledger-Append fsynced, bevor irgendein Memory-Swap passiert; die Mempool-WAL fsynced vor der Pool-Mutation; der Index-Schreibvorgang pro Block fsynced nach dem Ledger (Daten vor Index). Ein zerrissener letzter Ledger-Record wird bytegenau nach `.vldg.corrupt` quarantäniert und die Chain schneidet auf das verifizierte Präfix zurück — eine Beschädigung mitten in der Datei verweigert dagegen laut den Boot.
 2. **Peers können den State nicht bewegen.** Relay-Gates laufen vor jeder State-Änderung; jeder Kandidaten-Block wird auf eine geklonte Projektion angewendet und erst committet, nachdem alle Gates passiert sind; Fork-Batches müssen vor der Indizierung zusammenhängend sein; die Reorg-Tiefe ist gedeckelt.
 3. **Wire-Eingaben werden begrenzt, bevor sie geparst werden.** Der Transport kappt zuerst (Frame-, Line-, Chunk-, Blockgröße), Zählwerte werden gegen Header geprüft, unbekannte Arten/Tags/Flags fail-closed mit benannten Fehlern — erschöpfend gepinnt durch Hostile-Input-Drills und Fuzz-Korpora.
 4. **Stimmen werden nach Signaturschlüssel gezählt, nicht nach Endpunkt.** Doppeltes PASS von einem Schlüssel an zwei Endpunkten wird beobachtet, aber nie gezählt; Urteile können nicht über Höhen hinweg replayt werden (die Höhe steckt im Signatur-Preimage).
-5. **Unbegrenztes Wachstum hat keinen Ort zum Verstecken.** Mempool, Peer-Tabellen, Teilnahme- und Pack-Tabellen, Snapshot-Staging, Caches — jeder Akkumulator ist gedeckelt, mit deterministischer Eviction.
+5. **Unbegrenztes Wachstum wird verhindert.** Mempool, Peer-Tabellen, Teilnahme- und Pack-Tabellen, Snapshot-Staging, Caches — jeder Akkumulator ist gedeckelt, mit deterministischer Eviction.
 
 ## 8. Bauen und Testen
 

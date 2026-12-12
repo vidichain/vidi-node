@@ -3,9 +3,9 @@
 
 # vidi-node — VIDI zincirinin düğümü ve konsensus kitaplığı
 
-Bu depo, VIDI'yi zincir yapan iki programı elinde tutar: **`tnet-core`**, kuralları tanımlayan kitaplık (geçerli bir blok nedir, ücretler ve ödüller nasıl hesaplanır, durum nasıl değişir) ve **`vidid-genesis`**, bu kuralları çalıştıran düğüm ikili dosyası — blokları kabul eder, istemcilere hizmet eder ve doğrulamanın GPU işini delege eder. Bu dosyayı tepeden aşağı okuyun ve zincirin ne olduğunu ve bir tane nasıl çalıştıracağınızı bilirsiniz.
+Bu depo, VIDI'yi zincir yapan iki programı elinde tutar: **`tnet-core`**, kuralları tanımlayan kitaplık (geçerli bir blok nedir, ücretler ve ödüller nasıl hesaplanır, durum nasıl değişir) ve **`vidid-genesis`**, bu kuralları çalıştıran düğüm ikili dosyası — blokları kabul eder, istemcilere hizmet eder ve doğrulamanın GPU işini delege eder. Tepeden aşağı okunduğunda bu dosya, zincirin ne olduğunu ve bir tane nasıl çalıştırılacağını açıklar.
 
-## 1. Fikir, sade sözlerle
+## 1. Temel kavram
 
 VIDI, iş ispatı **gerçek bir int8 dil-modeli çıkarımı** olan adil lansmanlı bir coindir (matematik [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) içinde yaşar; madenci [`vidi-mine`](https://github.com/vidichain/vidi-mine) içinde yaşar). Bir blok şunu iddia eder: "bu GPU işi yapıldı ve tam olarak bu çıktıları üretti". Düğümün işi, her iddia için, iddia edene güvenmeden bunun doğru olup olmadığına karar vermektir:
 
@@ -47,7 +47,7 @@ Başarısız olabilen her ok, kapalı biçimde başarısız olur: yavaş ya da �
 | `crates/tnet-core/` | **Kurallar.** Blok biçimi, kanonik serileştirme, coinbase bölüşümü (70/30), staking durum makinesi, zorluk yeniden-hedefleme v1/v2, yönetişim, wire kodekleri, metin KAT'ları (`vectors/tnet-core/`, compile-time `include_str!`) |
 | `crates/tnet-node/` | **Makine.** `vidid-genesis` ikili dosyası: gossip, ikili defter (VLDG), RPC, GPU-doğrulama servisi, snapshotlar, durum kanıtları |
 | `crates/f1-diff/` | **Gölge.** Bağımsız bir fark-testi defteri (durum katlamalarının daha geniş bir gölgesi + değer bir kez bile basılırsa yüksek sesle negatife giden küresel bir koruma özdeşliği); yalnızca test için, asla düğüme bağlanmaz |
-| `crates/tnet-second-impl/` | **İkinci görüş.** Durum katlamalarının hesap-başına kasten naif yeniden türetilmesi, bağımsız kurulmuştur (workspace üyesi değildir) ve `tnet-core` ile fark testleriyle çapraz kontrol edilir — tam-defter gölgesi `f1-diff` içinde yaşar |
+| `crates/tnet-second-impl/` | **İkinci uygulama.** Durum katlamalarının hesap-başına kasten naif yeniden türetilmesi, bağımsız kurulmuştur (workspace üyesi değildir) ve `tnet-core` ile fark testleriyle çapraz kontrol edilir — tam-defter gölgesi `f1-diff` içinde yaşar |
 | `crates/bench-cpu/` | CPU ölçüm düzeneği (sentez veri, zincir yok, ağ yok) |
 
 `tnet-core`, komşu [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) çalışma alanındaki `pow2-pcg64`'e bağımlıdır — geliştirme monorepunun içinde göreli bir yol, yayımlanan bağımsız depolarda tag ile sabitlenmiş bir git bağımlılığı.
@@ -84,7 +84,7 @@ Açılış bayrakları (belirtilmedikçe her biri bir değer alır):
 | `--convert-ledger` | eski defter dönüştürme yüzü |
 | `--version` / `-V` | derleme sürüm satırını yazdırır |
 
-Ortam kapıları (tümü isteğe bağlı; ayarlanmamış = varsayılanlar):
+Ortam değişkenleri (tümü isteğe bağlı; ayarlanmamış = varsayılanlar):
 
 | değişken | anlam |
 |---|---|
@@ -106,13 +106,13 @@ Datadir yerleşimi (`--data`'ya göre):
 
 RPC, SDK'nın konuştuğu aynı newline-JSON protokolüdür — `tip` / `acct` / `pool` / `submit` / `template` / `status` artı madenciye bakan `hit` kabul fiili; istemci gezintisi için [`vidi-sdk`](https://github.com/vidichain/vidi-sdk)'a bakın. `--help` bayrağı yoktur: bilinmeyen bir argüman adıyla yüksek sesle reddedilir (`vidid-genesis: unknown arg …`, exit 2) — yukarıdaki bayrak tablosu yetkili yüzeydir.
 
-## 7. Fail-closed yüzler (düğümü düğüm yapan şey)
+## 7. Fail-closed yüzler
 
 1. **Dayanıklılık sırası dayatılmıştır, umulmaz.** Deftere ekleme, herhangi bir bellek değişiminden önce fsync yapar; mempool WAL'ı, havuz mutasyonundan önce fsync yapar; blok-başına indeks yazımı, defterden sonra fsync yapar (veri indeksten önce). Yırtılmış son defter kaydı bayt-bayt `.vldg.corrupt` içine karantinaya alınır ve zincir doğrulanmış öneke kesilir — dosya ortası bozulması buna karşılık açılışı yüksek sesle reddeder.
 2. **Akranlar durumu oynatamaz.** Aktarma kapıları herhangi bir durum değişikliğinden önce çalışır; her aday blok, klonlanmış bir projeksiyona uygulanır ve her kapı geçilmeden kaydedilmez; fork demetleri indekslemeden önce bitişik olmalıdır; reorg derinliği sınırlıdır.
 3. **Wire girdileri ayrıştırılmadan önce sınırlanır.** Önce taşıma sınırları (çerçeve, satır, parça, blok boyutları), sayaçlar başlıklara karşı denetlenir, bilinmeyen kind/tag/flag adlandırılmış hatalarla fail-closed düşer — düşmanca girdi tatbikatları ve fuzz korpuslarıyla kapsamlı biçimde sabitlenmiştir.
 4. **Oylar uç nokta ile değil, imzalayan anahtarıyla sayılır.** Bir anahtarın iki uç noktadaki mükerrer PASS'u gözlemlenir ama asla sayılmaz; kararlar yükseklikler arasında yeniden-oynatılamaz (yükseklik imza ön-görüntüsünün içindedir).
-5. **Sınırsız büyümenin saklanacak yeri yoktur.** Mempool, akran tabloları, katılım ve paket tabloları, snapshot sahnelemesi, önbellekler — her biriktirici belirleyici dışlama ile sınırlıdır.
+5. **Sınırsız büyüme engellenir.** Mempool, akran tabloları, katılım ve paket tabloları, snapshot sahnelemesi, önbellekler — her biriktirici belirleyici dışlama ile sınırlıdır.
 
 ## 8. Derleme ve test
 

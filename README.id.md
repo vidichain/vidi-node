@@ -7,10 +7,10 @@ Repositori ini memuat dua program yang menjadikan VIDI sebuah rantai: **`tnet-co
 pustaka yang mendefinisikan aturan (apa itu blok yang valid, bagaimana biaya dan hadiah
 dihitung, bagaimana status berubah), dan **`vidid-genesis`**, biner node yang menjalankan
 aturan itu — menerima blok, melayani klien, dan mendelegasikan kerja GPU verifikasi.
-Baca berkas ini dari atas ke bawah dan Anda tahu apa itu rantai ini dan bagaimana
+Dibaca dari atas ke bawah, berkas ini menjelaskan apa itu rantai ini dan bagaimana
 menjalankan satu node.
 
-## 1. Ide dalam kata-kata sederhana
+## 1. Konsep inti
 
 VIDI adalah koin fair launch yang bukti kerjanya adalah **inferensi int8 model bahasa
 yang sungguhan** (matematikanya tinggal di
@@ -71,7 +71,7 @@ keliru).
 | `crates/tnet-core/` | **Aturan.** Format blok, serialisasi kanonik, pemecahan coinbase (70/30), mesin status staking, retarget kesulitan v1/v2, tata kelola, codec wire, KAT teks (`vectors/tnet-core/`, `include_str!` pada waktu kompilasi) |
 | `crates/tnet-node/` | **Mesin.** Biner `vidid-genesis`: gossip, ledger biner (VLDG), RPC, layanan verifikasi GPU, snapshot, bukti status |
 | `crates/f1-diff/` | **Bayangan.** Ledger uji-diferensial yang independen (bayangan lipatan-status yang lebih luas + satu identitas konservasi global yang menjadi negatif dengan lantang jika nilai pernah dicetak-ulang); khusus-uji, tak pernah ditautkan ke node |
-| `crates/tnet-second-impl/` | **Pendapat kedua.** Penurunan-ulang per-akun yang sengaja naif atas lipatan-status, dibangun berdiri-sendiri (bukan anggota workspace) dan disilang-periksa terhadap `tnet-core` lewat pengujian diferensial — bayangan ledger-penuh tinggal di `f1-diff` |
+| `crates/tnet-second-impl/` | **Implementasi kedua.** Penurunan-ulang per-akun yang sengaja naif atas lipatan-status, dibangun berdiri-sendiri (bukan anggota workspace) dan disilang-periksa terhadap `tnet-core` lewat pengujian diferensial — bayangan ledger-penuh tinggal di `f1-diff` |
 | `crates/bench-cpu/` | Harness pengukuran CPU (data sintetis, tanpa rantai, tanpa jaringan) |
 
 `tnet-core` bergantung pada `pow2-pcg64` dari workspace
@@ -131,7 +131,7 @@ Flag boot (masing-masing mengambil satu nilai kecuali yang dicatat):
 | `--convert-ledger` | muka konversi ledger warisan |
 | `--version` / `-V` | cetak baris versi build |
 
-Pintu lingkungan (semuanya opsional; tak diisi = bawaan):
+Variabel lingkungan (semuanya opsional; tak diisi = bawaan):
 
 | variabel | makna |
 |---|---|
@@ -158,7 +158,7 @@ klien. Tidak ada flag `--help`: argumen yang tak dikenal ditolak lantang sambil
 menyebut namanya (`vidid-genesis: unknown arg …`, kode keluar 2) — tabel flag di atas
 adalah permukaan yang otoritatif.
 
-## 7. Muka-muka fail-closed (yang membuat node menjadi node)
+## 7. Muka-muka fail-closed
 
 1. **Urutan ketahanan ditegakkan, bukan diharapkan.** Tambahan ledger melakukan fsync
    sebelum pertukaran-memori apa pun; WAL mempool melakukan fsync sebelum mutasi
@@ -177,7 +177,7 @@ adalah permukaan yang otoritatif.
 4. **Suara dihitung per-kunci-penandatangan, bukan per-endpoint.** PASS duplikat dari
    satu kunci di dua endpoint diamati tetapi tak pernah dihitung; putusan tak bisa
    di-replay lintas tinggi (tingginya ada di dalam preimage tanda-tangan).
-5. **Pertumbuhan tanpa-batas tidak punya tempat bersembunyi.** Mempool, tabel peer,
+5. **Pertumbuhan tanpa-batas dicegah.** Mempool, tabel peer,
    tabel partisipasi dan pack, pementasan snapshot, cache — setiap akumulator dikecap
    dengan eviksi deterministik.
 

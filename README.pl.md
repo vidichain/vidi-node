@@ -3,9 +3,9 @@
 
 # vidi-node — node i biblioteka konsensusu łańcucha VIDI
 
-To repozytorium trzyma dwa programy, które czynią VIDI łańcuchem: **`tnet-core`** — bibliotekę definiującą zasady (co jest ważnym blokiem, jak liczą się opłaty i nagrody, jak zmienia się stan), oraz **`vidid-genesis`** — binarkę node'a, która te zasady wykonuje — przyjmuje bloki, obsługuje klientów i deleguje pracę GPU weryfikacji. Przeczytaj ten plik od góry do dołu i wiesz, czym jest łańcuch i jak uruchomić własny.
+To repozytorium trzyma dwa programy, które czynią VIDI łańcuchem: **`tnet-core`** — bibliotekę definiującą zasady (co jest ważnym blokiem, jak liczą się opłaty i nagrody, jak zmienia się stan), oraz **`vidid-genesis`** — binarkę node'a, która te zasady wykonuje — przyjmuje bloki, obsługuje klientów i deleguje pracę GPU weryfikacji. Przeczytany od góry do dołu, plik ten opisuje, czym jest łańcuch i jak uruchomić własny.
 
-## 1. Idea w prostych słowach
+## 1. Podstawowa koncepcja
 
 VIDI to moneta z uczciwym uruchomieniem, której proof-of-work jest **prawdziwą inferencją int8 modelu językowego** (matematyka mieszka w [`vidi-kernels`](https://github.com/vidichain/vidi-kernels); miner mieszka w [`vidi-mine`](https://github.com/vidichain/vidi-mine)). Blok twierdzi: „ta praca GPU została wykonana i wyprodukowała dokładnie te wyjścia". Zadaniem node'a jest rozstrzygnięcie — dla każdego twierdzenia — czy to prawda, bez zaufania twierdzącemu:
 
@@ -47,7 +47,7 @@ Każda strzałka, która może zawieść, zawodzi na zamknięto: wolny lub martw
 | `crates/tnet-core/` | **Zasady.** Format bloku, kanoniczna serializacja, podział coinbase (70/30), maszyna stanów stakingu, retarget trudności v1/v2, governance, kodeki wire, tekstowe KAT-i (`vectors/tnet-core/`, compile-time `include_str!`) |
 | `crates/tnet-node/` | **Maszyna.** Binarka `vidid-genesis`: gossip, binarny ledger (VLDG), RPC, serwis weryfikacji GPU, snapshoty, dowody stanu |
 | `crates/f1-diff/` | **Cień.** Niezależny ledger testów różnicowych (szerszy cień foldów stanu + globalna tożsamość zachowania, która głośno schodzi na minus, gdyby wartość kiedykolwiek została wybita); tylko do testów, nigdy nie linkowany do node'a |
-| `crates/tnet-second-impl/` | **Druga opinia.** Celowo naiwne per-konto ponowne wyprowadzenie foldów stanu, zbudowane standalone (nie jest członkiem workspace) i sprawdzane krzyżowo z `tnet-core` — cień pełnego ledgera mieszka w `f1-diff` |
+| `crates/tnet-second-impl/` | **Druga implementacja.** Celowo naiwne per-konto ponowne wyprowadzenie foldów stanu, zbudowane standalone (nie jest członkiem workspace) i sprawdzane krzyżowo z `tnet-core` — cień pełnego ledgera mieszka w `f1-diff` |
 | `crates/bench-cpu/` | Harness pomiarowy CPU (dane syntetyczne, bez łańcucha, bez sieci) |
 
 `tnet-core` zależy od `pow2-pcg64` z sąsiedniego workspace'u [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) — ścieżka względna wewnątrz monorepo deweloperskiego, zależność git przypięta tagiem w opublikowanych samodzielnych repozytoriach.
@@ -106,13 +106,13 @@ Układ datadir (względem `--data`):
 
 RPC to ten sam protokół newline-JSON, którym mówi SDK — `tip` / `acct` / `pool` / `submit` / `template` / `status` plus przyjmujący czasownik `hit` dla minerów; przejście po stronie klienta — w [`vidi-sdk`](https://github.com/vidichain/vidi-sdk). Nie ma flagi `--help`: nieznany argument jest głośno odrzucany z nazwą (`vidid-genesis: unknown arg …`, exit 2) — tabela flag powyżej jest autorytatywną powierzchnią.
 
-## 7. Gwarancje fail-closed (co czyni node node'em)
+## 7. Gwarancje fail-closed
 
 1. **Kolejność trwałości jest wymuszana, nie na nią się liczy.** Dopisanie do ledgera robi fsync przed jakąkolwiek podmianą w pamięci; WAL mempoola robi fsync przed mutacją puli; zapis indeksu per blok robi fsync po ledgerze (dane przed indeksem). Rozerwany ostatni wpis ledgera jest kwarantannowany bajt po bajcie do `.vldg.corrupt`, a łańcuch ucina się do zweryfikowanego prefiksu — uszkodzenie w środku pliku zamiast tego głośno odrzuca boot.
 2. **Peery nie mogą poruszać stanem.** Bramki relaya działają przed jakąkolwiek zmianą stanu; każdy kandydacki blok jest aplikowany do sklonowanej projekcji i commitowany dopiero po przejściu wszystkich bramek; paczki forka muszą być ciągłe przed indeksacją; głębokość reorga jest ograniczona.
 3. **Wejścia z wire są ograniczane, zanim zostaną sparsowane.** Najpierw limity transportu (rozmiary ramki, wiersza, kawałka, bloku), liczniki są sprawdzane względem nagłówków, nieznane kind/tag/flag zawodzą na zamknięto z nazwanymi błędami — wyczerpująco przypięte ćwiczeniami z wrogim wejściem i korpusami fuzz.
 4. **Głosy są liczone według klucza podpisującego, nie endpointu.** Zdublowany PASS z jednego klucza na dwóch endpointach jest obserwowany, lecz nigdy liczony; werdykty nie mogą się odtwarzać między wysokościami (wysokość jest wewnątrz preimage podpisu).
-5. **Nieograniczony wzrost nie ma się gdzie schować.** Mempool, tabele peerów, tabele uczestnictwa i paczek, staging snapshotów, cache — każdy akumulator jest ograniczony z deterministycznym usuwaniem.
+5. **Nieograniczony wzrost jest wykluczony.** Mempool, tabele peerów, tabele uczestnictwa i paczek, staging snapshotów, cache — każdy akumulator jest ograniczony z deterministycznym usuwaniem.
 
 ## 8. Budowa i testy
 

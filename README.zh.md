@@ -5,10 +5,10 @@
 
 本仓库容纳让 VIDI 成为一条链的两个程序：**`tnet-core`**，定义规则的库（什么是一个
 有效区块、费用与奖励如何计算、状态如何变化）；以及 **`vidid-genesis`**，运行这些
-规则的节点二进制——接受区块、服务客户端、并把验证的 GPU 工作委派出去。把这个文件
-从头读到尾，你就知道这条链是什么、以及怎么运行一个节点。
+规则的节点二进制——接受区块、服务客户端、并把验证的 GPU 工作委派出去。从上到下
+通读，本文件说明这条链是什么、以及如何运行一个节点。
 
-## 1. 用大白话讲这个想法
+## 1. 核心概念
 
 VIDI 是一条公平发射的币，其工作量证明是**真实的 int8 语言模型推理**（数学住在
 [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) 里；矿工住在
@@ -63,7 +63,7 @@ miner finds a hit ──► submits to a node (RPC "hit", or gossip MSG_HIT)
 | `crates/tnet-core/` | **规则。** 区块格式、规范序列化、coinbase 切分（70/30）、质押状态机、难度 retarget v1/v2、治理、wire 编解码器、文本 KAT（`vectors/tnet-core/`，编译期 `include_str!`） |
 | `crates/tnet-node/` | **机器。** `vidid-genesis` 二进制：gossip、二进制账本（VLDG）、RPC、GPU 验证服务、快照、状态证明 |
 | `crates/f1-diff/` | **影子。** 一条独立的差分测试账本（状态折叠的更宽影子 + 一条一旦铸造出任何价值就大声变负的全局守恒恒等式）；仅测试用，绝不链接进节点 |
-| `crates/tnet-second-impl/` | **第二意见。** 对状态折叠的刻意朴素的逐账户重推导，独立构建（不是 workspace 成员），并通过差分测试与 `tnet-core` 交叉核对——全账本影子住在 `f1-diff` 里 |
+| `crates/tnet-second-impl/` | **第二实现。** 对状态折叠的刻意朴素的逐账户重推导，独立构建（不是 workspace 成员），并通过差分测试与 `tnet-core` 交叉核对——全账本影子住在 `f1-diff` 里 |
 | `crates/bench-cpu/` | CPU 测量基架（合成数据，无链，无网络） |
 
 `tnet-core` 依赖兄弟 [`vidi-kernels`](https://github.com/vidichain/vidi-kernels)
@@ -115,7 +115,7 @@ TN_TEST_SKIP_GPU=1 vidid-genesis --mode solo --data <dir> --rpc 127.0.0.1:9211
 | `--convert-ledger` | 旧式账本转换面 |
 | `--version` / `-V` | 打印构建版本行 |
 
-环境门（全部可选；不设 = 默认值）：
+环境变量（全部可选；不设 = 默认值）：
 
 | 变量 | 含义 |
 |---|---|
@@ -141,7 +141,7 @@ RPC 与 SDK 说的是同一个换行-JSON 协议——`tip` / `acct` / `pool` / 
 参数会被点名大声拒绝（`vidid-genesis: unknown arg …`，退出码 2）——上面的
 旗标表就是权威操作面。
 
-## 7. fail-closed 的各个面（让节点成为节点的东西）
+## 7. fail-closed 的各个面
 
 1. **持久化顺序是被强制的，不是被指望的。** 账本追加在任何内存交换之前 fsync；
    mempool 的 WAL 在池变更之前 fsync；逐块索引写在账本之后 fsync（数据先于
@@ -155,7 +155,7 @@ RPC 与 SDK 说的是同一个换行-JSON 协议——`tip` / `acct` / `pool` / 
    演练与 fuzz 语料穷举钉死。
 4. **票按签名者密钥计数，不按端点。** 同一个密钥在两个端点的重复 PASS 会被观察
    但绝不计数；判定无法跨高度重放（高度在签名预像里）。
-5. **无界增长无处藏身。** mempool、对等端表、参与与 pack 表、快照暂存、缓存——
+5. **无界增长被阻止。** mempool、对等端表、参与与 pack 表、快照暂存、缓存——
    每个累积器都有上限和确定性淘汰。
 
 ## 8. 构建与测试

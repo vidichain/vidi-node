@@ -3,9 +3,9 @@
 
 # vidi-node — de node- en consensusbibliotheek van de VIDI-keten
 
-Dit repository bevat de twee programma's die van VIDI een keten maken: **`tnet-core`**, de bibliotheek die de regels definieert (wat een geldig blok is, hoe fees en beloningen worden berekend, hoe de state verandert), en **`vidid-genesis`**, de node-binary die die regels uitvoert — hij neemt blokken aan, bedient clients en delegeert het GPU-werk van de verificatie. Lees dit bestand van boven naar beneden en je weet wat de keten is en hoe je er een draait.
+Dit repository bevat de twee programma's die van VIDI een keten maken: **`tnet-core`**, de bibliotheek die de regels definieert (wat een geldig blok is, hoe fees en beloningen worden berekend, hoe de state verandert), en **`vidid-genesis`**, de node-binary die die regels uitvoert — hij neemt blokken aan, bedient clients en delegeert het GPU-werk van de verificatie. Van boven naar beneden gelezen, beschrijft dit bestand wat de keten is en hoe men er een draait.
 
-## 1. Het idee in gewone woorden
+## 1. Kernconcept
 
 VIDI is een coin met eerlijke lancering waarvan de proof-of-work **echte int8-taalmodelinferentie** is (de wiskunde leeft in [`vidi-kernels`](https://github.com/vidichain/vidi-kernels); de miner leeft in [`vidi-mine`](https://github.com/vidichain/vidi-mine)). Een blok beweert "dit GPU-werk is gedaan en heeft precies deze outputs geproduceerd". De taak van de node is om voor elke claim te beslissen of dat waar is, zonder de claimer te vertrouwen:
 
@@ -47,7 +47,7 @@ Elke pijl die kan falen, faalt fail-closed: een traag of dood endpoint loopt de 
 | `crates/tnet-core/` | **De regels.** Blokformaat, canonieke serialisatie, coinbase-split (70/30), staking-state-machine, moeilijkheids-retarget v1/v2, governance, wire-codecs, tekst-KATs (`vectors/tnet-core/`, compile-time `include_str!`) |
 | `crates/tnet-node/` | **De machine.** De `vidid-genesis`-binary: gossip, binaire ledger (VLDG), RPC, de GPU-verifyservice, snapshots, state proofs |
 | `crates/f1-diff/` | **De schaduw.** Een onafhankelijke differentiaaltest-ledger (een bredere schaduw van de state-folds plus een globale behoudidentiteit die luid negatief wordt als er ooit waarde wordt gecreëerd); alleen voor tests, nooit in de node gelinkt |
-| `crates/tnet-second-impl/` | **De tweede mening.** Een opzettelijk naïeve herafleiding per account van de state-folds, standalone gebouwd (geen workspace-lid) en per differentiaaltest tegen `tnet-core` gecheckt — de volledige-ledger-schaduw leeft in `f1-diff` |
+| `crates/tnet-second-impl/` | **De tweede implementatie.** Een opzettelijk naïeve herafleiding per account van de state-folds, standalone gebouwd (geen workspace-lid) en per differentiaaltest tegen `tnet-core` gecheckt — de volledige-ledger-schaduw leeft in `f1-diff` |
 | `crates/bench-cpu/` | CPU-meet-harness (synthetische data, geen keten, geen netwerk) |
 
 `tnet-core` hangt af van `pow2-pcg64` uit de zuster-workspace [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) — een relatief pad in de ontwikkelmonorepo, een git-afhankelijkheid gepind op tag in de gepubliceerde standalone-repositories.
@@ -84,7 +84,7 @@ Boot-vlaggen (elke vlag neemt een waarde, tenzij anders vermeld):
 | `--convert-ledger` | legacy-ledger-conversie-face |
 | `--version` / `-V` | print de build-versieregel |
 
-Omgevingsdeuren (alle optioneel; niet gezet = standaarden):
+Omgevingsvariabelen (alle optioneel; niet gezet = standaarden):
 
 | variabele | betekenis |
 |---|---|
@@ -106,13 +106,13 @@ Datadir-indeling (relatief aan `--data`):
 
 De RPC is hetzelfde newline-JSON-protocol dat het SDK spreekt — `tip` / `acct` / `pool` / `submit` / `template` / `status` plus het miner-gerichte accept-verb `hit`; zie [`vidi-sdk`](https://github.com/vidichain/vidi-sdk) voor een clientwandeling. Er is geen `--help`-vlag: een onbekend argument wordt luid bij naam geweigerd (`vidid-genesis: unknown arg …`, exit 2) — de vlaggentabel hierboven is het autoritaire oppervlak.
 
-## 7. De fail-closed-faces (wat de node een node maakt)
+## 7. De fail-closed-faces
 
 1. **De duurzaamheidsvolgorde wordt afgedwongen, niet gehoopt.** De ledger-append fsynced vóór elke memory-swap; de mempool-WAL fsynced vóór de pool-mutatie; de per-blok-indexwrite fsynced ná de ledger (data vóór index). Een gescheurd laatste ledger-record wordt byte-exact in quarantaine geplaatst naar `.vldg.corrupt` en de keten kapt af tot het geverifieerde prefix — corruptie midden in het bestand weigert daarentegen luid de boot.
 2. **Peers kunnen de state niet verplaatsen.** Relay-gates draaien vóór elke stateverandering; elk kandidaatblok wordt toegepast op een gekloonde projectie en pas gecommitteerd nadat elke gate is geslaagd; fork-batches moeten aaneengesloten zijn vóór het indexeren; de reorg-diepte is afgekapd.
 3. **Wire-ingangen worden begrensd voordat ze worden geparsed.** Het transport kapte eerst (frame-, line-, chunk-, blokgrootte), tellingen worden tegen headers gecheckt, onbekende soorten/tags/flags failen closed met benoemde fouten — uitputtend gepind door hostile-input-drills en fuzz-corpora.
 4. **Stemmen worden per ondertekeningssleutel geteld, niet per endpoint.** Dubbele PASS van één sleutel bij twee endpoints wordt waargenomen maar nooit geteld; verdicts kunnen niet over hoogten heen worden gereplayed (de hoogte zit in het handtekening-preimage).
-5. **Ongelimiteerde groei heeft geen plek om te verbergen.** Mempool, peer-tabellen, deelname- en pack-tabellen, snapshot-staging, caches — elke accumulator is afgekapd met deterministische eviction.
+5. **Ongelimiteerde groei wordt voorkomen.** Mempool, peer-tabellen, deelname- en pack-tabellen, snapshot-staging, caches — elke accumulator is afgekapd met deterministische eviction.
 
 ## 8. Bouwen en testen
 

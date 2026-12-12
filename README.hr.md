@@ -3,9 +3,9 @@
 
 # vidi-node — čvor i knjižnica konsenzusa VIDI lanca
 
-Ovaj repozitorij čuva dva programa koja VIDI čine lancem: **`tnet-core`**, knjižnicu koja definira pravila (što je valjan blok, kako se računaju naknade i nagrade, kako se mijenja stanje), i **`vidid-genesis`**, binar čvora koji ta pravila izvodi — primanje blokova, služenje klijentima i delegiranje GPU posla provjere. Pročitajte ovu datoteku od vrha do dna i znate što je lanac i kako pokrenuti svoj.
+Ovaj repozitorij čuva dva programa koja VIDI čine lancem: **`tnet-core`**, knjižnicu koja definira pravila (što je valjan blok, kako se računaju naknade i nagrade, kako se mijenja stanje), i **`vidid-genesis`**, binar čvora koji ta pravila izvodi — primanje blokova, služenje klijentima i delegiranje GPU posla provjere. Pročitana od vrha do dna, ova datoteka opisuje što je lanac i kako pokrenuti svoj.
 
-## 1. Ideja u jednostavnim riječima
+## 1. Temeljni koncept
 
 VIDI je coin s poštenim lansiranjem čiji je proof-of-work **stvarna int8 inferencija jezičnog modela** (matematika živi u [`vidi-kernels`](https://github.com/vidichain/vidi-kernels); rudar živi u [`vidi-mine`](https://github.com/vidichain/vidi-mine)). Blok tvrdi: „ovaj GPU rad je izveden i dao je točno ove izlaze". Zadatak čvora je odlučiti — za svaku tvrdnju — je li to istina, bez vjere tvrditelju:
 
@@ -47,7 +47,7 @@ Svaka strelica koja može zakazati, zakazuje zatvoreno: spor ili mrtva krajnja t
 | `crates/tnet-core/` | **Pravila.** Format bloka, kanonska serializacija, podjela coinbase-a (70/30), stroj stanja stakinga, prilagodba cilja težine v1/v2, upravljanje, wire kodeki, tekstni KAT-ovi (`vectors/tnet-core/`, compile-time `include_str!`) |
 | `crates/tnet-node/` | **Stroj.** Binar `vidid-genesis`: gossip, binarni ledger (VLDG), RPC, servis GPU-provjere, snapshoti, dokazi stanja |
 | `crates/f1-diff/` | **Sjena.** Neovisni ledger diferencijalnih testova (šira sjena presavijanja stanja + globalni identitet očuvanja koji glasno ode u negativno ako vrijednost bude ikad iskovana); samo za testove, nikad se ne linka u čvor |
-| `crates/tnet-second-impl/` | **Drugo mišljenje.** Namjerno naivno ponovno izvođenje presavijanja stanja po računu, sastavljeno zasebno (nije član radnog prostora) i unakrsno usklađivano s `tnet-core` — sjena punog ledgera živi u `f1-diff` |
+| `crates/tnet-second-impl/` | **Druga implementacija.** Namjerno naivno ponovno izvođenje presavijanja stanja po računu, sastavljeno zasebno (nije član radnog prostora) i unakrsno usklađivano s `tnet-core` — sjena punog ledgera živi u `f1-diff` |
 | `crates/bench-cpu/` | Harness za mjerenje na CPU-u (sintetski podaci, bez lanca, bez mreže) |
 
 `tnet-core` ovisi o `pow2-pcg64` iz susjednog radnog prostora [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) — relativna putanja unutar razvojnog monorepa i git ovisnost pribijena tagom u objavljenim samostalnim repozitorijima.
@@ -106,13 +106,13 @@ Raspored datadira (relativno na `--data`):
 
 RPC je isti newline-JSON protokol kojim govori SDK — `tip` / `acct` / `pool` / `submit` / `template` / `status` uz primajuću glagol `hit` za rudare; obilazak klijenta — u [`vidi-sdk`](https://github.com/vidichain/vidi-sdk). Nema zastavice `--help`: nepoznati argument glasno se odbija s imenom (`vidid-genesis: unknown arg …`, exit 2) — tablica zastavica gore je autoritativna površina.
 
-## 7. Osobine koje zatajuju zatvoreno (što čini čvor čvorom)
+## 7. Osobine koje zatajuju zatvoreno
 
 1. **Redoslijed trajnosti se provodi, ne nada mu se.** Dopis u ledger radi fsync prije bilo koje zamjene u memoriji; WAL mempoola radi fsync prije mutacije skupa; zapis indeksa po bloku radi fsync nakon ledgera (podaci prije indeksa). Pokidani posljednji zapis ledgera karantinira se bajt-po-bajt u `.vldg.corrupt` i lanac se odreže do ovjerenog prefiksa — oštećenje usred datoteke umjesto toga glasno odbija pokretanje.
 2. **Peerovi ne mogu micati stanje.** Kapije prosljeđivanja rade prije bilo koje promjene stanja; svaki kandidatski blok primjenjuje se na kloniranu projekciju i predaje se tek nakon što sve kapije prođu; fork paketi moraju biti neprekidni prije indeksiranja; dubina reorga je ograničena.
 3. **Wire ulazi se ograničavaju prije nego što se raščlane.** Prvo granice transporta (veličine okvira, retka, komada, bloka), brojači se provjeravaju protiv zaglavlja, nepoznati kind/tag/flag zatajuju zatvoreno s imenovanim pogreškama — iscrpno pribijeno vježbama s neprijateljskim unosom i fuzz korpusima.
 4. **Glasovi se računaju po ključu potpisnika, ne po krajnjoj točki.** Udvostručen PASS od jednog ključa na dvjema krajnjim točkama opažen je, ali nikad nije izbrojan; presude se ne mogu replirati preko visina (visina je unutar preimage potpisa).
-5. **Neograničen rast nema se gdje sakriti.** Mempool, tablice peerova, tablice sudjelovanja i paketa, staging snapshotova, predmemorije — svaki akumulator je ograničen determinističkim izbacivanjem.
+5. **Neograničen rast je spriječen.** Mempool, tablice peerova, tablice sudjelovanja i paketa, staging snapshotova, predmemorije — svaki akumulator je ograničen determinističkim izbacivanjem.
 
 ## 8. Gradnja i testovi
 

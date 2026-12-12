@@ -3,9 +3,9 @@
 
 # vidi-node — a biblioteca de node e consenso da cadeia VIDI
 
-Este repositório guarda os dois programas que fazem de VIDI uma cadeia: **`tnet-core`**, a biblioteca que define as regras (o que é um bloco válido, como taxas e recompensas são calculadas, como o estado muda), e **`vidid-genesis`**, o binário de node que executa essas regras — aceita blocos, atende clientes e delega o trabalho de GPU da verificação. Leia este arquivo de cima a baixo e você saberá o que é a cadeia e como rodar uma.
+Este repositório guarda os dois programas que fazem de VIDI uma cadeia: **`tnet-core`**, a biblioteca que define as regras (o que é um bloco válido, como taxas e recompensas são calculadas, como o estado muda), e **`vidid-genesis`**, o binário de node que executa essas regras — aceita blocos, atende clientes e delega o trabalho de GPU da verificação. Lido de cima a baixo, este arquivo descreve o que é a cadeia e como rodar uma.
 
-## 1. A ideia em palavras simples
+## 1. Conceito central
 
 VIDI é uma moeda de lançamento justo cuja prova de trabalho é **inferência int8 real de um modelo de linguagem** (a matemática vive no [`vidi-kernels`](https://github.com/vidichain/vidi-kernels); o miner vive no [`vidi-mine`](https://github.com/vidichain/vidi-mine)). Um bloco afirma "este trabalho de GPU foi feito e produziu exatamente estas saídas". O trabalho do node é decidir — para cada claim — se isso é verdade, sem confiar em quem afirma:
 
@@ -47,7 +47,7 @@ Toda seta que pode falhar, falha fechada: um endpoint lento ou morto percorre a 
 | `crates/tnet-core/` | **As regras.** Formato de bloco, serialização canônica, divisão de coinbase (70/30), máquina de estados de staking, retarget de dificuldade v1/v2, governança, codecs de wire, KATs de texto (`vectors/tnet-core/`, `include_str!` em tempo de compilação) |
 | `crates/tnet-node/` | **A máquina.** O binário `vidid-genesis`: gossip, ledger binário (VLDG), RPC, o serviço de verificação de GPU, snapshots, provas de estado |
 | `crates/f1-diff/` | **A sombra.** Um ledger de testes diferenciais independente (uma sombra mais ampla dos folds de estado + uma identidade global de conservação que fica negativa ruidosamente se algum dia valor for cunhado); só de teste, nunca linkado no node |
-| `crates/tnet-second-impl/` | **A segunda opinião.** Uma re-derivação deliberadamente ingênua por conta dos folds de estado, construída standalone (não é membro do workspace) e cruzada contra o `tnet-core` por testes diferenciais — a sombra do ledger completo vive no `f1-diff` |
+| `crates/tnet-second-impl/` | **A segunda implementação.** Uma re-derivação deliberadamente ingênua por conta dos folds de estado, construída standalone (não é membro do workspace) e cruzada contra o `tnet-core` por testes diferenciais — a sombra do ledger completo vive no `f1-diff` |
 | `crates/bench-cpu/` | Arnês de medição de CPU (dados sintéticos, sem cadeia, sem rede) |
 
 O `tnet-core` depende do `pow2-pcg64` do workspace irmão [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) — um caminho relativo dentro do monorepo de desenvolvimento, uma dependência git cravada por tag nos repositórios standalone publicados.
@@ -84,7 +84,7 @@ Flags de inicialização (cada uma recebe um valor, salvo indicação):
 | `--convert-ledger` | face de conversão do ledger legado |
 | `--version` / `-V` | imprime a linha de versão do build |
 
-Portas de ambiente (todas opcionais; sem valor = padrões):
+Variáveis de ambiente (todas opcionais; sem valor = padrões):
 
 | variável | significado |
 |---|---|
@@ -106,13 +106,13 @@ Layout do datadir (relativo a `--data`):
 
 O RPC é o mesmo protocolo newline-JSON que o SDK fala — `tip` / `acct` / `pool` / `submit` / `template` / `status` mais o verbo de aceitação voltado ao miner `hit`; veja o [`vidi-sdk`](https://github.com/vidichain/vidi-sdk) para um passeio de cliente. Não há flag `--help`: um argumento desconhecido é recusado ruidosamente, pelo nome (`vidid-genesis: unknown arg …`, código de saída 2) — a tabela de flags acima é a superfície autoritativa.
 
-## 7. As faces fail-closed (o que faz do node um node)
+## 7. As faces fail-closed
 
 1. **A ordem de durabilidade é imposta, não esperada.** O append no ledger faz fsync antes de qualquer troca de memória; a WAL do mempool faz fsync antes da mutação do pool; a escrita de índice por bloco faz fsync depois do ledger (dados antes do índice). Um último registro de ledger rasgado é colocado em quarentena byte a byte em `.vldg.corrupt` e a cadeia trunca para o prefixo verificado — corrupção no meio do arquivo, em vez disso, recusa a inicialização ruidosamente.
 2. **Peers não podem mover o estado.** Os portões de relay rodam antes de qualquer mudança de estado; cada bloco candidato é aplicado a uma projeção clonada e só é comitado depois que todo portão passa; lotes de fork precisam ser contíguos antes da indexação; a profundidade de reorg é limitada.
 3. **Entradas de wire são limitadas antes de serem parseadas.** O transporte corta primeiro (tamanho de frame, de linha, de chunk, de bloco), contagens são checadas contra cabeçalhos, tipos/tags/flags desconhecidos falham fechados com erros nomeados — cravados exaustivamente por drills de entradas hostis e corpora de fuzz.
 4. **Votos são contados por chave de assinante, não por endpoint.** PASS duplicado de uma mesma chave em dois endpoints é observado mas nunca contado; vereditos não podem ser repetidos entre alturas (a altura está dentro do preimage da assinatura).
-5. **Crescimento sem limites não tem onde se esconder.** Mempool, tabelas de peers, tabelas de participação e de pack, staging de snapshots, caches — todo acumulador é limitado com evicção determinística.
+5. **Crescimento sem limites é evitado.** Mempool, tabelas de peers, tabelas de participação e de pack, staging de snapshots, caches — todo acumulador é limitado com evicção determinística.
 
 ## 8. Construir e testar
 

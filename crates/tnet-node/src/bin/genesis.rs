@@ -4282,87 +4282,129 @@ fn gpu_recompute(
         verify_endpoints_committee(None, verify_map, miner_rpc, verify_pool);
     let mut configured_failed: Vec<String> = Vec::new();
     let mut configured_answered: Vec<String> = Vec::new();
+    // A FAST failure is retried inside the same attempt: a transport reset or
+    // a busy reply consumes the endpoint for the whole attempt otherwise, so
+    // one last-mile flap forced a 1/2 NAK while the peer was healthy a second
+    // later. A SLOW failure (quiet timeout) is never retried — that would
+    // just multiply the quiet window and the attempt's total budget.
+    const RETRY_BUDGET: u8 = 2;
+    let mut retry_budget: std::collections::BTreeMap<String, u8> =
+        std::collections::BTreeMap::new();
     while votes.len() < verify_committee && next < endpoints.len() {
         let want = verify_committee - votes.len();
-        let batch = &endpoints[next..(next + want).min(endpoints.len())];
-        // parallel sweep over the batch: independent endpoints, one quiet
-        // window each (the recompute cost is max(batch), not sum(batch))
-        let results: Vec<(String, Result<serde_json::Value, String>)> =
-            std::thread::scope(|s| {
-                let handles: Vec<_> = batch
-                    .iter()
-                    .map(|ep| {
-                        let ep = (*ep).clone();
-                        let req = req.clone();
-                        s.spawn(move || {
-                            let r = rpc_call_verify(&ep, &req);
-                            (ep, r)
+        let batch: Vec<String> = endpoints[next..(next + want).min(endpoints.len())]
+            .iter()
+            .cloned()
+            .collect();
+        let mut round: Vec<String> = batch.clone();
+        loop {
+            let mut retry_next: Vec<String> = Vec::new();
+            let mut any_unsigned = false;
+            // parallel sweep over the round: independent endpoints, one quiet
+            // window each (the recompute cost is max(round), not sum(round))
+            let results: Vec<(String, Result<serde_json::Value, String>, bool)> =
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = round
+                        .iter()
+                        .map(|ep| {
+                            let ep = ep.clone();
+                            let req = req.clone();
+                            s.spawn(move || {
+                                let started = std::time::Instant::now();
+                                let r = rpc_call_verify(&ep, &req);
+                                // a refused/reset peer answers in milliseconds;
+                                // a quiet timeout burns the full quiet window
+                                let fast = started.elapsed() < Duration::from_secs(5);
+                                (ep, r, fast)
+                            })
                         })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("verify delegate thread"))
-                    .collect()
-            });
-        for (ep, r) in results {
-            match r {
-                Err(e) => {
-                    last_err = e;
-                    println!("verify delegate: {ep} transport failure ({last_err})");
-                    if configured.contains(&ep) && !configured_answered.contains(&ep) {
-                        configured_failed.push(ep.clone());
-                    }
-                }
-                Ok(resp) => {
-                    if configured.contains(&ep) {
-                        configured_answered.push(ep.clone());
-                    }
-                    match classify_vote(&resp, b, expected_pk_for(&ep, verify_map))
-                        .map_err(VerifyOutcome::FinalReject)?
-                    {
-                        Vote::Pass(v) => {
-                            // Count DISTINCT SIGNING KEYS. A second
-                            // endpoint answering with an already-counted key is
-                            // a duplicate voice — observed, but not a vote.
-                            if !note_vote_signer(&mut vote_pks, &resp) {
-                                println!(
-                                    "verify delegate: {ep} SIGNED PASS from an already-counted signer key — not a new vote (distinct-key quorum)"
-                                );
-                                record_pack_claim(pack_sink, &resp, b, &ep, verify_map);
-                                record_receipt_metric(metrics, &resp);
-                                continue;
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("verify delegate thread"))
+                        .collect()
+                });
+            for (ep, r, fast) in results {
+                match r {
+                    Err(e) => {
+                        last_err = e;
+                        println!("verify delegate: {ep} transport failure ({last_err})");
+                        if configured.contains(&ep) && !configured_answered.contains(&ep) {
+                            configured_failed.push(ep.clone());
+                        }
+                        if fast && votes.len() < verify_committee {
+                            let left = retry_budget.entry(ep.clone()).or_insert(RETRY_BUDGET);
+                            if *left > 0 {
+                                *left -= 1;
+                                retry_next.push(ep);
                             }
-                            println!(
-                                "verify delegate: {ep} SIGNED PASS vote ({}/{}; distinct keys={})",
-                                votes.len() + 1,
-                                verify_committee,
-                                vote_pks.len()
-                            );
-                            // Attribution passed inside classify_vote —
-                            // lift the pack claim too (verdict-independent fact)
-                            record_pack_claim(pack_sink, &resp, b, &ep, verify_map);
-                            // Receipt coverage (attributed recompute)
-                            record_receipt_metric(metrics, &resp);
-                            votes.push(v);
                         }
-                        Vote::Reject(err) => {
-                            // a SIGNED rejection is final AND attributable — the
-                            // pack claim rides it as well: the claim is about the
-                            // pack, not about the verdict, and it was recorded
-                            // BEFORE the final reject propagates
-                            record_pack_claim(pack_sink, &resp, b, &ep, verify_map);
-                            println!("verify delegate: {ep} SIGNED reject vote — final: {err}");
-                            return Err(VerifyOutcome::FinalReject(err));
+                    }
+                    Ok(resp) => {
+                        if configured.contains(&ep) && !configured_answered.contains(&ep) {
+                            configured_answered.push(ep.clone());
                         }
-                        Vote::Unsigned => {
-                            println!(
-                                "verify delegate: {ep} returned an UNSIGNED response — no vote (committee mode)"
-                            );
+                        match classify_vote(&resp, b, expected_pk_for(&ep, verify_map))
+                            .map_err(VerifyOutcome::FinalReject)?
+                        {
+                            Vote::Pass(v) => {
+                                // Count DISTINCT SIGNING KEYS. A second
+                                // endpoint answering with an already-counted key is
+                                // a duplicate voice — observed, but not a vote.
+                                if !note_vote_signer(&mut vote_pks, &resp) {
+                                    println!(
+                                        "verify delegate: {ep} SIGNED PASS from an already-counted signer key — not a new vote (distinct-key quorum)"
+                                    );
+                                    record_pack_claim(pack_sink, &resp, b, &ep, verify_map);
+                                    record_receipt_metric(metrics, &resp);
+                                    continue;
+                                }
+                                println!(
+                                    "verify delegate: {ep} SIGNED PASS vote ({}/{}; distinct keys={})",
+                                    votes.len() + 1,
+                                    verify_committee,
+                                    vote_pks.len()
+                                );
+                                // Attribution passed inside classify_vote —
+                                // lift the pack claim too (verdict-independent fact)
+                                record_pack_claim(pack_sink, &resp, b, &ep, verify_map);
+                                // Receipt coverage (attributed recompute)
+                                record_receipt_metric(metrics, &resp);
+                                votes.push(v);
+                            }
+                            Vote::Reject(err) => {
+                                // a SIGNED rejection is final AND attributable — the
+                                // pack claim rides it as well: the claim is about the
+                                // pack, not about the verdict, and it was recorded
+                                // BEFORE the final reject propagates
+                                record_pack_claim(pack_sink, &resp, b, &ep, verify_map);
+                                println!("verify delegate: {ep} SIGNED reject vote — final: {err}");
+                                return Err(VerifyOutcome::FinalReject(err));
+                            }
+                            Vote::Unsigned => {
+                                println!(
+                                    "verify delegate: {ep} returned an UNSIGNED response — no vote (committee mode)"
+                                );
+                                any_unsigned = true;
+                                if votes.len() < verify_committee {
+                                    let left = retry_budget.entry(ep.clone()).or_insert(RETRY_BUDGET);
+                                    if *left > 0 {
+                                        *left -= 1;
+                                        retry_next.push(ep);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
+            if votes.len() >= verify_committee || retry_next.is_empty() {
+                break;
+            }
+            // a fast transport failure gets a short beat; a busy reply is a
+            // queue condition and gets a longer one
+            std::thread::sleep(Duration::from_secs(if any_unsigned { 5 } else { 1 }));
+            round = retry_next;
         }
         next += batch.len();
     }
@@ -8507,6 +8549,19 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
         .map(|a| a.to_string())
         .unwrap_or_else(|_| "unknown".to_string());
     println!("node rpc listening on {addr}");
+    // RPC admission caps are env-tunable with defaults sized for a public
+    // testnet, not a lab: a NAT household with two miners holds an in-flight
+    // hit connection plus tip polls, and the old 16/4 defaults refused the
+    // next poll (the miner read an empty line). Gossip keeps its own
+    // (node-to-node) limits elsewhere.
+    let rpc_max_conns: usize = std::env::var("TN_RPC_MAX_CONNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64);
+    let rpc_max_per_ip: usize = std::env::var("TN_RPC_MAX_CONNS_PER_IP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16);
     let conns = Arc::new(AtomicUsize::new(0));
     // Per-peer-ip live connection counts (admission + drop bookkeeping)
     let rpc_conns_per_addr = Arc::new(Mutex::new(HashMap::<IpAddr, usize>::new()));
@@ -8537,10 +8592,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
             let verdict = limits::conn_admit(
                 conns.load(Ordering::SeqCst),
                 from,
-                &limits::ConnectionLimits::new(
-                    MAX_CONNECTIONS,
-                    limits::DEFAULT_MAX_CONNECTIONS_PER_ADDR,
-                ),
+                &limits::ConnectionLimits::new(rpc_max_conns, rpc_max_per_ip),
             );
             if verdict.is_ok() {
                 conns.fetch_add(1, Ordering::SeqCst);
