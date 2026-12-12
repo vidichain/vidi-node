@@ -92,6 +92,9 @@ Zmienne środowiskowe (wszystkie opcjonalne; nieustawione = domyślne):
 | `TN_REPLAY_ENFORCE` | wymuszanie wiązania replaya — `0` to **wyjście awaryjne tylko-raport** (naruszenia są logowane, nie odrzucane; użyj, by otworzyć ponownie testowy datadir na restarcie drzewa). Nieustawione/inne = wymuszane: powtórzony wiersz, który narusza swoje wiązanie, odrzuca replay. Wiersz bootu ogłasza rozstrzygnięty wariant |
 | `TN_EXPECT_NETWORK` | oczekiwane id sieci — odmowa startu (fail-closed), jeśli łańcuch odpowie innym |
 | `TN_VERIFY_QUIET_SECS` | timeout odczytu endpointu weryfikatora w sekundach (ciche okno, zanim endpoint zostanie uznany za martwy; wspiera je całkowity budżet na wywołanie, więc endpoint kapiący powoli nie może trzymać przyjęcia w nieskończoność) |
+| `TN_VERIFY_TOTAL_SECS` | całkowity budżet czasu zegara ściennego na jedno wywołanie weryfikacji endpointu weryfikatora (domyślnie `600`) — ciche okno to zawarty w nim wariant na-odczyt; endpoint kapiący powoli nie może trzymać przyjęcia ponad limit całkowity. Literał `0` natychmiast zeruje budżet każdego wywołania (wariant testowy) |
+| `TN_RPC_MAX_CONNS` | limit równoczesnych połączeń RPC node'a (domyślnie 64; gossip ma własne limity) |
+| `TN_RPC_MAX_CONNS_PER_IP` | limit RPC node'a na IP źródłowe (domyślnie 16 — gospodarstwo domowe za NAT-em z trwającymi połączeniami `hit` plus odpytaniami `tip` potrzebuje tego zapasu) |
 | `TN_HIT_HEARTBEAT` | obecność włącza wątek hit-heartbeat (wiersz żywotności verify-recompute) |
 | `TN_REAL_LEDGER` | wariant audytu: skanuj żywy ledger pod kątem naruszeń wiązań, tylko-raport |
 

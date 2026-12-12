@@ -137,6 +137,9 @@ Miljövariabler (alla valfria; oansatt = standard):
 | `TN_REPLAY_ENFORCE` | verkställning av replay-bindning — `0` är en **nödlucka som bara rapporterar** (överträdelser loggas, avvisas inte; använd den för att öppna en test-datadir igen mot ett omstartat träd). Oansatt/annat = verkställt: en replayad rad som bryter mot sin bindning avvisar replayen. Uppstartraden meddelar det lösta ansiktet |
 | `TN_EXPECT_NETWORK` | förväntat nätverks-id — vägra att starta (fail-closed) om kedjan svarar med ett annat |
 | `TN_VERIFY_QUIET_SECS` | lästimeout för verifierarslutpunkter i sekunder (tystfönstret innan en slutpunkt döms död; en total budget per anrop rygger upp den, så att en långsamt droppande slutpunkt inte kan hålla accepten för alltid) |
+| `TN_VERIFY_TOTAL_SECS` | total wall-clock-budget för ett verifieringsanrop mot en verifierarslutpunkt (standard `600`) — tystfönstret är ansiktet per läsning inuti den; en långsamt droppande slutpunkt kan inte hålla accepten bortom det totala. Literalen `0` ger varje anrop nollbudget omedelbart (testansiktet) |
+| `TN_RPC_MAX_CONNS` | gräns för samtidiga anslutningar till nodens RPC (standard 64; gossip har egna gränser) |
+| `TN_RPC_MAX_CONNS_PER_IP` | gräns för nodens RPC per käll-IP (standard 16 — ett hushåll bakom NAT med pågående `hit`-anslutningar plus `tip`-pollningar behöver detta utrymme) |
 | `TN_HIT_HEARTBEAT` | när variabeln är satt aktiveras hit-heartbeat-tråden (liveness-raden för verify-recompute) |
 | `TN_REAL_LEDGER` | revisionsansiktet: skanna den levande liggaren efter bindningsöverträdelser, enbart rapportering |
 

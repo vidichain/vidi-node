@@ -92,6 +92,9 @@ Variabili d'ambiente (tutte facoltative; non impostata = default):
 | `TN_REPLAY_ENFORCE` | applicazione del vincolo di replay — `0` è una **via di fuga solo-report** (le violazioni vengono registrate nel log, non rifiutate; usalo per riaprire un datadir di test su un albero riavviato). Non impostata/altro = applicato: una riga riprodotta che viola il suo vincolo rifiuta il replay. La riga di avvio annuncia la faccia risolta |
 | `TN_EXPECT_NETWORK` | id di rete attesa — si rifiuta di partire (fail-closed) se la catena risponde con un'altra |
 | `TN_VERIFY_QUIET_SECS` | timeout di lettura degli endpoint verificatori in secondi (la finestra silenziosa prima che un endpoint sia giudicato morto; un budget totale per chiamata lo rafforza, così un endpoint che colaccha piano non può trattenere l'accettazione per sempre) |
+| `TN_VERIFY_TOTAL_SECS` | budget totale a tempo di muro per una chiamata di verifica di un endpoint verificatore (default `600`) — la finestra silenziosa è la faccia per lettura al suo interno; un endpoint che colaccha piano non può trattenere l'accettazione oltre il totale. Un `0` letterale esaurisce immediatamente il budget di ogni chiamata (faccia di test) |
+| `TN_RPC_MAX_CONNS` | limite di connessioni simultanee del RPC del node (default 64; gossip ha i suoi limiti) |
+| `TN_RPC_MAX_CONNS_PER_IP` | limite del RPC del node per IP sorgente (default 16 — una rete domestica dietro NAT con connessioni hit in corso più sondaggi di tip ha bisogno del margine) |
 | `TN_HIT_HEARTBEAT` | la sua presenza attiva il thread di battito del hit (la riga di vitalità del ricalcolo di verifica) |
 | `TN_REAL_LEDGER` | faccia di audit: scansione del ledger vivo alla ricerca di violazioni del vincolo, solo-report |
 

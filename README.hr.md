@@ -92,6 +92,9 @@ Varijable okoline (sve neobavezne; nezadane = zadane vrijednosti):
 | `TN_REPLAY_ENFORCE` | provođenje vezanja replaya — `0` je **izlaz u nuždi samo-izvještaj** (povrede se zapisuju u dnevnik, ne odbijaju; koristite za ponovno otvaranje testnog datadira na ponovno pokrenutom stablu). Nezadano/drugo = provodi se: replirani redak koji povrijedi svoje vezanje odbija replay. Redak pokretanja najavljuje razriješeni način |
 | `TN_EXPECT_NETWORK` | očekivani id mreže — odbij pokretanje (fail-closed) ako lanac odgovori drugačijim |
 | `TN_VERIFY_QUIET_SECS` | istek vremena čitanja krajnje točke provjeritelja u sekundama (tiho razdoblje prije nego što se krajnja točka proglasi mrtvom; u potporu mu je ukupni proračun po pozivu, pa sporo-kapljajuća krajnja točka ne može vječno držati prihvaćanje) |
+| `TN_VERIFY_TOTAL_SECS` | ukupni proračun stvarnog vremena za jedan poziv provjere krajnje točke provjeritelja (zadano `600`) — tiho razdoblje je njegov unutarnji način po-čitanja; sporo-kapljajuća krajnja točka ne može držati prihvaćanje iznad ukupnoga. Literaal `0` odmah daje nulti proračun svakom pozivu (testni način) |
+| `TN_RPC_MAX_CONNS` | ograničenje istovremenih veza RPC-a čvora (zadano 64; gossip ima vlastita ograničenja) |
+| `TN_RPC_MAX_CONNS_PER_IP` | ograničenje RPC-a čvora po izvornom IP-u (zadano 16 — kućanstvo iza NAT-a s vezama `hit` u tijeku uz upite `tip` treba tu rezervu) |
 | `TN_HIT_HEARTBEAT` | prisutnost uključuje nit hit-heartbeat (redak živosti verify-recompute) |
 | `TN_REAL_LEDGER` | revizorski način: pregledaj živi ledger na povrede vezanja, samo-izvještaj |
 

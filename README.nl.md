@@ -92,6 +92,9 @@ Omgevingsvariabelen (alle optioneel; niet gezet = standaarden):
 | `TN_REPLAY_ENFORCE` | handhaving van de replay-binding — `0` is een **report-only-vluchtweg** (schendingen worden gelogd, niet geweigerd; gebruik het om een test-datadir te heropenen op een opnieuw gestarte boom). Niet gezet/anders = gehandhaafd: een gereplayde rij die zijn binding schendt wijst de replay af. De boot-regel kondigt de opgeloste face aan |
 | `TN_EXPECT_NETWORK` | verwachte netwerk-id — weigert te starten (fail-closed) als de keten met een andere antwoordt |
 | `TN_VERIFY_QUIET_SECS` | leestimeout voor verifier-endpoints in seconden (het rustige venster voordat een endpoint dood wordt verklaard; een totaal budget per aanroep ondersteunt het, zodat een druppelend endpoint acceptatie nooit voor eeuwig kan vasthouden) |
+| `TN_VERIFY_TOTAL_SECS` | totale wandklokbudget voor één verify-aanroep naar een verifier-endpoint (standaard `600`) — het rustige venster is de face per lezing erin; een druppelend endpoint kan acceptatie niet langer dan het totaal vasthouden. Een letterlijke `0` put het budget van elke aanroep onmiddellijk uit (test-face) |
+| `TN_RPC_MAX_CONNS` | cap op gelijktijdige RPC-verbindingen van de node (standaard 64; gossip heeft zijn eigen grenzen) |
+| `TN_RPC_MAX_CONNS_PER_IP` | cap op RPC van de node per bron-IP (standaard 16 — een NAT-huishouden met lopende hit-verbindingen plus tip-peilingen heeft die marge nodig) |
 | `TN_HIT_HEARTBEAT` | aanwezigheid activeert de hit-heartbeat-thread (de verify-recompute-liveness-regel) |
 | `TN_REAL_LEDGER` | audit-face: scant de live ledger op bindingsschendingen, report-only |
 

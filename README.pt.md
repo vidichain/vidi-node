@@ -92,6 +92,9 @@ Variáveis de ambiente (todas opcionais; sem valor = padrões):
 | `TN_REPLAY_ENFORCE` | aplicação da ligação de replay — `0` é uma **válvula de escape de só-relatório** (violações são registradas, não rejeitadas; use-a para reabrir um datadir de teste numa árvore reiniciada). Sem valor/outro = aplicado: uma linha repetida que viole sua ligação rejeita o replay. A linha de inicialização anuncia a face resolvida |
 | `TN_EXPECT_NETWORK` | id de rede esperada — recusa-se a iniciar (fail-closed) se a cadeia responder com outra |
 | `TN_VERIFY_QUIET_SECS` | timeout de leitura dos endpoints verificadores em segundos (a janela quieta antes de um endpoint ser declarado morto; um orçamento total por chamada o sustenta, para que um endpoint que pinga devagar não possa segurar a aceitação para sempre) |
+| `TN_VERIFY_TOTAL_SECS` | orçamento total de relógio de parede para uma chamada de verificação de endpoint verificador (padrão `600`) — a janela quieta é a face por leitura dentro dela; um endpoint que pinga devagar não pode segurar a aceitação além do total. Um `0` literal esgota o orçamento de cada chamada imediatamente (face de teste) |
+| `TN_RPC_MAX_CONNS` | teto de conexões simultâneas do RPC do node (padrão 64; gossip tem seus próprios limites) |
+| `TN_RPC_MAX_CONNS_PER_IP` | teto do RPC do node por IP de origem (padrão 16 — uma casa atrás de NAT com conexões hit em andamento mais consultas de tip precisa da folga) |
 | `TN_HIT_HEARTBEAT` | presença ativa a thread de batimento de hit (a linha de vida de re-cálculo da verificação) |
 | `TN_REAL_LEDGER` | face de auditoria: varre o ledger vivo atrás de violações de ligação, só-relatório |
 

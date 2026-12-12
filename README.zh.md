@@ -123,6 +123,9 @@ TN_TEST_SKIP_GPU=1 vidid-genesis --mode solo --data <dir> --rpc 127.0.0.1:9211
 | `TN_REPLAY_ENFORCE` | 重放绑定强制——`0` 是**只报告的逃生门**（违例被记录，不被拒绝；用它在一个重启过的构建树上重新打开测试数据目录）。不设/其他 = 强制：一条违反其绑定的重放行会拒绝重放。启动行会宣告解析出的面 |
 | `TN_EXPECT_NETWORK` | 期望的网络 id——如果链回答的是另一个，拒绝启动（fail-closed） |
 | `TN_VERIFY_QUIET_SECS` | 验证端点读超时（秒）（判定一个端点死掉之前的静默窗；还有一个每次调用的总预算兜底，所以缓慢滴漏的端点无法永远拖住接受） |
+| `TN_VERIFY_TOTAL_SECS` | 单次验证端点验证调用的墙钟总预算（默认 `600`）——静默窗是它内部的逐次读取面；缓慢滴漏的端点无法把接受拖过总额。字面 `0` 立即把每次调用的预算耗尽（测试面） |
+| `TN_RPC_MAX_CONNS` | 节点 RPC 并发连接上限（默认 64；gossip 有自己的限制） |
+| `TN_RPC_MAX_CONNS_PER_IP` | 节点 RPC 每源 IP 上限（默认 16——NAT 家庭里有在途的 hit 连接加上 tip 轮询，需要这个余量） |
 | `TN_HIT_HEARTBEAT` | 存在即启用 hit 心跳线程（verify-recompute 活性行） |
 | `TN_REAL_LEDGER` | 审计面：扫描活账本查找绑定违例，只报告 |
 

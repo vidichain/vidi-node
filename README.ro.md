@@ -92,6 +92,9 @@ Variabile de mediu (toate opționale; nesetate = implicite):
 | `TN_REPLAY_ENFORCE` | aplicarea legării de replay — `0` este o **supapă de scăpare doar-raport** (încălcările sunt jurnalizate, nu respinse; folosiți-o pentru a redeschide un datadir de test pe un arbore repornit). Nesetat/altceva = aplicat: un rând re-rulat care își încalcă legarea respinge replay-ul. Linia de pornire anunță fața rezolvată |
 | `TN_EXPECT_NETWORK` | id-ul de rețea așteptat — refuză pornirea (fail-closed) dacă lanțul răspunde cu unul diferit |
 | `TN_VERIFY_QUIET_SECS` | timeout-ul de citire al endpoint-ului verificator în secunde (fereastra liniștită înainte ca un endpoint să fie judecat mort; un buget total per-apel îl susține, astfel încât un endpoint cu picurare lentă nu poate ține acceptarea pentru totdeauna) |
+| `TN_VERIFY_TOTAL_SECS` | bugetul total de timp real pentru un apel de verificare al endpoint-ului verificator (implicit `600`) — fereastra liniștită este fața per-citire din interiorul său; un endpoint cu picurare lentă nu poate ține acceptarea peste total. Literalul `0` stabilește imediat buget zero fiecărui apel (fața de test) |
+| `TN_RPC_MAX_CONNS` | limita conexiunilor RPC simultane ale nodului (implicit 64; gossip are propriile limite) |
+| `TN_RPC_MAX_CONNS_PER_IP` | limita RPC a nodului per-IP-sursă (implicit 16 — o gospodărie în spatele unui NAT cu conexiuni `hit` în curs plus interogări `tip` are nevoie de acest spațiu suplimentar) |
 | `TN_HIT_HEARTBEAT` | prezența activează firul hit-heartbeat (linia de viețuire verify-recompute) |
 | `TN_REAL_LEDGER` | fața de audit: scanează registrul viu pentru încălcări de legare, doar-raport |
 

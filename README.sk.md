@@ -92,6 +92,9 @@ Premenné prostredia (všetky voliteľné; nenastavené = predvolené):
 | `TN_REPLAY_ENFORCE` | vynucovanie viazania replaya — `0` je **núdzový východ iba-hlásenie** (porušenia sa zapisujú do logu, neodmietajú; použite na znovuotvorenie testového datadiru na reštartovanom strome). Nenastavené/iné = vynucuje sa: replajovaný riadok, ktorý poruší svoje viazanie, odmietne replay. Štartovací riadok ohlási rozpoznaný režim |
 | `TN_EXPECT_NETWORK` | očakávané id siete — odmietnuť štart (fail-closed), ak reťaz odpovie iným |
 | `TN_VERIFY_QUIET_SECS` | timeout čítania endpointu verifikátora v sekundách (tiché okno, skôr než sa endpoint vyhlási za mŕtveho; v zálohe má celkový rozpočet na volanie, takže pomaly kvapkajúci endpoint nemôže držať prijatie navždy) |
+| `TN_VERIFY_TOTAL_SECS` | celkový rozpočet reálneho času na jedno volanie verifikácie endpointu verifikátora (predvolené `600`) — tiché okno je vnútorný režim na-čítanie; pomaly kvapkajúci endpoint nemôže držať prijatie nad rámec celkovej hodnoty. Literál `0` okamžite nastaví nulový rozpočet každému volaniu (testovací režim) |
+| `TN_RPC_MAX_CONNS` | limit súčasných spojení RPC uzla (predvolené 64; gossip má vlastné obmedzenia) |
+| `TN_RPC_MAX_CONNS_PER_IP` | limit RPC uzla na zdrojovú IP (predvolené 16 — domácnosť za NAT-om s prebiehajúcimi spojeniami `hit` plus dotazy `tip` potrebuje túto rezervu) |
 | `TN_HIT_HEARTBEAT` | prítomnosť zapína vlákno hit-heartbeat (riadok živosti verify-recompute) |
 | `TN_REAL_LEDGER` | auditný režim: preskúmať živý ledger na porušenia viazania, iba-hlásenie |
 

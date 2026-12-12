@@ -92,6 +92,9 @@ Umgebungsvariablen (alle optional; ungesetzt = Defaults):
 | `TN_REPLAY_ENFORCE` | Durchsetzung der Replay-Bindung — `0` ist ein **Report-only-Fluchtweg** (Verstöße werden geloggt, nicht abgewiesen; nutze es, um ein Test-Datadir auf einem neu gestarteten Baum wieder zu öffnen). Ungesetzt/anderer Wert = erzwungen: eine Replay-Zeile, die ihre Bindung verletzt, weist das Replay ab. Die Boot-Zeile verkündet die aufgelöste Face |
 | `TN_EXPECT_NETWORK` | erwartete Netzwerk-ID — verweigert den Start (fail-closed), wenn die Chain mit einer anderen antwortet |
 | `TN_VERIFY_QUIET_SECS` | Lese-Timeout für Verifier-Endpunkte in Sekunden (das Quiet-Fenster, bevor ein Endpunkt für tot erklärt wird; ein Gesamtbudget pro Aufruf sichert es ab, sodass ein langsam tröpfelnder Endpunkt die Annahme nicht für immer blockieren kann) |
+| `TN_VERIFY_TOTAL_SECS` | Gesamt-Budget in Wanduhr-Zeit für einen Verify-Aufruf an einen Verifier-Endpunkt (Default `600`) — das Quiet-Fenster ist die Face pro Lesevorgang darin; ein langsam tröpfelnder Endpunkt kann die Annahme nicht über das Gesamt-Budget hinaus halten. Ein literales `0` erschöpft das Budget jedes Aufrufs sofort (Test-Face) |
+| `TN_RPC_MAX_CONNS` | Obergrenze gleichzeitiger RPC-Verbindungen des Node (Default 64; Gossip hat seine eigenen Grenzen) |
+| `TN_RPC_MAX_CONNS_PER_IP` | RPC-Obergrenze des Node pro Quell-IP (Default 16 — ein NAT-Haushalt mit laufenden hit-Verbindungen plus tip-Abfragen braucht den Spielraum) |
 | `TN_HIT_HEARTBEAT` | Anwesenheit aktiviert den Hit-Heartbeat-Thread (die Verify-Recompute-Liveness-Zeile) |
 | `TN_REAL_LEDGER` | Audit-Face: scannt den Live-Ledger nach Bindungsverstößen, Report-only |
 

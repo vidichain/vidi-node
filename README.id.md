@@ -139,6 +139,9 @@ Variabel lingkungan (semuanya opsional; tak diisi = bawaan):
 | `TN_REPLAY_ENFORCE` | penegakan pengikatan replay — `0` adalah pintu kabur **hanya-lapor** (pelanggaran dicatat, bukan ditolak; pakai untuk membuka-ulang datadir uji pada pohon yang di-restart). Tak-diisi/lainnya = ditegakkan: baris replay yang melanggar pengikatannya menolak replay. Baris boot mengumumkan muka yang terurai |
 | `TN_EXPECT_NETWORK` | id jaringan yang diharapkan — menolak berjalan (fail-closed) bila rantai menjawab dengan yang berbeda |
 | `TN_VERIFY_QUIET_SECS` | timeout baca endpoint verifikator dalam detik (jendela sunyi sebelum sebuah endpoint dihukum mati; anggaran total per-panggilan menyusulnya, sehingga endpoint yang menetes pelan tak bisa menahan penerimaan selamanya) |
+| `TN_VERIFY_TOTAL_SECS` | anggaran total waktu jam-dinding untuk satu panggilan verifikasi endpoint verifikator (bawaan `600`) — jendela sunyi adalah muka per-bacaan di dalamnya; endpoint yang menetes pelan tak bisa menahan penerimaan melewati total. Literal `0` memberi anggaran nol ke setiap panggilan seketika (muka uji) |
+| `TN_RPC_MAX_CONNS` | batas koneksi serentak RPC node (bawaan 64; gossip punya batasnya sendiri) |
+| `TN_RPC_MAX_CONNS_PER_IP` | batas RPC node per-IP-sumber (bawaan 16 — satu rumah tangga di balik NAT dengan koneksi `hit` yang sedang berjalan plus polling `tip` butuh ruang ekstra ini) |
 | `TN_HIT_HEARTBEAT` | kehadirannya mengaktifkan utas hit-heartbeat (baris hidup verify-recompute) |
 | `TN_REAL_LEDGER` | muka audit: pindai ledger yang hidup mencari pelanggaran pengikatan, hanya-lapor |
 

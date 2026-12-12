@@ -92,6 +92,9 @@ Ortam değişkenleri (tümü isteğe bağlı; ayarlanmamış = varsayılanlar):
 | `TN_REPLAY_ENFORCE` | yeniden-oynatma bağlama zorlaması — `0`, **yalnız-rapor kaçış kapağıdır** (ihlaller günlüğe yazılır, reddedilmez; yeniden başlatılmış bir ağaçta test datadirini yeniden açmak için kullanın). Ayarlanmamış/başka = zorlanır: bağlamını ihlal eden bir yeniden-oynatma satırı yeniden-oynatmayı reddeder. Açılış satırı çözülen yüzü duyurur |
 | `TN_EXPECT_NETWORK` | beklenen ağ kimliği — zincir farklı biriyle yanıt verirse başlamayı reddet (fail-closed) |
 | `TN_VERIFY_QUIET_SECS` | doğrulayıcı uç nokta okuma zaman aşımı, saniye cinsinden (bir uç noktanın ölü sayılmasından önceki sessiz pencere; çağrı-başına toplam bir bütçe onu destekler, böylece yavaş damlayan bir uç nokta kabulü sonsuza dek tutamaz) |
+| `TN_VERIFY_TOTAL_SECS` | tek bir doğrulayıcı uç nokta doğrulama çağrısı için toplam duvar-saati bütçesi (varsayılan `600`) — sessiz pencere, onun içindeki okuma-başına yüzdür; yavaş damlayan bir uç nokta kabulü toplamın ötesinde tutamaz. Değişmez değer `0` her çağrının bütçesini anında sıfırlar (test yüzü) |
+| `TN_RPC_MAX_CONNS` | düğüm RPC eşzamanlı bağlantı sınırı (varsayılan 64; gossip'in kendi sınırları vardır) |
+| `TN_RPC_MAX_CONNS_PER_IP` | düğüm RPC kaynak-IP-başına sınırı (varsayılan 16 — süren `hit` bağlantıları ve `tip` sorguları olan NAT arkasındaki bir hane bu ek alana ihtiyaç duyar) |
 | `TN_HIT_HEARTBEAT` | varlığı, hit-heartbeat iş parçacığını etkinleştirir (verify-recompute canlılık satırı) |
 | `TN_REAL_LEDGER` | denetim yüzü: bağlama ihlalleri için canlı defteri tarar, yalnız-rapor |
 

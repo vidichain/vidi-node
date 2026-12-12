@@ -92,6 +92,9 @@ Variables d'environnement (toutes optionnelles ; non définie = défauts) :
 | `TN_REPLAY_ENFORCE` | application de la liaison de rejeu — `0` est une **porte de secours rapport-seul** (les violations sont journalisées, pas rejetées ; utilisez-le pour rouvrir un datadir de test sur un arbre redémarré). Non défini/autre = appliqué : une ligne rejouée qui viole sa liaison rejette le rejeu. La ligne de démarrage annonce la face résolue |
 | `TN_EXPECT_NETWORK` | identité de réseau attendue — refuse de démarrer (fail-closed) si la chaîne répond avec une autre |
 | `TN_VERIFY_QUIET_SECS` | délai d'attente de lecture des points de terminaison vérificateurs en secondes (la fenêtre silencieuse avant qu'un point de terminaison soit jugé mort ; un budget total par appel le soutient, si bien qu'un point de terminaison au filet lent ne peut pas retenir l'acceptation pour toujours) |
+| `TN_VERIFY_TOTAL_SECS` | budget total en temps mural pour un appel de vérification d'un point de terminaison vérificateur (défaut `600`) — la fenêtre silencieuse est la face par lecture à l'intérieur ; un point de terminaison au filet lent ne peut pas retenir l'acceptation au-delà du total. Un `0` littéral épuise immédiatement le budget de chaque appel (face de test) |
+| `TN_RPC_MAX_CONNS` | plafond de connexions simultanées du RPC du nœud (défaut 64 ; gossip a ses propres limites) |
+| `TN_RPC_MAX_CONNS_PER_IP` | plafond du RPC du nœud par IP source (défaut 16 — un foyer NAT avec des connexions hit en cours plus des sondages de tip a besoin de la marge) |
 | `TN_HIT_HEARTBEAT` | sa présence active le thread de battement de hit (la ligne de vivacité de recalcul de vérification) |
 | `TN_REAL_LEDGER` | face d'audit : scanne le registre vivant à la recherche de violations de liaison, rapport-seul |
 
