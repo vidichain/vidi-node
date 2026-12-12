@@ -99,7 +99,28 @@ const RS_EXPECTED: &[(&str, usize)] = &[
 /// (2 lines, 3 occurrences) is documentation of the frozen primitives'
 /// domain semantics — admitted to the all-tracked face as a documentation
 /// site; the full-tree totals moved (104,111,25) -> (106,114,26).
-const TOTALS: (usize, usize, usize, usize, usize, usize) = (98, 100, 20, 106, 114, 26);
+const TOTALS_MONOREPO: (usize, usize, usize, usize, usize, usize) = (98, 100, 20, 106, 114, 26);
+
+/// Standalone checkout (the published node repository): the sibling faces
+/// are absent, paths are node-rooted. Measured 2026-12-13 on the export.
+const TOTALS_STANDALONE: (usize, usize, usize, usize, usize, usize) = (57, 59, 12, 57, 59, 12);
+
+/// The census runs in two checkouts: the development monorepo (repo root
+/// holds every sibling repo, tracked paths carry the `vidi-node/` prefix)
+/// and the standalone node repository (paths are node-rooted, the sibling
+/// faces are structurally absent). Context keys on the checkout shape; the
+/// expected tables scope themselves through `scope_path`.
+fn monorepo_checkout(root: &std::path::Path) -> bool {
+    root.join("vidi-node").is_dir()
+}
+
+fn scope_path(path: &str, mono: bool) -> Option<String> {
+    if mono {
+        Some(path.to_string())
+    } else {
+        path.strip_prefix("vidi-node/").map(str::to_string)
+    }
+}
 
 fn git(root: &std::path::Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -136,6 +157,8 @@ fn tracked_files() -> (std::path::PathBuf, Vec<String>) {
 #[test]
 fn network_identity_literal_census() {
     let (root, files) = tracked_files();
+    let mono = monorepo_checkout(&root);
+    let self_key = scope_path(SELF_PATH, mono).expect("the census self path must exist in this checkout");
 
     let mut rs_lines: BTreeMap<String, usize> = BTreeMap::new();
     let mut all_lines = 0usize;
@@ -150,7 +173,7 @@ fn network_identity_literal_census() {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue; // binary artifacts are not census faces
         };
-        if f == SELF_PATH {
+        if f == &self_key {
             // The census never counts itself into the totals (a meta face is
             // not a flip site), but its own literal face is still watched:
             self_lines = text.lines().filter(|l| l.contains(NEEDLE)).count();
@@ -175,8 +198,11 @@ fn network_identity_literal_census() {
 
     let mut expected: BTreeMap<String, usize> = BTreeMap::new();
     for (f, n) in RS_EXPECTED {
-        expected.insert((*f).to_string(), *n);
+        if let Some(k) = scope_path(f, mono) {
+            expected.insert(k, *n);
+        }
     }
+    let totals = if mono { TOTALS_MONOREPO } else { TOTALS_STANDALONE };
     assert_eq!(
         rs_lines, expected,
         "per-file census drifted — reclassify the changed literal(s) first, \
@@ -184,12 +210,12 @@ fn network_identity_literal_census() {
     );
     assert_eq!(
         (rs_lines.values().sum::<usize>(), rs_occ, rs_lines.len()),
-        (TOTALS.0, TOTALS.1, TOTALS.2),
+        (totals.0, totals.1, totals.2),
         "rs-face totals drifted (line/occurrence/file) — reclassify, then pin"
     );
     assert_eq!(
         (all_lines, all_occ, all_files),
-        (TOTALS.3, TOTALS.4, TOTALS.5),
+        (totals.3, totals.4, totals.5),
         "full-tree totals drifted (line/occurrence/file) — reclassify, then pin"
     );
     assert_eq!(
