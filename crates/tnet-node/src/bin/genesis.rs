@@ -355,7 +355,12 @@ const VERIFY_QUIET_SECS: u64 = 90;
 /// twin of the h=116 wedge. The budget must cover the slowest honest
 /// recompute many times over (cuda 56.6s typical, 600s worst legacy budget);
 /// hitting it is a typed transport error and walks the endpoint chain.
-const VERIFY_TOTAL_SECS: u64 = 300;
+/// Wall-clock cap for one verify call (env `TN_VERIFY_TOTAL_SECS`). It only
+/// bounds a slow-drip endpoint: heartbeats re-arm the per-read quiet window,
+/// so an honest GPU recompute under mining load (228s measured on a 3060,
+/// 300s+ observed with both miners saturating their cards) must fit here.
+/// The old 300s cap cut healthy votes at the wire.
+const VERIFY_TOTAL_SECS: u64 = 600;
 const GOSSIP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Fan-out write timeout (2026-12-12 audit): broadcast writers share the
 /// global fans mutex, so one zero-window reader blocking in write_all would
@@ -4327,15 +4332,28 @@ fn gpu_recompute(
             for (ep, r, fast) in results {
                 match r {
                     Err(e) => {
+                        // A reset/refusal is retried even when it arrives late:
+                        // the endpoint held the channel and then the last-mile
+                        // died, so a fresh dial can land. A quiet or
+                        // budget-exceeded failure is NOT retried — it would
+                        // just multiply the windows.
+                        let retryable = fast
+                            || e.contains("Connection reset")
+                            || e.contains("Connection refused");
                         last_err = e;
                         println!("verify delegate: {ep} transport failure ({last_err})");
                         if configured.contains(&ep) && !configured_answered.contains(&ep) {
                             configured_failed.push(ep.clone());
                         }
-                        if fast && votes.len() < verify_committee {
+                        if retryable && votes.len() < verify_committee {
                             let left = retry_budget.entry(ep.clone()).or_insert(RETRY_BUDGET);
                             if *left > 0 {
                                 *left -= 1;
+                                println!(
+                                    "verify delegate: {ep} transport failure — retrying ({} retr{} left)",
+                                    *left,
+                                    if *left == 1 { "y" } else { "ies" }
+                                );
                                 retry_next.push(ep);
                             }
                         }
@@ -4390,6 +4408,11 @@ fn gpu_recompute(
                                     let left = retry_budget.entry(ep.clone()).or_insert(RETRY_BUDGET);
                                     if *left > 0 {
                                         *left -= 1;
+                                        println!(
+                                            "verify delegate: {ep} busy/unsigned — retrying ({} retr{} left)",
+                                            *left,
+                                            if *left == 1 { "y" } else { "ies" }
+                                        );
                                         retry_next.push(ep);
                                     }
                                 }
@@ -5017,6 +5040,10 @@ fn rpc_call_verify(addr: &str, req: &serde_json::Value) -> Result<serde_json::Va
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(VERIFY_QUIET_SECS);
+    let total: u64 = std::env::var("TN_VERIFY_TOTAL_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(VERIFY_TOTAL_SECS);
     // total budget: heartbeats re-arm the per-read quiet deadline forever, so
     // the loop needs its own wall clock (the slow-drip liveness hole)
     let started = std::time::Instant::now();
@@ -5031,9 +5058,9 @@ fn rpc_call_verify(addr: &str, req: &serde_json::Value) -> Result<serde_json::Va
     writeln!(w, "{line}").map_err(|e| format!("rpc send: {e}"))?;
     let mut r = BufReader::new(s);
     loop {
-        if started.elapsed() > Duration::from_secs(VERIFY_TOTAL_SECS) {
+        if started.elapsed() > Duration::from_secs(total) {
             return Err(format!(
-                "rpc read: {addr} exceeded the {VERIFY_TOTAL_SECS}s total verify budget \
+                "rpc read: {addr} exceeded the {total}s total verify budget \
                  (heartbeats kept the quiet deadline armed — slow-drip liveness hole, fail-closed)"
             ));
         }
@@ -11100,6 +11127,42 @@ fn main() {
         );
     }
     let chain = Arc::new(Mutex::new(load_chain(&data, mode)));
+    // Stall watchdog: a frozen chain must say so in a first-class line of its
+    // own, not only through a miner's heartbeat. Checks the tip every 30s;
+    // after 10 quiet minutes it warns (then once per 10 min) with the height.
+    {
+        let chain_w = chain.clone();
+        std::thread::spawn(move || {
+            const STALL_WARN_SECS: u64 = 600;
+            let mut last_h = u64::MAX;
+            let mut last_change = Instant::now();
+            let mut last_warn = Instant::now()
+                .checked_sub(Duration::from_secs(STALL_WARN_SECS))
+                .unwrap_or_else(Instant::now);
+            loop {
+                std::thread::sleep(Duration::from_secs(30));
+                let h = {
+                    let c = lock_ok(&chain_w);
+                    c.tip_height()
+                };
+                if h != last_h {
+                    if last_h != u64::MAX {
+                        println!("chain tip advanced to {h} (block accepted)");
+                    }
+                    last_h = h;
+                    last_change = Instant::now();
+                } else if last_change.elapsed() >= Duration::from_secs(STALL_WARN_SECS)
+                    && last_warn.elapsed() >= Duration::from_secs(STALL_WARN_SECS)
+                {
+                    eprintln!(
+                        "STALL: chain tip stuck at {h} for {}s with no accepted block — check the verify legs",
+                        last_change.elapsed().as_secs()
+                    );
+                    last_warn = Instant::now();
+                }
+            }
+        });
+    }
     // {"status"} uptime origin: process-local monotonic clock, taken once
     // before any thread exists. Never persisted, never wall-clock-derived.
     let started = Instant::now();
