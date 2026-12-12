@@ -53,7 +53,7 @@ fn v03_wire_vectors_roundtrip_byte_for_byte() {
         );
         checked += 1;
     }
-    assert!(checked >= 8, "the vector matrix must keep its coverage ({checked})");
+    assert_eq!(checked, 14, "the vector matrix must keep all 14 rows ({checked})");
 }
 
 /// Census tool face (#[ignore]): walk a VLDG ledger and print its tx-kind

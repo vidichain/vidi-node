@@ -136,6 +136,7 @@ Environment variables (all optional; unset = defaults):
 | `TN_REPLAY_ENFORCE` | replay binding enforcement — `0` is a **report-only escape hatch** (violations are logged, not rejected; use it to re-open a test datadir on a restarted tree). Unset/other = enforced: a replayed row that violates its binding rejects the replay. The boot line announces the resolved face |
 | `TN_EXPECT_NETWORK` | expected network id — refuse to start (fail-closed) if the chain answers with a different one |
 | `TN_VERIFY_QUIET_SECS` | verifier-endpoint read timeout in seconds (the quiet window before an endpoint is judged dead; a total per-call budget backs it up, so a slow-drip endpoint cannot hold acceptance forever) |
+| `TN_VERIFY_TOTAL_SECS` | total wall-clock budget for one verifier-endpoint verify call (default `600`) — the quiet window is the per-read face inside it; a slow-drip endpoint cannot hold acceptance beyond the total. Literal `0` budgets every call out immediately (test face) |
 | `TN_RPC_MAX_CONNS` | node RPC concurrent connection cap (default 64; gossip has its own limits) |
 | `TN_RPC_MAX_CONNS_PER_IP` | node RPC per-source-IP cap (default 16 — a NAT household with in-flight hit connections plus tip polls needs the headroom) |
 | `TN_HIT_HEARTBEAT` | presence enables the hit-heartbeat thread (verify-recompute liveness line) |

@@ -59,12 +59,12 @@
 //!   shadow (panics inside `advance_fee` on mismatch, caught and prefixed).
 //!
 //! Surface: the genesis fee surface (base_fee == 0, every tx fee == 0). The
-//! fee-active surface is deliberately EXCLUDED: tips aggregate block-wide and
-//! credit only after the whole tx loop succeeds, so an aborted fee block
-//! destroys the committed tip — the documented dormant finding in the crate
-//! docs. The conservation invariant would go RED on every aborted fee block
-//! as the KNOWN
-//! defect, not a new finding; fee-active fuzzing waits for that fix.
+//! fee-active surface remains excluded as a COVERAGE GAP, not a defect: the
+//! tip-credit premise that used to justify this exclusion was fixed in the
+//! reference on 2026-11-21 (per-tx projection commit) and the shadow mirrors
+//! it since 2026-12-13 — lifting the exclusion means teaching the generator
+//! to drive nonzero base_fee/fee scenarios, which is tracked as follow-up
+//! coverage work.
 //!
 //! Attack shapes covered by the generator:
 //! - in-block double-seal evidence (two overlapping different-root releases

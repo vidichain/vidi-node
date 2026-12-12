@@ -21,7 +21,9 @@
 //!    to the miner; genesis all-zero), batch = atomic (projection commit — a failed
 //!    tx changes nothing and consumes no nonce);
 //! 6. coinbase from `coinbase_for(height)` (emission option D) to the miner's
-//!    escrow; stake share split pro-rata with pool carry (v0.2 split mechanics).
+//!    escrow; stake share split pro-rata with pool carry (v0.3 mechanics: the
+//!    split runs AFTER the tx loop, so a lock tx inside the same block earns
+//!    that block's share — diverging from v0.2's pre-tx snapshot).
 //!
 //! Conservation (SPEC-2, full identity incl. outstanding):
 //! `escrow_claimed + escrow_outstanding + escrow_burned == coinbase_miner_total`.

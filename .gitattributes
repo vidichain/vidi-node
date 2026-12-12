@@ -1,0 +1,3 @@
+# the KAT vectors and golden tables are integrity-pinned byte faces — no
+# line-ending normalization may touch them
+vectors/** -text

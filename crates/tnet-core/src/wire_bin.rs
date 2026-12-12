@@ -85,6 +85,14 @@ impl<'a> Reader<'a> {
             if shift >= 64 {
                 return Err(BinError(format!("varint {what}: too long")));
             }
+            if shift == 63 && (b & 0x7f) > 0x01 {
+                // bits 1..6 of the 10th byte would fall off the u64 — every
+                // such spelling decodes to u64::MAX and would slip the
+                // canonical gate below. Only bit0 is a legal 10th byte.
+                return Err(BinError(format!(
+                    "varint {what}: non-canonical encoding (10th byte {b:#04x})"
+                )));
+            }
             v |= ((b & 0x7f) as u64) << shift;
             if b & 0x80 == 0 {
                 // canonical: reject non-shortest encodings, e.g.

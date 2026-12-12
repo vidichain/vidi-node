@@ -3981,6 +3981,13 @@ mod tests {
     fn genesis_anchor_kat() {
         let a1 = genesis_anchor().unwrap();
         assert_eq!(genesis_anchor().unwrap(), a1, "anchor deterministic");
+        // genesis-day freeze: the anchor literal the boot banner announces
+        // must never drift — a changed anchor means the genesis state moved.
+        assert!(
+            hash_str(&a1).starts_with("7b222f342bdc5cef"),
+            "genesis anchor literal drifted: {}",
+            hash_str(&a1)
+        );
         let g = genesis_header();
         assert_eq!(g.height, 0);
         assert_eq!(g.base_fee, 0);

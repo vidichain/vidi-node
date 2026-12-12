@@ -38,17 +38,23 @@
 //! `fee_burned_total` is not witnessed by the state root, and the header
 //! `fee_burned` field has no sum check against it.
 //!
-//! FINDING (dormant, fee surface): tips are aggregated across the block's
-//! txs and credited to the miner only AFTER the whole tx loop succeeds,
-//! while each tx's fee charge (sender debit + base burn) commits per-tx.
-//! A block whose tx batch aborts mid-way therefore DESTROYS the earlier
-//! txs' committed tips — the sender paid them, nobody receives them, and
-//! global conservation breaks by exactly the lost tip. Unreachable while
-//! `FEES_ACTIVE == false`. The shadow mirrors this faithfully (tips credited
-//! only on a fully successful advance), so a future scenario driving
-//! fee-tx-then-failure will agree real-vs-shadow on the reconcile gate and
-//! RED the conservation gate — the fail-loud witness for whoever reorders
-//! the tip credit.
+//! TIP-CREDIT RESOLUTION (was Finding C): the reference machine moved the
+//! tip credit into each tx's projection commit on 2026-11-21 (f7c575d); this
+//! shadow mirrors that ordering as of 2026-12-13, and the s12 scenario now
+//! pins the FIXED semantics (tip survives a later tx's abort, conservation
+//! closes exactly). The fee-active fuzz surface remains unexercised — the
+//! generator still drives base_fee == 0 exclusively; lifting that is a
+//! tracked coverage gap, not a defect.
+//!
+//! Known coverage gaps (honest ledger, extend BEFORE activation heights
+//! are ever set): the GOV_* and HTLC_* tx families and their lifecycle
+//! sweeps are not shadowed (the shadow rejects them as undefined), and the
+//! conservation identity's holdings column has no terms for a gov
+//! proposal's deposited atoms or an open HTLC's locked-in amount — both
+//! flows would false-trip the identity at activation. The reference keeps
+//! `GOV_ACTIVATION_HEIGHT`/`HTLC_ACTIVATION_HEIGHT` as None, so both sides
+//! refuse the same txs today; parity is gated on that, exactly like the
+//! second implementation's contract.
 
 #![forbid(unsafe_code)]
 
@@ -376,11 +382,18 @@ impl ShadowLedger {
                 }
             }
         }
-        // 4) txs: sequential, each atomic, first failure aborts the advance
-        let mut tip_to_miner: u64 = 0;
+        // 4) txs: sequential, each atomic, first failure aborts the advance.
+        // The tip credits INSIDE the per-tx commit (mirrors state_v03: the
+        // tip is part of the tx's projection, committed when that tx passes;
+        // a later tx's failure aborts the remaining advance, not the
+        // committed tips).
         for (idx, t) in txs.iter().enumerate() {
             match self.apply_tx(h, t, base_fee) {
-                Ok(tip) => tip_to_miner += tip,
+                Ok(tip) => {
+                    if tip > 0 {
+                        *self.balances.entry(miner).or_insert(0) += tip;
+                    }
+                }
                 Err(reason) => {
                     return Err(ShadowError {
                         tx_index: Some(idx),
@@ -413,13 +426,6 @@ impl ShadowLedger {
         }
         let carry = s.saturating_sub(paid);
         self.pool += carry;
-        // tips are miner income outside the 350 share (direct balance credit),
-        // paid only after the FULL tx loop succeeded — an aborted advance
-        // drops the accumulated tips (faithfully mirrors the real machine;
-        // see the crate-doc finding on aborted fee blocks)
-        if tip_to_miner > 0 {
-            *self.balances.entry(miner).or_insert(0) += tip_to_miner;
-        }
         Ok(())
     }
 

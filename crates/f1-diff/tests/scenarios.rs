@@ -1253,8 +1253,11 @@ fn s11_unlock_happy_schedule_after_fix() {
 /// balance becomes the tip and the gap closes to 0. Flip EVERY site marked
 /// "WHEN FIXED" below in the same change and drop this #[ignore].
 #[test]
-#[ignore = "reproduces the dormant tip-destruction defect (Finding C); unignore and flip the assertion when the tip credit moves into the per-tx projection"]
-fn s12_tip_destroyed_when_a_later_tx_aborts_the_block() {
+/// Pins the FIXED tip-credit semantics (Finding C resolved 2026-11-21 in the
+/// reference, shadow mirrored 2026-12-13): a committed tip survives a later
+/// tx's abort and conservation closes exactly.
+#[test]
+fn s12_tip_survives_when_a_later_tx_aborts_the_block() {
     let (_sk, pk_s) = keys::keypair_from_seed(&[0x66; 32]);
     let sender = addr_bytes_of_pk(&pk_s);
     let rcpt = fixed_addr(0x97);
@@ -1317,13 +1320,12 @@ fn s12_tip_destroyed_when_a_later_tx_aborts_the_block() {
         "only tx1's base charge is booked as burned"
     );
     assert_eq!(hz.actual.nonces.get(&sender), Some(&1), "tx1 consumed its nonce");
-    // THE DEFECT:
+    // THE FIXED SEMANTICS:
     assert_eq!(
         hz.actual.balances.get(&miner).copied().unwrap_or(0),
-        // WHEN FIXED: flip to `tip` — the tip lands in the miner's balance
-        // inside tx1's own projection commit.
-        0,
-        "Finding C: the miner never received tx1's committed tip"
+        tip,
+        "the tip lands in the miner's balance inside tx1's own projection \
+         commit and survives tx2's abort"
     );
 
     // real vs shadow still agree atom-for-atom on the defective state (this
@@ -1356,21 +1358,19 @@ fn s12_tip_destroyed_when_a_later_tx_aborts_the_block() {
         "Finding C measured: holdings {holdings} vs minted+injected-sinks {rhs} -> gap {gap} (destroyed tip {tip})"
     );
     assert_eq!(
-        holdings, 1_950_000,
-        "exact committed holdings (funded - amount - fee + amount)"
+        holdings, 1_993_050,
+        "exact committed holdings (funded - amount - fee + amount + tip)"
     );
     assert_eq!(rhs, 1_993_050, "exact right-hand side (injected - base charge)");
-    // THE DEFECT, measured:
+    // THE FIXED SEMANTICS, measured:
     assert_eq!(
-        gap,
-        // WHEN FIXED: flip to `0` — conservation closes once the tip credit
-        // commits per-tx alongside the fee debit.
-        -(tip as i128),
-        "global conservation is off by EXACTLY the destroyed tip"
+        gap, 0,
+        "conservation closes exactly once the tip credit commits per-tx \
+         alongside the fee debit"
     );
 
-    // the shadow loses exactly the same atoms (independent arithmetic, same
-    // identity): agreement on the defect itself, not just on the balances
+    // the shadow closes conservation identically (independent arithmetic,
+    // same identity): agreement on the fixed semantics, not just balances
     let shadow_holdings = hz.shadow.supply_total() as i128;
     let shadow_rhs = (hz.shadow.coinbase_miner_total + hz.shadow.coinbase_stake_total) as i128
         + funded as i128
@@ -1378,6 +1378,6 @@ fn s12_tip_destroyed_when_a_later_tx_aborts_the_block() {
     assert_eq!(
         shadow_holdings - shadow_rhs,
         gap,
-        "both implementations are short by exactly the same tip"
+        "both implementations close conservation identically"
     );
 }

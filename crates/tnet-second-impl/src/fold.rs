@@ -107,6 +107,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+// Independence note (design, by construction): the numeric substrate —
+// `tx_weight`, `coinbase_for`, `stake::MATURITY`, `addr_bytes_of_pk` — is
+// IMPORTED from the reference, not re-derived. This fold's independence is
+// data-shape and rules-shape only; a weight-arithmetic, emission-schedule or
+// maturity bug moves both machines together and is invisible to the
+// differential. The fully independent numeric substrate lives in f1-diff,
+// which re-derives and lockstep-pins these copies.
 use tnet_core::state_v03::StateV03;
 use tnet_core::stake::MATURITY;
 use tnet_core::v03::{
@@ -168,9 +175,14 @@ pub fn fold_block(
     // see the module scope section; with no seals in the input they touch no face
     // this fold projects.
     // step 4: txs in order, per-tx atomic (rules 6/7/8); first failure aborts.
-    let mut tips: u64 = 0;
+    // The tip credits inside each tx's commit (mirrors the reference's
+    // per-tx projection: a later tx's failure does not claw back tips the
+    // earlier txs already committed).
     for t in txs {
-        tips += apply_tx(st, h, t, base_fee)?;
+        let tip = apply_tx(st, h, t, base_fee)?;
+        if tip > 0 {
+            st.accounts.entry(miner).or_default().balance += tip;
+        }
     }
     // step 5: coinbase + staking income + tips (rule 9) — the split basis is
     // THIS BLOCK's coinbase_stake (mirror of the staking fix, 2026-11-18), not a constant.
@@ -198,9 +210,6 @@ pub fn fold_block(
         }
     }
     st.pool += coinbase_stake.saturating_sub(paid);
-    if tips > 0 {
-        st.accounts.entry(miner).or_default().balance += tips;
-    }
     Ok(())
 }
 
@@ -327,6 +336,12 @@ fn apply_single(
             acct.locked += amount;
         }
         TX_KIND_UNLOCK => {
+            // mirror the reference's guard order: zero-amount dies first, so
+            // a degenerate unlock can never consume a nonce nor mint a
+            // phantom (0, maturity) unlocking entry
+            if amount == 0 {
+                return Err("unlock amount is zero".into());
+            }
             let locked = st.accounts.get(&from).map(|a| a.locked).unwrap_or(0);
             if locked < amount {
                 return Err(format!("insufficient locked: {locked} < {amount}"));
