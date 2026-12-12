@@ -3928,6 +3928,10 @@ fn commit_row(
     }
     let hash = block_hash_v03(b)?;
     let face = encode_block_v03(b).map_err(|e| format!("ledger face encode: {e}"))?;
+    // Every fallible step lands BEFORE the state/WAL/ledger mutations below:
+    // a failure after the swap left a half-committed chain (the old
+    // body_weight call sat inside the rows push).
+    let body_weight = body_weight(&b.body.txs)?;
     let ledger_offset = append_ledger(data, &hash, gpu_flag, &face)?;
     // S2 WAL convergence: the pooled txs this block consumes (their mined
     // copies and any same-(from,nonce) supersedes) are tombstoned before the
@@ -4018,7 +4022,7 @@ fn commit_row(
         hash,
         gpu_verified: gpu_flag,
         ledger_offset,
-        body_weight: body_weight(&b.body.txs)?,
+        body_weight,
         head_only: false,
     });
     // The face rides into the tail cache at commit (block in hand)
@@ -4146,9 +4150,12 @@ fn skip_gpu_env() -> bool {
 ///   ML-DSA-87 signature over the shared vr preimage (tnet-core keys::
 ///   vr_sig_*). A signature that fails to verify (or a pk that does not bind
 ///   to the hit's miner address) is a typed FINAL reject — a verdict that
-///   cannot be attributed is never trusted. An UNSIGNED response is accepted
-///   at committee=1 (wire-compat window: legacy pre-committee miners) and carries NO
-///   VOTE at committee>=2.
+///   cannot be attributed is never trusted. An UNSIGNED response is REFUSED
+///   at committee=1 as well (the legacy serial winner must be attributable —
+///   see `check_vr_signature(.., allowed_unsigned=true)` call sites: the flag
+///   name is historical, the winner is verified) and carries NO VOTE at
+///   committee>=2. The old wire-compat window that accepted an unsigned ok
+///   was removed; code and pins disagree with any doc that says otherwise.
 /// - **Committee**:
 ///   committee=1 is the legacy serial delegation, byte-identical behavior
 ///   (the production default). committee=N>=2 collects N signed PASS votes
@@ -11439,7 +11446,14 @@ fn main() {
             pins.len(),
             transport_tls::pin_enforcement(!pins.is_empty(), tnet_core::keys::NETWORK),
         );
-        run_node_rpc(tls_rpc_listener, ctx.clone(), started, true);
+        // The TLS face runs on its own thread: run_node_rpc is a blocking
+        // accept loop, so calling it inline made the plaintext transition
+        // face below unreachable — 9211 bound but never accepted, every
+        // miner's hit/tip poll parking in the backlog until timeout while the
+        // process looked healthy. Both faces must serve during the
+        // transition window.
+        let ctx_tls = ctx.clone();
+        std::thread::spawn(move || run_node_rpc(tls_rpc_listener, ctx_tls, started, true));
     }
     let rpc_tls_mainnet = tls_enabled && tnet_core::keys::NETWORK != "vidi/test";
     run_node_rpc(rpc_listener, ctx, started, rpc_tls_mainnet);
