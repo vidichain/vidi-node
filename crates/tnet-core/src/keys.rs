@@ -136,14 +136,43 @@ pub fn keypair_from_seed(seed: &[u8; 32]) -> (Vec<u8>, Vec<u8>) {
     (sk.into_bytes().to_vec(), pk.into_bytes().to_vec())
 }
 
+/// Key-file envelope: magic+format-tag, then sha256(sk), then the bare
+/// secret-key bytes. The seed region of an ML-DSA-87 secret key is
+/// unconstrained material — a flipped byte there (bad sector, partial
+/// restore, sloppy copy) parses as a perfectly VALID key that self-verifies
+/// against a DIFFERENT public key, so the old bare-4896-byte file turned
+/// silent bit rot into a different identity: `show` printed a new address
+/// with exit 0 while the funded address became unsignable. The integrity
+/// digest turns any corruption into a loud typed load failure.
+pub const KEYFILE_MAGIC: &[u8; 9] = b"VIDIKEY1\n";
+/// Envelope overhead: magic + 32-byte sha256 of the key bytes.
+pub const KEYFILE_OVERHEAD: usize = KEYFILE_MAGIC.len() + 32;
+
+fn keyfile_envelope(bytes: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut buf = Zeroizing::new(Vec::with_capacity(KEYFILE_OVERHEAD + bytes.len()));
+    buf.extend_from_slice(KEYFILE_MAGIC);
+    let digest = Sha256::digest(bytes);
+    buf.extend_from_slice(&digest);
+    buf.extend_from_slice(bytes);
+    buf
+}
+
+/// Exclusive-create write of a fresh key file, in envelope form. The
+/// overwrite refusal is now enforced ATOMICALLY by the filesystem (the old
+/// `exists()` pre-check raced: two concurrent keygens both passed it and the
+/// second CREATE_ALWAYS silently clobbered the first — the printed address
+/// was orphaned with no error surfaced). Unix: the bytes land 0600 from
+/// birth — this is the shared write path for every key file (miner key,
+/// wallet keys); an incident once hit a 664 miner key that had been
+/// generated with a permissive umask and only exploded at the FIRST RESTART.
 pub fn bytes_save(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::write(path, bytes)?;
-    // Secret-key bytes land owner-only FROM BIRTH (Unix). This
-    // is the shared write path for every key file (miner key, wallet keys);
-    // fixing at the write point closes the whole class — an incident once
-    // hit a 664 miner key that had been generated with a permissive umask and
-    // only exploded at the FIRST RESTART (the load-time gate ran for the
-    // first time on a file born weeks earlier).
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    f.write_all(&keyfile_envelope(bytes))?;
+    f.sync_all()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -152,8 +181,75 @@ pub fn bytes_save(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Birth-write step 1: create the key file EXCLUSIVE and EMPTY. The caller
+/// (wallet keygen) hardens and verifies the ACL on this empty file BEFORE
+/// any key bytes exist, closing the Windows exposure window where the
+/// plaintext key sat under the directory's inherited wide ACL while icacls
+/// ran.
+pub fn bytes_create_exclusive(path: &std::path::Path) -> std::io::Result<()> {
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    drop(f);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+/// Birth-write step 2: write the envelope-form key bytes into the file the
+/// caller already created and hardened (no create, no clobber of a foreign
+/// file — the path must exist).
+pub fn bytes_write_existing(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)?;
+    f.write_all(&keyfile_envelope(bytes))?;
+    f.sync_all()?;
+    Ok(())
+}
+
+fn invalid_key_file(why: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("not a usable key file: {why}"),
+    )
+}
+
+/// Load a key file. Two forms are accepted:
+/// - envelope (`KEYFILE_MAGIC` + sha256 + key bytes): the integrity digest
+///   is verified, and any mismatch is a typed load failure — corrupted key
+///   material never reaches key parsing;
+/// - legacy bare key bytes (the pre-envelope format every pre-existing
+///   miner/wallet key on disk uses): passed through unchanged, so a
+///   software upgrade never orphans an existing key.
+/// Everything else (wrong length, garbage) fails typed at the length gate
+/// downstream, exactly as before.
 pub fn sk_load(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
-    std::fs::read(path)
+    let raw = std::fs::read(path)?;
+    if !raw.starts_with(KEYFILE_MAGIC) {
+        return Ok(raw); // legacy bare face — validation stays downstream
+    }
+    if raw.len() < KEYFILE_OVERHEAD {
+        return Err(invalid_key_file(
+            "envelope too short for magic + integrity digest",
+        ));
+    }
+    let sk = raw[KEYFILE_OVERHEAD..].to_vec();
+    let want = &raw[KEYFILE_MAGIC.len()..KEYFILE_MAGIC.len() + 32];
+    if Sha256::digest(&sk).as_slice() != want {
+        return Err(invalid_key_file(
+            "integrity digest mismatch — the key file is corrupted (a damaged \
+             key must never be re-derivable into a DIFFERENT identity; restore \
+             from backup or generate a new key)",
+        ));
+    }
+    Ok(sk)
 }
 
 /// Startup key-permission check (security hardening, consensus-irrelevant).
@@ -163,6 +259,122 @@ pub fn sk_load(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
 ///   (Everyone / BUILTIN Users / Authenticated Users)
 ///
 /// A world-readable ML-DSA secret key must refuse to load - fail-closed.
+/// Outcome of the primary (SDDL) ACL gate. `tool_failed` marks a failure
+/// to OBTAIN or parse the SDDL (environment/shape) — those may fall back
+/// to the inheritance face; a real VERDICT (a judged wide ACE, a missing
+/// owner in a parsed answer) is final.
+#[cfg(windows)]
+struct AclGateFailure {
+    verdict: String,
+    tool_failed: bool,
+}
+
+/// The primary Windows ACL gate: PowerShell Get-Acl → SDDL → judge every
+/// allow-ACE by trustee SID. The child's stderr rides the tool-failure
+/// verdict so a production failure names its cause instead of a bare exit
+/// code (a fleet incident once showed exactly that bare face).
+#[cfg(windows)]
+fn windows_sddl_gate(path: &std::path::Path) -> Result<(), AclGateFailure> {
+    let ps = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!("(Get-Acl -LiteralPath '{}').Sddl", path.display()),
+        ])
+        .output()
+        .map_err(|e| AclGateFailure {
+            verdict: format!("powershell spawn failed: {e}"),
+            tool_failed: true,
+        })?;
+    if !ps.status.success() {
+        return Err(AclGateFailure {
+            verdict: format!(
+                "the ACL query exited with {} (stderr: {})",
+                ps.status,
+                String::from_utf8_lossy(&ps.stderr).trim()
+            ),
+            tool_failed: true,
+        });
+    }
+    let sddl = String::from_utf8_lossy(&ps.stdout).trim().to_string();
+    // SDDL shape: O:<owner-sid>G:<group-sid>D:<dacl>(...aces...)
+    let owner = sddl
+        .split("O:")
+        .nth(1)
+        .and_then(|rest| rest.split("G:").next())
+        .and_then(|o| o.split("D:").next())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let dacl_start = match sddl.find("D:") {
+        Some(i) => i,
+        None => {
+            return Err(AclGateFailure {
+                verdict: "the ACL answer carries no DACL".to_string(),
+                tool_failed: true,
+            })
+        }
+    };
+    let dacl = &sddl[dacl_start..];
+    // Trustees any allow-ACE may NOT name: everyone, authenticated
+    // users, built-in users (aliases and raw SID forms), plus any
+    // account that is not the file owner, SYSTEM or Administrators.
+    const WIDE: [&str; 6] = ["WD", "NU", "AU", "BU", "S-1-1-0", "S-1-5-32-545"];
+    const TRUSTED: [&str; 5] = ["SY", "BA", "CO", "S-1-5-18", "S-1-5-32-544"];
+    let trustee_allowed = |t: &str| -> bool {
+        let t = t.trim();
+        if WIDE.contains(&t) {
+            return false;
+        }
+        if TRUSTED.contains(&t) {
+            return true;
+        }
+        !owner.is_empty() && t == owner
+    };
+    for ace in dacl.split('(').skip(1) {
+        let Some(body) = ace.split(')').next() else {
+            continue;
+        };
+        let fields: Vec<&str> = body.split(';').collect();
+        if fields.len() != 6 {
+            return Err(AclGateFailure {
+                verdict: format!("unparseable ACE ({body})"),
+                tool_failed: true,
+            });
+        }
+        let ace_type = fields[0];
+        if ace_type != "A" && ace_type != "OA" {
+            continue; // deny/audit ACEs are protective; only allows matter
+        }
+        let trustee = fields[5].trim();
+        if !trustee_allowed(trustee) {
+            let friendly = match trustee {
+                "WD" => "WD (Everyone)",
+                "NU" => "NU (Network logon)",
+                "AU" => "AU (Authenticated Users)",
+                "BU" => "BU (BUILTIN\\Users)",
+                other => other,
+            };
+            return Err(AclGateFailure {
+                verdict: format!(
+                    "ACL grants access to {friendly} — restrict to the current \
+                     user + SYSTEM (icacls /inheritance:r /grant:r \"{}:F\")",
+                    std::env::var("USERNAME").unwrap_or_else(|_| "<user>".into())
+                ),
+                tool_failed: false,
+            });
+        }
+    }
+    if owner.is_empty() {
+        return Err(AclGateFailure {
+            verdict: "the ACL answer carries no owner — trustees cannot be judged".to_string(),
+            tool_failed: true,
+        });
+    }
+    Ok(())
+}
+
 pub fn sk_permissions_ok(path: &std::path::Path) -> Result<(), String> {
     #[cfg(unix)]
     {
@@ -182,36 +394,66 @@ pub fn sk_permissions_ok(path: &std::path::Path) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        let out = std::process::Command::new("icacls")
-            .arg(path)
-            .output()
-            .map_err(|e| format!("icacls: {e}"))?;
-        // the gate is fail-closed on the TOOL too: an icacls that spawns but
-        // exits non-zero yields empty stdout, which the scan below would
-        // read as "no wide ACLs" — a silent pass on a world-readable key
-        if !out.status.success() {
-            return Err(format!(
-                "key file {}: icacls exited with {} — the permission gate cannot \
-                 verify the ACL (fail-closed); fix the icacls invocation environment",
-                path.display(),
-                out.status
-            ));
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            let l = line.to_lowercase();
-            if l.contains("everyone")
-                || l.contains("builtin\\users")
-                || l.contains("authenticated users")
-            {
-                return Err(format!(
-                    "key file {} ACL grants {} - restrict to the current user + SYSTEM (icacls /inheritance:r /grant:r)",
-                    path.display(),
-                    line.trim()
-                ));
+        // PRIMARY: judge ACEs by SID via Get-Acl's SDDL face (locale-
+        // independent and complete — trustee names resolved by
+        // LookupAccountSid localize, "Jeder" on German Windows, so name
+        // matching silently passed world-readable keys on non-English
+        // locales).
+        match windows_sddl_gate(path) {
+            Ok(()) => Ok(()),
+            Err(gate) if gate.tool_failed => {
+                // FALLBACK for stripped/degraded environments (a service
+                // context that cannot run PowerShell): the locale-
+                // independent INHERITANCE face. A key hardened at birth
+                // (icacls /inheritance:r) carries NO inherited ACEs — any
+                // (I) marker means the file rides its parent's ACL and
+                // must refuse; explicit ACEs additionally get the English
+                // wide-name scan (best effort under this degraded gate).
+                let why = gate.verdict;
+                let out = std::process::Command::new("icacls")
+                    .arg(path)
+                    .output()
+                    .map_err(|e| {
+                        format!(
+                            "key file {}: both ACL gates failed to run ({why}; icacls: {e}) — \
+                             cannot verify the ACL (fail-closed)",
+                            path.display()
+                        )
+                    })?;
+                if !out.status.success() {
+                    return Err(format!(
+                        "key file {}: both ACL gates failed ({why}; icacls exited with {}) — \
+                         cannot verify the ACL (fail-closed)",
+                        path.display(),
+                        out.status
+                    ));
+                }
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    let l = line.to_lowercase();
+                    if line.contains("(I)") {
+                        return Err(format!(
+                            "key file {} carries INHERITED ACEs — a key must be born \
+                             hardened (icacls /inheritance:r /grant:r); refusing a key \
+                             that rides its parent's ACL",
+                            path.display()
+                        ));
+                    }
+                    if l.contains("everyone")
+                        || l.contains("builtin\\users")
+                        || l.contains("authenticated users")
+                    {
+                        return Err(format!(
+                            "key file {} ACL grants {} — restrict to the current user + SYSTEM",
+                            path.display(),
+                            line.trim()
+                        ));
+                    }
+                }
+                Ok(())
             }
+            Err(gate) => Err(gate.verdict),
         }
-        Ok(())
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -894,6 +1136,69 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// The envelope roundtrip: bytes_save → sk_load returns the exact bytes;
+    /// ANY single flipped byte anywhere in the payload is a typed load
+    /// failure (the seed-region bit-rot class that used to load as a valid
+    /// DIFFERENT identity); a truncated envelope is typed too; and legacy
+    /// bare bytes still load unchanged (fleet compat — no pre-existing key
+    /// is orphaned by the format upgrade).
+    #[test]
+    fn keyfile_envelope_roundtrip_tamper_and_legacy_compat() {
+        let dir = std::env::temp_dir().join(format!("vidi-keys-env-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sk: Vec<u8> = (0..64).map(|i| (i * 7 + 3) as u8).collect();
+        let p = dir.join("env.key");
+        bytes_save(&p, &sk).unwrap();
+        let raw = std::fs::read(&p).unwrap();
+        assert!(raw.starts_with(KEYFILE_MAGIC), "envelope magic present");
+        assert_eq!(
+            raw.len(),
+            KEYFILE_OVERHEAD + sk.len(),
+            "envelope = magic + sha256 + key bytes"
+        );
+        assert_eq!(sk_load(&p).unwrap(), sk, "roundtrip is byte-exact");
+
+        // flip one byte inside the KEY region (simulated seed-region rot)
+        let mut rot = raw.clone();
+        let key_start = KEYFILE_MAGIC.len() + 32;
+        rot[key_start + 5] ^= 0x01;
+        let rotp = dir.join("rot.key");
+        std::fs::write(&rotp, &rot).unwrap();
+        let e = sk_load(&rotp).unwrap_err();
+        assert!(
+            e.to_string().contains("integrity"),
+            "corrupted key material must fail typed on the digest: {e}"
+        );
+
+        // flip one byte of the DIGEST itself — same typed failure
+        let mut dig = raw.clone();
+        dig[KEYFILE_MAGIC.len()] ^= 0x80;
+        let digp = dir.join("dig.key");
+        std::fs::write(&digp, &dig).unwrap();
+        assert!(sk_load(&digp).is_err(), "tampered digest must fail typed");
+
+        // truncated envelope: magic present, body short
+        let tp = dir.join("trunc.key");
+        std::fs::write(&tp, &raw[..KEYFILE_MAGIC.len() + 10]).unwrap();
+        assert!(sk_load(&tp).is_err(), "truncated envelope must fail typed");
+
+        // legacy bare bytes load unchanged
+        let lp = dir.join("bare.key");
+        std::fs::write(&lp, &sk).unwrap();
+        assert_eq!(
+            sk_load(&lp).unwrap(),
+            sk,
+            "legacy bare key files must keep loading (fleet compat)"
+        );
+
+        // exclusive create: a second save on the same path is an error
+        assert!(
+            bytes_save(&p, &sk).is_err(),
+            "bytes_save must refuse to clobber an existing key file"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// The load-time gate refuses a group-readable key and
     /// accepts a 0600 one (Unix face; Windows face = the icacls ACL check).
     #[test]
@@ -911,14 +1216,18 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// Windows face of the same gate — the icacls scan branch has no Unix
+    /// Windows face of the same gate — the SDDL-by-SID scan has no Unix
     /// counterpart, so without this test it ran with zero coverage on every
-    /// platform (the mode-bit pins above are all #[cfg(unix)]). Both faces:
-    /// a user-profile temp file (no wide ACL) passes; a file granted to
-    /// Everyone must be refused with the ACL line named in the verdict.
-    /// The GRANT uses the *SID form (*S-1-1-0 = Everyone) so it is
-    /// locale-independent; the SCAN reads icacls's output lowercased by
-    /// design.
+    /// platform (the mode-bit pins above are all #[cfg(unix)]). Faces:
+    /// a file hardened to owner-only (what keygen births) passes; a file
+    /// granted to Everyone must be refused, with the offending trustee SID
+    /// named in the verdict. Both the grant and the harden use the *SID
+    /// form (*S-1-1-0 = Everyone), locale-independent. A raw temp-dir file
+    /// is NOT the control: profile-inherited ACLs legitimately vary per
+    /// machine (this box's temp carries inherited grants to foreign
+    /// account SIDs), and the gate refuses any trustee beyond
+    /// owner/SYSTEM/Administrators — the hardened face is the real
+    /// pass face, exactly the state keygen produces.
     #[test]
     #[cfg(windows)]
     fn sk_permissions_ok_windows_acl_faces() {
@@ -926,9 +1235,20 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let ok_key = dir.join("ok.key");
         std::fs::write(&ok_key, vec![0u8; 32]).unwrap();
+        let user = std::env::var("USERNAME").unwrap_or_else(|_| "Administrator".into());
+        let harden = std::process::Command::new("icacls")
+            .arg(&ok_key)
+            .args(["/inheritance:r", "/grant:r", &format!("{user}:F")])
+            .output()
+            .expect("run icacls");
+        assert!(
+            harden.status.success(),
+            "icacls harden failed: {}",
+            String::from_utf8_lossy(&harden.stdout)
+        );
         assert!(
             sk_permissions_ok(&ok_key).is_ok(),
-            "a user-profile temp file (no wide ACL) must pass the gate"
+            "an owner-hardened file (the birth state) must pass the gate"
         );
 
         let bad_key = dir.join("bad.key");
@@ -945,8 +1265,12 @@ mod tests {
         );
         let err = sk_permissions_ok(&bad_key).unwrap_err();
         assert!(
-            err.to_lowercase().contains("everyone"),
-            "the refusal must name the wide ACL line (err: {err})"
+            err.contains("S-1-1-0") || err.to_lowercase().contains("everyone"),
+            "the refusal must name the wide trustee (err: {err})"
+        );
+        assert!(
+            err.contains("ACL grants access to"),
+            "the refusal names the face (err: {err})"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
