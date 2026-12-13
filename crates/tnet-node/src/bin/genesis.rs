@@ -4304,10 +4304,8 @@ fn gpu_recompute(
         std::collections::BTreeMap::new();
     while votes.len() < verify_committee && next < endpoints.len() {
         let want = verify_committee - votes.len();
-        let batch: Vec<String> = endpoints[next..(next + want).min(endpoints.len())]
-            .iter()
-            .cloned()
-            .collect();
+        let batch: Vec<String> =
+            endpoints[next..(next + want).min(endpoints.len())].to_vec();
         let mut round: Vec<String> = batch.clone();
         loop {
             let mut retry_next: Vec<String> = Vec::new();

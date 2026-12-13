@@ -228,6 +228,7 @@ fn invalid_key_file(why: &str) -> std::io::Error {
 /// - legacy bare key bytes (the pre-envelope format every pre-existing
 ///   miner/wallet key on disk uses): passed through unchanged, so a
 ///   software upgrade never orphans an existing key.
+///
 /// Everything else (wrong length, garbage) fails typed at the length gate
 /// downstream, exactly as before.
 pub fn sk_load(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
