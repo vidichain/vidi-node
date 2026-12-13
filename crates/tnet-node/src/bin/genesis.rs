@@ -4312,21 +4312,14 @@ fn gpu_recompute(
             let mut any_unsigned = false;
             // parallel sweep over the round: independent endpoints, one quiet
             // window each (the recompute cost is max(round), not sum(round))
-            let results: Vec<(String, Result<serde_json::Value, String>, bool)> =
+            let results: Vec<(String, Result<serde_json::Value, String>)> =
                 std::thread::scope(|s| {
                     let handles: Vec<_> = round
                         .iter()
                         .map(|ep| {
                             let ep = ep.clone();
                             let req = req.clone();
-                            s.spawn(move || {
-                                let started = std::time::Instant::now();
-                                let r = rpc_call_verify(&ep, &req);
-                                // a refused/reset peer answers in milliseconds;
-                                // a quiet timeout burns the full quiet window
-                                let fast = started.elapsed() < Duration::from_secs(5);
-                                (ep, r, fast)
-                            })
+                            s.spawn(move || { let r = rpc_call_verify(&ep, &req); (ep, r) })
                         })
                         .collect();
                     handles
@@ -4334,17 +4327,23 @@ fn gpu_recompute(
                         .map(|h| h.join().expect("verify delegate thread"))
                         .collect()
                 });
-            for (ep, r, fast) in results {
+            for (ep, r) in results {
                 match r {
                     Err(e) => {
-                        // A reset/refusal is retried even when it arrives late:
-                        // the endpoint held the channel and then the last-mile
-                        // died, so a fresh dial can land. A quiet or
-                        // budget-exceeded failure is NOT retried — it would
-                        // just multiply the windows.
-                        let retryable = fast
-                            || e.contains("Connection reset")
-                            || e.contains("Connection refused");
+                        // Every transport failure burns the same per-endpoint
+                        // budget (fresh connection = fresh tunnel channel; the
+                        // quiet/read-timeout family included). The h=518 stall
+                        // (2026-12-13) showed why the old
+                        // slow-failures-never-retry rule starves judgments:
+                        // one EAGAIN read dropped a verdict that cost the
+                        // miner a full 228s recompute, the wedge survived every
+                        // re-delegation, and the chain froze for 39 minutes
+                        // until a node restart. A budgeted retry with a fresh
+                        // dial is bounded (RETRY_BUDGET x VERIFY_TOTAL_SECS per
+                        // endpoint) and cheaper than a dead block; a wedge that
+                        // survives fresh dials is a tunnel/transport fault and
+                        // belongs to the ops runbook, not to this loop.
+                        let retryable = true;
                         last_err = e;
                         println!("verify delegate: {ep} transport failure ({last_err})");
                         if configured.contains(&ep) && !configured_answered.contains(&ep) {
