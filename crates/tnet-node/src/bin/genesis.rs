@@ -9304,7 +9304,32 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                             ])
                                         })
                                         .collect();
-                                    serde_json::json!({"mine": {"pairs": pairs, "tip": tip}})
+                                    // seal-state face: heights in
+                                    // [from..=to] this miner already covered
+                                    // with an accepted seal. The miner's
+                                    // precise-reconstruction guard: a
+                                    // chain-known block OUTSIDE this list is
+                                    // unsealed and safe to claim; one ON it
+                                    // is already covered and must never
+                                    // re-enter a seal (DoubleSeal). Additive
+                                    // key — clients that ignore it keep the
+                                    // old face byte-for-byte.
+                                    let sealed: Vec<u64> = c
+                                        .state
+                                        .sealed_ranges
+                                        .get(&addr)
+                                        .map(|rs| {
+                                            let mut hs: Vec<u64> = rs
+                                                .iter()
+                                                .flat_map(|r| r.first..=r.last)
+                                                .filter(|h| *h >= from && *h <= to)
+                                                .collect();
+                                            hs.sort_unstable();
+                                            hs.dedup();
+                                            hs
+                                        })
+                                        .unwrap_or_default();
+                                    serde_json::json!({"mine": {"pairs": pairs, "tip": tip, "sealed": sealed}})
                                 }
                             }
                         }

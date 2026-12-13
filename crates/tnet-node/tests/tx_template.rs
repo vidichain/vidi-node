@@ -677,6 +677,57 @@ fn tx_template_seals_release_and_checkpoint() {
         expected_1_4
     );
 
+    // ---- seal-state face: the mine answer names the covered heights ----
+    // seal1 covers 1..=4; h=5 (the carrying block) and beyond stay unsealed.
+    // Window clipping must hold, and a miner with no seals must answer an
+    // empty list (additive key, old clients unaffected).
+    let resp = rpc_call(
+        RPC_B,
+        &format!(r#"{{"mine":{{"miner":"{miner_hex}","from":1,"to":6}}}}"#),
+    );
+    let sealed: Vec<u64> = resp["mine"]["sealed"]
+        .as_array()
+        .expect("sealed array rides the mine answer")
+        .iter()
+        .map(|v| v.as_u64().expect("sealed heights are u64"))
+        .collect();
+    assert_eq!(
+        sealed,
+        vec![1, 2, 3, 4],
+        "sealed must be exactly seal1's covered heights in ascending order ({resp})"
+    );
+    let resp = rpc_call(
+        RPC_B,
+        &format!(r#"{{"mine":{{"miner":"{miner_hex}","from":2,"to":3}}}}"#),
+    );
+    let clipped: Vec<u64> = resp["mine"]["sealed"]
+        .as_array()
+        .expect("sealed array in clipped window")
+        .iter()
+        .map(|v| v.as_u64().expect("sealed heights are u64"))
+        .collect();
+    assert_eq!(
+        clipped,
+        vec![2, 3],
+        "a narrow window must clip the sealed set to its own slice"
+    );
+    let other_seed: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_add(101));
+    let (_sk2, pk2) = keys::keypair_from_seed(&other_seed);
+    let other_hex = to_hex(&addr_bytes_of_pk(&pk2));
+    let resp = rpc_call(
+        RPC_B,
+        &format!(r#"{{"mine":{{"miner":"{other_hex}","from":1,"to":6}}}}"#),
+    );
+    assert!(
+        resp["mine"]["pairs"].as_array().map(|a| a.is_empty()) == Some(true),
+        "a miner that mined nothing has no pairs ({resp})"
+    );
+    assert!(
+        resp["mine"]["sealed"].as_array().map(|a| a.is_empty()) == Some(true),
+        "a miner with no seals answers an empty sealed list ({resp})"
+    );
+    println!("txtemplate-seals: seal-state face ok (exact, clipped, empty-for-other)");
+
     // ---- phase 4: mine 6..=49 empty, then the h=50 checkpoint with two seals ----
     for h in 6..=49u64 {
         mine_from_template(RPC_B, Some(&miner_hex), &mut prev, &mut prev_ts, h);
@@ -731,6 +782,24 @@ fn tx_template_seals_release_and_checkpoint() {
     );
     println!(
         "txtemplate-seals: phase 4 checkpoint h=50 ACCEPTED with 2 seals; balance = {expected_1_49}"
+    );
+
+    // ---- seal-state face after the checkpoint: both ranges union, the
+    // carrying height stays out ----
+    let resp = rpc_call(
+        RPC_B,
+        &format!(r#"{{"mine":{{"miner":"{miner_hex}","from":1,"to":50}}}}"#),
+    );
+    let sealed: std::collections::BTreeSet<u64> = resp["mine"]["sealed"]
+        .as_array()
+        .expect("sealed array after checkpoint")
+        .iter()
+        .map(|v| v.as_u64().expect("sealed heights are u64"))
+        .collect();
+    let expected: std::collections::BTreeSet<u64> = (1..=49).collect();
+    assert_eq!(
+        sealed, expected,
+        "after both seals every mined height 1..=49 is covered; h=50 (the carrier) stays unsealed"
     );
 
     // ---- phase 5: duplicate-seal overlap rejected at the template ----
