@@ -1,0 +1,28 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  cpu-gates:
+    # The deterministic CPU faces of the consensus workspace. pow2-pcg64
+    # resolves through the manifest's git dependency on the published
+    # vidi-kernels repository (no sibling checkout needed here). The
+    # GPU-verify stack runs under TN_TEST_SKIP_GPU=1 only in replica
+    # drills, not CI.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo check (workspace)
+        run: cargo check
+      - name: tnet-core tests (wire golden, KATs, hostile shapes)
+        run: cargo test -p tnet-core
+      - name: f1-diff shadow suite
+        run: cargo test -p f1-diff
+      - name: clippy
+        run: cargo clippy
