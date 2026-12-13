@@ -50,7 +50,7 @@ Jeder Pfeil, der scheitern kann, scheitert fail-closed: ein langsamer oder toter
 | `crates/tnet-second-impl/` | **Die zweite Implementierung.** Eine absichtlich naive Re-Derivation der State-Folds pro Konto, standalone gebaut (kein Workspace-Member) und per Differential-Testing gegen `tnet-core` abgeglichen — der Full-Ledger-Schatten lebt in `f1-diff` |
 | `crates/bench-cpu/` | CPU-Mess-Harness (synthetische Daten, keine Chain, kein Netzwerk) |
 
-`tnet-core` hängt von `pow2-pcg64` aus dem Schwester-Workspace [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) ab — ein relativer Pfad im Entwicklungs-Monorepo, eine per Tag gepinnte Git-Abhängigkeit in den veröffentlichten Standalone-Repos.
+`tnet-core` hängt von `pow2-pcg64` aus dem Schwester-Workspace [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) ab — ein relativer Pfad im Entwicklungs-Monorepo, eine per Tag gepinnte Git-Abhängigkeit in den veröffentlichten Standalone-Repos. Bis der Standalone-Export das umstellt, löst ein Standalone-Klon den Pfad über einen `vidi-kernels`-Checkout neben diesem Repository (die CI macht es genauso).
 
 ## 4. Das Vertrauensmodell der Verifikation (die ehrliche Obergrenze)
 

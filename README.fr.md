@@ -50,7 +50,7 @@ Chaque flèche qui peut échouer échoue de façon close : un point de terminais
 | `crates/tnet-second-impl/` | **La deuxième implémentation.** Une re-dérivation délibérément naïve par compte des replis d'état, construite en autonome (pas un membre du workspace) et contre-vérifiée contre `tnet-core` par tests différentiels — l'ombre du registre complet vit dans `f1-diff` |
 | `crates/bench-cpu/` | Harnais de mesure CPU (données synthétiques, pas de chaîne, pas de réseau) |
 
-`tnet-core` dépend de `pow2-pcg64` de l'espace de travail sœur [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) — un chemin relatif dans le monorepo de développement, une dépendance git épinglée par tag dans les dépôts autonomes publiés.
+`tnet-core` dépend de `pow2-pcg64` de l'espace de travail sœur [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) — un chemin relatif dans le monorepo de développement, une dépendance git épinglée par tag dans les dépôts autonomes publiés. Jusqu'à ce que l'export autonome bascule, un clone autonome résout le chemin via un checkout de `vidi-kernels` à côté de ce dépôt (la CI fait de même).
 
 ## 4. Le modèle de confiance de la vérification (le plafond honnête)
 

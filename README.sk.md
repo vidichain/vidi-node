@@ -50,7 +50,7 @@ Každá šípka, ktorá môže zlyhať, zlyháva uzavreto: pomalý alebo mŕtvy 
 | `crates/tnet-second-impl/` | **Druhá implementácia.** Zámerne naivné opätovné odvodenie foldov stavu na účet, postavené samostatne (nie je členom workspace) a krížovou kontrolou zladené s `tnet-core` — tieň plného ledgera žije v `f1-diff` |
 | `crates/bench-cpu/` | Merací harness CPU (syntetické dáta, bez reťaze, bez siete) |
 
-`tnet-core` závisí od `pow2-pcg64` zo susedného workspace [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) — relatívna cesta vnútri vývojového monorepa a git závislosť pribitá tagom vo zverejnených samostatných repozitároch.
+`tnet-core` závisí od `pow2-pcg64` zo susedného workspace [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) — relatívna cesta vnútri vývojového monorepa a git závislosť pribitá tagom vo zverejnených samostatných repozitároch. Kým samostatný export to neprepne, samostatný klon rieši cestu cez checkout `vidi-kernels` vedľa tohto repozitára (CI robí to isté).
 
 ## 4. Model dôvery verifikácie (úprimný strop)
 

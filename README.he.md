@@ -67,7 +67,7 @@ miner finds a hit ──► submits to a node (RPC "hit", or gossip MSG_HIT)
 
 ‏`tnet-core` תלוי ב-`pow2-pcg64` מסביבת העבודה האחות
 [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) — נתיב יחסי בתוך המונוריפו של הפיתוח,
-ותלות git מקובעת בתג במאגרים העצמאיים המפורסמים.
+ותלות git מקובעת בתג במאגרים העצמאיים המפורסמים. עד שייצוא ה-standalone יחליף זאת, שיבוט עצמאי פותר את הנתיב באמצעות checkout של `vidi-kernels` לצד מאגר זה (ה-CI עושה את אותו הדבר).
 
 ## 4. מודל האמון של האימות (התקרה הכנה)
 

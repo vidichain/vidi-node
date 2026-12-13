@@ -50,7 +50,7 @@ Każda strzałka, która może zawieść, zawodzi na zamknięto: wolny lub martw
 | `crates/tnet-second-impl/` | **Druga implementacja.** Celowo naiwne per-konto ponowne wyprowadzenie foldów stanu, zbudowane standalone (nie jest członkiem workspace) i sprawdzane krzyżowo z `tnet-core` — cień pełnego ledgera mieszka w `f1-diff` |
 | `crates/bench-cpu/` | Harness pomiarowy CPU (dane syntetyczne, bez łańcucha, bez sieci) |
 
-`tnet-core` zależy od `pow2-pcg64` z sąsiedniego workspace'u [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) — ścieżka względna wewnątrz monorepo deweloperskiego, zależność git przypięta tagiem w opublikowanych samodzielnych repozytoriach.
+`tnet-core` zależy od `pow2-pcg64` z sąsiedniego workspace'u [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) — ścieżka względna wewnątrz monorepo deweloperskiego, zależność git przypięta tagiem w opublikowanych samodzielnych repozytoriach. Dopóki samodzielny eksport tego nie przełączy, samodzielny klon rozwiązuje ścieżkę przez checkout `vidi-kernels` obok tego repozytorium (CI robi to samo).
 
 ## 4. Model zaufania weryfikacji (uczciwy sufit)
 

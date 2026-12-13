@@ -76,7 +76,7 @@ miner finds a hit ──► submits to a node (RPC "hit", or gossip MSG_HIT)
 `tnet-core` は兄弟
 [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) ワークスペースの
 `pow2-pcg64` に依存しています — 開発モノレポでは相対パス、公開後のスタンドアロン
-リポジトリではタグで固定された git 依存です。
+リポジトリではタグで固定された git 依存です。 スタンドアロン export が切り替わるまでの間、スタンドアロンでクローンした場合はこのリポジトリの隣の `vidi-kernels` チェックアウトでパスを解決します（CI も同じです）。
 
 ## 4. 検証の信頼モデル（正直な上限）
 

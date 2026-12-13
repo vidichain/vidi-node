@@ -73,7 +73,7 @@ miner finds a hit ──► submits to a node (RPC "hit", or gossip MSG_HIT)
 `tnet-core`는 형제
 [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) 워크스페이스의
 `pow2-pcg64`에 의존합니다 — 개발 모노레포에서는 상대 경로, 공개된 독립 저장소에서는
-태그로 고정된 git 의존성입니다.
+태그로 고정된 git 의존성입니다. 독립 export 가 전환하기 전까지는, 단독 클론은 이 저장소 옆의 `vidi-kernels` 체크아웃으로 경로를 해결합니다(CI도 동일).
 
 ## 4. 검증 신뢰 모델(정직한 상한)
 

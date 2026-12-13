@@ -75,7 +75,7 @@ unjudged (the miner retries; nothing is struck in error).
 `tnet-core` depends on `pow2-pcg64` from the sibling
 [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) workspace — a
 relative path inside the development monorepo, a git dependency pinned by tag
-in the published standalone repos.
+in the published standalone repos. Until the standalone export switches it over, a standalone clone resolves the path through a `vidi-kernels` checkout beside this repository (the CI does the same).
 
 ## 4. Verification trust model (the honest ceiling)
 

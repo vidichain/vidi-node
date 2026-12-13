@@ -6,14 +6,17 @@ on:
 
 jobs:
   cpu-gates:
-    # The deterministic CPU faces of the consensus workspace. pow2-pcg64
-    # resolves through the manifest's git dependency on the published
-    # vidi-kernels repository (no sibling checkout needed here). The
-    # GPU-verify stack runs under TN_TEST_SKIP_GPU=1 only in replica
-    # drills, not CI.
+    # The deterministic CPU faces of the consensus workspace. The GPU-verify
+    # stack runs under TN_TEST_SKIP_GPU=1 only in replica drills, not CI.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # tnet-core resolves pow2-pcg64 through the sibling vidi-kernels
+      # checkout (see README, the dependency paragraph); the standalone
+      # repository clones it beside its own checkout before cargo runs.
+      # The clone tracks main until the first release pins a revision.
+      - name: checkout the sibling repository the manifest references
+        run: git clone --depth 1 https://github.com/vidichain/vidi-kernels ../vidi-kernels
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy

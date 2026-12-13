@@ -50,7 +50,7 @@ Başarısız olabilen her ok, kapalı biçimde başarısız olur: yavaş ya da �
 | `crates/tnet-second-impl/` | **İkinci uygulama.** Durum katlamalarının hesap-başına kasten naif yeniden türetilmesi, bağımsız kurulmuştur (workspace üyesi değildir) ve `tnet-core` ile fark testleriyle çapraz kontrol edilir — tam-defter gölgesi `f1-diff` içinde yaşar |
 | `crates/bench-cpu/` | CPU ölçüm düzeneği (sentez veri, zincir yok, ağ yok) |
 
-`tnet-core`, komşu [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) çalışma alanındaki `pow2-pcg64`'e bağımlıdır — geliştirme monorepunun içinde göreli bir yol, yayımlanan bağımsız depolarda tag ile sabitlenmiş bir git bağımlılığı.
+`tnet-core`, komşu [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) çalışma alanındaki `pow2-pcg64`'e bağımlıdır — geliştirme monorepunun içinde göreli bir yol, yayımlanan bağımsız depolarda tag ile sabitlenmiş bir git bağımlılığı. Bağımsız dışa aktarma bunu değiştirene kadar, bağımsız bir klon yolu bu deponun yanındaki bir `vidi-kernels` checkout'u üzerinden çözer (CI de aynısını yapar).
 
 ## 4. Doğrulamanın güven modeli (dürüst tavan)
 

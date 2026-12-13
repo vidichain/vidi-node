@@ -50,7 +50,7 @@ Fiecare săgeată care poate eșua eșuează închis: un endpoint lent sau mort 
 | `crates/tnet-second-impl/` | **A doua implementare.** O re-derivare intenționat de naive per-cont a fold-urilor stării, construită standalone (nu este membru al workspace-ului) și verificată încrucișat contra `tnet-core` prin testare diferențială — umbra registrului complet trăiește în `f1-diff` |
 | `crates/bench-cpu/` | Harness de măsurare CPU (date sintetice, fără lanț, fără rețea) |
 
-`tnet-core` depinde de `pow2-pcg64` din workspace-ul vecin [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) — o cale relativă în interiorul monorepo-ului de dezvoltare, o dependență git fixată prin tag în depozitele standalone publicate.
+`tnet-core` depinde de `pow2-pcg64` din workspace-ul vecin [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) — o cale relativă în interiorul monorepo-ului de dezvoltare, o dependență git fixată prin tag în depozitele standalone publicate. Până când exportul standalone comută acest lucru, un clon standalone rezolvă calea prin intermediul unui checkout `vidi-kernels` lângă acest depozit (CI face la fel).
 
 ## 4. Modelul de încredere al verificării (tavanul onest)
 

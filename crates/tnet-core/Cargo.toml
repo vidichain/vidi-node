@@ -11,7 +11,7 @@ categories = ["cryptography", "network-programming"]
 
 # testnet v0 shared skeleton (blocks / serialization / cheap-layer validation / coinbase / retarget)
 [dependencies]
-pow2-pcg64 = { git = "https://github.com/vidichain/vidi-kernels", tag = "v0.1.0" }
+pow2-pcg64 = { path = "../../../vidi-kernels/crates/pow2-pcg64" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

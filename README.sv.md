@@ -76,7 +76,7 @@ lämnar blocket hederligt odömt (minern försöker igen; inget stryks i fel).
 `tnet-core` är beroende av `pow2-pcg64` från syster-workspacet
 [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) — en relativ
 sökväg inuti utvecklingsmonorepot, ett git-beroende fäst vid tagg i de
-publicerade fristående förråden.
+publicerade fristående förråden. Tills den fristående exporten växlar över detta löser en fristående klon sökvägen via en `vidi-kernels`-checkout bredvid det här förrådet (CI gör samma sak).
 
 ## 4. Verifieringens förtroendemodell (den ärliga takhöjden)
 

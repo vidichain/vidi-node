@@ -50,7 +50,7 @@ Elke pijl die kan falen, faalt fail-closed: een traag of dood endpoint loopt de 
 | `crates/tnet-second-impl/` | **De tweede implementatie.** Een opzettelijk naïeve herafleiding per account van de state-folds, standalone gebouwd (geen workspace-lid) en per differentiaaltest tegen `tnet-core` gecheckt — de volledige-ledger-schaduw leeft in `f1-diff` |
 | `crates/bench-cpu/` | CPU-meet-harness (synthetische data, geen keten, geen netwerk) |
 
-`tnet-core` hangt af van `pow2-pcg64` uit de zuster-workspace [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) — een relatief pad in de ontwikkelmonorepo, een git-afhankelijkheid gepind op tag in de gepubliceerde standalone-repositories.
+`tnet-core` hangt af van `pow2-pcg64` uit de zuster-workspace [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) — een relatief pad in de ontwikkelmonorepo, een git-afhankelijkheid gepind op tag in de gepubliceerde standalone-repositories. Tot de standalone-export dat omzet, lost een standalone kloon het pad op via een `vidi-kernels`-checkout naast deze repository (de CI doet hetzelfde).
 
 ## 4. Het vertrouwensmodel van verificatie (het eerlijke plafond)
 

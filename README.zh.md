@@ -68,7 +68,7 @@ miner finds a hit ──► submits to a node (RPC "hit", or gossip MSG_HIT)
 
 `tnet-core` 依赖兄弟 [`vidi-kernels`](https://github.com/vidichain/vidi-kernels)
 workspace 里的 `pow2-pcg64`——在开发 monorepo 里是相对路径，在发布后的独立仓库里
-是按 tag 钉死的 git 依赖。
+是按 tag 钉死的 git 依赖。 在独立导出切换过去之前，独立克隆通过本仓旁的 `vidi-kernels` 检出来解析该路径（CI 同样如此）。
 
 ## 4. 验证的信任模型（诚实的上限）
 

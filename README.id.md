@@ -77,7 +77,7 @@ keliru).
 `tnet-core` bergantung pada `pow2-pcg64` dari workspace
 [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) yang bersaudara — jalur
 relatif di dalam monorepo pengembangan, dependensi git yang disematkan per-tag di
-repositori mandiri yang dipublikasikan.
+repositori mandiri yang dipublikasikan. Hingga ekspor mandiri mengalihkannya, klon mandiri menyelesaikan jalur melalui checkout `vidi-kernels` di samping repositori ini (CI melakukan hal yang sama).
 
 ## 4. Model kepercayaan verifikasi (pagar atas yang jujur)
 

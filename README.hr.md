@@ -50,7 +50,7 @@ Svaka strelica koja može zakazati, zakazuje zatvoreno: spor ili mrtva krajnja t
 | `crates/tnet-second-impl/` | **Druga implementacija.** Namjerno naivno ponovno izvođenje presavijanja stanja po računu, sastavljeno zasebno (nije član radnog prostora) i unakrsno usklađivano s `tnet-core` — sjena punog ledgera živi u `f1-diff` |
 | `crates/bench-cpu/` | Harness za mjerenje na CPU-u (sintetski podaci, bez lanca, bez mreže) |
 
-`tnet-core` ovisi o `pow2-pcg64` iz susjednog radnog prostora [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) — relativna putanja unutar razvojnog monorepa i git ovisnost pribijena tagom u objavljenim samostalnim repozitorijima.
+`tnet-core` ovisi o `pow2-pcg64` iz susjednog radnog prostora [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) — relativna putanja unutar razvojnog monorepa i git ovisnost pribijena tagom u objavljenim samostalnim repozitorijima. Dok samostalni izvoz to ne prebaci, samostalni klon rješava putanju putem checkouta `vidi-kernels` uz ovo spremište (CI radi isto).
 
 ## 4. Model povjerenja provjere (pošteni strop)
 

@@ -50,7 +50,7 @@ Cada flecha que puede fallar, falla cerrada: un punto final lento o muerto recor
 | `crates/tnet-second-impl/` | **La segunda implementación.** Una re-derivación deliberadamente ingenua por cuenta de los folds de estado, construida standalone (no es miembro del workspace) y contrastada contra `tnet-core` mediante tests diferenciales — la sombra del ledger completo vive en `f1-diff` |
 | `crates/bench-cpu/` | Arnés de medición de CPU (datos sintéticos, sin cadena, sin red) |
 
-`tnet-core` depende de `pow2-pcg64` del workspace hermano [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) — una ruta relativa dentro del monorepo de desarrollo, una dependencia de git fijada por tag en los repos standalone publicados.
+`tnet-core` depende de `pow2-pcg64` del workspace hermano [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) — una ruta relativa dentro del monorepo de desarrollo, una dependencia de git fijada por tag en los repos standalone publicados. Hasta que la exportación standalone lo cambie, un clon standalone resuelve la ruta mediante un checkout de `vidi-kernels` junto a este repositorio (la CI hace lo mismo).
 
 ## 4. El modelo de confianza de la verificación (el techo honesto)
 

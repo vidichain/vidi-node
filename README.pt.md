@@ -50,7 +50,7 @@ Toda seta que pode falhar, falha fechada: um endpoint lento ou morto percorre a 
 | `crates/tnet-second-impl/` | **A segunda implementação.** Uma re-derivação deliberadamente ingênua por conta dos folds de estado, construída standalone (não é membro do workspace) e cruzada contra o `tnet-core` por testes diferenciais — a sombra do ledger completo vive no `f1-diff` |
 | `crates/bench-cpu/` | Arnês de medição de CPU (dados sintéticos, sem cadeia, sem rede) |
 
-O `tnet-core` depende do `pow2-pcg64` do workspace irmão [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) — um caminho relativo dentro do monorepo de desenvolvimento, uma dependência git cravada por tag nos repositórios standalone publicados.
+O `tnet-core` depende do `pow2-pcg64` do workspace irmão [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) — um caminho relativo dentro do monorepo de desenvolvimento, uma dependência git cravada por tag nos repositórios standalone publicados. Até que a exportação standalone mude isso, um clone standalone resolve o caminho por meio de um checkout de `vidi-kernels` ao lado deste repositório (a CI faz o mesmo).
 
 ## 4. O modelo de confiança da verificação (o teto honesto)
 

@@ -50,7 +50,7 @@ Ogni freccia che può fallire fallisce in modo chiuso: un endpoint lento o morto
 | `crates/tnet-second-impl/` | **La seconda implementazione.** Una ri-derivazione deliberatamente ingenua per account dei fold di stato, costruita standalone (non è un membro del workspace) e controverificata contro `tnet-core` con test differenziali — l'ombra dell'intero ledger vive in `f1-diff` |
 | `crates/bench-cpu/` | Imbracatura di misura CPU (dati sintetici, niente catena, niente rete) |
 
-`tnet-core` dipende da `pow2-pcg64` dal workspace gemello [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) — un percorso relativo dentro il monorepo di sviluppo, una dipendenza git fissata per tag nei repository standalone pubblicati.
+`tnet-core` dipende da `pow2-pcg64` dal workspace gemello [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) — un percorso relativo dentro il monorepo di sviluppo, una dipendenza git fissata per tag nei repository standalone pubblicati. Finché l'export autonomo non commuta, un clone autonomo risolve il percorso tramite un checkout di `vidi-kernels` accanto a questo repository (la CI fa lo stesso).
 
 ## 4. Il modello di fiducia della verifica (il tetto onesto)
 

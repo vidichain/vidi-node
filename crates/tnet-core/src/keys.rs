@@ -402,7 +402,8 @@ pub fn sk_permissions_ok(path: &std::path::Path) -> Result<(), String> {
         // diagnosing ACLs on a key that was never written.
         if !path.exists() {
             return Err(format!(
-                "key file {} does not exist — the permission gate inspects the                  file itself; generate it first (run the miner once, or keygen)",
+                "key file {} does not exist — the permission gate inspects the \
+                 file itself; generate it first (run the miner once, or keygen)",
                 path.display()
             ));
         }
