@@ -66,7 +66,7 @@ cargo build -p tnet-node --bin vidid-genesis
 TN_TEST_SKIP_GPU=1 vidid-genesis --mode solo --data <dir> --rpc 127.0.0.1:9211
 ```
 
-Baner ogłasza tożsamość sieci, kotwicę genesis (`anchor=7b222f342bdc5cef`) i wiersz nasłuchu RPC — ten ostatni wiersz jest sprawdzeniem żywotności. `--selftest --mode solo` wykonuje autotest czasu bootu (`anchor OK`) i kończy. Dla mesha z wielu node'ów podnieś node'a typu ordering i dołącz do niego followerów przez `--peer` (zob. `--gossip` niżej) — ten sam wiersz bootu, którego używają quickstarty [`vidi-wallet`](https://github.com/vidichain/vidi-wallet) i [`vidi-sdk`](https://github.com/vidichain/vidi-sdk). Tabele flag i zmiennych środowiskowych poniżej to pełna powierzchnia operacyjna.
+Baner ogłasza tożsamość sieci, kotwicę genesis (`anchor=6eb7f8a6602e234e`) i wiersz nasłuchu RPC — ten ostatni wiersz jest sprawdzeniem żywotności. `--selftest --mode solo` wykonuje autotest czasu bootu (`anchor OK`) i kończy. Dla mesha z wielu node'ów podnieś node'a typu ordering i dołącz do niego followerów przez `--peer` (zob. `--gossip` niżej) — ten sam wiersz bootu, którego używają quickstarty [`vidi-wallet`](https://github.com/vidichain/vidi-wallet) i [`vidi-sdk`](https://github.com/vidichain/vidi-sdk). Tabele flag i zmiennych środowiskowych poniżej to pełna powierzchnia operacyjna.
 
 ## 6. Obsługa node'a (vidid-genesis)
 

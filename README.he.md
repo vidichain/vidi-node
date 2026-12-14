@@ -90,7 +90,7 @@ cargo build -p tnet-node --bin vidid-genesis
 TN_TEST_SKIP_GPU=1 vidid-genesis --mode solo --data <dir> --rpc 127.0.0.1:9211
 ```
 
-הבאנר מכריז על זהות הרשת, עוגן הג'נסיס (`anchor=7b222f342bdc5cef`) ושורת ההאזנה של RPC —
+הבאנר מכריז על זהות הרשת, עוגן הג'נסיס (`anchor=6eb7f8a6602e234e`) ושורת ההאזנה של RPC —
 השורה האחרונה היא בדיקת החיוניות. ‏`--selftest --mode solo` מריץ את הבדיקה העצמית בזמן עלייה (`anchor OK`) ויוצא.
 לרשת מרובת צמתים, העלו צומת ordering וצרפו אליו followers עם `--peer` (ראו `--gossip` להלן) —
 אותה שורת עלייה שבה משתמשים ה-quickstarts של

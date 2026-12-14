@@ -35,10 +35,11 @@ mod common;
 
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tnet_core::tx::hex_to_bytes;
@@ -57,6 +58,82 @@ const SILENT_WINDOW: Duration = Duration::from_millis(1500);
 /// Reconnect-attempt observation window (backoff is 2s: two ungated attempts
 /// would land inside it).
 const RECONNECT_WINDOW: Duration = Duration::from_secs(6);
+
+// ---------------- TLS session plumbing (the planes are TLS-only now) ----------------
+
+/// One live gossip session on the test side: the node-dial face is
+/// `common::node_tls::Link` (StreamOwned<ClientConnection, TcpStream>), the
+/// fake-ordering accept face is StreamOwned<ServerConnection, TcpStream>, and
+/// refusal probes still ride a raw TcpStream. All are full-duplex Read+Write
+/// with the read timeout on the underlying socket.
+trait GossipSession: Read + Write {
+    fn set_read_timeout_opt(&self, d: Option<Duration>);
+}
+
+impl GossipSession for common::node_tls::Link {
+    fn set_read_timeout_opt(&self, d: Option<Duration>) {
+        let _ = self.sock.set_read_timeout(d);
+    }
+}
+
+impl GossipSession for rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream> {
+    fn set_read_timeout_opt(&self, d: Option<Duration>) {
+        let _ = self.sock.set_read_timeout(d);
+    }
+}
+
+impl GossipSession for std::net::TcpStream {
+    fn set_read_timeout_opt(&self, d: Option<Duration>) {
+        let _ = self.set_read_timeout(d);
+    }
+}
+
+/// A self-signed test certificate + TLS 1.3 server config for the fake
+/// ordering listener. The pin model never consults names or time, so a fresh
+/// rcgen pair (the node's own cert recipe) is the honest server-side face;
+/// the follower dials it with `--pin peer=<fp>`.
+struct FakeTlsOrdering {
+    listener: TcpListener,
+    addr: String,
+    config: Arc<rustls::ServerConfig>,
+    pin: String,
+}
+
+fn bind_fake_tls_ordering() -> FakeTlsOrdering {
+    let key_pair = rcgen::KeyPair::generate().expect("fake tls keygen");
+    let mut params = rcgen::CertificateParams::new(vec!["vidi-peer".to_string()])
+        .expect("fake tls cert params");
+    params.not_before = rcgen::date_time_ymd(2026, 1, 1);
+    params.not_after = rcgen::date_time_ymd(2036, 1, 1);
+    let cert = params.self_signed(&key_pair).expect("fake tls self-sign");
+    let cert_der = cert.der().as_ref().to_vec();
+    let key_der = key_pair.serialize_der();
+    let fp = {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(&cert_der))[..16].to_string()
+    };
+    #[allow(deprecated)] // ring provider: the node's own server face choice
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("fake tls protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![rustls::pki_types::CertificateDer::from(cert_der)],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+                key_der,
+            )),
+        )
+        .expect("fake tls cert/key accepted");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake ordering");
+    let addr = listener.local_addr().expect("fake ordering addr").to_string();
+    FakeTlsOrdering {
+        listener,
+        addr,
+        config: Arc::new(config),
+        pin: format!("peer={fp}"),
+    }
+}
 
 // ---------------- node process handling (kill on every exit path) ----------------
 
@@ -78,6 +155,7 @@ impl Kid {
         data_dir: &Path,
         gossip: Option<&str>,
         peer: Option<&str>,
+        pin: Option<&str>,
     ) -> PathBuf {
         let stdout_path = data_dir.join("node.out.log");
         let stderr_path = data_dir.join("node.err.log");
@@ -98,6 +176,11 @@ impl Kid {
         }
         if let Some(p) = peer {
             cmd.arg("--peer").arg(p);
+        }
+        if let Some(pin) = pin {
+            // TLS-only network: a dial without a pin is refused fail-closed,
+            // so every dialing follower carries its peer pin
+            cmd.arg("--pin").arg(pin);
         }
         // the rpc side always rides `:0` — the caller learns
         // the real address off the node's own listening line (bind precedes
@@ -130,37 +213,25 @@ impl Drop for Kid {
 // ---------------- rpc helpers ----------------
 
 /// One JSON-line rpc call: connect, write one line, read one line back.
+/// The RPC face is TLS-only under the mainnet identity, so the dial rides
+/// the shared pinned TLS helper (no half-close, no plaintext drain).
 fn rpc_raw(addr: &str, request: &str) -> Value {
-    let stream = TcpStream::connect(addr).unwrap_or_else(|e| panic!("connect node rpc: {e}"));
+    let mut stream = common::node_tls::dial(addr)
+        .unwrap_or_else(|e| panic!("connect node rpc: {e}"));
     stream
+        .sock
         .set_read_timeout(Some(Duration::from_secs(30)))
         .ok();
-    let mut stream = stream;
     stream
         .write_all(request.as_bytes())
         .expect("write rpc request");
     stream.write_all(b"\n").expect("write rpc newline");
     stream.flush().expect("flush rpc request");
-    let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader
         .read_line(&mut line)
         .unwrap_or_else(|e| panic!("read rpc response for {request}: {e}"));
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match reader.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     let line = line.trim();
     if line.is_empty() {
         panic!("empty rpc response for {request}");
@@ -258,19 +329,19 @@ fn take_varint_at(buf: &[u8], pos: &mut usize) -> u64 {
     }
 }
 
-fn write_frame(sock: &mut TcpStream, mtype: u8, payload: &[u8]) {
+fn write_frame<S: Write>(sock: &mut S, mtype: u8, payload: &[u8]) {
     sock.write_all(&frame(mtype, payload))
         .unwrap_or_else(|e| panic!("write frame mtype={mtype}: {e}"));
 }
 
-fn read_exact_n(stream: &mut TcpStream, n: usize) -> std::io::Result<Vec<u8>> {
+fn read_exact_n<S: Read>(stream: &mut S, n: usize) -> std::io::Result<Vec<u8>> {
     let mut buf = vec![0u8; n];
     stream.read_exact(&mut buf)?;
     Ok(buf)
 }
 
 /// Read one full framed message ([u32 LE len][ver][mtype][payload]).
-fn read_frame(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
+fn read_frame<S: Read>(stream: &mut S) -> std::io::Result<(u8, Vec<u8>)> {
     let hdr = read_exact_n(stream, 4)?;
     let len = u32::from_le_bytes(hdr.as_slice().try_into().expect("4-byte length")) as usize;
     let rest = read_exact_n(stream, len)?;
@@ -280,10 +351,8 @@ fn read_frame(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
     Ok((mtype, payload.to_vec()))
 }
 
-fn read_frame_expect(stream: &mut TcpStream, secs: u64, what: &str) -> (u8, Vec<u8>) {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(secs)))
-        .expect("set read timeout");
+fn read_frame_expect<S: GossipSession>(stream: &mut S, secs: u64, what: &str) -> (u8, Vec<u8>) {
+    stream.set_read_timeout_opt(Some(Duration::from_secs(secs)));
     match read_frame(stream) {
         Ok(f) => f,
         Err(e) => panic!("{what}: expected a frame within {secs}s, got io error: {e}"),
@@ -293,7 +362,7 @@ fn read_frame_expect(stream: &mut TcpStream, secs: u64, what: &str) -> (u8, Vec<
 /// Collect every frame arriving within the window. A quiet timeout ends the
 /// window (that is the "no reaction" outcome); a real socket failure other
 /// than a quiet timeout is a test failure.
-fn collect_frames(stream: &mut TcpStream, window: Duration) -> Vec<(u8, Vec<u8>)> {
+fn collect_frames<S: GossipSession>(stream: &mut S, window: Duration) -> Vec<(u8, Vec<u8>)> {
     let deadline = Instant::now() + window;
     let mut got = Vec::new();
     loop {
@@ -301,7 +370,7 @@ fn collect_frames(stream: &mut TcpStream, window: Duration) -> Vec<(u8, Vec<u8>)
         if left.is_zero() {
             return got;
         }
-        stream.set_read_timeout(Some(left)).expect("set read timeout");
+        stream.set_read_timeout_opt(Some(left));
         match read_frame(stream) {
             Ok(f) => got.push(f),
             Err(e) => match e.kind() {
@@ -313,16 +382,23 @@ fn collect_frames(stream: &mut TcpStream, window: Duration) -> Vec<(u8, Vec<u8>)
 }
 
 /// Read the socket until EOF; panic if the peer is STILL open after cap_secs
-/// (used where the node must have dropped a connection).
-fn wait_eof(mut stream: TcpStream, what: &str, cap_secs: u64) {
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+/// (used where the node must have dropped a connection). Under TLS a server
+/// drop surfaces as Ok(0) (close_notify) or the abrupt-EOF error family —
+/// both are the EOF face.
+fn wait_eof<S: GossipSession>(mut stream: S, what: &str, cap_secs: u64) {
+    stream.set_read_timeout_opt(Some(Duration::from_millis(300)));
     let deadline = Instant::now() + Duration::from_secs(cap_secs);
     let mut sink = [0u8; 4096];
     loop {
         match stream.read(&mut sink) {
             Ok(0) => return, // EOF: the node dropped the connection
             Ok(_) => {}
-            Err(_) => {}
+            Err(e) => match e.kind() {
+                std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::BrokenPipe => return,
+                _ => {}
+            },
         }
         if Instant::now() >= deadline {
             panic!("{what}: connection was NOT dropped within {cap_secs}s");
@@ -399,12 +475,13 @@ fn rpc_mine_one(addr: &str, height: u64, prev_hex: &str) -> String {
 
 // ---------------- gossip session helpers ----------------
 
-/// Connect to the ordering gossip port and complete the handshake (the node
+/// Connect to the ordering gossip port (pinned TLS 1.3 — the gossip plane is
+/// TLS-only under the mainnet identity) and complete the handshake (the node
 /// speaks first on inbound connections). Returns the live session socket.
-fn dial_ordering(gossip_addr: &str) -> TcpStream {
-    let mut sock = TcpStream::connect(gossip_addr).unwrap_or_else(|e| panic!("dial gossip: {e}"));
-    sock.set_read_timeout(Some(Duration::from_secs(10)))
-        .expect("session read timeout");
+fn dial_ordering(gossip_addr: &str) -> common::node_tls::Link {
+    let mut sock = common::node_tls::dial(gossip_addr)
+        .unwrap_or_else(|e| panic!("dial gossip: {e}"));
+    sock.set_read_timeout_opt(Some(Duration::from_secs(10)));
     let (mtype, payload) = read_frame_expect(&mut sock, 10, "node Hello");
     assert_eq!(mtype, MSG_HELLO, "first gossip frame from the node must be Hello");
     let (cid, ver, role) =
@@ -461,7 +538,7 @@ fn pipelined_handshake_hello_and_get_both_get_served() {
     // the node's own listening lines (bind precedes the print — the learn IS
     // the readiness). the gossip address has a real consumer below (the raw
     // pipelined dial), so it must be learned, not guessed.
-    let stdout = kid.spawn("ordering", &dir, Some("127.0.0.1:0"), None);
+    let stdout = kid.spawn("ordering", &dir, Some("127.0.0.1:0"), None, None);
     let rpc = common::wait_listening_port(
         &stdout,
         "node rpc listening on ",
@@ -472,16 +549,17 @@ fn pipelined_handshake_hello_and_get_both_get_served() {
         "gossip listening on ",
         &dir.join("node.err.log"),
     );
+    // both dialled faces are TLS-only (mainnet identity): pin the cert
+    common::node_tls::register(&dir, &[&rpc, &gossip]);
 
     // a real block so the pipelined GET has something true to answer with
     let anchor = genesis_anchor();
     let tip1 = rpc_mine_one(&rpc, 1, &anchor.1);
 
     // ONE write: our hello frame followed immediately by GET from=1
-    let mut sock =
-        TcpStream::connect(&gossip).unwrap_or_else(|e| panic!("dial gossip: {e}"));
-    sock.set_read_timeout(Some(Duration::from_secs(10)))
-        .expect("session read timeout");
+    let mut sock = common::node_tls::dial(&gossip)
+        .unwrap_or_else(|e| panic!("dial gossip: {e}"));
+    sock.set_read_timeout_opt(Some(Duration::from_secs(10)));
     let (mtype, _payload) = read_frame_expect(&mut sock, 10, "node Hello");
     assert_eq!(mtype, MSG_HELLO, "first gossip frame from the node must be Hello");
     let hello = frame(MSG_HELLO, &hello_encode(CHAIN_ID_TESTNET, PROTOCOL_VERSION, ROLE_FOLLOWER));
@@ -520,7 +598,7 @@ fn four_bad_hits_ban_the_peer_at_the_gossip_door() {
     let mut kid = Kid { node: None };
     // both ports ride `:0`; both addresses are learned off
     // the node's own listening lines (the gossip address is dialed below)
-    let stdout = kid.spawn("ordering", &dir, Some("127.0.0.1:0"), None);
+    let stdout = kid.spawn("ordering", &dir, Some("127.0.0.1:0"), None, None);
     let rpc = common::wait_listening_port(
         &stdout,
         "node rpc listening on ",
@@ -531,6 +609,7 @@ fn four_bad_hits_ban_the_peer_at_the_gossip_door() {
         "gossip listening on ",
         &dir.join("node.err.log"),
     );
+    common::node_tls::register(&dir, &[&rpc, &gossip]);
 
     // pre-ban: the gossip door answers a fresh peer with a real handshake
     let mut sock = dial_ordering(&gossip);
@@ -554,8 +633,10 @@ fn four_bad_hits_ban_the_peer_at_the_gossip_door() {
     );
 
     // the ban: a NEW connection from the same IP is refused at accept —
-    // the node never sends its Hello and closes the socket
-    let fresh = TcpStream::connect(&gossip).unwrap_or_else(|e| panic!("dial gossip (banned): {e}"));
+    // the node never sends its Hello and closes the socket (the refusal
+    // precedes the TLS wrap, so this probe stays a raw connect)
+    let fresh =
+        std::net::TcpStream::connect(&gossip).unwrap_or_else(|e| panic!("dial gossip (banned): {e}"));
     wait_eof(fresh, "banned peer must be dropped at accept", 5);
 
     // the refusal is at the gossip door only: the rpc face still answers
@@ -583,7 +664,7 @@ fn throttled_peer_keeps_pull_but_loses_push_and_status_shows_metrics() {
     let mut kid = Kid { node: None };
     // both ports ride `:0`; both addresses are learned off
     // the node's own listening lines (the gossip address is dialed below)
-    let stdout = kid.spawn("ordering", &dir, Some("127.0.0.1:0"), None);
+    let stdout = kid.spawn("ordering", &dir, Some("127.0.0.1:0"), None, None);
     let rpc = common::wait_listening_port(
         &stdout,
         "node rpc listening on ",
@@ -594,6 +675,7 @@ fn throttled_peer_keeps_pull_but_loses_push_and_status_shows_metrics() {
         "gossip listening on ",
         &dir.join("node.err.log"),
     );
+    common::node_tls::register(&dir, &[&rpc, &gossip]);
 
     let mut sock = dial_ordering(&gossip);
 
@@ -664,19 +746,20 @@ fn banned_uplink_is_not_reconnected_follower_side() {
     let _lock = common::FleetLock::acquire("banned_uplink_is_not_reconnected_follower_side");
     let dir = unique_temp_dir("uplinkban");
 
-    // the fake ordering the follower will dial. this
-    // TcpListener stays AS IS — the listener is held (never dropped before
-    // the address is consumed), so there is no reserve->drop->spawn window;
-    // the fake-endpoint `:0`-direct-bind is the settled shape here.
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake ordering");
-    let peer_addr = listener.local_addr().expect("fake ordering addr").to_string();
+    // the fake ordering the follower will dial: a held TLS listener with a
+    // fresh self-signed certificate (the listener is never dropped before the
+    // address is consumed, so there is no reserve->drop->spawn window). The
+    // follower dials TLS with `--pin peer=<fp>` — a pinless dial is refused
+    // fail-closed on the TLS-only network.
+    let fake = bind_fake_tls_ordering();
+    let peer_addr = fake.addr.clone();
 
     let mut kid = Kid { node: None };
     // the follower's rpc rides `:0` and the address is
     // learned off its own listening line; its own gossip listener has no
     // consumer, so it rides `:0` via the None branch; the learned
     // peer_addr above is the real dial target.
-    let stdout = kid.spawn("follower", &dir, None, Some(&peer_addr));
+    let stdout = kid.spawn("follower", &dir, None, Some(&peer_addr), Some(&fake.pin));
     // the learn IS the readiness gate; the follower's rpc address has no
     // consumer (the drill drives it through the fake ordering socket), so
     // it is intentionally discarded
@@ -688,11 +771,12 @@ fn banned_uplink_is_not_reconnected_follower_side() {
 
     let anchor = genesis_anchor();
 
-    // session 1: the follower dials us, handshake, announces the anchor tip
-    listener.set_nonblocking(true).expect("nonblocking accept");
+    // session 1: the follower dials us (TLS 1.3 first), handshake, announces
+    // the anchor tip
+    fake.listener.set_nonblocking(true).expect("nonblocking accept");
     let deadline = Instant::now() + Duration::from_secs(30);
-    let sock = loop {
-        match listener.accept() {
+    let accepted = loop {
+        match fake.listener.accept() {
             Ok((s, _)) => break s,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if Instant::now() >= deadline {
@@ -703,11 +787,33 @@ fn banned_uplink_is_not_reconnected_follower_side() {
             Err(e) => panic!("fake ordering accept: {e}"),
         }
     };
-    listener.set_nonblocking(false).ok();
-    sock.set_nonblocking(false).expect("accepted socket back to blocking");
-    sock.set_read_timeout(Some(Duration::from_secs(10)))
+    fake.listener.set_nonblocking(false).ok();
+    // WinSock accepted sockets inherit the listener's non-blocking mode; the
+    // scripted TLS handshake below must be plain blocking
+    accepted
+        .set_nonblocking(false)
+        .expect("accepted socket back to blocking");
+    let conn = rustls::ServerConnection::new(Arc::clone(&fake.config))
+        .expect("fake tls server conn");
+    let mut sock = rustls::StreamOwned::new(conn, accepted);
+    sock.sock
+        .set_read_timeout(Some(Duration::from_secs(10)))
         .expect("session read timeout");
-    let mut sock = sock;
+    {
+        let started = Instant::now();
+        while sock.conn.is_handshaking() {
+            if started.elapsed() > Duration::from_secs(30) {
+                panic!("fake tls handshake exceeded 30s");
+            }
+            let (rd, wr) = sock
+                .conn
+                .complete_io(&mut sock.sock)
+                .expect("fake tls handshake");
+            if rd == 0 && wr == 0 {
+                panic!("fake tls handshake stalled");
+            }
+        }
+    }
     let (mtype, _payload) = read_frame_expect(&mut sock, 10, "follower Hello");
     assert_eq!(mtype, MSG_HELLO, "first frame from the follower must be Hello");
     write_frame(&mut sock, MSG_HELLO, &hello_encode(CHAIN_ID_TESTNET, PROTOCOL_VERSION, ROLE_ORDERING));
@@ -768,11 +874,11 @@ fn banned_uplink_is_not_reconnected_follower_side() {
     // again: zero inbound accepts within the reconnect window (the ban gate
     // sits BEFORE TcpStream::connect)
     drop(sock);
-    listener.set_nonblocking(true).expect("nonblocking accept");
+    fake.listener.set_nonblocking(true).expect("nonblocking accept");
     let deadline = Instant::now() + RECONNECT_WINDOW;
     let mut attempts = 0usize;
     while Instant::now() < deadline {
-        match listener.accept() {
+        match fake.listener.accept() {
             Ok((_, _)) => attempts += 1,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(100));
@@ -803,7 +909,7 @@ fn gossip_listener_caps_concurrent_connections_per_address() {
     let mut kid = Kid { node: None };
     // both ports ride `:0`; both addresses are learned off
     // the node's own listening lines (the gossip address is dialed below)
-    let stdout = kid.spawn("ordering", &dir, Some("127.0.0.1:0"), None);
+    let stdout = kid.spawn("ordering", &dir, Some("127.0.0.1:0"), None, None);
     // the learn IS the readiness gate; this drill exercises only the gossip
     // face, so the rpc address is intentionally discarded
     let _rpc = common::wait_listening_port(
@@ -816,6 +922,7 @@ fn gossip_listener_caps_concurrent_connections_per_address() {
         "gossip listening on ",
         &dir.join("node.err.log"),
     );
+    common::node_tls::register(&dir, &[&gossip]);
 
     // four concurrent loopback sessions: complete handshakes, all served
     let mut socks = Vec::new();
@@ -823,8 +930,10 @@ fn gossip_listener_caps_concurrent_connections_per_address() {
         socks.push(dial_ordering(&gossip));
     }
     // the fifth concurrent connection from the same address: refused at
-    // accept — the node never sends its Hello and closes the socket
-    let fifth = TcpStream::connect(&gossip).expect("dial (expected to be refused)");
+    // accept — the node never sends its Hello and closes the socket (no TLS
+    // handshake is started either; the refusal precedes the transport wrap,
+    // so this probe stays a raw connect)
+    let fifth = std::net::TcpStream::connect(&gossip).expect("dial (expected to be refused)");
     wait_eof(fifth, "the 5th per-address connection must be refused at accept", 5);
 
     // the four live sessions are untouched: each still answers a GET

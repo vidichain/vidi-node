@@ -48,7 +48,6 @@ mod common;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -86,7 +85,10 @@ impl Kid {
     /// pair explicitly. Ordinary spawns pass "127.0.0.1:0" and learn the
     /// real address off the returned stdout path. gossip None rides `:0`
     /// directly (the follower spawns previously passed no --gossip at all).
-    fn spawn(&mut self, mode: &str, dir: &Path, rpc: &str, gossip: Option<&str>, peer: Option<&str>, tag: &str) -> (PathBuf, PathBuf) {
+    /// `pin` carries the peer's cert fingerprint (`--pin <host>=<sha16>`) for
+    /// follower spawns: the mainnet identity boots the gossip plane TLS-only
+    /// and a node refuses to dial an unpinned peer (fail-closed).
+    fn spawn(&mut self, mode: &str, dir: &Path, rpc: &str, gossip: Option<&str>, peer: Option<&str>, pin: Option<&str>, tag: &str) -> (PathBuf, PathBuf) {
         let stdout_path = dir.join(format!("{tag}-out.log"));
         let stderr_path = dir.join(format!("{tag}-err.log"));
         let out = std::fs::File::create(&stdout_path).expect("stdout log");
@@ -103,6 +105,7 @@ impl Kid {
             cmd.arg("--gossip").arg("127.0.0.1:0");
         }
         if let Some(p) = peer { cmd.arg("--peer").arg(p); }
+        if let Some(pin) = pin { cmd.arg("--pin").arg(pin); }
         cmd.env("TN_TEST_SKIP_GPU", "1");
         cmd.stdout(Stdio::from(out));
         cmd.stderr(Stdio::from(err));
@@ -127,58 +130,29 @@ impl Drop for Kid {
 
 
 fn rpc_raw(addr: &str, request: &str) -> Value {
-    let stream = TcpStream::connect(addr).expect("connect rpc");
-    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
-    let mut s = stream;
-    s.write_all(request.as_bytes()).expect("write");
-    s.write_all(b"\n").expect("newline");
-    s.flush().expect("flush");
-    let _ = s.shutdown(std::net::Shutdown::Write);
-    let mut r = BufReader::new(s);
+    // TLS-only rpc face (mainnet identity): pinned TLS 1.3 dial through the
+    // registered data dir. TLS has no half-close — no shutdown(Write) and no
+    // drain-to-EOF dance; the node closes when the stream drops.
+    let mut stream = common::node_tls::dial(addr).expect("connect rpc");
+    stream.sock.set_read_timeout(Some(Duration::from_secs(30))).ok();
+    stream.write_all(request.as_bytes()).expect("write");
+    stream.write_all(b"\n").expect("newline");
+    stream.flush().expect("flush");
+    let mut r = BufReader::new(stream);
     let mut line = String::new();
     r.read_line(&mut line).expect("read");
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match r.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     serde_json::from_str(line.trim()).expect("json")
 }
 
 fn tip_opt(addr: &str) -> Option<(u64, String)> {
-    let stream = TcpStream::connect(addr).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
-    let mut s = stream;
-    s.write_all(br#"{"tip":null}"#).ok()?;
-    s.write_all(b"\n").ok()?;
-    s.flush().ok()?;
-    let _ = s.shutdown(std::net::Shutdown::Write);
-    let mut r = BufReader::new(s);
+    let mut stream = common::node_tls::dial(addr).ok()?;
+    stream.sock.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    stream.write_all(br#"{"tip":null}"#).ok()?;
+    stream.write_all(b"\n").ok()?;
+    stream.flush().ok()?;
+    let mut r = BufReader::new(stream);
     let mut line = String::new();
     r.read_line(&mut line).ok()?;
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match r.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     let v: Value = serde_json::from_str(line.trim()).ok()?;
     let t = v.get("tip")?;
     Some((t.get("height")?.as_u64()?, t.get("hash")?.as_str()?.to_string()))
@@ -194,7 +168,7 @@ fn acct(addr: &str, a_hex: &str) -> Value {
 fn wait_port_closed(addr: &str) {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        if TcpStream::connect(addr).is_err() {
+        if common::node_tls::dial(addr).is_err() {
             return;
         }
         if Instant::now() >= deadline {
@@ -202,6 +176,30 @@ fn wait_port_closed(addr: &str) {
         }
         std::thread::sleep(Duration::from_millis(150));
     }
+}
+
+/// Generate the ORDERING node's TLS pair BEFORE any node boots, returning the
+/// cert fingerprint pin value. The mainnet identity boots the gossip plane
+/// TLS-only and a node refuses to dial an unpinned peer, but this drill's
+/// FOLLOWER SPAWNS FIRST (phase 0) — the ordering does not exist yet, so the
+/// pin cannot be read off a running node's cert. Pre-writing the exact pair
+/// the node's own server face would generate (same rcgen shape: ECDSA P-256,
+/// "vidi-peer" SAN, wide validity — the pin model never consults time) into
+/// dir_ord makes the fingerprint known upfront; the node loads the persisted
+/// pair unchanged (tls-cert.der/tls-key.der).
+fn pregen_ordering_tls(dir_ord: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let key_pair = rcgen::KeyPair::generate().expect("tls keygen");
+    let mut params = rcgen::CertificateParams::new(vec!["vidi-peer".to_string()])
+        .expect("cert params");
+    params.not_before = rcgen::date_time_ymd(2026, 1, 1);
+    params.not_after = rcgen::date_time_ymd(2036, 1, 1);
+    let cert = params.self_signed(&key_pair).expect("self-sign");
+    let cert_der = cert.der().as_ref().to_vec();
+    let key_der = key_pair.serialize_der();
+    std::fs::write(dir_ord.join("tls-cert.der"), &cert_der).expect("write tls-cert.der");
+    std::fs::write(dir_ord.join("tls-key.der"), &key_der).expect("write tls-key.der");
+    format!("vidi-peer={}", format!("{:x}", Sha256::digest(&cert_der))[..16].to_string())
 }
 
 fn to_hex(b: &[u8]) -> String {
@@ -428,6 +426,10 @@ fn soak(role_rotation: u32) {
     for d in [&dir_ord, &dir_fol, &dir_rep] {
         std::fs::create_dir_all(d).expect("node dir");
     }
+    // the ordering's TLS pair pre-exists (see pregen_ordering_tls): every
+    // follower in this drill dials the ordering unpinned-refusal-free via
+    // this pin, including the phase-0 follower that boots BEFORE the ordering
+    let ord_pin = pregen_ordering_tls(&dir_ord);
 
     // PRE-KNOWN PEER ADDRESS exemption: gossip_o keeps its
     // HELD reservation — the FOLLOWER spawns FIRST (phase 0) with --peer
@@ -447,13 +449,15 @@ fn soak(role_rotation: u32) {
     // ---- phase 0: follower first (degraded 20), ordering overrides ----
     let mut fol = Kid::default();
     let (fol_out1, fol_err1) =
-        fol.spawn("follower", &dir_fol, "127.0.0.1:0", None, Some(&gossip_o), "fol-1");
+        fol.spawn("follower", &dir_fol, "127.0.0.1:0", None, Some(&gossip_o), Some(&ord_pin), "fol-1");
     let rpc_f = common::wait_listening_port_within(
         &fol_out1,
         "node rpc listening on ",
         &fol_err1,
         300,
     );
+    // TLS-only rpc face: pin the follower's data dir under its learned port
+    common::node_tls::register(&dir_fol, &[&rpc_f]);
     let anchor = genesis_anchor().expect("anchor");
     let mut prev = anchor;
     let mut ts = now_unix();
@@ -506,13 +510,14 @@ fn soak(role_rotation: u32) {
     // kept minimal.
     drop(guard_gos_o);
     let (ord_out1, ord_err1) =
-        ord.spawn("ordering", &dir_ord, "127.0.0.1:0", Some(&gossip_o), None, "ord-1");
+        ord.spawn("ordering", &dir_ord, "127.0.0.1:0", Some(&gossip_o), None, None, "ord-1");
     let rpc_o = common::wait_listening_port_within(
         &ord_out1,
         "node rpc listening on ",
         &ord_err1,
         300,
     );
+    common::node_tls::register(&dir_ord, &[&rpc_o]);
     ts += 2;
     let params = AssembleParams {
         height: 1,
@@ -660,13 +665,14 @@ fn soak(role_rotation: u32) {
             // PLAIN class: fresh `:0` on both ports, rpc learned below; the
             // follower re-role and later re-roles likewise relearn fresh.
             let (rep_out1, rep_err1) =
-                rep.spawn("ordering", &dir_rep, "127.0.0.1:0", None, None, "rep-install");
+                rep.spawn("ordering", &dir_rep, "127.0.0.1:0", None, None, None, "rep-install");
             rpc_r = common::wait_listening_port_within(
                 &rep_out1,
                 "node rpc listening on ",
                 &rep_err1,
                 300,
             );
+            common::node_tls::register(&dir_rep, &[&rpc_r]);
             let applied = rpc_raw(
                 &rpc_r,
                 &format!(
@@ -681,15 +687,17 @@ fn soak(role_rotation: u32) {
             rep.kill();
             // the follower re-role is the PLAIN class —
             // fresh `:0` rpc, relearned (no external peer points at the
-            // replica's rpc); --peer is the ordering's pre-known gossip.
+            // replica's rpc); --peer is the ordering's pre-known gossip and
+            // --pin the pre-generated ordering cert fingerprint.
             let (rep_out2, rep_err2) =
-                rep.spawn("follower", &dir_rep, "127.0.0.1:0", None, Some(&gossip_o), "rep-follow");
+                rep.spawn("follower", &dir_rep, "127.0.0.1:0", None, Some(&gossip_o), Some(&ord_pin), "rep-follow");
             rpc_r = common::wait_listening_port_within(
                 &rep_out2,
                 "node rpc listening on ",
                 &rep_err2,
                 300,
             );
+            common::node_tls::register(&dir_rep, &[&rpc_r]);
             replica_joined = true;
             println!("soak{}: replica installed at h=100 and catching up", role_rotation);
         }
@@ -766,13 +774,14 @@ fn soak(role_rotation: u32) {
     // peer points at the follower's rpc, so it takes a fresh `:0` and
     // relearns (shadow, no pin); --peer stays the pre-known gossip address.
     fol.kill();
-    fol.spawn("follower", &dir_fol, "127.0.0.1:0", None, Some(&gossip_o), "fol-2");
+    fol.spawn("follower", &dir_fol, "127.0.0.1:0", None, Some(&gossip_o), Some(&ord_pin), "fol-2");
     let rpc_f = common::wait_listening_port_within(
         &dir_fol.join("fol-2-out.log"),
         "node rpc listening on ",
         &dir_fol.join("fol-2-err.log"),
         300,
     );
+    common::node_tls::register(&dir_fol, &[&rpc_f]);
     let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         match tip_opt(&rpc_f) {
@@ -795,7 +804,7 @@ fn soak(role_rotation: u32) {
     // equal the pair.
     ord.kill();
     wait_port_closed(&rpc_o);
-    ord.spawn("ordering", &dir_ord, &rpc_o, Some(&gossip_o), None, "ord-2");
+    ord.spawn("ordering", &dir_ord, &rpc_o, Some(&gossip_o), None, None, "ord-2");
     let rpc_o2 = common::wait_listening_port_within(
         &dir_ord.join("ord-2-out.log"),
         "node rpc listening on ",
@@ -806,6 +815,8 @@ fn soak(role_rotation: u32) {
         rpc_o2, rpc_o,
         "the same-port restart must rebind the learned rpc address"
     );
+    // same ports, same data dir: registration and pinned cert carry over
+    common::node_tls::register(&dir_ord, &[&rpc_o]);
     let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         match tip_opt(&rpc_o) {

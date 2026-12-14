@@ -66,7 +66,7 @@ cargo build -p tnet-node --bin vidid-genesis
 TN_TEST_SKIP_GPU=1 vidid-genesis --mode solo --data <dir> --rpc 127.0.0.1:9211
 ```
 
-Banner ohlási identitu siete, kotvu genesis (`anchor=7b222f342bdc5cef`) a riadok počúvania RPC — ten posledný riadok je kontrola živosti. `--selftest --mode solo` prebehne štartovací samotest (`anchor OK`) a skončí. Pre mesh viacerých uzlov spustite ordering uzol a pripojte k nemu nasledovníkov cez `--peer` (pozri `--gossip` nižšie) — ten istý štartovací riadok, ktorý používajú quickstarty [`vidi-wallet`](https://github.com/vidichain/vidi-wallet) a [`vidi-sdk`](https://github.com/vidichain/vidi-sdk). Tabuľky príznakov a premenných prostredia nižšie sú úplný prevádzkový povrch.
+Banner ohlási identitu siete, kotvu genesis (`anchor=6eb7f8a6602e234e`) a riadok počúvania RPC — ten posledný riadok je kontrola živosti. `--selftest --mode solo` prebehne štartovací samotest (`anchor OK`) a skončí. Pre mesh viacerých uzlov spustite ordering uzol a pripojte k nemu nasledovníkov cez `--peer` (pozri `--gossip` nižšie) — ten istý štartovací riadok, ktorý používajú quickstarty [`vidi-wallet`](https://github.com/vidichain/vidi-wallet) a [`vidi-sdk`](https://github.com/vidichain/vidi-sdk). Tabuľky príznakov a premenných prostredia nižšie sú úplný prevádzkový povrch.
 
 ## 6. Prevádzka uzla (vidid-genesis)
 

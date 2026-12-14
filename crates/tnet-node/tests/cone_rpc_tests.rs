@@ -15,7 +15,6 @@ mod common;
 
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -74,36 +73,25 @@ impl Drop for Kid {
 }
 
 fn rpc_raw(addr: &str, request: &str) -> Value {
-    let stream = TcpStream::connect(addr).unwrap_or_else(|e| panic!("connect node rpc: {e}"));
+    // TLS-only rpc face (mainnet identity): pinned TLS 1.3 dial through the
+    // registered data dir. TLS has no half-close — no shutdown(Write) and no
+    // drain-to-EOF dance; the node closes when the stream drops.
+    let mut stream = common::node_tls::dial(addr)
+        .unwrap_or_else(|e| panic!("connect node rpc: {e}"));
     stream
+        .sock
         .set_read_timeout(Some(Duration::from_secs(30)))
         .ok();
-    let mut stream = stream;
     stream
         .write_all(request.as_bytes())
         .expect("write rpc request");
     stream.write_all(b"\n").expect("write rpc newline");
     stream.flush().expect("flush rpc request");
-    let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader
         .read_line(&mut line)
         .unwrap_or_else(|e| panic!("read rpc response for {request}: {e}"));
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match reader.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     let line = line.trim();
     if line.is_empty() {
         panic!("empty rpc response for {request}");
@@ -194,6 +182,8 @@ fn cone_prove_then_statefree_verify_drill() {
         "node rpc listening on ",
         &dir_a.join("node.err.log"),
     );
+    // TLS-only rpc face: pin the source node's data dir under its learned port
+    common::node_tls::register(&dir_a, &[&addr_a]);
 
     // mine to the h=50 checkpoint (the miner accumulates escrow entries)
     let mut prev_ts = 0u64;
@@ -286,6 +276,8 @@ fn cone_prove_then_statefree_verify_drill() {
         "node rpc listening on ",
         &dir_v.join("node.err.log"),
     );
+    // and the state-free verifier node under its own learned port
+    common::node_tls::register(&dir_v, &[&addr_v]);
     let far = rpc_raw(&addr_v, &vreq(&root, &c["proofs"]));
     assert_eq!(
         far.pointer("/cone/verified").and_then(Value::as_bool),

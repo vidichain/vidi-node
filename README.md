@@ -104,7 +104,7 @@ TN_TEST_SKIP_GPU=1 vidid-genesis --mode solo --data <dir> --rpc 127.0.0.1:9211
 ```
 
 The banner announces the network identity, the genesis anchor
-(`anchor=7b222f342bdc5cef`), and the RPC listen line — that last line is the
+(`anchor=6eb7f8a6602e234e`), and the RPC listen line — that last line is the
 liveness check. `--selftest --mode solo` runs the boot-time self-test
 (`anchor OK`) and exits. For a multi-node mesh, boot an ordering node and
 join followers to it with `--peer` (see `--gossip` below) — the same boot

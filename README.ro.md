@@ -66,7 +66,7 @@ cargo build -p tnet-node --bin vidid-genesis
 TN_TEST_SKIP_GPU=1 vidid-genesis --mode solo --data <dir> --rpc 127.0.0.1:9211
 ```
 
-Bannerul anunță identitatea rețelei, ancora genesis (`anchor=7b222f342bdc5cef`) și linia de ascultare RPC — ultima linie este verificarea de viață. `--selftest --mode solo` rulează auto-testul de pornire (`anchor OK`) și iese. Pentru un mesh multi-nod, porniți un nod de ordering și alăturați-i urmăritori cu `--peer` (vezi `--gossip` mai jos) — aceeași linie de pornire pe care o folosesc quickstart-urile [`vidi-wallet`](https://github.com/vidichain/vidi-wallet) și [`vidi-sdk`](https://github.com/vidichain/vidi-sdk). Tabelele de flag-uri și variabile de mediu de mai jos sunt întreaga suprafață de operare.
+Bannerul anunță identitatea rețelei, ancora genesis (`anchor=6eb7f8a6602e234e`) și linia de ascultare RPC — ultima linie este verificarea de viață. `--selftest --mode solo` rulează auto-testul de pornire (`anchor OK`) și iese. Pentru un mesh multi-nod, porniți un nod de ordering și alăturați-i urmăritori cu `--peer` (vezi `--gossip` mai jos) — aceeași linie de pornire pe care o folosesc quickstart-urile [`vidi-wallet`](https://github.com/vidichain/vidi-wallet) și [`vidi-sdk`](https://github.com/vidichain/vidi-sdk). Tabelele de flag-uri și variabile de mediu de mai jos sunt întreaga suprafață de operare.
 
 ## 6. Operarea nodului (vidid-genesis)
 

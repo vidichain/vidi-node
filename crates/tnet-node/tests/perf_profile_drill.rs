@@ -35,7 +35,6 @@ mod common;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -59,7 +58,10 @@ impl Kid {
     /// address off the returned stdout path (bind precedes the print — the
     /// learn IS the readiness); gossip None rides `:0` directly, Some passes
     /// the LEARNED ordering gossip through (it is rep-follow's peer target).
-    fn spawn(dir: &Path, gossip: Option<&str>, peer: Option<&str>, tag: &str) -> (Kid, PathBuf) {
+    /// `pin` carries the peer's cert fingerprint (`--pin <host>=<sha16>`) for
+    /// follower spawns: the mainnet identity boots the gossip plane TLS-only
+    /// and a node refuses to dial an unpinned peer (fail-closed).
+    fn spawn(dir: &Path, gossip: Option<&str>, peer: Option<&str>, pin: Option<&str>, tag: &str) -> (Kid, PathBuf) {
         let stdout_path = dir.join(format!("{tag}-stdout.log"));
         let out = std::fs::File::create(&stdout_path).expect("log");
         let err = std::fs::File::create(dir.join(format!("{tag}-stderr.log"))).expect("log");
@@ -81,6 +83,9 @@ impl Kid {
         }
         if let Some(p) = peer {
             cmd.arg("--peer").arg(p);
+        }
+        if let Some(pin) = pin {
+            cmd.arg("--pin").arg(pin);
         }
         cmd.env("TN_TEST_SKIP_GPU", "1");
         cmd.stdout(Stdio::from(out));
@@ -108,58 +113,29 @@ impl Drop for Kid {
 }
 
 fn rpc_raw(addr: &str, request: &str) -> Value {
-    let stream = TcpStream::connect(addr).expect("connect rpc");
-    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
-    let mut stream = stream;
+    // TLS-only rpc face (mainnet identity): pinned TLS 1.3 dial through the
+    // registered data dir. TLS has no half-close — no shutdown(Write) and no
+    // drain-to-EOF dance; the node closes when the stream drops.
+    let mut stream = common::node_tls::dial(addr).expect("connect rpc");
+    stream.sock.set_read_timeout(Some(Duration::from_secs(30))).ok();
     stream.write_all(request.as_bytes()).expect("write");
     stream.write_all(b"\n").expect("newline");
     stream.flush().expect("flush");
-    let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).expect("read");
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match reader.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     serde_json::from_str(line.trim()).expect("json")
 }
 
 fn tip_height_opt(addr: &str) -> Option<u64> {
-    let stream = TcpStream::connect(addr).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
-    let mut s = stream;
-    s.write_all(br#"{"tip":null}"#).ok()?;
-    s.write_all(b"\n").ok()?;
-    s.flush().ok()?;
-    let _ = s.shutdown(std::net::Shutdown::Write);
-    let mut r = BufReader::new(s);
+    let mut stream = common::node_tls::dial(addr).ok()?;
+    stream.sock.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    stream.write_all(br#"{"tip":null}"#).ok()?;
+    stream.write_all(b"\n").ok()?;
+    stream.flush().ok()?;
+    let mut r = BufReader::new(stream);
     let mut line = String::new();
     r.read_line(&mut line).ok()?;
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match r.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     let v: Value = serde_json::from_str(line.trim()).ok()?;
     v.pointer("/tip/height")?.as_u64()
 }
@@ -171,6 +147,15 @@ fn to_hex(b: &[u8]) -> String {
 fn hex32(s: &str) -> [u8; 32] {
     let b = tx::hex_to_bytes(s).expect("hex");
     <[u8; 32]>::try_from(b.as_slice()).expect("32B")
+}
+
+/// sha256[:16] of a node's tls-cert.der — the value a `--pin` consumer pins
+/// (the mainnet identity boots the gossip plane TLS-only and a node refuses
+/// to dial an unpinned peer, fail-closed).
+fn peer_pin_of(dir: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let cert = std::fs::read(dir.join("tls-cert.der")).expect("peer tls-cert.der");
+    format!("{:x}", Sha256::digest(&cert))[..16].to_string()
 }
 
 /// One template -> assemble -> hit cycle; returns the elapsed of the WHOLE
@@ -276,7 +261,7 @@ fn perf_profile_fleet_lifecycle() {
         let mut prev_ts: u64 = 0;
         let mut hashes: BTreeMap<u64, [u8; 32]> = BTreeMap::new();
 
-        let (mut ord, stdout_ord) = Kid::spawn(&dir_ord, Some("127.0.0.1:0"), None, "ord");
+        let (mut ord, stdout_ord) = Kid::spawn(&dir_ord, Some("127.0.0.1:0"), None, None, "ord");
         let rpc = common::wait_listening_port(
             &stdout_ord,
             "node rpc listening on ",
@@ -287,6 +272,11 @@ fn perf_profile_fleet_lifecycle() {
             "gossip listening on ",
             &dir_ord.join("ord-stderr.log"),
         );
+        // TLS-only faces: pin the ordering's data dir under both learned
+        // ports (rpc is dialed below; the gossip port is rep-follow's peer
+        // target once the follower's uplink dials it)
+        common::node_tls::register(&dir_ord, &[&rpc, &gossip]);
+        let order_pin = format!("vidi-peer={}", peer_pin_of(&dir_ord));
 
         // mine h=1..=60, per-block timing
         for h in 1..=60u64 {
@@ -316,12 +306,13 @@ fn perf_profile_fleet_lifecycle() {
         // replica apply
         // the replica's rpc rides `:0` and is learned; its
         // gossip has no consumer and rides `:0` via None
-        let (mut rep, stdout_ri) = Kid::spawn(&dir_rep, None, None, "rep-install");
+        let (mut rep, stdout_ri) = Kid::spawn(&dir_rep, None, None, None, "rep-install");
         let rpc_r = common::wait_listening_port(
             &stdout_ri,
             "node rpc listening on ",
             &dir_rep.join("rep-install-stderr.log"),
         );
+        common::node_tls::register(&dir_rep, &[&rpc_r]);
         let t0 = Instant::now();
         let applied = rpc_raw(
             &rpc_r,
@@ -340,13 +331,16 @@ fn perf_profile_fleet_lifecycle() {
         rep.kill();
         let t0 = Instant::now();
         // second spawn on the same data dir — a fresh `:0`
-        // rpc, learned anew; --peer is the ordering's LEARNED gossip
-        let (mut rep, stdout_rf) = Kid::spawn(&dir_rep, None, Some(&gossip), "rep-follow");
+        // rpc, learned anew; --peer is the ordering's LEARNED gossip and
+        // --pin the ordering's cert fingerprint (TLS-only gossip: a node
+        // refuses to dial an unpinned peer)
+        let (mut rep, stdout_rf) = Kid::spawn(&dir_rep, None, Some(&gossip), Some(&order_pin), "rep-follow");
         let rpc_r = common::wait_listening_port(
             &stdout_rf,
             "node rpc listening on ",
             &dir_rep.join("rep-follow-stderr.log"),
         );
+        common::node_tls::register(&dir_rep, &[&rpc_r]);
         let deadline = t0 + Duration::from_secs(60);
         loop {
             if tip_height_opt(&rpc_r).is_some_and(|h| h >= 60) {
@@ -374,12 +368,14 @@ fn perf_profile_fleet_lifecycle() {
         // is ALREADY DEAD here (killed after catch-up), so no gossip consumer
         // remains: fresh `:0` on both ports, rpc relearned (learning =
         // readiness), no same-port pin needed
-        let (mut ord, stdout_or) = Kid::spawn(&dir_ord, Some("127.0.0.1:0"), None, "ord-restart");
+        let (mut ord, stdout_or) = Kid::spawn(&dir_ord, Some("127.0.0.1:0"), None, None, "ord-restart");
         let rpc = common::wait_listening_port(
             &stdout_or,
             "node rpc listening on ",
             &dir_ord.join("ord-restart-stderr.log"),
         );
+        // fresh `:0` rpc on the restarted node — relearned and re-registered
+        common::node_tls::register(&dir_ord, &[&rpc]);
         loop {
             if tip_height_opt(&rpc).is_some_and(|h| h >= pre_h) {
                 break;

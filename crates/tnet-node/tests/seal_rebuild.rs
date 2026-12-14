@@ -96,37 +96,23 @@ impl Drop for ChildGuard {
 }
 
 fn rpc_call(addr: &str, body: &str) -> Result<Value, String> {
-    let stream = TcpStream::connect(addr).map_err(|e| format!("rpc connect {addr}: {e}"))?;
+    // TLS-only RPC face (mainnet identity): pinned TLS 1.3 dial via the
+    // registered data dir; no half-close on TLS, so no plaintext drain.
+    let mut stream =
+        common::node_tls::dial(addr).map_err(|e| format!("rpc connect {addr}: {e}"))?;
     stream
+        .sock
         .set_read_timeout(Some(Duration::from_secs(10)))
         .map_err(|e| format!("rpc {addr}: timeout: {e}"))?;
-    let mut writer = stream
-        .try_clone()
-        .map_err(|e| format!("rpc {addr}: try_clone: {e}"))?;
-    writeln!(writer, "{body}").map_err(|e| format!("rpc {addr}: send: {e}"))?;
-    writer
+    writeln!(stream, "{body}").map_err(|e| format!("rpc {addr}: send: {e}"))?;
+    stream
         .flush()
         .map_err(|e| format!("rpc {addr}: flush: {e}"))?;
-    let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     let n = reader
         .read_line(&mut line)
         .map_err(|e| format!("rpc {addr}: read: {e}"))?;
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match reader.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     if n == 0 {
         return Err(format!("rpc {addr}: closed without a response"));
     }
@@ -215,6 +201,7 @@ fn sreb_mine_and_block_verbs_roundtrip() {
         "node rpc listening on ",
         &dir.join("ordering-stderr.log"),
     );
+    common::node_tls::register(&dir, &[&rpc]);
 
     // six blocks, alternating miners: A=even heights, B=odd heights
     let a = miner_addr(0xA1);

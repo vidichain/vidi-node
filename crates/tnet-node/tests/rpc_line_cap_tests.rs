@@ -22,7 +22,6 @@
 mod common;
 
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -82,33 +81,22 @@ impl Drop for Kid {
 }
 
 /// One JSON-line call; returns the parsed reply (empty/EOF panics with the
-/// label).
+/// label). The RPC face is TLS-only under the mainnet identity, so every
+/// dial rides the shared pinned TLS helper.
 fn rpc_raw(addr: &str, request: &str, label: &str) -> serde_json::Value {
-    let stream = TcpStream::connect(addr).expect("connect");
-    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
-    let mut s = stream;
+    let mut s = common::node_tls::dial(addr)
+        .unwrap_or_else(|e| panic!("{label}: connect: {e}"));
+    s.sock.set_read_timeout(Some(Duration::from_secs(30))).ok();
     s.write_all(request.as_bytes()).expect("write");
     s.write_all(b"\n").expect("newline");
     s.flush().expect("flush");
-    let _ = s.shutdown(std::net::Shutdown::Write);
+    // TLS has no half-close: the node closes once the stream drops, so the
+    // plaintext drain-to-EOF dance is gone (the pinned TLS dial never
+    // shuts down its write side).
     let mut r = BufReader::new(s);
     let mut line = String::new();
     r.read_line(&mut line)
         .unwrap_or_else(|e| panic!("{label}: read failed: {e}"));
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match r.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     if line.trim().is_empty() {
         panic!("{label}: no answer (EOF)");
     }
@@ -135,6 +123,9 @@ fn rpc_line_cap_bounds_the_read_and_keeps_the_boundary() {
         "node rpc listening on ",
         &dir.join("ord.err.log"),
     );
+    // the RPC face is TLS-only (mainnet identity): pin the node's data-dir
+    // cert under the dialled address
+    common::node_tls::register(&dir, &[&rpc]);
 
     // ---- probe 1: a line of EXACTLY the cap (with newline) still answers ----
     // payload `{"status":null,"pad":"<a's>"}` with enough a's that payload +
@@ -152,36 +143,25 @@ fn rpc_line_cap_bounds_the_read_and_keeps_the_boundary() {
 
     // ---- probe 2: one byte past the boundary is dropped (EOF, no answer) ----
     let over = format!("{line}x"); // exactly one byte longer than the passing line
-    let stream = TcpStream::connect(&rpc).expect("connect");
-    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
+    let stream = common::node_tls::dial(&rpc).expect("connect (over-cap probe)");
+    stream.sock.set_read_timeout(Some(Duration::from_secs(30))).ok();
     let mut s = stream;
     s.write_all(over.as_bytes()).expect("write over");
     s.write_all(b"\n").expect("newline");
     s.flush().expect("flush");
-    let _ = s.shutdown(std::net::Shutdown::Write);
+    // TLS has no half-close — the drop verdict is the server closing first
     let mut r = BufReader::new(s);
     let mut reply = String::new();
-    let n = r.read_line(&mut reply).expect("read over-cap reply");
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match r.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
+    // a server-side drop surfaces as Ok(0) (close_notify) or an abrupt-EOF
+    // error; both mean "closed with no answer"
+    let n = r.read_line(&mut reply).unwrap_or(0);
     assert_eq!(n, 0, "an over-cap line must be dropped with no answer: {reply}");
     println!("rpccap: probe 2 ok — cap+1 line dropped (EOF, no answer)");
 
     // ---- probe 3: a newline-less stream far past the cap is cut off ----
-    let stream = TcpStream::connect(&rpc).expect("connect");
-    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
+    let stream = common::node_tls::dial(&rpc).expect("connect (newline-less probe)");
+    stream.sock.set_read_timeout(Some(Duration::from_secs(30))).ok();
+    stream.sock.set_write_timeout(Some(Duration::from_secs(30))).ok();
     let mut s = stream;
     let chunk = vec![b'a'; 64 * 1024];
     let total_chunks = 64usize; // 4 MiB offered
@@ -190,6 +170,8 @@ fn rpc_line_cap_bounds_the_read_and_keeps_the_boundary() {
     // stream without a single newline; the server stops reading at cap+1 and
     // drops the connection, which surfaces as a write error WELL before the
     // full 4 MiB — an unbounded reader would have swallowed every chunk.
+    // (Through TLS the plaintext still queues into the session; the
+    // server-side drop kills the socket and the next flush errors.)
     for _ in 0..total_chunks {
         if s.write_all(&chunk).is_err() {
             broken_early = true;

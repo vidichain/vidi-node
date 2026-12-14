@@ -8,12 +8,16 @@
 //! Every face spawns the REAL binary; node-side TLS behavior is judged from
 //! logs, files and wire behavior — no TLS library on the test side is needed
 //! for these faces (the module unit tests cover the crypto core in-process).
+//! Since the network identity flipped to vidi/mainnet, TLS is the DEFAULT on
+//! every plane (the --tls flag is now redundant but still accepted), and
+//! pin enforcement without pins is RefuseDial (fail-closed) instead of the
+//! testnet transition WarnAllow.
 //!
 //! Faces:
 //!   1. KAT + receipt: first boot generates tls-cert.der/tls-key.der (0600
 //!      class on unix), the startup line names the fingerprint, a restart
 //!      reloads the SAME fingerprint byte-for-byte, and enforcement reads
-//!      WarnAllow (no pins, testnet).
+//!      RefuseDial (no pins on a TLS-only network).
 //!   2. Downgrade drop: plaintext bytes punched at a TLS-only gossip port
 //!      die as a typed TLS handshake error with the no-fallback verdict —
 //!      the connection drops and the node stays alive (S7/D-e1).
@@ -173,8 +177,9 @@ fn tls_cert_kat_and_restart_fingerprint_stability() {
     );
     assert!(receipt.contains("pins=0"), "no pins configured: {receipt}");
     assert!(
-        receipt.contains("WarnAllow"),
-        "testnet transition window enforcement: {receipt}"
+        receipt.contains("RefuseDial"),
+        "TLS-only network (mainnet identity) with no pins must refuse to dial, \
+         not the testnet WarnAllow transition: {receipt}"
     );
     node.assert_alive("kat first boot");
     drop(node); // stop; restart on the SAME data dir

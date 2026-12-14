@@ -66,7 +66,7 @@ cargo build -p tnet-node --bin vidid-genesis
 TN_TEST_SKIP_GPU=1 vidid-genesis --mode solo --data <dir> --rpc 127.0.0.1:9211
 ```
 
-La bannière annonce l'identité du réseau, l'ancre de genesis (`anchor=7b222f342bdc5cef`) et la ligne d'écoute RPC — cette dernière ligne est le contrôle de vivacité. `--selftest --mode solo` exécute l'auto-test au démarrage (`anchor OK`) et sort. Pour un maillage multi-nœuds, démarrez un nœud ordering et joignez-lui des followers avec `--peer` (voir `--gossip` plus bas) — la même ligne de démarrage qu'utilisent les démarrages rapides de [`vidi-wallet`](https://github.com/vidichain/vidi-wallet) et [`vidi-sdk`](https://github.com/vidichain/vidi-sdk). Les tables des drapeaux et des variables d'environnement plus bas sont toute la surface d'exploitation.
+La bannière annonce l'identité du réseau, l'ancre de genesis (`anchor=6eb7f8a6602e234e`) et la ligne d'écoute RPC — cette dernière ligne est le contrôle de vivacité. `--selftest --mode solo` exécute l'auto-test au démarrage (`anchor OK`) et sort. Pour un maillage multi-nœuds, démarrez un nœud ordering et joignez-lui des followers avec `--peer` (voir `--gossip` plus bas) — la même ligne de démarrage qu'utilisent les démarrages rapides de [`vidi-wallet`](https://github.com/vidichain/vidi-wallet) et [`vidi-sdk`](https://github.com/vidichain/vidi-sdk). Les tables des drapeaux et des variables d'environnement plus bas sont toute la surface d'exploitation.
 
 ## 6. Exploiter le nœud (vidid-genesis)
 

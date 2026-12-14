@@ -104,7 +104,7 @@ cargo build -p tnet-node --bin vidid-genesis
 TN_TEST_SKIP_GPU=1 vidid-genesis --mode solo --data <dir> --rpc 127.0.0.1:9211
 ```
 
-バナーはネットワーク ID、ジェネシスアンカー（`anchor=7b222f342bdc5cef`）、RPC
+バナーはネットワーク ID、ジェネシスアンカー（`anchor=6eb7f8a6602e234e`）、RPC
 リッスン行を告げます — 最後の行が生存確認です。`--selftest --mode solo` は起動時
 セルフテスト（`anchor OK`）を実行して終了します。マルチノードのメッシュを組むには、
 オーダリングノードを起動し、`--peer` でフォロワーをそこに参加させます（下記の

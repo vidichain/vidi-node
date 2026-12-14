@@ -76,7 +76,6 @@ mod snapshot;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -174,58 +173,29 @@ impl Drop for Kid {
 // ---------------- rpc / timing helpers (perf-drill pattern) ----------------
 
 fn rpc_raw(addr: &str, request: &str) -> Value {
-    let stream = TcpStream::connect(addr).expect("connect rpc");
-    stream.set_read_timeout(Some(Duration::from_secs(120))).ok();
-    let mut stream = stream;
+    // TLS-only rpc face (mainnet identity): pinned TLS 1.3 dial through the
+    // registered data dir. TLS has no half-close — no shutdown(Write) and no
+    // drain-to-EOF dance; the node closes when the stream drops.
+    let mut stream = common::node_tls::dial(addr).expect("connect rpc");
+    stream.sock.set_read_timeout(Some(Duration::from_secs(120))).ok();
     stream.write_all(request.as_bytes()).expect("write rpc");
     stream.write_all(b"\n").expect("write rpc newline");
     stream.flush().expect("flush rpc");
-    let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).expect("read rpc response");
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match reader.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     serde_json::from_str(line.trim()).expect("rpc json")
 }
 
 fn tip_height_opt(addr: &str) -> Option<u64> {
-    let stream = TcpStream::connect(addr).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
-    let mut s = stream;
-    s.write_all(br#"{"tip":null}"#).ok()?;
-    s.write_all(b"\n").ok()?;
-    s.flush().ok()?;
-    let _ = s.shutdown(std::net::Shutdown::Write);
-    let mut r = BufReader::new(s);
+    let mut stream = common::node_tls::dial(addr).ok()?;
+    stream.sock.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    stream.write_all(br#"{"tip":null}"#).ok()?;
+    stream.write_all(b"\n").ok()?;
+    stream.flush().ok()?;
+    let mut r = BufReader::new(stream);
     let mut line = String::new();
     r.read_line(&mut line).ok()?;
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match r.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     let v: Value = serde_json::from_str(line.trim()).ok()?;
     v.pointer("/tip/height")?.as_u64()
 }
@@ -269,36 +239,22 @@ fn to_hex(b: &[u8]) -> String {
 
 /// One JSON-line rpc call, tolerating a server that drops the connection
 /// without a reply (the over-cap-line face: the node refuses a request line
-/// beyond the 1 MiB wire cap silently on that connection).
+/// beyond the 1 MiB wire cap silently on that connection). TLS-only rpc face:
+/// the pinned dial replaces the plaintext connect; the tolerance semantics
+/// (no reply -> Err) are unchanged.
 fn rpc_raw_tolerant(addr: &str, request: &str) -> Result<Value, String> {
-    let stream = TcpStream::connect(addr).map_err(|e| format!("connect: {e}"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
-    let mut stream = stream;
+    let mut stream = common::node_tls::dial(addr).map_err(|e| format!("connect: {e}"))?;
+    stream.sock.set_read_timeout(Some(Duration::from_secs(30))).ok();
     stream
         .write_all(request.as_bytes())
         .map_err(|e| format!("write: {e}"))?;
     stream.write_all(b"\n").map_err(|e| format!("write nl: {e}"))?;
     stream.flush().ok();
-    let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader
         .read_line(&mut line)
         .map_err(|e| format!("read: {e}"))?;
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match reader.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     if line.trim().is_empty() {
         return Err("connection closed with no reply".into());
     }
@@ -442,6 +398,8 @@ fn sync_replay_10k() {
         &kid.err_path,
         120,
     );
+    // TLS-only rpc face: pin the node's data dir under its learned port
+    common::node_tls::register(&dir_base, &[&rpc_base]);
     let base_ready = t0.elapsed();
     assert_eq!(wait_tip(&rpc_base, 0, 30), 0);
     kid.kill();
@@ -502,6 +460,7 @@ fn sync_replay_10k() {
             &kid.err_path,
             300,
         );
+        common::node_tls::register(&dir_data, &[&rpc]);
         let ready = t0.elapsed();
         let h = wait_tip(&rpc, k * 1000, 120);
         let tip = t0.elapsed();
@@ -709,6 +668,7 @@ fn snapshot_100k_leaf_install() {
         &kid_b.err_path,
         120,
     );
+    common::node_tls::register(&dir_rpc, &[&rpc_b]);
     let req_100k = serde_json::json!({
         "snapshot_apply": {
             "envelope": to_hex(&env),
@@ -801,6 +761,7 @@ fn snapshot_100k_leaf_install() {
             &kid.err_path,
             120,
         );
+        common::node_tls::register(&dir, &[&addr]);
         let req = serde_json::json!({
             "snapshot_apply": {
                 "envelope": to_hex(&e),
@@ -840,6 +801,7 @@ fn snapshot_100k_leaf_install() {
         &kid_e.err_path,
         120,
     );
+    common::node_tls::register(&dir_e, &[&rpc_e]);
     let req_e = serde_json::json!({
         "snapshot_apply": {
             "envelope": to_hex(&env_e),
@@ -998,6 +960,8 @@ fn seal_dense_1000_max() {
         &kid.err_path,
         120,
     );
+    // TLS-only rpc face: pin the node's data dir under its learned port
+    common::node_tls::register(&base, &[&rpc]);
 
     let anchor = genesis_anchor().expect("anchor");
     let mut prev: [u8; 32] = anchor;

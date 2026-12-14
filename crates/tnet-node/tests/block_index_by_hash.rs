@@ -21,7 +21,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -135,37 +135,28 @@ fn kill_and_reap(kids: &mut Kids, i: usize, tag: &str) {
 
 /// One JSON-line rpc call: connect, write one line, read one line back.
 fn rpc_call(addr: &str, request: &str) -> Value {
-    let stream =
-        TcpStream::connect(addr).unwrap_or_else(|e| panic!("connect node rpc {}: {}", addr, e));
-    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
-    let mut stream = stream;
+    // TLS-only RPC face (mainnet identity): pinned TLS 1.3 dial via the
+    // registered data dir; no half-close on TLS, so no plaintext
+    // drain-to-EOF dance — the node closes when the stream drops.
+    let mut stream = common::node_tls::dial(addr)
+        .unwrap_or_else(|e| panic!("connect node rpc {}: {}", addr, e));
+    stream
+        .sock
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .ok();
     stream
         .write_all(request.as_bytes())
         .unwrap_or_else(|e| panic!("write rpc request [{}…]: {e}", &request[..request.len().min(60)]));
     stream
-        .write_all(b"\n")
+        .write_all(b"
+")
         .unwrap_or_else(|e| panic!("write rpc newline [{}…]: {e}", &request[..request.len().min(60)]));
     stream.flush().expect("flush rpc request");
-    let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader
         .read_line(&mut line)
         .unwrap_or_else(|e| panic!("read rpc response from {} for {}: {}", addr, request, e));
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match reader.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     let line = line.trim();
     if line.is_empty() {
         panic!("empty rpc response from {} for {}", addr, request);
@@ -297,6 +288,7 @@ fn block_index_by_hash_matches_height_and_survives_restart() {
         "node rpc listening on ",
         &kids.nodes[io].stderr_path,
     );
+    common::node_tls::register(&dir, &[&rpc]);
 
     // ---- phase 1: mine three blocks from live templates ----
     let mut prev = genesis_anchor().expect("genesis anchor");
@@ -480,6 +472,7 @@ fn block_index_by_hash_matches_height_and_survives_restart() {
         "node rpc listening on ",
         &kids.nodes[io2].stderr_path,
     );
+    common::node_tls::register(&dir, &[&rpc2]);
     // the boot replay line proves the ledger reloaded (the map's only source)
     let out = std::fs::read_to_string(&kids.nodes[io2].stdout_path).expect("ord-2 stdout");
     assert!(

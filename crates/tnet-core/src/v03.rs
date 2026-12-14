@@ -223,19 +223,19 @@ pub const VOUCH_WINDOW: u64 = 2;
 /// parsing (no allocation driven by attacker-declared lengths).
 pub const TX_MAX_BYTES: usize = 32 * 1024;
 
-pub const DOMAIN_ENV: &str = "vidi/test/v0.3/env/v2";
-pub const DOMAIN_SEAL: &str = "vidi/test/v0.3/seal/v1";
-pub const DOMAIN_SEAL_LEAF: &str = "vidi/test/v0.3/seal/leaf/v1";
-pub const DOMAIN_TX: &str = "vidi/test/v0.3/tx/v1";
-pub const DOMAIN_VOUCH: &str = "vidi/test/v0.3/vouch/v1";
-pub const DOMAIN_STATE_LEAF: &str = "vidi/test/v0.3/state/leaf/v1";
-pub const DOMAIN_STATE_ROOT: &str = "vidi/test/v0.3/state/root/v1";
+pub const DOMAIN_ENV: &str = "vidi/mainnet/v0.3/env/v2";
+pub const DOMAIN_SEAL: &str = "vidi/mainnet/v0.3/seal/v1";
+pub const DOMAIN_SEAL_LEAF: &str = "vidi/mainnet/v0.3/seal/leaf/v1";
+pub const DOMAIN_TX: &str = "vidi/mainnet/v0.3/tx/v1";
+pub const DOMAIN_VOUCH: &str = "vidi/mainnet/v0.3/vouch/v1";
+pub const DOMAIN_STATE_LEAF: &str = "vidi/mainnet/v0.3/state/leaf/v1";
+pub const DOMAIN_STATE_ROOT: &str = "vidi/mainnet/v0.3/state/root/v1";
 /// Shared Merkle leaf/node domains for the four header roots (DECISION, spec §11.10:
 /// tree identity comes from the header slot; leaf bytes are already per-tree
 /// domain-separated, so one leaf/node pair suffices and keeps the domain table
 /// small).
-pub const DOMAIN_MERKLE_LEAF: &str = "vidi/test/v0.3/merkle/leaf/v1";
-pub const DOMAIN_MERKLE_NODE: &str = "vidi/test/v0.3/merkle/node/v1";
+pub const DOMAIN_MERKLE_LEAF: &str = "vidi/mainnet/v0.3/merkle/leaf/v1";
+pub const DOMAIN_MERKLE_NODE: &str = "vidi/mainnet/v0.3/merkle/node/v1";
 
 pub const TX_KIND_LOCK: u8 = 0;
 pub const TX_KIND_UNLOCK: u8 = 1;
@@ -2714,8 +2714,8 @@ mod tests {
         assert_eq!(
             block_hash_v03(&b).unwrap(),
             [
-                119, 89, 143, 112, 132, 186, 227, 79, 188, 88, 117, 39, 160, 88, 160, 227, 47, 201,
-                203, 113, 217, 52, 166, 238, 176, 64, 88, 131, 25, 233, 117, 167
+                7, 216, 12, 25, 13, 226, 15, 123, 255, 29, 119, 111, 148, 84, 185, 250, 108, 52,
+                155, 235, 183, 164, 14, 254, 52, 103, 3, 144, 182, 98, 227, 84
             ],
             "header hash KAT changed — byte face is consensus"
         );
@@ -3984,7 +3984,7 @@ mod tests {
         // genesis-day freeze: the anchor literal the boot banner announces
         // must never drift — a changed anchor means the genesis state moved.
         assert!(
-            hash_str(&a1).starts_with("7b222f342bdc5cef"),
+            hash_str(&a1).starts_with("6eb7f8a6602e234e"),
             "genesis anchor literal drifted: {}",
             hash_str(&a1)
         );

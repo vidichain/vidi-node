@@ -66,7 +66,7 @@ cargo build -p tnet-node --bin vidid-genesis
 TN_TEST_SKIP_GPU=1 vidid-genesis --mode solo --data <dir> --rpc 127.0.0.1:9211
 ```
 
-Banner najavljuje identitet mreže, sidro genesis (`anchor=7b222f342bdc5cef`) i redak slušanja RPC — taj zadnji redak je provjera živosti. `--selftest --mode solo` izvodi samotest pri pokretanju (`anchor OK`) i izlazi. Za mesh više čvorova podignite čvor za ordering i pridružite mu sljednike putem `--peer` (vidi `--gossip` dolje) — isti redak pokretanja koji koriste quickstarti [`vidi-wallet`](https://github.com/vidichain/vidi-wallet) i [`vidi-sdk`](https://github.com/vidichain/vidi-sdk). Tablice zastavica i varijabli okoline dolje su potpuna radna površina.
+Banner najavljuje identitet mreže, sidro genesis (`anchor=6eb7f8a6602e234e`) i redak slušanja RPC — taj zadnji redak je provjera živosti. `--selftest --mode solo` izvodi samotest pri pokretanju (`anchor OK`) i izlazi. Za mesh više čvorova podignite čvor za ordering i pridružite mu sljednike putem `--peer` (vidi `--gossip` dolje) — isti redak pokretanja koji koriste quickstarti [`vidi-wallet`](https://github.com/vidichain/vidi-wallet) i [`vidi-sdk`](https://github.com/vidichain/vidi-sdk). Tablice zastavica i varijabli okoline dolje su potpuna radna površina.
 
 ## 6. Upravljanje čvorom (vidid-genesis)
 

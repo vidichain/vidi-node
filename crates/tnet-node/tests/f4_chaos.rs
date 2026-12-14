@@ -25,7 +25,6 @@
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -116,33 +115,23 @@ impl Drop for ChildGuard {
 }
 
 fn rpc_call(addr: &str, body: &str) -> serde_json::Value {
-    let stream = TcpStream::connect(addr).expect("f4: rpc connect");
+    // TLS-only rpc face (mainnet identity): pinned TLS 1.3 dial via the
+    // registered data dir; TLS has no half-close, so no shutdown/drain —
+    // the node closes when the stream drops.
+    let mut stream = common::node_tls::dial(addr)
+        .unwrap_or_else(|e| panic!("f4: rpc connect {addr}: {e}"));
     stream
+        .sock
         .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-    let mut writer = stream.try_clone().expect("f4: try_clone");
-    writeln!(writer, "{body}").expect("f4: rpc send");
-    writer.flush().unwrap();
-    let _ = stream.shutdown(std::net::Shutdown::Write);
+        .ok();
+    stream.write_all(body.as_bytes()).expect("f4: rpc send");
+    stream.write_all(b"\n").expect("f4: rpc send newline");
+    stream.flush().expect("f4: rpc flush");
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader
         .read_line(&mut line)
         .expect("f4: rpc read");
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match reader.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     serde_json::from_str(line.trim()).expect("f4: rpc decode")
 }
 
@@ -215,6 +204,9 @@ fn f4_ledger_write_refusal_is_atomic_and_recoverable() {
         "node rpc listening on ",
         &dir.join("ordering-stderr.log"),
     );
+    // register the data dir (holds tls-cert.der) under the dialled port —
+    // the rpc face is TLS-only under the mainnet identity
+    common::node_tls::register(&dir, &[&rpc]);
 
     // two clean blocks
     for h in 1..=2u64 {

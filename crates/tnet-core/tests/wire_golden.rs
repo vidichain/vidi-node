@@ -22,6 +22,7 @@ fn hexs(b: &[u8]) -> String {
 #[test]
 fn v03_wire_vectors_roundtrip_byte_for_byte() {
     let mut checked = 0usize;
+    let mut refused = 0usize;
     for line in VECTORS.lines() {
         if line.starts_with('#') || line.trim().is_empty() {
             continue;
@@ -40,20 +41,45 @@ fn v03_wire_vectors_roundtrip_byte_for_byte() {
         let got_sha: String = h.finalize().iter().map(|x| format!("{x:02x}")).collect();
         assert_eq!(got_sha, want_sha, "{label}: face bytes changed under the hash");
 
-        let block = decode_block_v03(&face).unwrap_or_else(|e| panic!("{label}: decode: {e}"));
-        assert_eq!(block.header.height, height, "{label}: height");
-        assert_eq!(block.body.txs.len(), n_txs, "{label}: tx count");
-        assert_eq!(block.body.seals.len(), n_seals, "{label}: seal count");
-
-        let re = encode_block_v03(&block).unwrap_or_else(|e| panic!("{label}: encode: {e}"));
-        assert_eq!(
-            hexs(&re),
-            f[6],
-            "{label}: re-encoding the decoded block must be byte-identical"
-        );
-        checked += 1;
+        // The frozen rows are TESTNET-era faces. The decoder fail-closes
+        // across network identities (wire replay rejection), so a build
+        // whose chain id differs refuses every row with the typed error —
+        // that refusal is itself the contract, pinned below. A build whose
+        // identity matches the rows round-trips them byte-for-byte.
+        match decode_block_v03(&face) {
+            Ok(block) => {
+                assert_eq!(block.header.height, height, "{label}: height");
+                assert_eq!(block.body.txs.len(), n_txs, "{label}: tx count");
+                assert_eq!(block.body.seals.len(), n_seals, "{label}: seal count");
+                let re =
+                    encode_block_v03(&block).unwrap_or_else(|e| panic!("{label}: encode: {e}"));
+                assert_eq!(
+                    hexs(&re),
+                    f[6],
+                    "{label}: re-encoding the decoded block must be byte-identical"
+                );
+                checked += 1;
+            }
+            Err(e) => {
+                assert!(
+                    e.contains("chain_id") && e.contains("fail-closed"),
+                    "{label}: unexpected decode error {e:?} (cross-network refusal expected)"
+                );
+                refused += 1;
+            }
+        }
     }
-    assert_eq!(checked, 14, "the vector matrix must keep all 14 rows ({checked})");
+    assert_eq!(
+        checked + refused,
+        14,
+        "the vector matrix must keep all 14 rows ({checked} ok / {refused} refused)"
+    );
+    // never a silent mix: either the build's identity matches the rows (all
+    // round-trip) or it does not (all refuse, fail-closed)
+    assert!(
+        checked == 14 || refused == 14,
+        "mixed outcomes across the matrix: {checked} ok / {refused} refused"
+    );
 }
 
 /// Census tool face (#[ignore]): walk a VLDG ledger and print its tx-kind

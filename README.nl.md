@@ -66,7 +66,7 @@ cargo build -p tnet-node --bin vidid-genesis
 TN_TEST_SKIP_GPU=1 vidid-genesis --mode solo --data <dir> --rpc 127.0.0.1:9211
 ```
 
-De banner kondigt de netwerkidentiteit aan, het genesis-anker (`anchor=7b222f342bdc5cef`) en de RPC-listenregel — die laatste regel is de liveness-check. `--selftest --mode solo` draait de zelftest bij het opstarten (`anchor OK`) en stopt. Voor een mesh van meerdere nodes start je een ordering-node en verbind je followers ermee via `--peer` (zie `--gossip` hieronder) — dezelfde boot-regel die de quickstarts van [`vidi-wallet`](https://github.com/vidichain/vidi-wallet) en [`vidi-sdk`](https://github.com/vidichain/vidi-sdk) gebruiken. De vlag- en omgevingstabellen hieronder zijn het volledige bedieningsoppervlak.
+De banner kondigt de netwerkidentiteit aan, het genesis-anker (`anchor=6eb7f8a6602e234e`) en de RPC-listenregel — die laatste regel is de liveness-check. `--selftest --mode solo` draait de zelftest bij het opstarten (`anchor OK`) en stopt. Voor een mesh van meerdere nodes start je een ordering-node en verbind je followers ermee via `--peer` (zie `--gossip` hieronder) — dezelfde boot-regel die de quickstarts van [`vidi-wallet`](https://github.com/vidichain/vidi-wallet) en [`vidi-sdk`](https://github.com/vidichain/vidi-sdk) gebruiken. De vlag- en omgevingstabellen hieronder zijn het volledige bedieningsoppervlak.
 
 ## 6. De node bedienen (vidid-genesis)
 

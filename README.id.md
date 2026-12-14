@@ -107,7 +107,7 @@ TN_TEST_SKIP_GPU=1 vidid-genesis --mode solo --data <dir> --rpc 127.0.0.1:9211
 ```
 
 Banner mengumumkan identitas jaringan, jangkar genesis
-(`anchor=7b222f342bdc5cef`), dan baris dengar RPC — baris terakhir itulah pemeriksaan
+(`anchor=6eb7f8a6602e234e`), dan baris dengar RPC — baris terakhir itulah pemeriksaan
 hidup. `--selftest --mode solo` menjalankan uji-diri waktu-boot (`anchor OK`) dan
 keluar. Untuk mesh banyak-node, bootkan node ordering dan gabungkan follower-follower
 ke situ dengan `--peer` (lihat `--gossip` di bawah) — baris boot yang sama yang

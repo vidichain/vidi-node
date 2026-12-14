@@ -69,8 +69,7 @@ mod first_spend;
 
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -173,27 +172,20 @@ impl Drop for Kid {
 // ---------------- rpc / timing helpers (scale-drill pattern) ----------------
 
 fn rpc_raw(addr: &str, request: &str) -> Value {
-    let stream = TcpStream::connect(addr).expect("connect rpc");
-    stream.set_read_timeout(Some(Duration::from_secs(120))).ok();
-    let mut stream = stream;
+    // TLS-only rpc face (mainnet identity): pinned TLS 1.3 dial via the
+    // registered data dir; TLS has no half-close, so no shutdown/drain —
+    // the node closes when the stream drops.
+    let mut stream = common::node_tls::dial(addr).expect("connect rpc");
+    stream
+        .sock
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .ok();
     stream.write_all(request.as_bytes()).expect("write rpc");
     stream.write_all(b"\n").expect("write rpc newline");
     stream.flush().expect("flush rpc");
-    let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).expect("read rpc response");
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    loop {
-        let mut sink = [0u8; 4096];
-        match reader.read(&mut sink) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-    }
     serde_json::from_str(line.trim()).expect("rpc json")
 }
 
@@ -502,6 +494,9 @@ fn n32_end_to_end() {
         "node rpc listening on ",
         &kid.err_path,
     );
+    // TLS-only rpc face (mainnet identity): pin the data dir's cert under
+    // the dialled port before the first rpc_raw
+    common::node_tls::register(&base, &[&rpc]);
     assert_eq!(tip_height(&rpc), 0, "fresh chain");
     let anchor = genesis_anchor().expect("genesis anchor");
     let mut prev: [u8; 32] = anchor;

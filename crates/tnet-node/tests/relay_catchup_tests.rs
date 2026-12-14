@@ -82,6 +82,11 @@ impl Kid {
         }
         if let Some(p) = peer {
             cmd.arg("--peer").arg(p);
+            // mainnet identity: an outbound gossip dial is refused without a
+            // pin (fail-closed); the peer's cert lives in its registered dir
+            if let Some(fp) = common::node_tls::pin_for(p) {
+                cmd.arg("--pin").arg(format!("peer={fp}"));
+            }
         }
         // the rpc side always rides `:0` — the caller learns
         // the real address off the node's own listening line (bind precedes
@@ -115,36 +120,24 @@ impl Drop for Kid {
 
 /// One JSON-line rpc call: connect, write one line, read one line back.
 fn rpc_raw(addr: &str, request: &str) -> Value {
-    let stream = TcpStream::connect(addr).unwrap_or_else(|e| panic!("connect node rpc: {e}"));
+    // TLS-only RPC face (mainnet identity): pinned TLS 1.3 dial via the
+    // registered data dir; no half-close on TLS, so no plaintext drain.
+    let mut stream = common::node_tls::dial(addr).unwrap_or_else(|e| panic!("connect node rpc: {e}"));
     stream
+        .sock
         .set_read_timeout(Some(Duration::from_secs(30)))
         .ok();
-    let mut stream = stream;
     stream
         .write_all(request.as_bytes())
         .expect("write rpc request");
-    stream.write_all(b"\n").expect("write rpc newline");
+    stream.write_all(b"
+").expect("write rpc newline");
     stream.flush().expect("flush rpc request");
-    let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader
         .read_line(&mut line)
         .unwrap_or_else(|e| panic!("read rpc response for {request}: {e}"));
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match reader.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     let line = line.trim();
     if line.is_empty() {
         panic!("empty rpc response for {request}");
@@ -329,11 +322,13 @@ fn header_first_follower_catchup_drill() {
         "node rpc listening on ",
         &dir_a.join("node.err.log"),
     );
+        common::node_tls::register(&dir_a, &[&addr_a]);
     let gossip_a = common::wait_listening_port(
         &stdout_a,
         "gossip listening on ",
         &dir_a.join("node.err.log"),
     );
+        common::node_tls::register(&dir_a, &[&gossip_a]);
     // ordering mines ahead BEFORE the follower exists (the follower is born behind)
     let mut prev_hex = genesis_anchor_hex();
     let mut prev_ts = 0u64;
@@ -355,6 +350,7 @@ fn header_first_follower_catchup_drill() {
         "node rpc listening on ",
         &dir_f.join("node.err.log"),
     );
+        common::node_tls::register(&dir_f, &[&addr_f]);
     let f_hash = wait_tip(&addr_f, 50, "follower initial sync");
     let a_hash = tip_of(&addr_a).1;
     assert_eq!(f_hash, a_hash, "follower must land on the ordering tip after initial sync");
@@ -373,6 +369,7 @@ fn header_first_follower_catchup_drill() {
         "node rpc listening on ",
         &dir_f.join("node.err.log"),
     );
+        common::node_tls::register(&dir_f, &[&addr_f]);
     let f_hash1 = wait_tip(&addr_f, 58, "gated BLKS batch (clean window)");
     assert_eq!(f_hash1, tip_of(&addr_a).1, "clean window must apply through the gate");
 
@@ -392,6 +389,7 @@ fn header_first_follower_catchup_drill() {
         "node rpc listening on ",
         &dir_f.join("node.err.log"),
     );
+        common::node_tls::register(&dir_f, &[&addr_f]);
     let f_hash2 = wait_tip(&addr_f, 70, "blind-spot fallback window");
     assert_eq!(f_hash2, tip_of(&addr_a).1, "fallback window must still reach the ordering tip");
 }
@@ -424,11 +422,13 @@ fn snapshot_replica_tail_replay_drill() {
         "node rpc listening on ",
         &dir_a.join("node.err.log"),
     );
+        common::node_tls::register(&dir_a, &[&addr_a]);
     let gossip_a = common::wait_listening_port(
         &stdout_a,
         "gossip listening on ",
         &dir_a.join("node.err.log"),
     );
+        common::node_tls::register(&dir_a, &[&gossip_a]);
     // ordering mines to the h=50 checkpoint
     let mut prev_hex = genesis_anchor_hex();
     let mut prev_ts = 0u64;
@@ -485,6 +485,7 @@ fn snapshot_replica_tail_replay_drill() {
         "node rpc listening on ",
         &dir_r.join("node.err.log"),
     );
+        common::node_tls::register(&dir_r, &[&addr_r]);
     let applied = rpc_raw(&addr_r, &apply_req);
     assert_eq!(
         applied
@@ -509,6 +510,7 @@ fn snapshot_replica_tail_replay_drill() {
         "node rpc listening on ",
         &dir_r.join("node.err.log"),
     );
+        common::node_tls::register(&dir_r, &[&addr_r]);
     let resnap2 = rpc_raw(&addr_r, r#"{"snapshot":{"height":50}}"#);
     assert_eq!(
         resnap2.pointer("/snapshot/envelope").and_then(Value::as_str),
@@ -532,6 +534,7 @@ fn snapshot_replica_tail_replay_drill() {
         "node rpc listening on ",
         &dir_bad.join("node.err.log"),
     );
+        common::node_tls::register(&dir_bad, &[&addr_bad]);
     let applied_bad = rpc_raw(&addr_bad, &bad_req);
     assert_eq!(
         applied_bad
@@ -588,6 +591,7 @@ fn snapshot_replica_tail_replay_drill() {
         "node rpc listening on ",
         &dir_bad.join("node.err.log"),
     );
+        common::node_tls::register(&dir_bad, &[&addr_bad]);
 
     // both replicas connect as followers; ordering mines the tail 51..=100
     rep.kill();
@@ -597,6 +601,7 @@ fn snapshot_replica_tail_replay_drill() {
         "node rpc listening on ",
         &dir_r.join("node.err.log"),
     );
+        common::node_tls::register(&dir_r, &[&addr_r]);
 
     for _ in 51..=100u64 {
         let hash = mine_one(&addr_a, &miner_hex, &prev_hex, &mut prev_ts);

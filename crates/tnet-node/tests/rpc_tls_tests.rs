@@ -9,17 +9,20 @@
 //! the node's own transport_tls module, path-included — the same verifier a
 //! pinned consumer runs, so these prove the real protocol, not a lookalike.
 //!
-//! Faces:
-//!   1. TLS roundtrip answers tip (the happy path over the transition port)
+//! Faces (mainnet identity — TLS is ON by default on both planes; the
+//! standard --rpc port IS the TLS face and the testnet transition flags
+//! are refused):
+//!   1. TLS roundtrip answers tip (the happy path over the standard port)
 //!   2. wrong pin refuses typed (the verdict names the pin list)
 //!   3. plaintext punched at the TLS RPC face never gets an answer (no
 //!      fallback), and the node stays alive and keeps answering
 //!   4. the 1 MiB line cap bites through TLS too, and the server survives
-//!   5. `--rpc-tls` without `--tls` refuses to boot, typed (exit 2)
+//!   5. the testnet `--rpc-tls` transition flag is refused on mainnet, typed
+//!      (exit 2)
 //!   6. one fingerprint covers both planes (C2: rpc line == gossip line ==
 //!      the persisted cert file)
-//!   7. without `--tls` the plaintext window is untouched (one listener, no
-//!      tls lines, plain rpc answered — the B-shape no-flag baseline)
+//!   7. no flag at all: TLS is still the default — one listener, TLS lines
+//!      present, plaintext never answered, pinned TLS answered
 
 #[allow(dead_code)]
 #[path = "../src/transport_tls.rs"]
@@ -138,10 +141,11 @@ fn wait_absent(path: &Path, needle: &str, quiet_secs: u64, what: &str) {
     }
 }
 
-/// Spawn the node with the TLS transition window on (`--tls` + `--rpc-tls`
-/// on an ephemeral port) and wait for BOTH rpc listeners (bind precedes the
-/// receipt line, so the line IS the readiness). Returns the guard, the
-/// stdout log, the plaintext addr, the TLS addr and the plane fingerprint.
+/// Spawn the node on the mainnet identity: TLS is on by default on both
+/// planes and the standard --rpc port is the TLS face (no transition flag).
+/// Returns the guard, the stdout log, the rpc addr twice (the "plain" slot
+/// is kept for signature stability — there is no plaintext face any more),
+/// and the shared cert fingerprint from the gossip receipt line.
 fn spawn_tls_node(data: &Path, tag: &str) -> (ChildGuard, PathBuf, String, String, String) {
     let args = vec![
         "--mode".into(),
@@ -152,17 +156,21 @@ fn spawn_tls_node(data: &Path, tag: &str) -> (ChildGuard, PathBuf, String, Strin
         "127.0.0.1:0".into(),
         "--gossip".into(),
         "127.0.0.1:0".into(),
-        "--tls".into(),
-        "--rpc-tls".into(),
-        "127.0.0.1:0".into(),
     ];
     let kid = spawn_node(&args, data, tag);
     let out = data.join(format!("{tag}-stdout.log"));
+    let rpc_line = wait_for_line(&out, "node rpc listening on ", 60, "rpc ready");
+    let rpc_addr = rpc_line
+        .rsplit(' ')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     let line = wait_for_line(
         &out,
-        "tls: rpc plane TLS 1.3 fingerprint=",
+        "tls: gossip plane TLS 1.3 fingerprint=",
         60,
-        "rpc tls receipt",
+        "tls fingerprint receipt",
     );
     let fp = line
         .split("fingerprint=")
@@ -172,19 +180,7 @@ fn spawn_tls_node(data: &Path, tag: &str) -> (ChildGuard, PathBuf, String, Strin
         .next()
         .unwrap()
         .to_string();
-    let suffix = line
-        .split("transition window: plaintext ")
-        .nth(1)
-        .unwrap_or_else(|| panic!("rpctls: no transition suffix in: {line}"))
-        .to_string();
-    let mut parts = suffix.splitn(2, " + TLS ");
-    let plain = parts.next().unwrap_or_default().trim().to_string();
-    let tls_addr = parts
-        .next()
-        .unwrap_or_else(|| panic!("rpctls: no TLS addr in: {line}"))
-        .trim_end_matches(')')
-        .to_string();
-    (kid, out, plain, tls_addr, fp)
+    (kid, out, rpc_addr.clone(), rpc_addr, fp)
 }
 
 fn cert_fingerprint(cert_path: &Path) -> String {
@@ -194,7 +190,7 @@ fn cert_fingerprint(cert_path: &Path) -> String {
 
 /// One TLS JSON-line call with the given pins; returns the reply line.
 fn tls_call(addr: &str, pins: &[String], request: &str) -> String {
-    let face = transport_tls::client_face(pins, "vidi/test").expect("rpctls: client face");
+    let face = transport_tls::client_face(pins, tnet_core::keys::NETWORK).expect("rpctls: client face");
     let sock = TcpStream::connect(addr).expect("rpctls: connect");
     let mut stream =
         transport_tls::client_handshake(sock, &face.config).expect("rpctls: handshake");
@@ -233,7 +229,7 @@ fn rpc_tls_wrong_pin_refuses_typed() {
     let dir = unique_temp_dir("wrongpin");
     let (mut kid, _out, _plain, tls_addr, _fp) = spawn_tls_node(&dir, "wp");
     kid.assert_alive("wrongpin");
-    let face = transport_tls::client_face(&["0000000000000000".to_string()], "vidi/test")
+    let face = transport_tls::client_face(&["0000000000000000".to_string()], tnet_core::keys::NETWORK)
         .expect("rpctls: client face");
     let sock = TcpStream::connect(&tls_addr).expect("rpctls: connect");
     let err = transport_tls::client_handshake(sock, &face.config).unwrap_err();
@@ -282,7 +278,7 @@ fn rpc_tls_line_cap_bites_and_server_survives() {
     let (mut kid, _out, _plain, tls_addr, fp) = spawn_tls_node(&dir, "cap");
     kid.assert_alive("cap");
     let face =
-        transport_tls::client_face(&[fp.clone()], "vidi/test").expect("rpctls: client face");
+        transport_tls::client_face(&[fp.clone()], tnet_core::keys::NETWORK).expect("rpctls: client face");
     let sock = TcpStream::connect(&tls_addr).expect("rpctls: connect");
     let mut stream =
         transport_tls::client_handshake(sock, &face.config).expect("rpctls: handshake");
@@ -316,7 +312,8 @@ fn rpc_tls_line_cap_bites_and_server_survives() {
     );
 }
 
-/// Face 5: `--rpc-tls` without `--tls` refuses to boot, typed (exit 2).
+/// Face 5: the testnet `--rpc-tls` transition flag is refused on mainnet,
+/// typed (exit 2) — a TLS-only network has no transition face.
 #[test]
 fn rpc_tls_flag_without_tls_refuses_to_boot() {
     let _fleet = common::FleetLock::acquire("rpctls_noflag");
@@ -330,12 +327,12 @@ fn rpc_tls_flag_without_tls_refuses_to_boot() {
         "127.0.0.1:0".into(),
         "--gossip".into(),
         "127.0.0.1:0".into(),
-        // the transition flag WITHOUT --tls on the testnet
+        // the testnet transition flag on the mainnet identity
         "--rpc-tls".into(),
         "127.0.0.1:0".into(),
     ];
     let mut kid = spawn_node(&args, &dir, "noflag");
-    kid.wait_exit_code(2, 30, "--rpc-tls without --tls must exit 2");
+    kid.wait_exit_code(2, 30, "--rpc-tls on a TLS-only network must exit 2");
     let err = fs::read_to_string(dir.join("noflag-stderr.log")).unwrap_or_default();
     assert!(
         err.contains("--rpc-tls"),
@@ -371,11 +368,11 @@ fn rpc_tls_fingerprint_shared_between_planes() {
     );
 }
 
-/// Face 7: without `--tls` the plaintext window is untouched — exactly one
-/// rpc listener, no tls lines, plain rpc answered (the B-shape baseline the
-/// existing consumers rely on).
+/// Face 7: no flag at all — the mainnet identity is TLS-on by default.
+/// One rpc listener (the standard port is the TLS face), the TLS receipt
+/// lines are present, plaintext is never answered, pinned TLS is.
 #[test]
-fn rpc_tls_plaintext_window_untouched_without_flag() {
+fn rpc_tls_default_on_without_any_flag() {
     let _fleet = common::FleetLock::acquire("rpctls_window");
     let dir = unique_temp_dir("window");
     let args = vec![
@@ -390,33 +387,47 @@ fn rpc_tls_plaintext_window_untouched_without_flag() {
     ];
     let mut kid = spawn_node(&args, &dir, "win");
     let out = dir.join("win-stdout.log");
-    let line = wait_for_line(&out, "node rpc listening on", 60, "plain rpc ready");
-    let addr = line
-        .rsplit(' ')
+    let line = wait_for_line(&out, "node rpc listening on", 60, "rpc ready");
+    let addr = line.rsplit(' ').next().unwrap().trim().to_string();
+    // the identity default: the gossip-plane TLS receipt is present, and the
+    // rpc port is the TLS face (no separate transition listener line)
+    let tls_line = wait_for_line(
+        &out,
+        "tls: gossip plane TLS 1.3 fingerprint=",
+        60,
+        "mainnet default tls receipt",
+    );
+    let fp = tls_line
+        .split("fingerprint=")
+        .nth(1)
+        .unwrap()
+        .split(' ')
         .next()
         .unwrap()
-        .trim()
         .to_string();
-    // no TLS face at all: no gossip fingerprint line, no rpc plane line
-    wait_absent(&out, "tls: gossip plane", 2, "no --tls means no tls face");
-    wait_absent(&out, "tls: rpc plane", 0, "no --tls means no rpc tls face");
-    // exactly ONE rpc listener line (no transition twin)
     let text = fs::read_to_string(&out).expect("rpctls: stdout log");
     let listeners = text
         .lines()
         .filter(|l| l.contains("node rpc listening on"))
         .count();
-    assert_eq!(listeners, 1, "one rpc listener without --tls, got {listeners}");
-    // and it answers plaintext, as always
+    assert_eq!(listeners, 1, "one rpc listener on the TLS-only network, got {listeners}");
+    // plaintext dwells unanswered at the TLS face
     let mut s = TcpStream::connect(&addr).expect("rpctls: plain connect");
-    s.set_read_timeout(Some(Duration::from_secs(30))).ok();
-    s.write_all(b"{\"tip\":null}\n").expect("rpctls: plain write");
+    s.set_read_timeout(Some(Duration::from_secs(15))).ok();
+    s.write_all(b"{\"tip\":null}
+").expect("rpctls: plain write");
     let mut r = BufReader::new(s);
     let mut reply = String::new();
-    r.read_line(&mut reply).expect("rpctls: plain read");
+    let _ = r.read_line(&mut reply);
     assert!(
-        reply.contains("\"tip\""),
-        "plaintext window must answer as before: {reply:?}"
+        !reply.contains("\"tip\""),
+        "plaintext must never be answered on the mainnet TLS face: {reply:?}"
     );
-    kid.assert_alive("plaintext-window");
+    // while the pinned TLS face answers normally
+    let tls_reply = tls_call(&addr, &[fp], r#"{"tip":null}"#);
+    assert!(
+        tls_reply.contains("\"tip\""),
+        "pinned TLS must answer tip: {tls_reply:?}"
+    );
+    kid.assert_alive("default-on");
 }

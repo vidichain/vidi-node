@@ -21,7 +21,6 @@
 
 use std::fs::{self, File};
 use std::io::Write;
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -148,33 +147,24 @@ fn spawn_refused(exe: &str, args: &[String], data: &Path, tag: &str) -> (bool, S
 }
 
 fn rpc_call(addr: &str, body: &str) -> serde_json::Value {
-    let stream = TcpStream::connect(addr).expect("e1: rpc connect");
+    // TLS-only rpc face (mainnet identity): pinned TLS 1.3 dial through the
+    // registered data dir. TLS has no half-close (no shutdown(Write)) and a
+    // rustls session cannot be try_clone'd — write the request, then read the
+    // answer through a BufReader over the same stream.
+    let mut stream = common::node_tls::dial(addr).expect("e1: rpc connect");
     stream
+        .sock
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    let mut writer = stream.try_clone().expect("e1: try_clone");
-    writeln!(writer, "{body}").expect("e1: rpc send");
-    writer.flush().unwrap();
-    let _ = stream.shutdown(std::net::Shutdown::Write);
+    stream
+        .write_all(format!("{body}\n").as_bytes())
+        .expect("e1: rpc send");
+    stream.flush().unwrap();
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader
         .read_line(&mut line)
         .expect("e1: rpc read");
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match reader.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     serde_json::from_str(line.trim()).expect("e1: rpc decode")
 }
 
@@ -264,6 +254,8 @@ fn ledger_torn_tail_index_refusal_and_self_heal() {
         "node rpc listening on ",
         &dir.join("ordering-stderr.log"),
     );
+    // TLS-only rpc face: pin the node's data dir under its learned port
+    common::node_tls::register(&dir, &[&rpc]);
     let mut hashes: Vec<String> = Vec::new();
     for h in 1..=3u64 {
         let resp = rpc_call(&rpc, "{\"tip\":null}");
@@ -323,6 +315,9 @@ fn ledger_torn_tail_index_refusal_and_self_heal() {
         "node rpc listening on ",
         &dir.join("restart-stderr.log"),
     );
+    // fresh `:0` rpc on the restarted node — relearned and re-registered
+    // (the restart keeps the same data dir, so the pinned cert is the same)
+    common::node_tls::register(&dir, &[&rpc]);
     let replay_log = wait_file_contains(&log2, "genesis ledger replay:", 15);
     assert!(
         replay_log.contains("3 blocks ok (tip=3)"),

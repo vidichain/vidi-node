@@ -148,32 +148,28 @@ fn assert_alive(kid: &mut Kid, addr: &str, phase: &str) {
 // ---------------- rpc + readiness helpers ----------------
 
 fn rpc_call(addr: &str, body: &str, read_timeout: Duration) -> Value {
-    let stream = TcpStream::connect(addr).unwrap_or_else(|e| panic!("connect {addr}: {e}"));
-    stream.set_read_timeout(Some(read_timeout)).ok();
-    stream.set_write_timeout(Some(Duration::from_secs(30))).ok();
-    let mut w = stream.try_clone().expect("try_clone");
-    writeln!(w, "{body}").unwrap_or_else(|e| panic!("rpc send {addr}: {e}"));
-    w.flush().ok();
-    let _ = stream.shutdown(std::net::Shutdown::Write);
+    // TLS-only RPC face (mainnet identity): pinned TLS 1.3 dial via the
+    // registered data dir; no half-close on TLS, so no plaintext
+    // drain-to-EOF dance — the node closes when the stream drops.
+    let mut stream =
+        common::node_tls::dial(addr).unwrap_or_else(|e| panic!("connect {addr}: {e}"));
+    stream.sock.set_read_timeout(Some(read_timeout)).ok();
+    stream
+        .sock
+        .set_write_timeout(Some(Duration::from_secs(30)))
+        .ok();
+    stream
+        .write_all(body.as_bytes())
+        .unwrap_or_else(|e| panic!("rpc send {addr}: {e}"));
+    stream
+        .write_all(b"\n")
+        .unwrap_or_else(|e| panic!("rpc send {addr}: {e}"));
+    stream.flush().ok();
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader
         .read_line(&mut line)
         .unwrap_or_else(|e| panic!("rpc read {addr} for {body}: {e}"));
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under connection churn).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match reader.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     let line = line.trim();
     assert!(!line.is_empty(), "rpc {addr}: empty answer for {body}");
     serde_json::from_str(line)
@@ -355,19 +351,14 @@ fn drill_miner() -> [u8; 33] {
     tnet_core::v03::addr_bytes_of_pk(&pk)
 }
 
-/// The test fixture pow_digest formula (fixture domain) — the same bytes
-/// the block builder mines and the verifier signs over.
+/// The fixture signs over the PRODUCT pow-digest formula
+/// (`tnet_core::validate::pow_digest_of`) — the exact bytes the node's
+/// cheap-layer recompute checks and the endpoint must echo. The pow domain
+/// tag moved with the network identity (vidi/test -> vidi/mainnet), so this
+/// wrapper calls the product code instead of hand-rolling the serialization:
+/// a hand-rolled copy drifts exactly when the identity flips.
 fn pow_digest_of(ld_hex: &str, toks: &[i64]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(b"vidi/test/v0/fx/v1|");
-    h.update(format!("vidi/test/v0/pow/v1|{ld_hex}").as_bytes());
-    h.update(b"|int64|(4,)|");
-    for t in toks {
-        h.update(t.to_le_bytes());
-    }
-    h.update(b";");
-    to_hex(&h.finalize())
+    tnet_core::validate::pow_digest_of(toks, ld_hex)
 }
 
 /// A signed `{"vr":…}` verdict over the request's block fields.
@@ -581,6 +572,8 @@ fn verify_chain_walks_hostile_endpoints_to_honest_tail() {
         spawn_verify_node(&mut kid, &m, &["--verify-pool".to_string(), p])
     };
     let rpc = common::wait_listening_port(&stdout_log, "node rpc listening on ", &stderr_log);
+    // the RPC face is TLS-only (mainnet identity): pin the data-dir cert
+    common::node_tls::register(stdout_log.parent().expect("data dir"), &[&rpc]);
 
     let (tip_height, tip_hash) = get_tip(&rpc);
     assert_eq!(tip_height, 0, "the chain must start empty");
@@ -659,6 +652,8 @@ fn verify_heartbeat_flood_rearms_then_quiet_cuts() {
         spawn_verify_node(&mut kid, &m, &[])
     };
     let rpc = common::wait_listening_port(&stdout_log, "node rpc listening on ", &stderr_log);
+    // the RPC face is TLS-only (mainnet identity): pin the data-dir cert
+    common::node_tls::register(stdout_log.parent().expect("data dir"), &[&rpc]);
 
     let (tip_height, tip_hash) = get_tip(&rpc);
     let (face, _hash, ld_hex, ps_hex, toks_v) =
@@ -744,6 +739,8 @@ fn verify_all_hostile_chain_rejects_typed() {
         spawn_verify_node(&mut kid, &m, &["--verify-pool".to_string(), p])
     };
     let rpc = common::wait_listening_port(&stdout_log, "node rpc listening on ", &stderr_log);
+    // the RPC face is TLS-only (mainnet identity): pin the data-dir cert
+    common::node_tls::register(stdout_log.parent().expect("data dir"), &[&rpc]);
 
     let (tip_height, tip_hash) = get_tip(&rpc);
     let (face, _hash, _ld, _ps, _toks) =
@@ -811,6 +808,8 @@ fn verify_garbage_lines_then_honest_answer_accepted() {
         spawn_verify_node(&mut kid, &d, &[])
     };
     let rpc = common::wait_listening_port(&stdout_log, "node rpc listening on ", &stderr_log);
+    // the RPC face is TLS-only (mainnet identity): pin the data-dir cert
+    common::node_tls::register(stdout_log.parent().expect("data dir"), &[&rpc]);
 
     let (tip_height, tip_hash) = get_tip(&rpc);
     let (face, hash, ld_hex, ps_hex, toks_v) =
@@ -914,6 +913,7 @@ fn snapshot_and_cone_verb_corpus() {
         dir_a.join("node.err.log"),
     );
     let addr_a = common::wait_listening_port(&stdout_a, "node rpc listening on ", &stderr_a);
+    common::node_tls::register(&dir_a, &[&addr_a]);
     let mut prev_ts = 0u64;
     for h in 1..=50u64 {
         let tpl = template_call(&addr_a, &miner_hex);
@@ -1191,6 +1191,7 @@ fn snapshot_and_cone_verb_corpus() {
         dir_b.join("node.err.log"),
     );
     let addr_b = common::wait_listening_port(&stdout_b, "node rpc listening on ", &stderr_b);
+    common::node_tls::register(&dir_b, &[&addr_b]);
 
     // state-free control on the EMPTY node: verify needs no state
     let far = rpc_call(&addr_b, &verify_req(&root, &proofs), Duration::from_secs(30));
@@ -1427,6 +1428,8 @@ fn nominee_allowlist_gate_hostile_corpus_never_kills_the_hit() {
         spawn_verify_node(&mut kid, &m, &[])
     };
     let rpc = common::wait_listening_port(&stdout_log, "node rpc listening on ", &stderr_log);
+    // the RPC face is TLS-only (mainnet identity): pin the data-dir cert
+    common::node_tls::register(stdout_log.parent().expect("data dir"), &[&rpc]);
 
     // fresh node: both counters start at zero (segment always present)
     let st = rpc_call(&rpc, r#"{"status":null}"#, Duration::from_secs(30));

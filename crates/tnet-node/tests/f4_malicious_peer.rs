@@ -31,7 +31,6 @@
 // shipped alongside this crate.
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -127,33 +126,22 @@ impl Drop for ChildGuard {
 // ---------------- rpc helpers ----------------
 
 fn rpc_call(addr: &str, body: &str) -> serde_json::Value {
-    let stream = TcpStream::connect(addr).expect("f4mp: rpc connect");
+    // TLS-only rpc face (mainnet identity): pinned TLS 1.3 dial via the
+    // registered data dir; TLS has no half-close, so no shutdown/drain —
+    // the node closes when the stream drops.
+    let mut stream = common::node_tls::dial(addr).expect("f4mp: rpc connect");
     stream
+        .sock
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    let mut writer = stream.try_clone().expect("f4mp: try_clone");
-    writeln!(writer, "{body}").expect("f4mp: rpc send");
-    writer.flush().unwrap();
-    let _ = stream.shutdown(std::net::Shutdown::Write);
+    stream.write_all(body.as_bytes()).expect("f4mp: rpc send");
+    stream.write_all(b"\n").expect("f4mp: rpc send newline");
+    stream.flush().unwrap();
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader
         .read_line(&mut line)
         .expect("f4mp: rpc read");
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match reader.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     serde_json::from_str(line.trim()).expect("f4mp: rpc decode")
 }
 
@@ -167,32 +155,22 @@ fn tip_height(addr: &str) -> u64 {
 /// response line. Returns what came back: Some(line) = the node answered,
 /// None = the node closed the connection (EOF) without answering.
 fn raw_line_then_read(addr: &str, line: &str, cap_secs: u64) -> Option<String> {
-    let stream = TcpStream::connect(addr).expect("f4mp: rpc connect");
+    // TLS-only rpc face (mainnet identity): pinned dial via the registered
+    // data dir; TLS has no half-close, so no shutdown/drain.
+    let mut stream = common::node_tls::dial(addr).expect("f4mp: rpc connect");
     stream
+        .sock
         .set_read_timeout(Some(Duration::from_secs(cap_secs)))
         .unwrap();
-    let mut writer = stream.try_clone().expect("f4mp: try_clone");
-    writer.write_all(line.as_bytes()).expect("f4mp: raw send");
-    writer.write_all(b"\n").expect("f4mp: raw newline");
-    writer.flush().unwrap();
-    let _ = stream.shutdown(std::net::Shutdown::Write);
+    // a hostile send may hit the node's mid-line drop (connection reset) —
+    // the contract under test IS the drop, so send errors are not failures
+    // here; the answer face below decides
+    let _ = stream.write_all(line.as_bytes());
+    let _ = stream.write_all(b"\n");
+    let _ = stream.flush();
     let mut reader = BufReader::new(stream);
     let mut buf = String::new();
     let n = reader.read_line(&mut buf);
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match reader.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     match n {
         Ok(0) | Err(_) => None,
         Ok(_) => Some(buf.trim().to_string()),
@@ -201,15 +179,17 @@ fn raw_line_then_read(addr: &str, line: &str, cap_secs: u64) -> Option<String> {
 
 // ---------------- gossip frame helpers ----------------
 
-/// Read exactly n bytes; used to assemble one framed message.
-fn read_exact_n(stream: &mut TcpStream, n: usize) -> std::io::Result<Vec<u8>> {
+/// Read exactly n bytes; used to assemble one framed message. Generic over
+/// the link type: the TLS-only gossip face (mainnet identity) hands us a
+/// pinned rustls StreamOwned, which is Read+Write like the old TcpStream.
+fn read_exact_n<S: Read>(stream: &mut S, n: usize) -> std::io::Result<Vec<u8>> {
     let mut buf = vec![0u8; n];
     stream.read_exact(&mut buf)?;
     Ok(buf)
 }
 
-/// Read one full frame ([u32 LE len][ver][mtype][payload]) from the socket.
-fn read_frame(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
+/// Read one full frame ([u32 LE len][ver][mtype][payload]) from the link.
+fn read_frame<S: Read>(stream: &mut S) -> std::io::Result<(u8, Vec<u8>)> {
     let hdr = read_exact_n(stream, 4)?;
     let len =
         u32::from_le_bytes(hdr.as_slice().try_into().expect("f4mp: 4-byte length")) as usize;
@@ -220,17 +200,24 @@ fn read_frame(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
     Ok((mtype, payload.to_vec()))
 }
 
-/// Read the socket until EOF; panic if the peer is STILL open after cap_secs
-/// (used where the node must have dropped a hostile connection).
-fn wait_eof(mut stream: TcpStream, what: &str, cap_secs: u64) {
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+/// Read the TLS link until the node's connection end arrives; panic if the
+/// peer is STILL open after cap_secs (used where the node must have dropped
+/// a hostile connection). Over TLS the end arrives either as a clean
+/// close_notify EOF (Ok(0)) or as an abrupt transport error (the node closed
+/// the TCP socket without a TLS close_notify) — both mean "dropped"; only a
+/// read timeout means "still open" and keeps waiting.
+fn wait_eof(mut stream: common::node_tls::Link, what: &str, cap_secs: u64) {
+    let _ = stream.sock.set_read_timeout(Some(Duration::from_millis(300)));
     let deadline = Instant::now() + Duration::from_secs(cap_secs);
     let mut sink = [0u8; 4096];
     loop {
         match stream.read(&mut sink) {
-            Ok(0) => return, // EOF: the node dropped the connection
+            Ok(0) => return, // close_notify EOF: the node dropped the connection
             Ok(_) => {}
-            Err(_) => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(_) => return, // abrupt TCP close without close_notify: dropped
         }
         if Instant::now() >= deadline {
             panic!("f4mp: gossip connection was NOT dropped after {what} within {cap_secs}s");
@@ -308,6 +295,9 @@ fn f4_malicious_peers_cannot_disrupt_a_live_node() {
         "gossip listening on ",
         &dir.join("ordering-stderr.log"),
     );
+    // both faces are TLS-only under the mainnet identity: pin the data
+    // dir's cert under every address this drill dials (rpc AND gossip)
+    common::node_tls::register(&dir, &[&rpc, &gossip]);
 
     // ================= rpc-port hostility =================
 
@@ -315,8 +305,10 @@ fn f4_malicious_peers_cannot_disrupt_a_live_node() {
     //    line reader fails (read_line is UTF-8 checked) and the node drops
     //    THAT session — bounded: the connection dies, the process lives.
     {
-        let mut s = TcpStream::connect(&rpc).expect("f4mp: rpc connect");
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut s = common::node_tls::dial(&rpc).expect("f4mp: rpc connect");
+        s.sock
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         s.write_all(b"\x00\xffbinary garbage\n")
             .expect("f4mp: send binary garbage");
         let mut sink = [0u8; 512];
@@ -329,7 +321,15 @@ fn f4_malicious_peers_cannot_disrupt_a_live_node() {
                     break;
                 }
                 Ok(_) => {}
-                Err(_) => {}
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut => {}
+                // an abrupt TCP close (no TLS close_notify) is also the
+                // session being dropped
+                Err(_) => {
+                    saw_eof = true;
+                    break;
+                }
             }
         }
         assert!(
@@ -345,16 +345,17 @@ fn f4_malicious_peers_cannot_disrupt_a_live_node() {
     //    answer it, must not close the session, and a VALID request on the
     //    SAME connection must still be answered right after.
     {
-        let stream = TcpStream::connect(&rpc).expect("f4mp: rpc connect");
+        let stream = common::node_tls::dial(&rpc).expect("f4mp: rpc connect");
         stream
+            .sock
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let mut w = stream.try_clone().expect("f4mp: try_clone");
+        let mut w = stream;
         w.write_all(b"total garbage not json {\n")
             .expect("f4mp: send garbage");
         w.write_all(b"{\"tip\":null}\n").expect("f4mp: send tip");
         w.flush().unwrap();
-        let mut r = BufReader::new(stream);
+        let mut r = BufReader::new(w);
         let mut line = String::new();
         // typed-refusal contract: a bad-JSON line gets ONE
         // written reply on the SAME connection — {"err":"bad json"} — instead
@@ -379,18 +380,8 @@ fn f4_malicious_peers_cannot_disrupt_a_live_node() {
             Some(0),
             "f4mp: a garbage rpc line must not poison the session or the tip: {resp}"
         );
-        // bounded session done — shutdown + drain so the client never
-        // TIME_WAITs on its ephemeral port (same doctrine as the rpc_raw
-        // helpers; the session-survival face above is unchanged).
-        let _ = r.get_ref().shutdown(std::net::Shutdown::Write);
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match r.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
+        // bounded session done — the TLS stream has no half-close, so the
+        // reader is simply dropped (no shutdown, no drain dance).
     }
     node.assert_alive("rpc garbage line");
     println!("f4mp: rpc face 1b ok (UTF-8 garbage line, session survives)");
@@ -469,8 +460,10 @@ fn f4_malicious_peers_cannot_disrupt_a_live_node() {
     // -- face 5: raw zero-length frame as the FIRST frame (handshake poison).
     //    frame length 0 is out of range -> the node drops the connection.
     {
-        let mut s = TcpStream::connect(&gossip).expect("f4mp: gossip connect");
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut s = common::node_tls::dial(&gossip).expect("f4mp: gossip connect");
+        s.sock
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         s.write_all(&[0u8, 0, 0, 0, 0xde, 0xad])
             .expect("f4mp: send zero-len frame");
         wait_eof(s, "a zero-length handshake frame", 10);
@@ -481,8 +474,10 @@ fn f4_malicious_peers_cannot_disrupt_a_live_node() {
     // -- face 6: Hello with a WRONG chain_id. Handshake fails closed and the
     //    connection is dropped (never a silent downgrade, never a crash).
     {
-        let mut s = TcpStream::connect(&gossip).expect("f4mp: gossip connect");
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut s = common::node_tls::dial(&gossip).expect("f4mp: gossip connect");
+        s.sock
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         // the node speaks first: its Hello must arrive as a well-formed frame
         let (mtype, payload) = read_frame(&mut s).expect("f4mp: read node hello");
         assert_eq!(mtype, MSG_HELLO, "f4mp: first gossip frame must be Hello");
@@ -503,8 +498,10 @@ fn f4_malicious_peers_cannot_disrupt_a_live_node() {
     //    a peer speaking stale wire must be dropped identically — never a
     //    silent downgrade, never a crash.
     {
-        let mut s = TcpStream::connect(&gossip).expect("f4mp: gossip connect");
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut s = common::node_tls::dial(&gossip).expect("f4mp: gossip connect");
+        s.sock
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         let (mtype, payload) = read_frame(&mut s).expect("f4mp: read node hello");
         assert_eq!(mtype, MSG_HELLO, "f4mp: first gossip frame must be Hello");
         let (cid, ver, _role) = hello_decode(&payload).expect("f4mp: node hello payload");
@@ -522,8 +519,10 @@ fn f4_malicious_peers_cannot_disrupt_a_live_node() {
     //    a GET whose varint is garbage (must answer NAK, keep the session)
     //    and a frame length far out of range (must drop that connection).
     {
-        let mut s = TcpStream::connect(&gossip).expect("f4mp: gossip connect");
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut s = common::node_tls::dial(&gossip).expect("f4mp: gossip connect");
+        s.sock
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         let _node_hello = read_frame(&mut s).expect("f4mp: read node hello");
         s.write_all(&frame(MSG_HELLO, &hello_encode(CHAIN_ID_TESTNET, PROTOCOL_VERSION, ROLE_FOLLOWER)))
             .expect("f4mp: send honest hello");
@@ -554,8 +553,10 @@ fn f4_malicious_peers_cannot_disrupt_a_live_node() {
 
     // -- honest gossip probe: full handshake + TIP round-trip on a fresh socket
     {
-        let mut s = TcpStream::connect(&gossip).expect("f4mp: gossip connect");
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut s = common::node_tls::dial(&gossip).expect("f4mp: gossip connect");
+        s.sock
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         let _node_hello = read_frame(&mut s).expect("f4mp: read node hello");
         s.write_all(&frame(MSG_HELLO, &hello_encode(CHAIN_ID_TESTNET, PROTOCOL_VERSION, ROLE_FOLLOWER)))
             .expect("f4mp: send honest hello");

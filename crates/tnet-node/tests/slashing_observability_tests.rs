@@ -87,30 +87,20 @@ impl Drop for Kid {
 }
 
 fn rpc_raw(addr: &str, request: &str) -> Value {
-    let stream = TcpStream::connect(addr).expect("connect rpc");
-    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
-    let mut stream = stream;
+    // TLS-only RPC face (mainnet identity): pinned TLS 1.3 dial via the
+    // registered data dir; no half-close on TLS, so no plaintext drain.
+    let mut stream = common::node_tls::dial(addr).expect("connect rpc");
+    stream
+        .sock
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .ok();
     stream.write_all(request.as_bytes()).expect("write");
-    stream.write_all(b"\n").expect("newline");
+    stream.write_all(b"
+").expect("newline");
     stream.flush().expect("flush");
-    let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).expect("read");
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match reader.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     serde_json::from_str(line.trim()).expect("json")
 }
 
@@ -263,6 +253,7 @@ fn cross_block_double_seal_is_logged_counted_and_restart_consistent() {
         "node rpc listening on ",
         &dir.join("ord-1-stderr.log"),
     );
+    common::node_tls::register(&dir, &[&rpc]);
 
     let anchor = genesis_anchor().expect("anchor");
     let mut prev: [u8; 32] = anchor;
@@ -386,6 +377,7 @@ fn cross_block_double_seal_is_logged_counted_and_restart_consistent() {
         "node rpc listening on ",
         &dir.join("ord-2-stderr.log"),
     );
+    common::node_tls::register(&dir, &[&rpc]);
     let st = rpc_raw(&rpc, r#"{"status":null}"#)
         .get("status")
         .cloned()

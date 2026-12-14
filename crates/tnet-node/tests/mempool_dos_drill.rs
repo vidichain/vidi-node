@@ -47,8 +47,7 @@
 // Copyright 2026 The VIDI Project Authors
 // SPDX-License-Identifier: Apache-2.0
 use serde_json::Value;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -210,37 +209,23 @@ fn unique_dir(label: &str) -> PathBuf {
 
 /// One JSON-line rpc call; returns the parsed response. The read side has no
 /// line cap (this drill never calls the {"pool"} verb, whose face would blow
-/// past the node's inbound line cap on a full pool).
+/// past the node's inbound line cap on a full pool). The RPC face is
+/// TLS-only under the mainnet identity, so the dial rides the shared pinned
+/// TLS helper (no half-close, no plaintext drain).
 fn rpc_call(addr: &str, request: &str) -> Value {
-    let stream =
-        TcpStream::connect(addr).unwrap_or_else(|e| panic!("connect node rpc {}: {}", addr, e));
-    stream.set_read_timeout(Some(Duration::from_secs(60))).ok();
-    let mut stream = stream;
+    let mut stream = common::node_tls::dial(addr)
+        .unwrap_or_else(|e| panic!("connect node rpc {}: {}", addr, e));
+    stream.sock.set_read_timeout(Some(Duration::from_secs(60))).ok();
     stream
         .write_all(request.as_bytes())
         .expect("write rpc request");
     stream.write_all(b"\n").expect("write rpc newline");
     stream.flush().expect("flush rpc request");
-    let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader
         .read_line(&mut line)
         .unwrap_or_else(|e| panic!("read rpc response from {} for {}: {}", addr, request, e));
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match reader.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     let line = line.trim();
     if line.is_empty() {
         panic!("empty rpc response from {} for {}", addr, request);
@@ -379,16 +364,19 @@ fn seed_poison_wal(dir: &Path, n: usize) -> Vec<TxV03> {
 
 // ---------------- gossip raw-wire client ----------------
 
+/// The gossip plane is TLS-only under the mainnet identity: the flood
+/// client dials through the shared pinned TLS helper and rides one
+/// full-duplex session (StreamOwned has no try_clone — the hello write and
+/// the reply read are sequenced through &mut).
 struct GossipClient {
-    stream: TcpStream,
+    stream: common::node_tls::Link,
 }
 
 impl GossipClient {
     fn connect(addr: &str) -> GossipClient {
-        let stream =
-            TcpStream::connect(addr).unwrap_or_else(|e| panic!("connect gossip {addr}: {e}"));
-        stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
-        let mut s = stream.try_clone().expect("clone gossip socket");
+        let mut s = common::node_tls::dial(addr)
+            .unwrap_or_else(|e| panic!("connect gossip {addr}: {e}"));
+        s.sock.set_read_timeout(Some(Duration::from_secs(10))).ok();
         let hello = hello_encode(CHAIN_ID_TESTNET, PROTOCOL_VERSION, ROLE_FOLLOWER);
         s.write_all(&frame(MSG_HELLO, &hello))
             .expect("send gossip hello");
@@ -428,8 +416,9 @@ impl GossipClient {
     }
 }
 
-/// Read one framed message (u32 LE len, ver, mtype, payload).
-fn read_frame(s: &mut TcpStream) -> Result<(u8, Vec<u8>), String> {
+/// Read one framed message (u32 LE len, ver, mtype, payload). Generic over
+/// the session stream: the TLS dial face is Read+Write like any session.
+fn read_frame<S: std::io::Read>(s: &mut S) -> Result<(u8, Vec<u8>), String> {
     let mut lenb = [0u8; 4];
     s.read_exact(&mut lenb).map_err(|e| format!("frame len: {e}"))?;
     let len = u32::from_le_bytes(lenb) as usize;
@@ -461,6 +450,7 @@ fn mempool_template_dos_drill() {
         "node rpc listening on ",
         kids.stderr_path_of(ih),
     );
+    common::node_tls::register(&dir_honest, &[&rpc_h]);
     let mut honest_ms = Vec::new();
     for _ in 0..5 {
         let (_, ms) = template_call(&rpc_h);
@@ -486,6 +476,7 @@ fn mempool_template_dos_drill() {
         "node rpc listening on ",
         kids.stderr_path_of(ip),
     );
+    common::node_tls::register(&dir_poison, &[&rpc_p]);
     let boot = Instant::now();
     wait_pool_len(&rpc_p, POISON_TXS);
     println!(
@@ -675,6 +666,7 @@ fn mempool_template_dos_drill() {
         "gossip listening on ",
         kids.stderr_path_of(ifl),
     );
+    common::node_tls::register(&dir_flood, &[&rpc_f, &gossip_f]);
     wait_pool_len(&rpc_f, 0);
     let mut rng2 = Lcg(LCG_SEED ^ 0xF100);
     let mut flood_faces = Vec::with_capacity(FLOOD_FRAMES);

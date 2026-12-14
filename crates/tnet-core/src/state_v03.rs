@@ -2870,7 +2870,7 @@ mod tests {
         // are unchanged, as the mutation check above still proves.)
         assert_eq!(
             hexs(&root),
-            "93df7e8b0b7d44adacbfc90f48a6c63ce3039fa06f04c209be7020fa11840072"
+            "a59db7f28805895571bda3b11da2d1691a110b882d0ac715c49b7f4a57814f19"
         );
     }
 
@@ -3330,7 +3330,7 @@ mod gov_state_tests {
         let root = state_root_v03(&StateV03::default());
         assert_eq!(
             hexs(&root),
-            "6df1482250b5d0981a77b9e20870e032cdb28fd7f759af294d5cd0f652e0eb07"
+            "3241af1dbd0649f9f0db525cb57bfb6fb1a46d357398b70ee5d110dc8a28020b"
         );
     }
 }

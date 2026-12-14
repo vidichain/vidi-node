@@ -31,7 +31,6 @@
 // compliance with the License.
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -96,7 +95,7 @@ impl Drop for NodeProc {
 /// the rpc side always rides `:0` — the caller learns the
 /// real address off the node's own listening line (bind precedes the print;
 /// the reserve->drop->spawn window is gone by construction).
-fn spawn_node(mode: &str, data_dir: &Path, peer: Option<&str>) -> NodeProc {
+fn spawn_node(mode: &str, data_dir: &Path, peer: Option<&str>, pin: Option<&str>) -> NodeProc {
     let stdout_path = data_dir.join(format!("{mode}.out.log"));
     let stderr_path = data_dir.join(format!("{mode}.err.log"));
     let out_file = std::fs::File::create(&stdout_path)
@@ -113,6 +112,10 @@ fn spawn_node(mode: &str, data_dir: &Path, peer: Option<&str>) -> NodeProc {
     if let Some(p) = peer {
         cmd.arg("--peer").arg(p);
     }
+    if let Some(pin) = pin {
+        // mainnet identity: a gossip dial is fail-closed without a pin
+        cmd.arg("--pin").arg(pin);
+    }
     cmd.env("TN_TEST_SKIP_GPU", "1");
     cmd.stdout(Stdio::from(out_file));
     cmd.stderr(Stdio::from(err_file));
@@ -124,6 +127,21 @@ fn spawn_node(mode: &str, data_dir: &Path, peer: Option<&str>) -> NodeProc {
         stdout_path,
         stderr_path,
     }
+}
+
+/// The ordering's pinned-cert fingerprint, read off its own boot stdout
+/// (`tls: gossip plane TLS 1.3 fingerprint=<sha16> ...`). Mainnet identity:
+/// a follower's gossip dial is fail-closed without `--pin`.
+fn ordering_pin(stdout_path: &PathBuf, stderr_path: &PathBuf) -> String {
+    let line = common::wait_listening_port(
+        stdout_path,
+        "tls: gossip plane TLS 1.3 fingerprint=",
+        stderr_path,
+    );
+    line.split_whitespace()
+        .next()
+        .expect("fingerprint token on the tls boot line")
+        .to_string()
 }
 
 /// Poll a log file until it contains `needle`; returns the full text.
@@ -149,35 +167,23 @@ fn wait_file_contains(path: &Path, needle: &str, secs: u64) -> String {
 // ---------------- rpc helpers ----------------
 
 fn rpc_call(addr: &str, request: &str) -> Value {
-    let stream =
-        TcpStream::connect(addr).unwrap_or_else(|e| panic!("connect node rpc {}: {}", addr, e));
+    // TLS-only rpc face (mainnet identity): pinned TLS 1.3 dial via the
+    // registered data dir; TLS has no half-close, so no shutdown/drain —
+    // the node closes when the stream drops.
+    let mut stream = common::node_tls::dial(addr)
+        .unwrap_or_else(|e| panic!("connect node rpc {}: {}", addr, e));
     stream
+        .sock
         .set_read_timeout(Some(Duration::from_secs(30)))
         .ok();
-    let mut stream = stream;
     stream.write_all(request.as_bytes()).expect("write rpc request");
     stream.write_all(b"\n").expect("write rpc newline");
     stream.flush().expect("flush rpc request");
-    let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader
         .read_line(&mut line)
         .unwrap_or_else(|e| panic!("read rpc response from {}: {}", addr, e));
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match reader.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     let line = line.trim();
     if line.is_empty() {
         panic!("empty rpc response from {}", addr);
@@ -318,8 +324,22 @@ fn fc4_depth_refusal_keeps_the_local_chain() {
     let dir_f = unique_dir("follower");
     let dir_o = unique_dir("ordering");
 
+    // Harvest the ordering's pinned-cert fingerprint BEFORE the follower
+    // spawns: the degraded premise needs the peer ABSENT at follower boot,
+    // but under the mainnet identity the follower's gossip dial is
+    // fail-closed without --pin. Boot the ordering once on a throwaway `:0`
+    // gossip port (the reserved peer address stays untouched), read the
+    // fingerprint off its boot line, stop it — the real ordering spawn below
+    // reloads the byte-identical cert from the same data dir.
+    let boot = spawn_ordering_with_gossip(&dir_o, "127.0.0.1:0");
+    let ordering_pin_arg = format!(
+        "ordering={}",
+        ordering_pin(&dir_o.join("ordering.out.log"), &dir_o.join("ordering.err.log"))
+    );
+    drop(boot); // kill + reap; the reserved peer address was never bound
+
     let follower_args_peer = gossip_o.clone();
-    let follower = spawn_node("follower", &dir_f, Some(&follower_args_peer));
+    let follower = spawn_node("follower", &dir_f, Some(&follower_args_peer), Some(&ordering_pin_arg));
     // From here on the follower is guarded (Drop kills it on panic).
     // rpc rides `:0`; learning the listening line IS the
     // readiness gate.
@@ -328,6 +348,8 @@ fn fc4_depth_refusal_keeps_the_local_chain() {
         "node rpc listening on ",
         &follower.stderr_path,
     );
+    // TLS-only rpc face (mainnet identity): pin the data dir's cert
+    common::node_tls::register(&dir_f, &[&rpc_f]);
     wait_file_contains(&follower.stderr_path, "TEST MODE", 10);
     wait_file_contains(&follower.stderr_path, "NEVER deploy", 10);
     println!("fc4depth: follower up in degraded-ready state (peer {gossip_o} not listening, rpc on :0)");
@@ -360,6 +382,7 @@ fn fc4_depth_refusal_keeps_the_local_chain() {
         "node rpc listening on ",
         &ordering.stderr_path,
     );
+    common::node_tls::register(&dir_o, &[&rpc_o]);
     wait_file_contains(&ordering.stderr_path, "TEST MODE", 10);
     ts += 2;
     let o1 = build_empty_face(1, anchor, ts, miner_with_body(0xE2));
@@ -452,14 +475,25 @@ fn fc4_depth20_boundary_reorg_applies_with_wall_clock() {
     let dir_f = unique_dir("d20-follower");
     let dir_o = unique_dir("d20-ordering");
 
+    // same harvest as the depth-25 test: boot the ordering on a throwaway
+    // `:0` gossip port, read the cert fingerprint, stop it — the follower
+    // spawns FIRST below (degraded premise) and needs the pin at boot
+    let boot = spawn_ordering_with_gossip(&dir_o, "127.0.0.1:0");
+    let ordering_pin_arg = format!(
+        "ordering={}",
+        ordering_pin(&dir_o.join("ordering.out.log"), &dir_o.join("ordering.err.log"))
+    );
+    drop(boot); // kill + reap; the reserved peer address was never bound
+
     let follower_args_peer = gossip_o.clone();
-    let follower = spawn_node("follower", &dir_f, Some(&follower_args_peer));
+    let follower = spawn_node("follower", &dir_f, Some(&follower_args_peer), Some(&ordering_pin_arg));
     // rpc rides `:0`; the learn IS the readiness gate.
     let rpc_f = common::wait_listening_port(
         &follower.stdout_path,
         "node rpc listening on ",
         &follower.stderr_path,
     );
+    common::node_tls::register(&dir_f, &[&rpc_f]);
 
     // degraded-mine h1..h20 on the follower (offline, peer not listening yet)
     let anchor = genesis_anchor().expect("genesis anchor");
@@ -486,6 +520,7 @@ fn fc4_depth20_boundary_reorg_applies_with_wall_clock() {
         "node rpc listening on ",
         &ordering.stderr_path,
     );
+    common::node_tls::register(&dir_o, &[&rpc_o]);
     ts += 2;
     let o1 = build_empty_face(1, anchor, ts, miner_with_body(0xD2));
     submit_hit_ok(&rpc_o, &o1, "o1");

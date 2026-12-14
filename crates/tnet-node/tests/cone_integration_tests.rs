@@ -72,7 +72,6 @@ mod common;
 
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -120,7 +119,10 @@ impl Kid {
     /// has three same-port restarts (rep-follow-1, rep-follow-2, fol-reorg)
     /// whose followers' tip assertions keep using the learned rpc — the
     /// restarts pass the LEARNED address explicitly, ordinary spawns pass
-    /// "127.0.0.1:0" and learn the real one off the listening line.
+    /// "127.0.0.1:0" and learn the real one off the listening line. `pin`
+    /// carries the peer's cert fingerprint (`--pin <host>=<sha16>`) for
+    /// follower spawns: the mainnet identity boots the gossip plane TLS-only
+    /// and a node refuses to dial an unpinned peer (fail-closed).
     fn spawn(
         &mut self,
         mode: &str,
@@ -128,6 +130,7 @@ impl Kid {
         rpc: &str,
         gossip: Option<&str>,
         peer: Option<&str>,
+        pin: Option<&str>,
         tag: &str,
     ) -> (PathBuf, PathBuf) {
         let stdout_path = data_dir.join(format!("{tag}-stdout.log"));
@@ -149,6 +152,9 @@ impl Kid {
         }
         if let Some(p) = peer {
             cmd.arg("--peer").arg(p);
+        }
+        if let Some(pin) = pin {
+            cmd.arg("--pin").arg(pin);
         }
         cmd.arg("--rpc").arg(rpc);
         cmd.env("TN_TEST_SKIP_GPU", "1");
@@ -179,36 +185,25 @@ impl Drop for Kid {
 
 /// One JSON-line rpc call: connect, write one line, read one line back.
 fn rpc_raw(addr: &str, request: &str) -> Value {
-    let stream = TcpStream::connect(addr).unwrap_or_else(|e| panic!("connect node rpc: {e}"));
+    // TLS-only rpc face (mainnet identity): pinned TLS 1.3 dial through the
+    // registered data dir. TLS has no half-close — no shutdown(Write) and no
+    // drain-to-EOF dance; the node closes when the stream drops.
+    let mut stream = common::node_tls::dial(addr)
+        .unwrap_or_else(|e| panic!("connect node rpc: {e}"));
     stream
+        .sock
         .set_read_timeout(Some(Duration::from_secs(30)))
         .ok();
-    let mut stream = stream;
     stream
         .write_all(request.as_bytes())
         .expect("write rpc request");
     stream.write_all(b"\n").expect("write rpc newline");
     stream.flush().expect("flush rpc request");
-    let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader
         .read_line(&mut line)
         .unwrap_or_else(|e| panic!("read rpc response for {request}: {e}"));
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match reader.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     let line = line.trim();
     if line.is_empty() {
         panic!("empty rpc response for {request}");
@@ -217,12 +212,14 @@ fn rpc_raw(addr: &str, request: &str) -> Value {
         .unwrap_or_else(|e| panic!("bad rpc json for {request}: {e} ({line})"))
 }
 
-/// Poll the node's rpc port until connects FAIL (the process is gone), 10s
-/// cap — the release check before a same-port respawn (fc6/fc8 convention).
+/// Poll the node's rpc port until the pinned TLS dial FAILS (the process is
+/// gone), 10s cap — the release check before a same-port respawn (fc6/fc8
+/// convention). A bare TcpStream::connect would SUCCEED against a live
+/// TLS-only listener, so the handshake outcome is the honest probe.
 fn wait_rpc_down(addr: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if TcpStream::connect(addr).is_err() {
+        if common::node_tls::dial(addr).is_err() {
             return;
         }
         if Instant::now() >= deadline {
@@ -254,32 +251,20 @@ fn tip_of(addr: &str) -> (u64, String) {
     )
 }
 
-/// Non-panicking tip poll: None on any connection/parse failure.
+/// Non-panicking tip poll: None on any connection/parse failure. TLS-only
+/// rpc face (mainnet identity): the pinned dial IS the connection probe.
 fn tip_of_opt(addr: &str) -> Option<(u64, String)> {
-    let stream = TcpStream::connect(addr).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
-    let mut stream = stream;
+    let mut stream = common::node_tls::dial(addr).ok()?;
+    stream
+        .sock
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .ok();
     stream.write_all(br#"{"tip":null}"#).ok()?;
     stream.write_all(b"\n").ok()?;
     stream.flush().ok()?;
-    let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).ok()?;
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match reader.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     let v: Value = serde_json::from_str(line.trim()).ok()?;
     let tip = v.get("tip")?;
     Some((
@@ -369,6 +354,15 @@ fn to_hex(bytes: &[u8]) -> String {
 fn hex32(s: &str) -> [u8; 32] {
     let b = tx::hex_to_bytes(s).unwrap_or_else(|e| panic!("bad hex32 {s}: {e}"));
     <[u8; 32]>::try_from(b.as_slice()).unwrap_or_else(|_| panic!("hex32 not 32B: {s}"))
+}
+
+/// sha256[:16] of a node's tls-cert.der — the value a `--pin` consumer pins
+/// (the mainnet identity boots the gossip plane TLS-only and a node refuses
+/// to dial an unpinned peer, fail-closed).
+fn peer_pin_of(dir: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let cert = std::fs::read(dir.join("tls-cert.der")).expect("peer tls-cert.der");
+    format!("{:x}", Sha256::digest(&cert))[..16].to_string()
 }
 
 /// Fixed 33-byte address: version byte + one repeated filler byte. Distinct
@@ -638,9 +632,14 @@ fn cone_snapshot_tail_reorg_end_to_end() {
     // learn IS the readiness); F and R's --peer point at the learned gossip.
     let mut node_a = Kid::new();
     let (out_a, err_a) =
-        node_a.spawn("ordering", &dir_a, "127.0.0.1:0", Some("127.0.0.1:0"), None, "ord-a");
+        node_a.spawn("ordering", &dir_a, "127.0.0.1:0", Some("127.0.0.1:0"), None, None, "ord-a");
     let rpc_a = common::wait_listening_port(&out_a, "node rpc listening on ", &err_a);
     let gossip_a = common::wait_listening_port(&out_a, "gossip listening on ", &err_a);
+    // TLS-only faces: pin A's data dir under both learned ports (rpc is
+    // dialed throughout; gossip is the followers' peer target), and carry
+    // A's cert fingerprint for every follower that dials it (--pin)
+    common::node_tls::register(&dir_a, &[&rpc_a, &gossip_a]);
+    let pin_a = format!("vidi-peer={}", peer_pin_of(&dir_a));
     let (h0, anchor_hex) = tip_of(&rpc_a);
     assert_eq!(h0, 0, "fresh ordering must sit at height 0");
 
@@ -730,8 +729,9 @@ fn cone_snapshot_tail_reorg_end_to_end() {
     // own listening line; its gossip has no consumer and rides `:0` (None)
     let mut node_r = Kid::new();
     let (out_r, err_r) =
-        node_r.spawn("ordering", &dir_r, "127.0.0.1:0", None, None, "rep-install");
+        node_r.spawn("ordering", &dir_r, "127.0.0.1:0", None, None, None, "rep-install");
     let rpc_r = common::wait_listening_port(&out_r, "node rpc listening on ", &err_r);
+    common::node_tls::register(&dir_r, &[&rpc_r]);
     let apply = rpc_raw(
         &rpc_r,
         &format!(
@@ -792,6 +792,7 @@ fn cone_snapshot_tail_reorg_end_to_end() {
         &rpc_r,
         None,
         Some(&gossip_a),
+        Some(&pin_a),
         "rep-follow-1",
     );
     let rpc_r1 = common::wait_listening_port(&r_out1, "node rpc listening on ", &r_err1);
@@ -799,6 +800,9 @@ fn cone_snapshot_tail_reorg_end_to_end() {
         rpc_r1, rpc_r,
         "the same-port restart must rebind the learned rpc address"
     );
+    // same port, same data dir: the pinned cert carries over (re-register
+    // is a no-op kept for shape symmetry)
+    common::node_tls::register(&dir_r, &[&rpc_r]);
     let rep_hash = wait_tip(&rpc_r, A_BASE_H, 90, "replica BLKS catch-up to A's tip");
     assert_eq!(
         rep_hash,
@@ -824,9 +828,13 @@ fn cone_snapshot_tail_reorg_end_to_end() {
     // learned gossip_b).
     let mut node_b = Kid::new();
     let (out_b, err_b) =
-        node_b.spawn("ordering", &dir_b, "127.0.0.1:0", Some("127.0.0.1:0"), None, "ord-b");
+        node_b.spawn("ordering", &dir_b, "127.0.0.1:0", Some("127.0.0.1:0"), None, None, "ord-b");
     let rpc_b = common::wait_listening_port(&out_b, "node rpc listening on ", &err_b);
     let gossip_b = common::wait_listening_port(&out_b, "gossip listening on ", &err_b);
+    // TLS-only faces: pin B's data dir under both learned ports and carry
+    // B's cert fingerprint for the phase-6/8 followers that dial it
+    common::node_tls::register(&dir_b, &[&rpc_b, &gossip_b]);
+    let pin_b = format!("vidi-peer={}", peer_pin_of(&dir_b));
     let (bh0, b_anchor_hex) = tip_of(&rpc_b);
     assert_eq!(bh0, 0);
     assert_eq!(
@@ -904,7 +912,9 @@ fn cone_snapshot_tail_reorg_end_to_end() {
     assert_eq!(a_tip_hash, to_hex(&a_hashes[&A_TIP_H]));
 
     // F's rpc rides `:0` and is learned off its own
-    // listening line; gossip None rides `:0`; --peer is A's LEARNED gossip.
+    // listening line; gossip None rides `:0`; --peer is A's LEARNED gossip
+    // and --pin A's cert fingerprint (TLS-only gossip: a node refuses to
+    // dial an unpinned peer).
     let mut node_f = Kid::new();
     let (f_out1, f_err1) = node_f.spawn(
         "follower",
@@ -912,9 +922,11 @@ fn cone_snapshot_tail_reorg_end_to_end() {
         "127.0.0.1:0",
         None,
         Some(&gossip_a),
+        Some(&pin_a),
         "fol-join",
     );
     let rpc_f = common::wait_listening_port(&f_out1, "node rpc listening on ", &f_err1);
+    common::node_tls::register(&dir_f, &[&rpc_f]);
     let f_hash = wait_tip(&rpc_f, A_TIP_H, 90, "full follower F backfill from A");
     assert_eq!(f_hash, a_tip_hash, "F must hold A's exact tip");
 
@@ -948,6 +960,7 @@ fn cone_snapshot_tail_reorg_end_to_end() {
         &rpc_f,
         None,
         Some(&gossip_b),
+        Some(&pin_b),
         "fol-reorg",
     );
     let rpc_f2 = common::wait_listening_port(&f_out2, "node rpc listening on ", &f_err2);
@@ -955,6 +968,7 @@ fn cone_snapshot_tail_reorg_end_to_end() {
         rpc_f2, rpc_f,
         "the same-port restart must rebind the learned rpc address"
     );
+    common::node_tls::register(&dir_f, &[&rpc_f]);
     let f_hash2 = wait_tip(&rpc_f, B_TIP_H, 90, "F reorg onto B's taller branch");
     assert_eq!(
         f_hash2, b_tip_hash,
@@ -1089,6 +1103,7 @@ fn cone_snapshot_tail_reorg_end_to_end() {
         &rpc_r,
         None,
         Some(&gossip_b),
+        Some(&pin_b),
         "rep-follow-2",
     );
     let rpc_r2 = common::wait_listening_port(&r_out2, "node rpc listening on ", &r_err2);
@@ -1096,6 +1111,7 @@ fn cone_snapshot_tail_reorg_end_to_end() {
         rpc_r2, rpc_r,
         "the same-port restart must rebind the learned rpc address"
     );
+    common::node_tls::register(&dir_r, &[&rpc_r]);
     let observe = Instant::now() + Duration::from_secs(12);
     while Instant::now() < observe {
         match tip_of_opt(&rpc_r) {

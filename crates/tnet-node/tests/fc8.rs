@@ -83,6 +83,7 @@ fn spawn_node(
     rpc_addr: &str,
     gossip_addr_opt: Option<&str>,
     peer_addr_opt: Option<&str>,
+    pin_opt: Option<&str>,
 ) -> NodeProc {
     let seq = NODE_SEQ.fetch_add(1, Ordering::SeqCst);
     let stdout_path = data_dir.join(format!("node_{}_{}.out.log", seq, mode));
@@ -104,6 +105,10 @@ fn spawn_node(
     }
     if let Some(peer) = peer_addr_opt {
         cmd.arg("--peer").arg(peer);
+    }
+    if let Some(pin) = pin_opt {
+        // mainnet identity: a gossip dial is fail-closed without a pin
+        cmd.arg("--pin").arg(pin);
     }
     cmd.env("TN_TEST_SKIP_GPU", "1");
     cmd.stdout(Stdio::from(out_file));
@@ -145,36 +150,26 @@ fn wait_rpc_down(addr: &str) {
 }
 
 /// One JSON-line rpc call: connect, write one line, read one line back.
+/// The rpc face is TLS-only under the mainnet identity — pinned TLS 1.3
+/// dial via the registered data dir; TLS has no half-close, so no
+/// shutdown/drain: the node closes when the stream drops.
 fn rpc_call(addr: &str, request: &str) -> Value {
-    let stream =
-        TcpStream::connect(addr).unwrap_or_else(|e| panic!("connect node rpc {}: {}", addr, e));
-    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
-    let mut stream = stream;
+    let mut stream = common::node_tls::dial(addr)
+        .unwrap_or_else(|e| panic!("connect node rpc {}: {}", addr, e));
+    stream
+        .sock
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .ok();
     stream
         .write_all(request.as_bytes())
         .expect("write rpc request");
     stream.write_all(b"\n").expect("write rpc newline");
     stream.flush().expect("flush rpc request");
-    let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader
         .read_line(&mut line)
         .unwrap_or_else(|e| panic!("read rpc response from {} for {}: {}", addr, request, e));
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match reader.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     let line = line.trim();
     if line.is_empty() {
         panic!("empty rpc response from {} for {}", addr, request);
@@ -185,6 +180,22 @@ fn rpc_call(addr: &str, request: &str) -> Value {
             addr, request, line, e
         )
     })
+}
+
+/// The ordering's pinned-cert fingerprint, read off its own boot stdout
+/// (`tls: gossip plane TLS 1.3 fingerprint=<sha16> ...`). Mainnet identity:
+/// a follower's gossip dial is fail-closed without `--pin`, so every peer
+/// spawn below carries this pin.
+fn ordering_pin(stdout_path: &PathBuf, stderr_path: &PathBuf) -> String {
+    let line = common::wait_listening_port(
+        stdout_path,
+        "tls: gossip plane TLS 1.3 fingerprint=",
+        stderr_path,
+    );
+    line.split_whitespace()
+        .next()
+        .expect("fingerprint token on the tls boot line")
+        .to_string()
 }
 
 /// Current chain tip of a node as (height, hash-hex).
@@ -346,7 +357,7 @@ fn fc8_three_replica_disconnect_drill() {
     // at the learned gossip, and the phase-6 restart REUSES this learned
     // pair (same-port restart — the fc6 class, NOT a
     // reserve->drop->spawn window).
-    let mut ordering = spawn_node("ordering", &dir_o, "127.0.0.1:0", Some("127.0.0.1:0"), None);
+    let mut ordering = spawn_node("ordering", &dir_o, "127.0.0.1:0", Some("127.0.0.1:0"), None, None);
     let rpc_o = common::wait_listening_port(
         &ordering.stdout_path,
         "node rpc listening on ",
@@ -384,18 +395,28 @@ fn fc8_three_replica_disconnect_drill() {
     // the followers' rpc ports ride `:0` and are learned off
     // their own listening lines; `--peer` is the ordering's LEARNED gossip
     // address (learned in phase 1, before the followers spawn).
-    let mut f1 = spawn_node("follower", &dir_f1, "127.0.0.1:0", None, Some(&gossip_o));
+    // TLS-only faces (mainnet identity): pin each node's data dir under the
+    // rpc address the drill dials (the ordering's gossip is consumed by the
+    // follower processes themselves, not by test code). The followers'
+    // outbound gossip dial is fail-closed without a pin, so harvest the
+    // ordering's fingerprint and pin it on both follower spawns.
+    common::node_tls::register(&dir_o, &[&rpc_o]);
+    let pin_o = ordering_pin(&ordering.stdout_path, &ordering.stderr_path);
+    let pin_arg = format!("ordering={pin_o}");
+    let mut f1 = spawn_node("follower", &dir_f1, "127.0.0.1:0", None, Some(&gossip_o), Some(&pin_arg));
     let rpc_f1 = common::wait_listening_port(
         &f1.stdout_path,
         "node rpc listening on ",
         &f1.stderr_path,
     );
-    let mut f2 = spawn_node("follower", &dir_f2, "127.0.0.1:0", None, Some(&gossip_o));
+    common::node_tls::register(&dir_f1, &[&rpc_f1]);
+    let mut f2 = spawn_node("follower", &dir_f2, "127.0.0.1:0", None, Some(&gossip_o), Some(&pin_arg));
     let rpc_f2 = common::wait_listening_port(
         &f2.stdout_path,
         "node rpc listening on ",
         &f2.stderr_path,
     );
+    common::node_tls::register(&dir_f2, &[&rpc_f2]);
 
     for (label, node) in [("F1", &f1), ("F2", &f2)] {
         let err = read_file_to_string(&node.stderr_path);
@@ -529,7 +550,7 @@ fn fc8_three_replica_disconnect_drill() {
     // addresses — not a reserve->drop->spawn window (nothing is reserved and
     // dropped). the listening-line learn doubles as the readiness gate and
     // is pinned to equal the learned pair.
-    let mut ordering2 = spawn_node("ordering", &dir_o, &rpc_o, Some(&gossip_o), None);
+    let mut ordering2 = spawn_node("ordering", &dir_o, &rpc_o, Some(&gossip_o), None, None);
     let rpc_o2 = common::wait_listening_port(
         &ordering2.stdout_path,
         "node rpc listening on ",

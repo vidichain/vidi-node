@@ -19,8 +19,7 @@
 //! RUN MODE: `cargo test --test vouch_rpc_tests` (debug is fine).
 
 use serde_json::Value;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -104,13 +103,13 @@ impl Drop for Kids {
     }
 }
 
-/// One JSON-line rpc call: connect, write one line, read one line back,
-/// drain to EOF (the drain doctrine).
+/// One JSON-line rpc call: connect, write one line, read one line back.
+/// The RPC face is TLS-only under the mainnet identity, so the dial rides
+/// the shared pinned TLS helper (no half-close, no plaintext drain).
 fn rpc_call(addr: &str, request: &str) -> Value {
-    let stream =
-        TcpStream::connect(addr).unwrap_or_else(|e| panic!("connect node rpc {}: {}", addr, e));
-    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
-    let mut stream = stream;
+    let mut stream = common::node_tls::dial(addr)
+        .unwrap_or_else(|e| panic!("connect node rpc {}: {}", addr, e));
+    stream.sock.set_read_timeout(Some(Duration::from_secs(30))).ok();
     stream
         .write_all(request.as_bytes())
         .unwrap_or_else(|e| panic!("write rpc request [{}…]: {e}", &request[..request.len().min(60)]));
@@ -118,22 +117,11 @@ fn rpc_call(addr: &str, request: &str) -> Value {
         .write_all(b"\n")
         .unwrap_or_else(|e| panic!("write rpc newline [{}…]: {e}", &request[..request.len().min(60)]));
     stream.flush().expect("flush rpc request");
-    let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader
         .read_line(&mut line)
         .unwrap_or_else(|e| panic!("read rpc response from {} for {}: {}", addr, request, e));
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match reader.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     let line = line.trim();
     if line.is_empty() {
         panic!("empty rpc response from {} for {}", addr, request);
@@ -162,6 +150,7 @@ fn vouch_rpc_is_fail_closed_while_inactive() {
         "node rpc listening on ",
         &kids.nodes[io].stderr_path,
     );
+    common::node_tls::register(&dir, &[&rpc]);
 
     // a perfectly valid vouch face (real keypair, real signature over the
     // genesis anchor) — the ACTIVATION GATE must refuse it sight-unseen
@@ -213,8 +202,10 @@ fn vouch_rpc_is_fail_closed_while_inactive() {
 /// One gossip wire frame reader (mempool_dos_drill's shape): 4-byte LE
 /// length, then the body; unframe splits ver/mtype/payload. A socket read
 /// timeout normalizes to a "silence" error — Windows maps SO_RCVTIMEO to
-/// TimedOut (10060) with a localized message, posix to WouldBlock.
-fn gossip_read_frame(s: &mut TcpStream) -> Result<(u8, Vec<u8>), String> {
+/// TimedOut (10060) with a localized message, posix to WouldBlock. Generic
+/// over the session stream: the TLS dial face and any other Read+Write
+/// session (the gossip plane is TLS-only under the mainnet identity).
+fn gossip_read_frame<S: std::io::Read>(s: &mut S) -> Result<(u8, Vec<u8>), String> {
     let mut lenb = [0u8; 4];
     if let Err(e) = s.read_exact(&mut lenb) {
         return if matches!(
@@ -260,11 +251,13 @@ fn vouch_gossip_frame_is_silently_dropped_while_inactive() {
         "gossip listening on ",
         &kids.nodes[io].stderr_path,
     );
+    // both dialled faces are TLS-only (mainnet identity): pin the cert
+    common::node_tls::register(&dir, &[&rpc, &gossip]);
 
     // gossip handshake: HELLO out, HELLO back (the ordering loop only
     // processes frames from registered fans)
-    let mut s = TcpStream::connect(&gossip).expect("connect gossip");
-    s.set_read_timeout(Some(Duration::from_secs(10))).ok();
+    let mut s = common::node_tls::dial(&gossip).expect("connect gossip");
+    s.sock.set_read_timeout(Some(Duration::from_secs(10))).ok();
     let hello = hello_encode(CHAIN_ID_TESTNET, PROTOCOL_VERSION, ROLE_FOLLOWER);
     s.write_all(&frame(MSG_HELLO, &hello)).expect("send hello");
     s.flush().expect("flush hello");
@@ -278,7 +271,7 @@ fn vouch_gossip_frame_is_silently_dropped_while_inactive() {
     s.flush().expect("flush vouch frame");
     // NO response of any kind within the window (a NAK or any relay would
     // land here; the gate drops silently, counts, moves on)
-    s.set_read_timeout(Some(Duration::from_millis(1200))).ok();
+    s.sock.set_read_timeout(Some(Duration::from_millis(1200))).ok();
     match gossip_read_frame(&mut s) {
         Err(e) => assert!(
             e.contains("SILENCE"),
@@ -312,6 +305,7 @@ fn template_carries_empty_vouches_echo_while_inactive() {
         "node rpc listening on ",
         &kids.nodes[io].stderr_path,
     );
+    common::node_tls::register(&dir, &[&rpc]);
     let tpl = rpc_call(&rpc, r#"{"template":{}}"#);
     let echo = tpl
         .pointer("/template/vouches_echo")

@@ -36,7 +36,7 @@
 //!    semantics.
 
 /// Per-block draw domain: seed = sha256(domain || prev_hash || h).
-pub const COMMITTEE_DOMAIN: &str = "vidi/test/v0.3/committee/v1";
+pub const COMMITTEE_DOMAIN: &str = "vidi/mainnet/v0.3/committee/v1";
 /// Confidence threshold k: how many committee vouches a wallet/relay counts
 /// as "backed" (testnet 2 / mainnet early 3). A POLICY
 /// dial — never a consensus rejection rule.

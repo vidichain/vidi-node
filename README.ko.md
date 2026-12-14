@@ -100,7 +100,7 @@ cargo build -p tnet-node --bin vidid-genesis
 TN_TEST_SKIP_GPU=1 vidid-genesis --mode solo --data <dir> --rpc 127.0.0.1:9211
 ```
 
-배너는 네트워크 신원, 제네시스 앵커(`anchor=7b222f342bdc5cef`), RPC 리슨 행을
+배너는 네트워크 신원, 제네시스 앵커(`anchor=6eb7f8a6602e234e`), RPC 리슨 행을
 알립니다 — 마지막 행이 생존 확인입니다. `--selftest --mode solo`는 부팅 시점 자가
 테스트(`anchor OK`)를 실행하고 끝납니다. 멀티노드 메시를 꾸리려면 오더링 노드를
 부팅하고 `--peer`로 팔로워를 거기에 참여시킵니다(아래 `--gossip` 참조) —

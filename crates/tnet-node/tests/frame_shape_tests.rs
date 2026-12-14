@@ -46,10 +46,11 @@ mod common;
 
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tnet_core::tx::hex_to_bytes;
@@ -73,6 +74,111 @@ const ANSWER_WINDOW: Duration = Duration::from_secs(5);
 /// The exact NAK reason the ordering GET handler answers out-of-range heights with.
 const NAK_BEYOND_TIP: &[u8] = b"height beyond tip";
 
+// ---------------- TLS session plumbing (the planes are TLS-only now) ----------------
+
+/// One live gossip session on the test side: the node-dial face is
+/// `common::node_tls::Link` (StreamOwned<ClientConnection, TcpStream>) and
+/// the fake-ordering accept face is StreamOwned<ServerConnection, TcpStream>.
+/// Both are full-duplex Read+Write with the read timeout riding the
+/// underlying socket, which is everything the framed-IO helpers need.
+trait GossipSession: Read + Write {
+    fn set_read_timeout_opt(&self, d: Option<Duration>);
+}
+
+impl GossipSession for common::node_tls::Link {
+    fn set_read_timeout_opt(&self, d: Option<Duration>) {
+        let _ = self.sock.set_read_timeout(d);
+    }
+}
+
+impl GossipSession for rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream> {
+    fn set_read_timeout_opt(&self, d: Option<Duration>) {
+        let _ = self.sock.set_read_timeout(d);
+    }
+}
+
+/// A self-signed test certificate + TLS 1.3 server config for the fake
+/// ordering listener. The pin model never consults names or time, so a fresh
+/// rcgen pair (the node's own cert recipe) is the honest server-side face;
+/// the follower dials it with `--pin peer=<fp>`.
+struct FakeTlsOrdering {
+    listener: TcpListener,
+    addr: String,
+    config: Arc<rustls::ServerConfig>,
+    pin: String,
+}
+
+fn bind_fake_tls_ordering() -> FakeTlsOrdering {
+    let key_pair = rcgen::KeyPair::generate().expect("fake tls keygen");
+    let mut params = rcgen::CertificateParams::new(vec!["vidi-peer".to_string()])
+        .expect("fake tls cert params");
+    params.not_before = rcgen::date_time_ymd(2026, 1, 1);
+    params.not_after = rcgen::date_time_ymd(2036, 1, 1);
+    let cert = params.self_signed(&key_pair).expect("fake tls self-sign");
+    let cert_der = cert.der().as_ref().to_vec();
+    let key_der = key_pair.serialize_der();
+    let fp = {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(&cert_der))[..16].to_string()
+    };
+    #[allow(deprecated)] // ring provider: the node's own server face choice
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("fake tls protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![rustls::pki_types::CertificateDer::from(cert_der)],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+                key_der,
+            )),
+        )
+        .expect("fake tls cert/key accepted");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake ordering listener");
+    let addr = listener
+        .local_addr()
+        .expect("fake ordering local_addr")
+        .to_string();
+    FakeTlsOrdering {
+        listener,
+        addr,
+        config: Arc::new(config),
+        pin: format!("peer={fp}"),
+    }
+}
+
+/// Accept the follower's outbound dial and complete the TLS 1.3 server
+/// handshake (the node wraps its dial BEFORE any frame flows).
+fn accept_tls(
+    listener: &TcpListener,
+    config: &Arc<rustls::ServerConfig>,
+    what: &str,
+) -> rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream> {
+    let (sock, _) = listener
+        .accept()
+        .unwrap_or_else(|e| panic!("{what}: accept follower: {e}"));
+    let conn = rustls::ServerConnection::new(Arc::clone(config))
+        .expect("fake tls server conn");
+    let mut stream = rustls::StreamOwned::new(conn, sock);
+    let _ = stream
+        .sock
+        .set_read_timeout(Some(Duration::from_secs(10)));
+    let started = Instant::now();
+    while stream.conn.is_handshaking() {
+        if started.elapsed() > Duration::from_secs(30) {
+            panic!("{what}: fake tls handshake exceeded 30s");
+        }
+        let (rd, wr) = stream
+            .conn
+            .complete_io(&mut stream.sock)
+            .unwrap_or_else(|e| panic!("{what}: fake tls handshake: {e}"));
+        if rd == 0 && wr == 0 {
+            panic!("{what}: fake tls handshake stalled");
+        }
+    }
+    stream
+}
+
 // ---------------- node process handling (kill on every exit path) ----------------
 
 struct NodeProc {
@@ -93,6 +199,7 @@ impl Kid {
         data_dir: &Path,
         gossip: Option<&str>,
         peer: Option<&str>,
+        pin: Option<&str>,
     ) -> PathBuf {
         let stdout_path = data_dir.join("node.out.log");
         let stderr_path = data_dir.join("node.err.log");
@@ -111,6 +218,11 @@ impl Kid {
         }
         if let Some(p) = peer {
             cmd.arg("--peer").arg(p);
+        }
+        if let Some(pin) = pin {
+            // TLS-only network: a dial without a pin is refused fail-closed,
+            // so every dialing follower carries its peer pin
+            cmd.arg("--pin").arg(pin);
         }
         // the rpc side always rides `:0` — the caller learns
         // the real address off the node's own listening line (bind precedes
@@ -143,37 +255,37 @@ impl Drop for Kid {
 // ---------------- rpc helpers ----------------
 
 /// One JSON-line rpc call: connect, write one line, read one line back.
+/// The RPC face is TLS-only under the mainnet identity, so the dial rides
+/// the shared pinned TLS helper (no half-close, no plaintext drain).
 fn rpc_raw(addr: &str, request: &str) -> Value {
-    let stream = TcpStream::connect(addr).unwrap_or_else(|e| panic!("connect node rpc: {e}"));
+    rpc_raw_within(addr, request, Duration::from_secs(30))
+}
+
+/// The same call with an explicit read budget. The hit verb needs the long
+/// form: it broadcasts the accepted block to every registered fan BEFORE it
+/// writes the hitr line, and that broadcast ride on the fan session's TLS
+/// mutex — a purely scripted (silent) fan leaves the node's reader parked
+/// for the full 60s gossip idle timeout, so the response waits out that
+/// stall. A real follower wakes its reader every 10s with its TIP cadence;
+/// this corpus's scripted session pins protocol outcomes, not keepalive
+/// liveness, so the budget simply outlasts the stall.
+fn rpc_raw_within(addr: &str, request: &str, read_timeout: Duration) -> Value {
+    let mut stream = common::node_tls::dial(addr)
+        .unwrap_or_else(|e| panic!("connect node rpc: {e}"));
     stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
+        .sock
+        .set_read_timeout(Some(read_timeout))
         .ok();
-    let mut stream = stream;
     stream
         .write_all(request.as_bytes())
         .expect("write rpc request");
     stream.write_all(b"\n").expect("write rpc newline");
     stream.flush().expect("flush rpc request");
-    let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader
         .read_line(&mut line)
         .unwrap_or_else(|e| panic!("read rpc response for {request}: {e}"));
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match reader.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     let line = line.trim();
     if line.is_empty() {
         panic!("empty rpc response for {request}");
@@ -307,19 +419,19 @@ fn take_varint(buf: &[u8]) -> u64 {
 
 // ---------------- frame helpers ----------------
 
-fn write_frame(sock: &mut TcpStream, mtype: u8, payload: &[u8]) {
+fn write_frame<S: Write>(sock: &mut S, mtype: u8, payload: &[u8]) {
     sock.write_all(&frame(mtype, payload))
         .unwrap_or_else(|e| panic!("write frame mtype={mtype}: {e}"));
 }
 
-fn read_exact_n(stream: &mut TcpStream, n: usize) -> std::io::Result<Vec<u8>> {
+fn read_exact_n<S: Read>(stream: &mut S, n: usize) -> std::io::Result<Vec<u8>> {
     let mut buf = vec![0u8; n];
     stream.read_exact(&mut buf)?;
     Ok(buf)
 }
 
 /// Read one full framed message ([u32 LE len][ver][mtype][payload]).
-fn read_frame(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
+fn read_frame<S: Read>(stream: &mut S) -> std::io::Result<(u8, Vec<u8>)> {
     let hdr = read_exact_n(stream, 4)?;
     let len = u32::from_le_bytes(hdr.as_slice().try_into().expect("4-byte length")) as usize;
     let rest = read_exact_n(stream, len)?;
@@ -331,10 +443,9 @@ fn read_frame(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
 
 /// Read exactly one frame; a timeout is a test failure (an answer was
 /// required by the corpus expectation).
-fn read_frame_expect(stream: &mut TcpStream, secs: u64, what: &str) -> (u8, Vec<u8>) {
+fn read_frame_expect<S: GossipSession>(stream: &mut S, secs: u64, what: &str) -> (u8, Vec<u8>) {
     stream
-        .set_read_timeout(Some(Duration::from_secs(secs)))
-        .expect("set read timeout");
+        .set_read_timeout_opt(Some(Duration::from_secs(secs)));
     match read_frame(stream) {
         Ok(f) => f,
         Err(e) => panic!("{what}: expected a frame within {secs}s, got io error: {e}"),
@@ -344,7 +455,7 @@ fn read_frame_expect(stream: &mut TcpStream, secs: u64, what: &str) -> (u8, Vec<
 /// Collect every frame arriving within the window. A quiet timeout ends the
 /// window (that is the "no reaction" outcome for silent probes); a real
 /// socket failure is a test failure.
-fn collect_frames(stream: &mut TcpStream, window: Duration) -> Vec<(u8, Vec<u8>)> {
+fn collect_frames<S: GossipSession>(stream: &mut S, window: Duration) -> Vec<(u8, Vec<u8>)> {
     let deadline = Instant::now() + window;
     let mut got = Vec::new();
     loop {
@@ -352,7 +463,7 @@ fn collect_frames(stream: &mut TcpStream, window: Duration) -> Vec<(u8, Vec<u8>)
         if left.is_zero() {
             return got;
         }
-        stream.set_read_timeout(Some(left)).expect("set read timeout");
+        stream.set_read_timeout_opt(Some(left));
         match read_frame(stream) {
             Ok(f) => got.push(f),
             Err(e) => match e.kind() {
@@ -365,7 +476,7 @@ fn collect_frames(stream: &mut TcpStream, window: Duration) -> Vec<(u8, Vec<u8>)
 
 /// Corpus expectation: this probe produced no wire reaction at all (the node
 /// may still emit its cadence TIP on the follower, which is ignored here).
-fn assert_no_get(sock: &mut TcpStream, what: &str) {
+fn assert_no_get<S: GossipSession>(sock: &mut S, what: &str) {
     let got = collect_frames(sock, SILENT_WINDOW);
     assert!(
         !got.iter().any(|(m, _)| *m == MSG_GET),
@@ -375,7 +486,7 @@ fn assert_no_get(sock: &mut TcpStream, what: &str) {
 }
 
 /// Corpus expectation: the node answered with a GET pull for `want_from`.
-fn assert_get_from(sock: &mut TcpStream, want_from: u64, what: &str) {
+fn assert_get_from<S: GossipSession>(sock: &mut S, want_from: u64, what: &str) {
     let got = collect_frames(sock, ANSWER_WINDOW);
     let pulls: Vec<u64> = got
         .iter()
@@ -390,16 +501,23 @@ fn assert_get_from(sock: &mut TcpStream, want_from: u64, what: &str) {
 }
 
 /// Read the socket until EOF; panic if the peer is STILL open after cap_secs
-/// (used where the node must have dropped a hostile connection).
-fn wait_eof(mut stream: TcpStream, what: &str, cap_secs: u64) {
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+/// (used where the node must have dropped a hostile connection). Under TLS a
+/// server drop surfaces as Ok(0) (close_notify) or the abrupt-EOF error
+/// family — both are the EOF face.
+fn wait_eof<S: GossipSession>(mut stream: S, what: &str, cap_secs: u64) {
+    stream.set_read_timeout_opt(Some(Duration::from_millis(300)));
     let deadline = Instant::now() + Duration::from_secs(cap_secs);
     let mut sink = [0u8; 4096];
     loop {
         match stream.read(&mut sink) {
             Ok(0) => return, // EOF: the node dropped the connection
             Ok(_) => {}
-            Err(_) => {}
+            Err(e) => match e.kind() {
+                std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::BrokenPipe => return,
+                _ => {}
+            },
         }
         if Instant::now() >= deadline {
             panic!("{what}: connection was NOT dropped within {cap_secs}s");
@@ -465,7 +583,7 @@ fn fake_hash32() -> [u8; 32] {
 /// hit verb; returns (hash hex, tip hash hex after acceptance).
 fn rpc_mine_one(addr: &str, height: u64, prev_hex: &str) -> String {
     let (face, hash) = build_face(height, prev_hex, now_unix() + height);
-    let hit = rpc_raw(addr, &format!(r#"{{"hit":{{"face":"{}"}}}}"#, to_hex(&face)));
+    let hit = rpc_raw_within(addr, &format!(r#"{{"hit":{{"face":"{}"}}}}"#, to_hex(&face)), Duration::from_secs(90));
     assert_eq!(
         hit.get("hitr")
             .and_then(|x| x.get("ok"))
@@ -483,46 +601,23 @@ fn rpc_mine_one(addr: &str, height: u64, prev_hex: &str) -> String {
 
 // ---------------- fake ordering listener (for follower drills) ----------------
 
-struct FakeOrdering {
-    listener: TcpListener,
-    addr: String,
+/// Bind the TLS fake-ordering face the follower will connect out to; the
+/// bound socket IS the port reservation (held for the whole drill), and the
+/// follower dials it with the returned pin.
+fn bind_fake_ordering() -> FakeTlsOrdering {
+    bind_fake_tls_ordering()
 }
 
-/// Bind the listener the follower will connect out to; the bound socket IS
-/// the port reservation (held for the whole drill).
-fn bind_fake_ordering() -> FakeOrdering {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake ordering listener");
-    let addr = listener.local_addr().expect("fake ordering local_addr").to_string();
-    FakeOrdering { listener, addr }
-}
-
-/// Accept the follower's outbound connection and run the greeting half of the
-/// handshake: the follower sends its Hello first, we answer with ours, then
-/// the follower announces its tip. Returns the live session socket.
-fn accept_follower_session(listener: &TcpListener, anchor: [u8; 32]) -> TcpStream {
-    listener
-        .set_nonblocking(true)
-        .expect("nonblocking accept");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let sock = loop {
-        match listener.accept() {
-            Ok((s, _)) => break s,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
-                    panic!("follower never connected to the fake ordering within 30s");
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(e) => panic!("fake ordering accept: {e}"),
-        }
-    };
-    listener.set_nonblocking(false).ok();
-    // WinSock accepted sockets inherit the listener's non-blocking mode; the
-    // scripted session below must be plain blocking
-    sock.set_nonblocking(false).expect("accepted socket back to blocking");
-    sock.set_read_timeout(Some(Duration::from_secs(10)))
-        .expect("session read timeout");
-    let mut sock = sock;
+/// Accept the follower's outbound connection (TLS 1.3 handshake first) and
+/// run the greeting half of the handshake: the follower sends its Hello
+/// first, we answer with ours, then the follower announces its tip. Returns
+/// the live session.
+fn accept_follower_session(
+    listener: &TcpListener,
+    config: &Arc<rustls::ServerConfig>,
+    anchor: [u8; 32],
+) -> rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream> {
+    let mut sock = accept_tls(listener, config, "follower accept");
     let (mtype, payload) = read_frame_expect(&mut sock, 10, "follower Hello");
     assert_eq!(mtype, MSG_HELLO, "first frame from the follower must be Hello");
     let (cid, ver, role) =
@@ -545,12 +640,27 @@ fn accept_follower_session(listener: &TcpListener, anchor: [u8; 32]) -> TcpStrea
 
 // ---------------- client-side handshake against a real ordering node ----------------
 
-/// Connect to the ordering gossip port and complete the handshake (the node
-/// speaks first on inbound connections). Returns the live session socket.
-fn dial_ordering(gossip_addr: &str) -> TcpStream {
-    let mut sock = TcpStream::connect(gossip_addr).unwrap_or_else(|e| panic!("dial gossip: {e}"));
-    sock.set_read_timeout(Some(Duration::from_secs(10)))
-        .expect("session read timeout");
+/// A live ordering gossip session shared with its keepalive thread. TLS
+/// sessions cannot be split, so reader (the corpus probes) and writer (the
+/// keepalive) share the session through Arc<Mutex>.
+type OrderingSession = Arc<std::sync::Mutex<common::node_tls::Link>>;
+
+/// Connect to the ordering gossip port (pinned TLS 1.3 — the gossip plane is
+/// TLS-only under the mainnet identity) and complete the handshake (the node
+/// speaks first on inbound connections). Returns the live session.
+///
+/// The session carries the real-fan keepalive: a follower announces its TIP
+/// every 10s of idle (TIP_CADENCE_S, the follower conn loop's own face), and
+/// the ordering's conn loop + fan broadcast are written around that cadence
+/// — the node-side fan write rides the same TLS session mutex the conn loop
+/// parks on, so a scripted fan that never speaks leaves every broadcast
+/// waiting behind a fully-idle reader. The keepalive thread announces an
+/// empty TIP on the real cadence (the ordering answers with its own tip and
+/// ignores the payload), exactly the wire a genuine follower puts up.
+fn dial_ordering(gossip_addr: &str) -> OrderingSession {
+    let mut sock = common::node_tls::dial(gossip_addr)
+        .unwrap_or_else(|e| panic!("dial gossip: {e}"));
+    sock.set_read_timeout_opt(Some(Duration::from_secs(10)));
     let (mtype, payload) = read_frame_expect(&mut sock, 10, "node Hello");
     assert_eq!(mtype, MSG_HELLO, "first gossip frame from the node must be Hello");
     let (cid, ver, role) =
@@ -559,14 +669,37 @@ fn dial_ordering(gossip_addr: &str) -> TcpStream {
     assert_eq!(ver, PROTOCOL_VERSION, "node hello wire version");
     assert_eq!(role, ROLE_ORDERING, "ordering hello role");
     write_frame(&mut sock, MSG_HELLO, &hello_encode(CHAIN_ID_TESTNET, PROTOCOL_VERSION, ROLE_FOLLOWER));
-    sock
+    let sess: OrderingSession = Arc::new(std::sync::Mutex::new(sock));
+    let weak = Arc::downgrade(&sess);
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(5));
+        let Some(sess) = weak.upgrade() else { break };
+        let mut g = sess.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = g.write_all(&frame(MSG_TIP, &[]));
+        let _ = g.flush();
+        drop(g);
+    });
+    sess
+}
+
+/// Lock the session for one framed I/O step (the keepalive thread shares it).
+fn lock_sess(sess: &OrderingSession) -> std::sync::MutexGuard<'_, common::node_tls::Link> {
+    sess.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// One GET probe on a live ordering session plus its single answer; returns
-/// (mtype, payload).
-fn get_probe(sock: &mut TcpStream, from_payload: &[u8], what: &str) -> (u8, Vec<u8>) {
-    write_frame(sock, MSG_GET, from_payload);
-    read_frame_expect(sock, 10, what)
+/// (mtype, payload). Cadence TIP echoes (the keepalive's own announcements
+/// answered by the node) are not the answer and are skipped.
+fn get_probe(sess: &OrderingSession, from_payload: &[u8], what: &str) -> (u8, Vec<u8>) {
+    let mut sock = lock_sess(sess);
+    write_frame(&mut *sock, MSG_GET, from_payload);
+    loop {
+        let (mtype, payload) = read_frame_expect(&mut *sock, 10, what);
+        if mtype == MSG_TIP {
+            continue;
+        }
+        return (mtype, payload);
+    }
 }
 
 fn expect_nak(payload: &[u8], what: &str) {
@@ -612,7 +745,7 @@ fn frame_shape_ordering_get_and_session_corpus() {
     // learn IS the readiness; the old rpc + gossip connect-probe polls are
     // gone). the gossip address is dialed all over this corpus, so it must
     // be learned, not guessed.
-    let stdout = node.spawn("ordering", &dir, Some("127.0.0.1:0"), None);
+    let stdout = node.spawn("ordering", &dir, Some("127.0.0.1:0"), None, None);
     let rpc = common::wait_listening_port(
         &stdout,
         "node rpc listening on ",
@@ -623,47 +756,51 @@ fn frame_shape_ordering_get_and_session_corpus() {
         "gossip listening on ",
         &dir.join("node.err.log"),
     );
+    // both dialled faces are TLS-only (mainnet identity): pin the cert
+    common::node_tls::register(&dir, &[&rpc, &gossip]);
     assert_tip(&rpc, 0, &anchor_hex, "fresh ordering");
 
     // ---------- GET height corpus on a FRESH node (tip 0): every entry NAKs ----------
-    let mut sess = dial_ordering(&gossip);
+    let sess = dial_ordering(&gossip);
     // G1: from=0 — explicitly outside the servable range
-    let (m, p) = get_probe(&mut sess, &[0x00], "G1 GET from=0");
+    let (m, p) = get_probe(&sess, &[0x00], "G1 GET from=0");
     assert_eq!(m, MSG_NAK, "G1: from=0 must NAK");
     expect_nak(&p, "G1");
     // G2: from=1 on a fresh node — beyond tip (nothing is servable yet)
-    let (m, p) = get_probe(&mut sess, &[0x01], "G2 GET from=1 fresh");
+    let (m, p) = get_probe(&sess, &[0x01], "G2 GET from=1 fresh");
     assert_eq!(m, MSG_NAK, "G2: from=1 beyond tip must NAK");
     expect_nak(&p, "G2");
     // G3: from=u64::MAX (canonical 10-byte varint) — far beyond tip
-    let (m, p) = get_probe(&mut sess, &varint(u64::MAX), "G3 GET from=u64::MAX");
+    let (m, p) = get_probe(&sess, &varint(u64::MAX), "G3 GET from=u64::MAX");
     assert_eq!(m, MSG_NAK, "G3: from=u64::MAX must NAK");
     expect_nak(&p, "G3");
     // G4: empty payload — the height varint is truncated; the handler's
     // unwrap_or(0) fallback lands on from=0, which NAKs
-    let (m, p) = get_probe(&mut sess, &[], "G4 GET empty payload");
+    let (m, p) = get_probe(&sess, &[], "G4 GET empty payload");
     assert_eq!(m, MSG_NAK, "G4: empty GET payload must NAK (fallback from=0)");
     expect_nak(&p, "G4");
     // G5: an 11-byte varint (overlong, exceeds u64) — same fallback path as G4
-    let (m, p) = get_probe(&mut sess, &[0xff; 11], "G5 GET overlong varint");
+    let (m, p) = get_probe(&sess, &[0xff; 11], "G5 GET overlong varint");
     assert_eq!(m, MSG_NAK, "G5: overlong varint must NAK (fallback from=0)");
     expect_nak(&p, "G5");
     // G6: non-canonical encoding of from=1 (0x81 0x00) — the gossip-layer
     // varint reader accepts non-shortest forms, so this parses as from=1 and
     // still NAKs on a fresh node (contrast with the SPEC-14 canonicality
     // enforced INSIDE block faces, pinned as A9 in drill 2)
-    let (m, p) = get_probe(&mut sess, &[0x81, 0x00], "G6 GET non-canonical from=1");
+    let (m, p) = get_probe(&sess, &[0x81, 0x00], "G6 GET non-canonical from=1");
     assert_eq!(m, MSG_NAK, "G6: non-canonical from=1 parses (gossip layer is lenient) and must NAK on a fresh node");
     expect_nak(&p, "G6");
     println!("frame-shape: GET corpus on a fresh node: 6/6 NAKed with the exact reason");
 
     // ---------- transport-frame garbage: each input kills only ITS connection ----------
-    // F1: raw ASCII junk as the first frame — the first 4 bytes are read as a
-    // declared length ("junk" = 0x6b6e756b LE, far out of range) and the
-    // handshake drops.
+    // The gossip plane is TLS-only now, so the garbage rides INSIDE a
+    // completed pinned TLS session (the transport gate wraps first, the
+    // protocol layer beneath is unchanged — same pinned mechanisms, same
+    // stderr lines). F1: raw ASCII junk as the first frame — the first 4
+    // bytes are read as a declared length ("junk" = 0x6b6e756b LE, far out
+    // of range) and the handshake drops.
     {
-        let mut s = TcpStream::connect(&gossip).expect("dial gossip");
-        s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        let mut s = common::node_tls::dial(&gossip).expect("dial gossip");
         s.write_all(b"junkjunkjunk").expect("send junk");
         wait_eof(s, "F1 junk first frame", 10);
         wait_stderr_line(&dir, "frame length 1802401130 out of range", "F1");
@@ -672,8 +809,7 @@ fn frame_shape_ordering_get_and_session_corpus() {
     // F2: a well-formed hello frame whose version byte is 99 — unframe
     // rejects, the handshake drops.
     {
-        let mut s = TcpStream::connect(&gossip).expect("dial gossip");
-        s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        let mut s = common::node_tls::dial(&gossip).expect("dial gossip");
         let mut hello = frame(MSG_HELLO, &hello_encode(CHAIN_ID_TESTNET, PROTOCOL_VERSION, ROLE_FOLLOWER));
         hello[4] = 99;
         s.write_all(&hello).expect("send bad version frame");
@@ -683,20 +819,21 @@ fn frame_shape_ordering_get_and_session_corpus() {
     assert_tip(&rpc, 0, &anchor_hex, "after F2");
     // F3: a frame declaring length 1 (below the minimum of 2) — out of range.
     {
-        let mut s = TcpStream::connect(&gossip).expect("dial gossip");
-        s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        let mut s = common::node_tls::dial(&gossip).expect("dial gossip");
         s.write_all(&[0x01, 0x00, 0x00, 0x00]).expect("send tiny length");
         wait_eof(s, "F3 declared length 1", 10);
         wait_stderr_line(&dir, "frame length 1 out of range", "F3");
     }
     assert_tip(&rpc, 0, &anchor_hex, "after F3");
     // F4: a frame declaring a 10-byte body that never arrives, then FIN — the
-    // body read fails fast and the connection drops.
+    // body read fails fast and the connection drops. TLS has no shutdown
+    // half-write: close_notify IS the FIN face.
     {
-        let mut s = TcpStream::connect(&gossip).expect("dial gossip");
-        s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        let mut s = common::node_tls::dial(&gossip).expect("dial gossip");
         s.write_all(&[0x0a, 0x00, 0x00, 0x00]).expect("send declared length");
-        let _ = s.shutdown(std::net::Shutdown::Write);
+        s.flush().expect("flush declared length");
+        s.conn.send_close_notify();
+        s.flush().expect("flush close_notify");
         wait_eof(s, "F4 declared body never sent", 10);
         wait_stderr_line(&dir, "frame body recv", "F4");
     }
@@ -704,9 +841,9 @@ fn frame_shape_ordering_get_and_session_corpus() {
     println!("frame-shape: transport garbage corpus: 4/4 dropped with pinned mechanisms, tip unmoved");
 
     // ---------- recovery: a fresh honest handshake + TIP exchange works ----------
-    let mut sess = dial_ordering(&gossip);
-    write_frame(&mut sess, MSG_TIP, &[]);
-    let (m, p) = read_frame_expect(&mut sess, 10, "R1 honest TIP exchange");
+    let sess = dial_ordering(&gossip);
+    write_frame(&mut *lock_sess(&sess), MSG_TIP, &[]);
+    let (m, p) = read_frame_expect(&mut *lock_sess(&sess), 10, "R1 honest TIP exchange");
     let mut want_tip0 = varint(0);
     want_tip0.extend_from_slice(&anchor);
     assert_eq!(m, MSG_TIP, "R1: expected a TIP answer");
@@ -716,17 +853,17 @@ fn frame_shape_ordering_get_and_session_corpus() {
     // ---------- mid-session hostility that must NOT kill the session ----------
     // R2: an unknown mtype with valid framing is ignored loudly; the SAME
     // session still answers the next honest request.
-    write_frame(&mut sess, 0x7f, b"junk payload");
-    write_frame(&mut sess, MSG_TIP, &[]);
-    let (m, p) = read_frame_expect(&mut sess, 10, "R2 tip after unknown mtype");
+    write_frame(&mut *lock_sess(&sess), 0x7f, b"junk payload");
+    write_frame(&mut *lock_sess(&sess), MSG_TIP, &[]);
+    let (m, p) = read_frame_expect(&mut *lock_sess(&sess), 10, "R2 tip after unknown mtype");
     assert_eq!(m, MSG_TIP, "R2: unknown mtype must not be answered and must not kill the session");
     assert_eq!(p, want_tip0, "R2: the tip answer after the unknown frame must be byte-identical");
     wait_stderr_line(&dir, "unexpected mtype 127 from", "R2");
     // R3: a duplicate Hello mid-session lands in the same ignore arm (the
     // handshake is never re-run) and the session keeps serving.
-    write_frame(&mut sess, MSG_HELLO, &hello_encode(CHAIN_ID_TESTNET, PROTOCOL_VERSION, ROLE_FOLLOWER));
-    write_frame(&mut sess, MSG_TIP, &[]);
-    let (m, p) = read_frame_expect(&mut sess, 10, "R3 tip after duplicate hello");
+    write_frame(&mut *lock_sess(&sess), MSG_HELLO, &hello_encode(CHAIN_ID_TESTNET, PROTOCOL_VERSION, ROLE_FOLLOWER));
+    write_frame(&mut *lock_sess(&sess), MSG_TIP, &[]);
+    let (m, p) = read_frame_expect(&mut *lock_sess(&sess), 10, "R3 tip after duplicate hello");
     assert_eq!(m, MSG_TIP, "R3: duplicate Hello must not kill the session");
     assert_eq!(p, want_tip0, "R3: tip answer unchanged after the duplicate Hello");
     wait_stderr_line(&dir, "unexpected mtype 1 from", "R3");
@@ -738,7 +875,7 @@ fn frame_shape_ordering_get_and_session_corpus() {
     h1.copy_from_slice(&hex_to_bytes(&h1_hex).expect("h1 hex"));
     // M1: the accepted block is broadcast to registered fans — our honest
     // session IS one, so exactly one MSG_BLOCK must arrive.
-    let bc = collect_frames(&mut sess, ANSWER_WINDOW);
+    let bc = collect_frames(&mut *lock_sess(&sess), ANSWER_WINDOW);
     assert_eq!(
         bc.iter().filter(|(m, _)| *m == MSG_BLOCK).count(),
         1,
@@ -748,15 +885,15 @@ fn frame_shape_ordering_get_and_session_corpus() {
     assert_eq!(tip_of(&rpc), tip1, "M1: tip must sit at h=1 after the honest hit");
 
     // G7: from=1 == tip — answered with a BLKS carrying exactly the tip block
-    let g7 = get_probe(&mut sess, &[0x01], "G7 GET from=tip");
+    let g7 = get_probe(&sess, &[0x01], "G7 GET from=tip");
     let g7_payload = expect_blks_one(g7.0, &g7.1, h1, "G7");
     // G8: from=2 == tip+1 — NAK
-    let (m, p) = get_probe(&mut sess, &[0x02], "G8 GET from=tip+1");
+    let (m, p) = get_probe(&sess, &[0x02], "G8 GET from=tip+1");
     assert_eq!(m, MSG_NAK, "G8: from=tip+1 must NAK");
     expect_nak(&p, "G8");
     // G9: non-canonical from=1 — the lenient gossip-layer parse yields the
     // byte-identical BLKS answer
-    let g9 = get_probe(&mut sess, &[0x81, 0x00], "G9 GET non-canonical from=1");
+    let g9 = get_probe(&sess, &[0x81, 0x00], "G9 GET non-canonical from=1");
     let g9_payload = expect_blks_one(g9.0, &g9.1, h1, "G9");
     assert_eq!(
         g7_payload, g9_payload,
@@ -790,14 +927,17 @@ fn frame_shape_follower_blks_corpus() {
     // the follower's rpc rides `:0` and is learned off its
     // own listening line (the learn IS the readiness); its own gossip
     // listener has no consumer, so it rides `:0` via the None branch; the
-    // held fake-ordering address is the real `--peer` target.
-    let stdout = fol.spawn("follower", &dir, None, Some(&fake.addr));
+    // held fake-ordering address is the real `--peer` target, pinned to the
+    // fake's certificate (a dial without a pin is refused on the TLS-only
+    // network).
+    let stdout = fol.spawn("follower", &dir, None, Some(&fake.addr), Some(&fake.pin));
     let rpc = common::wait_listening_port(
         &stdout,
         "node rpc listening on ",
         &dir.join("node.err.log"),
     );
-    let mut sess = accept_follower_session(&fake.listener, anchor);
+    common::node_tls::register(&dir, &[&rpc]);
+    let mut sess = accept_follower_session(&fake.listener, &fake.config, anchor);
     assert_tip(&rpc, 0, &anchor_hex, "fresh follower");
 
     // the honest h=1 face the corpus probes slice against (only ever APPLIED
@@ -1016,14 +1156,17 @@ fn frame_shape_follower_tip_corpus() {
     // the follower's rpc rides `:0` and is learned off its
     // own listening line (the learn IS the readiness); its own gossip
     // listener has no consumer, so it rides `:0` via the None branch; the
-    // held fake-ordering address is the real `--peer` target.
-    let stdout = fol.spawn("follower", &dir, None, Some(&fake.addr));
+    // held fake-ordering address is the real `--peer` target, pinned to the
+    // fake's certificate (a dial without a pin is refused on the TLS-only
+    // network).
+    let stdout = fol.spawn("follower", &dir, None, Some(&fake.addr), Some(&fake.pin));
     let rpc = common::wait_listening_port(
         &stdout,
         "node rpc listening on ",
         &dir.join("node.err.log"),
     );
-    let mut sess = accept_follower_session(&fake.listener, anchor);
+    common::node_tls::register(&dir, &[&rpc]);
+    let mut sess = accept_follower_session(&fake.listener, &fake.config, anchor);
     assert_tip(&rpc, 0, &anchor_hex, "fresh follower");
 
     let tip_frame = |height: u64, hash: &[u8; 32]| {

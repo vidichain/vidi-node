@@ -66,7 +66,7 @@ cargo build -p tnet-node --bin vidid-genesis
 TN_TEST_SKIP_GPU=1 vidid-genesis --mode solo --data <dir> --rpc 127.0.0.1:9211
 ```
 
-Баннер объявляет сетевую идентичность, якорь genesis (`anchor=7b222f342bdc5cef`) и строку прослушивания RPC — последняя строка и есть проверка живости. `--selftest --mode solo` прогоняет стартовый самотест (`anchor OK`) и выходит. Для mesh из нескольких узлов поднимите ordering-узел и подключите к нему последователей (follower) с помощью `--peer` (см. `--gossip` ниже) — та же стартовая строка, которую используют квикстарты [`vidi-wallet`](https://github.com/vidichain/vidi-wallet) и [`vidi-sdk`](https://github.com/vidichain/vidi-sdk). Таблицы флагов и переменных окружения ниже — полная рабочая поверхность.
+Баннер объявляет сетевую идентичность, якорь genesis (`anchor=6eb7f8a6602e234e`) и строку прослушивания RPC — последняя строка и есть проверка живости. `--selftest --mode solo` прогоняет стартовый самотест (`anchor OK`) и выходит. Для mesh из нескольких узлов поднимите ordering-узел и подключите к нему последователей (follower) с помощью `--peer` (см. `--gossip` ниже) — та же стартовая строка, которую используют квикстарты [`vidi-wallet`](https://github.com/vidichain/vidi-wallet) и [`vidi-sdk`](https://github.com/vidichain/vidi-sdk). Таблицы флагов и переменных окружения ниже — полная рабочая поверхность.
 
 ## 6. Управление узлом (vidid-genesis)
 

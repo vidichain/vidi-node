@@ -280,3 +280,193 @@ pub fn drill_fee_burned(height: u64, txs: &[tnet_core::v03::TxV03]) -> u64 {
         .map(|t| fee_for(base, t))
         .fold(0u64, |a, f| a.saturating_add(f))
 }
+
+// ---------------- node-RPC TLS dial for live drills ----------------------
+// The mainnet identity boots the node's RPC and gossip planes TLS-only on
+// every face including localhost, so a drill that spawns a node dials it
+// through this pinned TLS 1.3 face. The drill registers the node's data dir
+// (which holds tls-cert.der) under the port(s) it dials; `dial(addr)` pins
+// that exact certificate fingerprint (sha256[:16] over the DER, transcript
+// signatures via the ring provider — a compact copy of the node's own
+// verifier, kept out of the `#[path]` include so the node module's unit
+// tests do not multiply into every test binary).
+pub mod node_tls {
+    use rustls::client::danger::{
+        HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+    };
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use rustls::{DigitallySignedStruct, SignatureScheme};
+    use sha2::{Digest, Sha256};
+    use std::collections::HashMap;
+    use std::net::TcpStream;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    pub type Link = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+
+    static DIRS: Mutex<Option<HashMap<u16, PathBuf>>> = Mutex::new(None);
+
+    /// Register the data dir of a spawned node under every dialled address
+    /// (`host:port`). A later `dial` of that port pins the dir's cert.
+    pub fn register(data_dir: &std::path::Path, addrs: &[&str]) {
+        let mut g = DIRS.lock().unwrap_or_else(|p| p.into_inner());
+        let m = g.get_or_insert_with(HashMap::new);
+        for a in addrs {
+            if let Some(port) = a.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()) {
+                m.insert(port, data_dir.to_path_buf());
+            }
+        }
+    }
+
+    fn fingerprint_hex16(der: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(der))[..16].to_string()
+    }
+
+    #[derive(Debug)]
+    struct PinVerifier {
+        fp16: String,
+        provider: Arc<rustls::crypto::CryptoProvider>,
+    }
+
+    impl ServerCertVerifier for PinVerifier {
+        fn verify_server_cert(
+            &self,
+            end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            let got = fingerprint_hex16(end_entity.as_ref());
+            if got.eq_ignore_ascii_case(&self.fp16) {
+                Ok(ServerCertVerified::assertion())
+            } else {
+                Err(rustls::Error::General(format!(
+                    "node_tls: peer cert fingerprint {got} != pinned {}",
+                    self.fp16
+                )))
+            }
+        }
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(
+                message,
+                cert,
+                dss,
+                &self.provider.signature_verification_algorithms,
+            )
+        }
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(
+                message,
+                cert,
+                dss,
+                &self.provider.signature_verification_algorithms,
+            )
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.provider
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    fn client_config(fp16: &str) -> Result<Arc<rustls::ClientConfig>, String> {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| format!("node_tls: protocol versions: {e}"))?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PinVerifier {
+                fp16: fp16.to_string(),
+                provider,
+            }))
+            .with_no_client_auth();
+        Ok(Arc::new(config))
+    }
+
+    /// sha256[:16] fingerprint of the node's cert in `data_dir`.
+    pub fn cert_fingerprint(data_dir: &std::path::Path) -> Option<String> {
+        let cert_p = data_dir.join("tls-cert.der");
+        for _ in 0..40 {
+            if let Ok(c) = std::fs::read(&cert_p) {
+                return Some(fingerprint_hex16(&c));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        None
+    }
+
+    /// The cert fingerprint registered for `addr`, if any. Followers use it
+    /// to build `--pin peer=<fp>` for a peer address that is already known
+    /// to this test binary (registered when its own node learned its port).
+    pub fn pin_for(addr: &str) -> Option<String> {
+        let port: u16 = addr.rsplit(':').next().and_then(|p| p.parse::<u16>().ok())?;
+        let dir = {
+            let g = DIRS.lock().unwrap_or_else(|p| p.into_inner());
+            g.as_ref().and_then(|m| m.get(&port).cloned())
+        }?;
+        cert_fingerprint(&dir)
+    }
+
+    /// Connect + TLS 1.3 handshake pinned to the registered node cert.
+    pub fn dial(addr: &str) -> Result<Link, String> {
+        let port: u16 = addr
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse::<u16>().ok())
+            .ok_or_else(|| format!("node_tls: bad addr {addr:?}"))?;
+        let dir = {
+            let g = DIRS.lock().unwrap_or_else(|p| p.into_inner());
+            g.as_ref().and_then(|m| m.get(&port).cloned())
+        };
+        let dir = dir.ok_or_else(|| {
+            format!("node_tls: no data dir registered for {addr} (call node_tls::register after spawning)")
+        })?;
+        // the node writes its cert at boot; a short patience covers the gap
+        // between the listening line and the file being visible
+        let cert_path = dir.join("tls-cert.der");
+        let mut cert = None;
+        for _ in 0..40 {
+            if let Ok(c) = std::fs::read(&cert_path) {
+                cert = Some(c);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let cert = cert.ok_or_else(|| format!("node_tls: cert missing at {cert_path:?}"))?;
+        let fp = fingerprint_hex16(&cert);
+        let cfg = client_config(&fp)?;
+        let sock = TcpStream::connect(addr).map_err(|e| format!("node_tls: connect {addr}: {e}"))?;
+        let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+        let name = ServerName::try_from("vidi-peer".to_string())
+            .map_err(|e| format!("node_tls: server name: {e}"))?;
+        let conn = rustls::ClientConnection::new(cfg, name)
+            .map_err(|e| format!("node_tls: client conn: {e}"))?;
+        let mut stream = rustls::StreamOwned::new(conn, sock);
+        let started = std::time::Instant::now();
+        while stream.conn.is_handshaking() {
+            if started.elapsed() > std::time::Duration::from_secs(30) {
+                return Err("node_tls: handshake exceeded 30s budget".to_string());
+            }
+            let (rd, wr) = stream
+                .conn
+                .complete_io(&mut stream.sock)
+                .map_err(|e| format!("node_tls: handshake: {e}"))?;
+            if rd == 0 && wr == 0 {
+                return Err("node_tls: handshake stalled".to_string());
+            }
+        }
+        Ok(stream)
+    }
+}

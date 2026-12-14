@@ -34,7 +34,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -97,33 +96,40 @@ fn spawn_node(args: &[String], out_path: &Path, err_path: &Path) -> KillOnDrop {
     KillOnDrop(cmd.spawn().expect("spawn vidid-genesis"))
 }
 
-/// One JSON-line RPC round trip on a fresh TCP connection.
+/// The ordering's pinned-cert fingerprint, read off its own boot stdout
+/// (`tls: gossip plane TLS 1.3 fingerprint=<sha16> ...`). Mainnet identity:
+/// a follower's gossip dial is fail-closed without `--pin`.
+fn ordering_pin(stdout_path: &Path, stderr_path: &Path) -> String {
+    let line = common::wait_listening_port(
+        &stdout_path.to_path_buf(),
+        "tls: gossip plane TLS 1.3 fingerprint=",
+        &stderr_path.to_path_buf(),
+    );
+    line.split_whitespace()
+        .next()
+        .expect("fingerprint token on the tls boot line")
+        .to_string()
+}
+
+/// One JSON-line RPC round trip on a fresh TLS link: the node's rpc face is
+/// TLS-only under the mainnet identity, so this dials through the pinned
+/// rustls face of the registered data dir; TLS has no half-close, so there
+/// is no shutdown/drain — the node closes when the stream drops.
 fn rpc_call(addr: &str, req: &serde_json::Value) -> serde_json::Value {
-    let s = TcpStream::connect(addr).unwrap_or_else(|e| panic!("rpc connect {addr} failed: {e}"));
-    s.set_read_timeout(Some(Duration::from_secs(60)))
+    let mut s = common::node_tls::dial(addr)
+        .unwrap_or_else(|e| panic!("rpc connect {addr} failed: {e}"));
+    s.sock
+        .set_read_timeout(Some(Duration::from_secs(60)))
         .expect("read timeout");
-    s.set_write_timeout(Some(Duration::from_secs(10)))
+    s.sock
+        .set_write_timeout(Some(Duration::from_secs(10)))
         .expect("write timeout");
-    let mut w = s.try_clone().expect("try_clone rpc stream");
-    writeln!(w, "{req}").expect("rpc write");
-    let _ = s.shutdown(std::net::Shutdown::Write);
+    s.write_all(req.to_string().as_bytes()).expect("rpc write");
+    s.write_all(b"\n").expect("rpc write newline");
+    s.flush().expect("rpc flush");
     let mut r = BufReader::new(s);
     let mut line = String::new();
     r.read_line(&mut line).expect("rpc read");
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match r.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     serde_json::from_str(line.trim())
         .unwrap_or_else(|e| panic!("rpc decode from {addr} failed: {e}; raw line: {line:?}"))
 }
@@ -356,6 +362,29 @@ fn fc7_reorg_semantics() {
 
     // The follower points at the ordering gossip address before it exists; the
     // follower retries forever — that is exactly the setup for degraded mode.
+    // Harvest the ordering's pinned-cert fingerprint BEFORE the follower
+    // spawns: the degraded premise needs the peer ABSENT at follower boot,
+    // but under the mainnet identity the follower's gossip dial is
+    // fail-closed without --pin. Boot the ordering once on a throwaway `:0`
+    // gossip port (the reserved peer address stays untouched), read the
+    // fingerprint off its boot line, stop it — the phase-3 ordering spawn
+    // reloads the byte-identical cert from the same data dir.
+    let boot_args = vec![
+        "--mode".to_string(),
+        "ordering".to_string(),
+        "--data".to_string(),
+        ordering_data.display().to_string(),
+        "--rpc".to_string(),
+        "127.0.0.1:0".to_string(),
+        "--gossip".to_string(),
+        "127.0.0.1:0".to_string(),
+    ];
+    let boot_out = base.join("ordering-boot.out.log");
+    let boot_err = base.join("ordering-boot.err.log");
+    let boot = spawn_node(&boot_args, &boot_out, &boot_err);
+    let ordering_pin_arg = format!("ordering={}", ordering_pin(&boot_out, &boot_err));
+    drop(boot); // kill + reap; the reserved peer address was never bound
+    println!("phase 0: ordering cert pin harvested ({ordering_pin_arg}), boot node stopped");
     println!("phase 0: spawn follower (peer {ordering_gossip} not yet listening)");
     let follower_args = vec![
         "--mode".to_string(),
@@ -366,10 +395,14 @@ fn fc7_reorg_semantics() {
         "127.0.0.1:0".to_string(),
         "--peer".to_string(),
         ordering_gossip.clone(),
+        "--pin".to_string(),
+        ordering_pin_arg,
     ];
     let follower = spawn_node(&follower_args, &follower_out, &follower_err);
     // the learn IS the readiness gate (bind precedes print)
     let follower_rpc = common::wait_listening_port(&follower_out, "node rpc listening on ", &follower_err);
+    // TLS-only rpc face (mainnet identity): pin the data dir's cert
+    common::node_tls::register(&follower_data, &[&follower_rpc]);
     wait_file_contains(&follower_err, "TEST MODE", 10);
     wait_file_contains(&follower_err, "NEVER deploy", 10);
 
@@ -484,6 +517,7 @@ fn fc7_reorg_semantics() {
     let ordering = spawn_node(&ordering_args, &ordering_out, &ordering_err);
     let ordering_rpc =
         common::wait_listening_port(&ordering_out, "node rpc listening on ", &ordering_err);
+    common::node_tls::register(&ordering_data, &[&ordering_rpc]);
     wait_file_contains(&ordering_err, "TEST MODE", 10);
 
     println!("phase 4: ordering branch o1..o5 (miner = M2; equal sum-of-work)");

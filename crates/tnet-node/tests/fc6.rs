@@ -217,44 +217,56 @@ fn wait_file_contains(path: &Path, needle: &str, cap_secs: u64) -> String {
     }
 }
 
-/// One JSON-line RPC round trip over TCP: connect, send `<body>\n`, read one
-/// line back, parse as JSON. Errors are returned (not panicked) so poll loops
-/// can retry transient failures; strict call sites panic with context.
+/// The ordering's pinned-cert fingerprint, read off its own boot stdout
+/// (`tls: gossip plane TLS 1.3 fingerprint=<sha16> ...`). Mainnet identity:
+/// a follower's gossip dial is fail-closed without `--pin`, so every peer
+/// spawn below carries this pin.
+fn ordering_pin(stdout_path: &PathBuf, stderr_path: &PathBuf) -> String {
+    let line = common::wait_listening_port(
+        stdout_path,
+        "tls: gossip plane TLS 1.3 fingerprint=",
+        stderr_path,
+    );
+    line.split_whitespace()
+        .next()
+        .expect("fingerprint token on the tls boot line")
+        .to_string()
+}
+
+/// One JSON-line RPC round trip over the node's TLS-only rpc face (mainnet
+/// identity): pinned TLS 1.3 dial via the registered data dir, send
+/// `<body>\n`, read one line back, parse as JSON. Errors are returned (not
+/// panicked) so poll loops can retry transient failures; strict call sites
+/// panic with context. TLS has no half-close, so there is no plaintext
+/// shutdown/drain dance — the node closes when the stream drops.
 fn rpc_call(addr: &str, body: &str) -> Result<Value, String> {
-    let stream = TcpStream::connect(addr).map_err(|e| format!("rpc connect {addr}: {e}"))?;
+    let mut stream =
+        common::node_tls::dial(addr).map_err(|e| format!("rpc connect {addr}: {e}"))?;
+    // 30s (the node's own CONN_READ_TIMEOUT): on the TLS gossip plane a hit's
+    // synchronous fan write serializes against the per-connection reader loop
+    // holding the shared session mutex (each follower wakes it at the 10s TIP
+    // cadence) — two followers can legitimately delay one hit answer ~20s,
+    // which the plaintext try_clone face never contended with.
     stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
+        .sock
+        .set_read_timeout(Some(Duration::from_secs(30)))
         .map_err(|e| format!("rpc {addr}: set read timeout: {e}"))?;
     stream
+        .sock
         .set_write_timeout(Some(Duration::from_secs(10)))
         .map_err(|e| format!("rpc {addr}: set write timeout: {e}"))?;
-    let mut writer = stream
-        .try_clone()
-        .map_err(|e| format!("rpc {addr}: try_clone: {e}"))?;
-    writeln!(writer, "{body}").map_err(|e| format!("rpc {addr}: send: {e}"))?;
-    writer
-        .flush()
-        .map_err(|e| format!("rpc {addr}: flush: {e}"))?;
-    let _ = stream.shutdown(std::net::Shutdown::Write);
+    stream
+        .write_all(body.as_bytes())
+        .map_err(|e| format!("rpc {addr}: send: {e}"))?;
+    stream
+        .write_all(b"\n")
+        .map_err(|e| format!("rpc {addr}: send newline: {e}"))?;
+    stream.flush().map_err(|e| format!("rpc {addr}: flush: {e}"))?;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     let n = reader
         .read_line(&mut line)
         .map_err(|e| format!("rpc {addr}: read: {e}"))?;
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match reader.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     if n == 0 {
         return Err(format!("rpc {addr}: connection closed without a response"));
     }
@@ -400,7 +412,7 @@ fn fc6_replica_consistency_and_restart() {
         "--gossip".into(),
         gossip_o.clone(),
     ];
-    let follower1_args: Vec<String> = vec![
+    let mut follower1_args: Vec<String> = vec![
         "--mode".into(),
         "follower".into(),
         "--data".into(),
@@ -410,7 +422,7 @@ fn fc6_replica_consistency_and_restart() {
         "--peer".into(),
         gossip_o.clone(),
     ];
-    let follower2_args: Vec<String> = vec![
+    let mut follower2_args: Vec<String> = vec![
         "--mode".into(),
         "follower".into(),
         "--data".into(),
@@ -425,6 +437,14 @@ fn fc6_replica_consistency_and_restart() {
     drop(gossip_o_r);
     let (mut ordering_node, ordering_stdout, _ordering_stderr) =
         spawn_node(exe, &ordering_args, &dir_o, "ordering");
+    // the followers' outbound gossip dial is fail-closed without a pin on
+    // the mainnet identity — harvest the ordering's fingerprint and pin it
+    let pin_o = ordering_pin(&ordering_stdout, &_ordering_stderr);
+    let pin_arg = format!("ordering={pin_o}");
+    follower1_args.push("--pin".into());
+    follower1_args.push(pin_arg.clone());
+    follower2_args.push("--pin".into());
+    follower2_args.push(pin_arg);
     drop(rpc_f1_r);
     let (mut follower1_node, follower1_stdout, _follower1_stderr) =
         spawn_node(exe, &follower1_args, &dir_f1, "follower1");
@@ -437,6 +457,12 @@ fn fc6_replica_consistency_and_restart() {
     wait_rpc_ready(&rpc_o);
     wait_rpc_ready(&rpc_f1);
     wait_rpc_ready(&rpc_f2);
+    // TLS-only rpc face (mainnet identity): pin each node's data dir under
+    // the rpc address the drill dials — the cert lands at boot, before any
+    // rpc_call below
+    common::node_tls::register(&dir_o, &[&rpc_o]);
+    common::node_tls::register(&dir_f1, &[&rpc_f1]);
+    common::node_tls::register(&dir_f2, &[&rpc_f2]);
     println!("fc6: all three rpc endpoints ready");
 
     // ---- Phase A, step 5: startup log lines -------------------------------

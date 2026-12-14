@@ -91,7 +91,7 @@ cargo build -p tnet-node --bin vidid-genesis
 TN_TEST_SKIP_GPU=1 vidid-genesis --mode solo --data <dir> --rpc 127.0.0.1:9211
 ```
 
-横幅宣告网络身份、创世锚（`anchor=7b222f342bdc5cef`）和 RPC 监听行——最后一行
+横幅宣告网络身份、创世锚（`anchor=6eb7f8a6602e234e`）和 RPC 监听行——最后一行
 就是活性检查。`--selftest --mode solo` 运行启动期自检（`anchor OK`）并退出。
 要组一个多节点 mesh，先启动一个排序节点，然后用 `--peer` 让跟随节点加入它
 （见下文的 `--gossip`）——这正是

@@ -3,13 +3,17 @@
 // Licensed under the Apache License, Version 2.0 — see the LICENSE file
 // shipped alongside this crate. You may not use this file except in
 // compliance with the License.
-//! Network-identity literal census (2026-12-08).
+//! Network-identity literal census (2026-12-08; re-pinned to the mainnet
+//! identity at the flip, 2026-12-14).
 //!
-//! The mainnet flip rewrites the network identity in a canonical, enumerated
-//! set of sites (the flip-site enumeration). This census is the tripwire that keeps that enumeration
-//! exhaustive: it pins, per counting discipline, how many tracked files and
-//! lines carry the current-network literal `vidi/test`, and pins the
-//! per-file line counts of every file in the classified enumeration.
+//! The mainnet flip rewrote the network identity in a canonical, enumerated
+//! set of sites (the flip-site enumeration). This census is the tripwire
+//! that keeps that enumeration exhaustive: it pins, per counting discipline,
+//! how many tracked files and lines carry the CURRENT-network literal
+//! `vidi/mainnet`, and pins the per-file line counts of every file in the
+//! classified enumeration. Residual `vidi/test` literals left after the flip
+//! are frozen specimens (CTX_V02, the legacy v0.1 tx preimage, the KAT
+//! strings) and lenient-gate checks — deliberately outside this census.
 //!
 //! Counting disciplines (all three pinned — a census that does not define
 //! its own counting rules becomes the next false-positive source):
@@ -29,8 +33,9 @@
 use std::collections::BTreeMap;
 use std::process::Command;
 
-/// `vidi/test` — the current testnet identity literal being censused.
-const NEEDLE: &str = "vidi/test";
+/// `vidi/mainnet` — the current network identity literal being censused
+/// (re-pinned at the 2026-12-14 flip; the pre-flip pin was `vidi/test`).
+const NEEDLE: &str = "vidi/mainnet";
 
 /// This file's own repo-relative path: excluded from the totals (meta face,
 /// not a flip site) but watched separately — see the self-face pin below.
@@ -39,50 +44,21 @@ const SELF_PATH: &str = "vidi-node/crates/tnet-node/tests/network_identity_censu
 /// Per-file line counts for every tracked `*.rs` file carrying the needle
 /// (classification lives in the ops runbook's divergence inventory; this table is its face).
 const RS_EXPECTED: &[(&str, usize)] = &[
-    (
-        "vidi-kernels/crates/pow2-pcg64/src/prims.rs",
-        3,
-    ),
-    (
-        "vidi-kernels/crates/vidi-kernels-ref/src/digest.rs",
-        3,
-    ),
-    (
-        "vidi-mine/crates/vidi-mine/src/bin/mine_8b_net.rs",
-        14,
-    ),
-    ("vidi-mine/tools/mine_8b_net_tail.rs", 14),
+    ("vidi-kernels/crates/pow2-pcg64/src/prims.rs", 3),
+    ("vidi-kernels/crates/vidi-kernels-ref/src/digest.rs", 2),
+    ("vidi-mine/crates/vidi-mine/src/bin/mine_8b_net.rs", 13),
+    ("vidi-mine/tools/mine_8b_net_tail.rs", 13),
     ("vidi-models/crates/vidi-models/src/main.rs", 1),
     ("vidi-node/crates/tnet-core/src/committee.rs", 1),
     ("vidi-node/crates/tnet-core/src/gov.rs", 1),
-    ("vidi-node/crates/tnet-core/src/keys.rs", 14),
-    ("vidi-node/crates/tnet-core/src/lib.rs", 6),
-    ("vidi-node/crates/tnet-core/src/tx.rs", 6),
+    ("vidi-node/crates/tnet-core/src/keys.rs", 6),
+    ("vidi-node/crates/tnet-core/src/lib.rs", 5),
     ("vidi-node/crates/tnet-core/src/v03.rs", 9),
-    // genesis.rs carries the TLS-on default's network-
-    // literal comparison (non-test networks boot TLS-on); the TLS module
-    // carries the pin-enforcement policy + its unit tests. The RPC-TLS work
-    // added genesis.rs +2 — the --rpc-tls validation and
-    // the mainnet single-listener gate (both comparison faces of the same
-    // family: the literal names the testnet identity the check against
-    // NETWORK resolves). The consumers dial with the testnet policy face:
-    // faucet main.rs +1 (the faucet serves the
-    // testnet only), vidi-light lib.rs +1 (tls@ RPC addresses — same
-    // testnet-only service face), and the e2e suite rpc_tls_tests.rs +3
-    // (client_face calls in the seven faces). Needles stay out of comments.
-    // (needle kept out of this comment: the self-face pin must not move)
-    ("vidi-node/crates/tnet-node/src/bin/genesis.rs", 3),
-    ("vidi-node/crates/tnet-node/src/transport_tls.rs", 7),
-    ("vidi-node/crates/tnet-node/tests/fuzz_live.rs", 2),
-    ("vidi-node/crates/tnet-node/tests/rpc_tls_tests.rs", 3),
-    (
-        "vidi-node/crates/tnet-node/tests/verify_allow_host_tests.rs",
-        2,
-    ),
-    ("vidi-node/crates/tnet-node/tests/verify_delegation.rs", 3),
-    ("vidi-verify/crates/vidi-verify/src/main.rs", 4),
-    ("vidi-faucet/crates/vidi-faucet/src/main.rs", 1),
-    ("vidi-light/crates/vidi-light/src/lib.rs", 1),
+    ("vidi-node/crates/tnet-node/src/dns_seed.rs", 1),
+    ("vidi-node/crates/tnet-node/src/transport_tls.rs", 2),
+    ("vidi-node/crates/tnet-node/tests/fuzz_live.rs", 1),
+    ("vidi-node/crates/tnet-node/tests/gossip_tls_tests.rs", 1),
+    ("vidi-pool/crates/vidi-pool/src/bin/vidi_pool.rs", 2),
 ];
 
 /// Pinned totals: (rs line, rs occurrence, rs file, all-tracked line,
@@ -99,11 +75,14 @@ const RS_EXPECTED: &[(&str, usize)] = &[
 /// (2 lines, 3 occurrences) is documentation of the frozen primitives'
 /// domain semantics — admitted to the all-tracked face as a documentation
 /// site; the full-tree totals moved (104,111,25) -> (106,114,26).
-const TOTALS_MONOREPO: (usize, usize, usize, usize, usize, usize) = (98, 100, 20, 106, 114, 26);
+/// Re-pinned at the mainnet flip (2026-12-14): the needle is the mainnet
+/// identity. (rs line, rs occurrence, rs file, all-tracked line, occurrence,
+/// file) — the non-rs face is tools/gen_mine_8b_net.py (the generator probe).
+const TOTALS_MONOREPO: (usize, usize, usize, usize, usize, usize) = (61, 62, 15, 62, 65, 16);
 
 /// Standalone checkout (the published node repository): the sibling faces
 /// are absent, paths are node-rooted. Measured 2026-12-13 on the export.
-const TOTALS_STANDALONE: (usize, usize, usize, usize, usize, usize) = (57, 59, 12, 57, 59, 12);
+const TOTALS_STANDALONE: (usize, usize, usize, usize, usize, usize) = (27, 28, 9, 27, 28, 9);
 
 /// The census runs in two checkouts: the development monorepo (repo root
 /// holds every sibling repo, tracked paths carry the `vidi-node/` prefix)

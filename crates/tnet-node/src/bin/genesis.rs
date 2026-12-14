@@ -5674,21 +5674,47 @@ fn send_frame<W: Write>(w: &mut W, mtype: u8, payload: &[u8]) -> Result<(), Stri
 }
 
 /// Read exactly one frame. `Ok(None)` = read timeout (idle), not an error.
+///
+/// A socket read timeout is a POLL TICK, not an error: the TLS reader and the
+/// fan writers share one session mutex, so the ordering conn loop polls with
+/// a short read timeout (see `ordering_conn_loop`) and a tick must not eat a
+/// partially-read frame. Bytes are therefore accumulated across ticks with
+/// the historical idle bound measured from the last byte that arrived: a
+/// timeout before any byte of the frame is the idle tick (`Ok(None)`); a
+/// timeout mid-frame just continues the read until the bound expires.
 fn recv_frame<R: Read>(r: &mut BufReader<R>) -> Result<Option<(u8, Vec<u8>)>, String> {
+    fn is_tick(e: &std::io::Error) -> bool {
+        matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock
+                | std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::Interrupted
+        )
+    }
+    // 4-byte length prefix
     let mut lenb = [0u8; 4];
-    match r.read_exact(&mut lenb) {
-        Ok(()) => {}
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::WouldBlock
-                    | std::io::ErrorKind::TimedOut
-                    | std::io::ErrorKind::Interrupted
-            ) =>
-        {
-            return Ok(None);
+    let mut got = 0usize;
+    let mut last_progress: Option<Instant> = None;
+    while got < 4 {
+        match r.read(&mut lenb[got..]) {
+            Ok(0) => return Err("frame recv: eof before header".to_string()),
+            Ok(n) => {
+                got += n;
+                last_progress = Some(Instant::now());
+            }
+            Err(e) if is_tick(&e) => {
+                if got == 0 {
+                    return Ok(None);
+                }
+                if last_progress
+                    .map(|l| l.elapsed() > GOSSIP_IDLE_TIMEOUT)
+                    .unwrap_or(false)
+                {
+                    return Err(format!("frame recv: mid-header stall: {e}"));
+                }
+            }
+            Err(e) => return Err(format!("frame recv: {e}")),
         }
-        Err(e) => return Err(format!("frame recv: {e}")),
     }
     let len = u32::from_le_bytes(lenb) as usize;
     if !(2..=MAX_FRAME).contains(&len) {
@@ -5696,8 +5722,28 @@ fn recv_frame<R: Read>(r: &mut BufReader<R>) -> Result<Option<(u8, Vec<u8>)>, St
     }
     let mut buf = vec![0u8; len + 4];
     buf[..4].copy_from_slice(&lenb);
-    r.read_exact(&mut buf[4..])
-        .map_err(|e| format!("frame body recv: {e}"))?;
+    let mut got = 0usize;
+    while got < len {
+        match r.read(&mut buf[4 + got..]) {
+            Ok(0) => return Err("frame body recv: eof mid-frame".to_string()),
+            Ok(n) => {
+                got += n;
+                if got == len {
+                    break;
+                }
+                last_progress = Some(Instant::now());
+            }
+            Err(e) if is_tick(&e) => {
+                if last_progress
+                    .map(|l| l.elapsed() > GOSSIP_IDLE_TIMEOUT)
+                    .unwrap_or(false)
+                {
+                    return Err(format!("frame body recv: mid-body stall: {e}"));
+                }
+            }
+            Err(e) => return Err(format!("frame body recv: {e}")),
+        }
+    }
     let (_ver, mtype, payload) = unframe(&buf).map_err(|e| format!("frame decode: {e}"))?;
     Ok(Some((mtype, payload.to_vec())))
 }
@@ -6484,7 +6530,18 @@ fn ordering_conn_loop(
     // The reader arrives from gossip_handshake (handshake-pipelining fix: it may
     // already hold frames sent inside the handshake's TCP segment). The idle
     // timeout lives on the socket both faces share.
-    let _ = r.get_ref().set_read_timeout(Some(GOSSIP_IDLE_TIMEOUT));
+    //
+    // On the TLS face the reader shares the session mutex with the fan
+    // writers, so holding it across the full 60s idle read parked every
+    // broadcast behind a silent peer (2026-12-15 chaos drill). Poll with a
+    // short read timeout instead — `recv_frame` treats a tick as idle and
+    // tolerates ticks mid-frame — so writers acquire the mutex between
+    // polls. Plain sockets keep the historical bound (no shared lock).
+    let idle = match r.get_ref() {
+        transport_tls::GossipLink::Plain(_) => GOSSIP_IDLE_TIMEOUT,
+        _ => Duration::from_millis(200),
+    };
+    let _ = r.get_ref().set_read_timeout(Some(idle));
     // replies go through the shared fan writer so they cannot tear with broadcasts
     let my_writer = {
         let fans = lock_ok(&ctx.fans);
@@ -6897,7 +6954,7 @@ fn probe_candidate_tip(
             if face.enforcement == transport_tls::PinEnforcement::RefuseDial {
                 return Err("no --pin on a TLS-only network (fail-closed)".to_string());
             }
-            let s = transport_tls::client_handshake(sock, &face.config)?;
+            let s = crate::transport_tls::client_handshake(sock, &face.config)?;
             transport_tls::GossipLink::Client(Arc::new(Mutex::new(s)))
         }
         None => transport_tls::GossipLink::Plain(sock),
@@ -8262,7 +8319,7 @@ fn run_follower_connector(ctx: GossipCtx, peer: String) {
                 }
                 Ok(sock) => {
                     let _ = sock.set_write_timeout(Some(FAN_WRITE_TIMEOUT));
-                    match transport_tls::client_handshake(sock, &face.config) {
+                    match crate::transport_tls::client_handshake(sock, &face.config) {
                         Err(e) => {
                             eprintln!("gossip: {e}");
                             std::thread::sleep(Duration::from_secs(RECONNECT_BACKOFF_S));
@@ -11328,7 +11385,7 @@ fn main() {
             eprintln!("vidid-genesis: {e}");
             std::process::exit(2);
         });
-        let client = transport_tls::client_face(&pins, tnet_core::keys::NETWORK).unwrap_or_else(
+        let client = crate::transport_tls::client_face(&pins, tnet_core::keys::NETWORK).unwrap_or_else(
             |e| {
                 eprintln!("vidid-genesis: {e}");
                 std::process::exit(2);
@@ -11561,7 +11618,7 @@ fn run_selftest() {
         // The state tree gained the three GovParams leaves, so the
         // genesis header's state_root (the default-state root) moved the
         // anchor. Old value: f98598e1cb7c56345ebf65ecd689710f918a58eebe8c18c32eac968f940b4ace
-        "7b222f342bdc5cef40eec1347ec3259da39537eb3230d1a20f77227d0d2f1db0",
+        "6eb7f8a6602e234e8c6d2ac5aa9d3aea2501dd8014fd9fcd9f1371d28d91ec36",
         "genesis anchor drifted"
     );
     println!("vidid-genesis selftest: anchor OK");
@@ -11720,20 +11777,95 @@ mod s2_wal_tests {
     }
 
     /// One line-JSON RPC round trip against a live node.
+    // live-fire drills spawn the real node; with the mainnet identity the
+    // node boots RPC TLS-only, so the drill client pins the node's own
+    // certificate (generated in its data dir) instead of dialing plaintext.
+    // spawn_node registers the data dir under the dial address; addresses
+    // without a registration keep the historical plaintext dial (in-process
+    // faces never spawn a node).
+    static DRILL_FACE: std::sync::Mutex<Option<(String, std::path::PathBuf)>> = std::sync::Mutex::new(None);
+    fn note_data_dir(addr: &str, data: &std::path::Path) {
+        *DRILL_FACE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some((addr.to_string(), data.to_path_buf()));
+    }
+    enum RpcLink {
+        Plain(TcpStream),
+        Tls(rustls::StreamOwned<rustls::ClientConnection, TcpStream>),
+    }
+    impl std::io::Read for RpcLink {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self {
+                RpcLink::Plain(s) => std::io::Read::read(s, buf),
+                RpcLink::Tls(s) => std::io::Read::read(s, buf),
+            }
+        }
+    }
+    impl Write for RpcLink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            match self {
+                RpcLink::Plain(s) => s.write(buf),
+                RpcLink::Tls(s) => s.write(buf),
+            }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            match self {
+                RpcLink::Plain(s) => s.flush(),
+                RpcLink::Tls(s) => s.flush(),
+            }
+        }
+    }
+    fn dial_rpc(addr: &str) -> Option<RpcLink> {
+        let sock = TcpStream::connect(addr).ok()?;
+        let data = {
+            let g = DRILL_FACE.lock().unwrap_or_else(|p| p.into_inner());
+            match g.as_ref() {
+                Some((a, d)) if a == addr => Some(d.clone()),
+                _ => None,
+            }
+        };
+        let Some(data) = data else {
+            return Some(RpcLink::Plain(sock));
+        };
+        // the node writes its cert at boot; a beat of patience covers the
+        // window between listen-ready and file-visible
+        let cert_p = data.join(crate::transport_tls::CERT_FILE);
+        let mut cert = None;
+        for _ in 0..40 {
+            if let Ok(c) = std::fs::read(&cert_p) {
+                cert = Some(c);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let cert = cert?;
+        let fp = crate::transport_tls::fingerprint_hex16(&cert);
+        let face = crate::transport_tls::client_face(&[fp], tnet_core::keys::NETWORK).ok()?;
+        let s = crate::transport_tls::client_handshake(sock, &face.config).ok()?;
+        Some(RpcLink::Tls(s))
+    }
+
     fn rpc_line(addr: &str, req: &str, timeout: Duration) -> Option<String> {
-        let s = TcpStream::connect(addr).ok()?;
-        s.set_read_timeout(Some(timeout)).ok()?;
-        let mut w = &s;
-        writeln!(w, "{req}").ok()?;
-        let _ = s.shutdown(std::net::Shutdown::Write);
+        let mut s = dial_rpc(addr)?;
+        match &s {
+            RpcLink::Plain(p) => p.set_read_timeout(Some(timeout)).ok()?,
+            RpcLink::Tls(t) => t.sock.set_read_timeout(Some(timeout)).ok()?,
+        }
+        writeln!(s, "{req}").ok()?;
+        if let RpcLink::Plain(p) = &s {
+            let _ = p.shutdown(std::net::Shutdown::Write);
+        }
         let mut r = BufReader::new(s);
         let mut resp = String::new();
         let n = r.read_line(&mut resp);
-        // Drain to EOF before dropping - the node then closes first, so
-        // this client never lands in TIME_WAIT on its ephemeral port (Windows
-        // reuses the same source port for the next connect to the same node
-        // port -> WSAEADDRINUSE under gate pressure; established doctrine).
-        {
+        // Drain to EOF before dropping (plaintext only) - the node then
+        // closes first, so this client never lands in TIME_WAIT on its
+        // ephemeral port (Windows reuses the same source port for the next
+        // connect to the same node port -> WSAEADDRINUSE under gate pressure;
+        // established doctrine). On the TLS face the half-close does not
+        // exist and the node closes once the client drops; draining there
+        // would just wait out the whole read timeout.
+        if matches!(r.get_ref(), RpcLink::Plain(_)) {
             use std::io::Read as _;
             loop {
                 let mut sink = [0u8; 4096];
@@ -11775,6 +11907,7 @@ mod s2_wal_tests {
     /// Spawn the real vidid-genesis binary (test exe sits at
     /// <target>/deps/, the binary at <target>/).
     fn spawn_node(bin: &Path, data: &Path, work: &Path, gen: u32) -> std::process::Child {
+        note_data_dir("127.0.0.1:19810", data);
         let out = std::fs::File::create(work.join(format!("gen{gen}-stdout.log"))).unwrap();
         let err = std::fs::File::create(work.join(format!("gen{gen}-stderr.log"))).unwrap();
         std::process::Command::new(bin)
@@ -13276,20 +13409,95 @@ mod binding_fleet_tests {
         };
     }
 
+    // live-fire drills spawn the real node; with the mainnet identity the
+    // node boots RPC TLS-only, so the drill client pins the node's own
+    // certificate (generated in its data dir) instead of dialing plaintext.
+    // spawn_node registers the data dir under the dial address; addresses
+    // without a registration keep the historical plaintext dial (in-process
+    // faces never spawn a node).
+    static DRILL_FACE: std::sync::Mutex<Option<(String, std::path::PathBuf)>> = std::sync::Mutex::new(None);
+    fn note_data_dir(addr: &str, data: &std::path::Path) {
+        *DRILL_FACE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some((addr.to_string(), data.to_path_buf()));
+    }
+    enum RpcLink {
+        Plain(TcpStream),
+        Tls(rustls::StreamOwned<rustls::ClientConnection, TcpStream>),
+    }
+    impl std::io::Read for RpcLink {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self {
+                RpcLink::Plain(s) => std::io::Read::read(s, buf),
+                RpcLink::Tls(s) => std::io::Read::read(s, buf),
+            }
+        }
+    }
+    impl Write for RpcLink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            match self {
+                RpcLink::Plain(s) => s.write(buf),
+                RpcLink::Tls(s) => s.write(buf),
+            }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            match self {
+                RpcLink::Plain(s) => s.flush(),
+                RpcLink::Tls(s) => s.flush(),
+            }
+        }
+    }
+    fn dial_rpc(addr: &str) -> Option<RpcLink> {
+        let sock = TcpStream::connect(addr).ok()?;
+        let data = {
+            let g = DRILL_FACE.lock().unwrap_or_else(|p| p.into_inner());
+            match g.as_ref() {
+                Some((a, d)) if a == addr => Some(d.clone()),
+                _ => None,
+            }
+        };
+        let Some(data) = data else {
+            return Some(RpcLink::Plain(sock));
+        };
+        // the node writes its cert at boot; a beat of patience covers the
+        // window between listen-ready and file-visible
+        let cert_p = data.join(crate::transport_tls::CERT_FILE);
+        let mut cert = None;
+        for _ in 0..40 {
+            if let Ok(c) = std::fs::read(&cert_p) {
+                cert = Some(c);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let cert = cert?;
+        let fp = crate::transport_tls::fingerprint_hex16(&cert);
+        let face = crate::transport_tls::client_face(&[fp], tnet_core::keys::NETWORK).ok()?;
+        let s = crate::transport_tls::client_handshake(sock, &face.config).ok()?;
+        Some(RpcLink::Tls(s))
+    }
+
     fn rpc_line(addr: &str, req: &str, timeout: Duration) -> Option<String> {
-        let s = TcpStream::connect(addr).ok()?;
-        s.set_read_timeout(Some(timeout)).ok()?;
-        let mut w = &s;
-        writeln!(w, "{req}").ok()?;
-        let _ = s.shutdown(std::net::Shutdown::Write);
+        let mut s = dial_rpc(addr)?;
+        match &s {
+            RpcLink::Plain(p) => p.set_read_timeout(Some(timeout)).ok()?,
+            RpcLink::Tls(t) => t.sock.set_read_timeout(Some(timeout)).ok()?,
+        }
+        writeln!(s, "{req}").ok()?;
+        if let RpcLink::Plain(p) = &s {
+            let _ = p.shutdown(std::net::Shutdown::Write);
+        }
         let mut r = BufReader::new(s);
         let mut resp = String::new();
         let n = r.read_line(&mut resp);
-        // Drain to EOF before dropping - the node then closes first, so
-        // this client never lands in TIME_WAIT on its ephemeral port (Windows
-        // reuses the same source port for the next connect to the same node
-        // port -> WSAEADDRINUSE under gate pressure; established doctrine).
-        {
+        // Drain to EOF before dropping (plaintext only) - the node then
+        // closes first, so this client never lands in TIME_WAIT on its
+        // ephemeral port (Windows reuses the same source port for the next
+        // connect to the same node port -> WSAEADDRINUSE under gate pressure;
+        // established doctrine). On the TLS face the half-close does not
+        // exist and the node closes once the client drops; draining there
+        // would just wait out the whole read timeout.
+        if matches!(r.get_ref(), RpcLink::Plain(_)) {
             use std::io::Read as _;
             loop {
                 let mut sink = [0u8; 4096];
@@ -13334,6 +13542,7 @@ mod binding_fleet_tests {
         work: &std::path::Path,
         tag: &str,
     ) -> Child {
+        note_data_dir(rpc, data);
         let out = std::fs::File::create(work.join(format!("{tag}-stdout.log"))).unwrap();
         let err = std::fs::File::create(work.join(format!("{tag}-stderr.log"))).unwrap();
         let mut cmd = Command::new(bin);

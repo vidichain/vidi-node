@@ -66,7 +66,7 @@ cargo build -p tnet-node --bin vidid-genesis
 TN_TEST_SKIP_GPU=1 vidid-genesis --mode solo --data <dir> --rpc 127.0.0.1:9211
 ```
 
-Banner ağ kimliğini, genesis çapasını (`anchor=7b222f342bdc5cef`) ve RPC dinleme satırını duyurur — o son satır canlılık kontrolüdür. `--selftest --mode solo`, açılış öz-testini çalıştırır (`anchor OK`) ve çıkar. Çok düğümlü bir mesh için bir ordering düğümü açın ve `--peer` ile ona akranları katın (aşağıdaki `--gossip`'a bakın) — [`vidi-wallet`](https://github.com/vidichain/vidi-wallet) ve [`vidi-sdk`](https://github.com/vidichain/vidi-sdk) hızlı başlangıçlarının kullandığı aynı açılış satırı. Aşağıdaki bayrak ve ortam değişkeni tabloları tam işletim yüzüdür.
+Banner ağ kimliğini, genesis çapasını (`anchor=6eb7f8a6602e234e`) ve RPC dinleme satırını duyurur — o son satır canlılık kontrolüdür. `--selftest --mode solo`, açılış öz-testini çalıştırır (`anchor OK`) ve çıkar. Çok düğümlü bir mesh için bir ordering düğümü açın ve `--peer` ile ona akranları katın (aşağıdaki `--gossip`'a bakın) — [`vidi-wallet`](https://github.com/vidichain/vidi-wallet) ve [`vidi-sdk`](https://github.com/vidichain/vidi-sdk) hızlı başlangıçlarının kullandığı aynı açılış satırı. Aşağıdaki bayrak ve ortam değişkeni tabloları tam işletim yüzüdür.
 
 ## 6. Düğümü işletmek (vidid-genesis)
 

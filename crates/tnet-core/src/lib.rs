@@ -309,10 +309,10 @@ pub mod validate {
         Ok(bytes_hex(&h.finalize()))
     }
 
-    /// pow_digest formula consistency: fx.digest(toks, tag="vidi/test/v0/pow/v1|"+logits_digest)
+    /// pow_digest formula consistency: fx.digest(toks, tag="vidi/mainnet/v0/pow/v1|"+logits_digest)
     pub fn pow_digest_of(toks: &[i64], logits_digest: &str) -> String {
         let le: Vec<u8> = toks.iter().flat_map(|t| t.to_le_bytes()).collect();
-        let tag = format!("vidi/test/v0/pow/v1|{logits_digest}");
+        let tag = format!("vidi/mainnet/v0/pow/v1|{logits_digest}");
         fx_digest(
             DOM_FX_TEST,
             tag.as_bytes(),
@@ -558,7 +558,7 @@ mod tests {
     /// MINER's v0.3 construction face (mine_8b_net.rs fills the unit with
     /// prompt_from_seed(seed, 151936, 384) -> sha256(toks LE) for
     /// prompt_sha, and the hand-rolled fx preimage
-    /// "vidi/test/v0/fx/v1|" || "vidi/test/v0/pow/v1|{ld}" || "|int64|(4,)|"
+    /// "vidi/mainnet/v0/fx/v1|" || "vidi/mainnet/v0/pow/v1|{ld}" || "|int64|(4,)|"
     /// || toks_le || ";" for pow_digest). The acceptance-path bindings are
     /// only sound if these agree — this test is the alignment evidence.
     #[test]
@@ -588,8 +588,8 @@ mod tests {
         let ld = "ab".repeat(32);
         let via_node_pd = pow_digest_of(&toks, &ld);
         let mut hh = Sha256::new();
-        hh.update(b"vidi/test/v0/fx/v1|");
-        hh.update(format!("vidi/test/v0/pow/v1|{ld}").as_bytes());
+        hh.update(b"vidi/mainnet/v0/fx/v1|");
+        hh.update(format!("vidi/mainnet/v0/pow/v1|{ld}").as_bytes());
         hh.update(b"|");
         hh.update(b"int64");
         hh.update(b"|");

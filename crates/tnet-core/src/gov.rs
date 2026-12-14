@@ -227,7 +227,7 @@ pub struct GovProposal {
 
 /// Domain separator for the proposal commitment — versioned like every
 /// other wire face so a format change is a new domain, never a silent one.
-pub const GOV_PROPOSAL_COMMITMENT_DOMAIN: &str = "vidi/test/v0.3/gov/proposal/v1";
+pub const GOV_PROPOSAL_COMMITMENT_DOMAIN: &str = "vidi/mainnet/v0.3/gov/proposal/v1";
 
 use crate::v03::{header_hash_v03, verify_vouch, HeaderV03, VouchV03};
 
@@ -583,7 +583,7 @@ mod tests {
         let hex = got.iter().map(|b| format!("{b:02x}")).collect::<String>();
         assert_eq!(
             hex,
-            "fc6c97d850dd4c9d733f4437f6c87e2e892897ba722590b69ad450ea255d6b40",
+            "ff79ba9d4889a58fc9eae14f8136d9e5716551da88be2d54d1b73db97ccc3c48",
             "gov proposal commitment KAT changed — new domain string required"
         );
     }

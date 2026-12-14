@@ -196,40 +196,27 @@ fn wait_file_contains(path: &Path, needle: &str, cap_secs: u64) -> String {
 
 /// One JSON-line RPC round trip with an explicit read-timeout budget.
 fn rpc_call_to(addr: &str, body: &str, read_timeout: Duration) -> Result<Value, String> {
-    let stream = TcpStream::connect(addr).map_err(|e| format!("rpc connect {addr}: {e}"))?;
+    // TLS-only RPC face (mainnet identity): pinned TLS 1.3 dial via the
+    // registered data dir; no half-close on TLS, so no plaintext drain.
+    let mut stream =
+        common::node_tls::dial(addr).map_err(|e| format!("rpc connect {addr}: {e}"))?;
     stream
+        .sock
         .set_read_timeout(Some(read_timeout))
         .map_err(|e| format!("rpc {addr}: set read timeout: {e}"))?;
     stream
+        .sock
         .set_write_timeout(Some(Duration::from_secs(10)))
         .map_err(|e| format!("rpc {addr}: set write timeout: {e}"))?;
-    let mut writer = stream
-        .try_clone()
-        .map_err(|e| format!("rpc {addr}: try_clone: {e}"))?;
-    writeln!(writer, "{body}").map_err(|e| format!("rpc {addr}: send: {e}"))?;
-    writer
+    writeln!(stream, "{body}").map_err(|e| format!("rpc {addr}: send: {e}"))?;
+    stream
         .flush()
         .map_err(|e| format!("rpc {addr}: flush: {e}"))?;
-    let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     let n = reader
         .read_line(&mut line)
         .map_err(|e| format!("rpc {addr}: read: {e}"))?;
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match reader.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     if n == 0 {
         return Err(format!("rpc {addr}: connection closed without a response"));
     }
@@ -447,16 +434,9 @@ fn drill_miner() -> [u8; 33] {
 /// The test fixture pow_digest formula (fixture domain) — the same bytes
 /// the block builder mines and the verifier signs over.
 fn pow_digest_of(ld_hex: &str, toks: &[i64]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(b"vidi/test/v0/fx/v1|");
-    h.update(format!("vidi/test/v0/pow/v1|{ld_hex}").as_bytes());
-    h.update(b"|int64|(4,)|");
-    for t in toks {
-        h.update(t.to_le_bytes());
-    }
-    h.update(b";");
-    to_hex(&h.finalize())
+    // the product formula, not a hand-rolled copy: the identity flip moved
+    // the pow domain strings and a fixture with its own literals drifts
+    tnet_core::validate::pow_digest_of(toks, ld_hex)
 }
 
 /// A signed `{"vr":…}` verdict over the request's block fields.
@@ -557,6 +537,7 @@ fn rig_with(exe: &str, fallback: Option<&FakeMiner>, extra: &[String], skip_gpu:
         "node rpc listening on ",
         &dir.join("ordering-stderr.log"),
     );
+    common::node_tls::register(&dir, &[&rpc]);
     let stdout_log = dir.join("ordering-stdout.log");
     let log = wait_file_contains(&stdout_log, "vidid-genesis v0.3 mode=ordering", 15);
     if skip_gpu {
@@ -603,6 +584,7 @@ fn rig_no_miner_flag(exe: &str) -> Rig {
         "node rpc listening on ",
         &dir.join("ordering-stderr.log"),
     );
+    common::node_tls::register(&dir, &[&rpc]);
     let stdout_log = dir.join("ordering-stdout.log");
     let log = wait_file_contains(&stdout_log, "vidid-genesis v0.3 mode=ordering", 15);
     assert!(

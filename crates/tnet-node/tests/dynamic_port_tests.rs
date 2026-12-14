@@ -9,7 +9,8 @@
 //!      (`wait_listening_port` — the line is printed after the bind, so a
 //!      match implies the port is bound: address discovery IS readiness);
 //!   3. both ports are non-zero and the learned rpc actually serves
-//!      ({"tip":null} over it);
+//!      ({"tip":null} over it — the mainnet identity boots the rpc plane
+//!      TLS-only, so the drill dials through the pinned node_tls face);
 //!   4. {"status"} listeners.rpc / listeners.gossip equal the LEARNED
 //!      addresses (the ctx-level local_addr backfill) — port 0 appears
 //!      nowhere in the status face;
@@ -19,7 +20,6 @@
 // SPDX-License-Identifier: Apache-2.0
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -69,25 +69,22 @@ impl Drop for Kid {
 }
 
 fn rpc_raw(addr: &str, request: &str) -> Value {
-    let stream = TcpStream::connect(addr).unwrap_or_else(|e| panic!("connect {addr}: {e}"));
-    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
-    let mut stream = stream;
+    // TLS-only rpc face (mainnet identity): pinned TLS 1.3 dial through the
+    // registered data dir. TLS has no half-close, so no plaintext
+    // shutdown(Write) and no drain-to-EOF dance — write the line, read the
+    // answer, drop the stream (the node closes when the stream drops).
+    let mut stream = common::node_tls::dial(addr)
+        .unwrap_or_else(|e| panic!("connect node rpc {addr}: {e}"));
+    stream
+        .sock
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .ok();
     stream.write_all(request.as_bytes()).expect("write rpc");
     stream.write_all(b"\n").expect("write newline");
     stream.flush().expect("flush rpc");
-    let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).expect("read rpc response");
-    // drain doctrine: read to EOF before dropping (no client TIME_WAIT)
-    use std::io::Read as _;
-    loop {
-        let mut sink = [0u8; 4096];
-        match reader.read(&mut sink) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-    }
     serde_json::from_str(line.trim()).expect("rpc json")
 }
 
@@ -124,6 +121,9 @@ fn dynamic_zero_ports_bind_real_and_status_reports_resolved() {
         &kid.stderr_path,
     );
     println!("dynport: learned rpc={rpc} gossip={gossip}");
+    // TLS-only faces: pin the node's data dir (tls-cert.der) under every
+    // address this drill dials (both learned ports, so either is dialable).
+    common::node_tls::register(&dir, &[&rpc, &gossip]);
     assert_ne!(port_of(&rpc), 0, "the rpc listening line must carry a REAL port");
     assert_ne!(
         port_of(&gossip),

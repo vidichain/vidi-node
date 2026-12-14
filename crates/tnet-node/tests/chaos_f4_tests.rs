@@ -57,11 +57,19 @@
 //! spawn (disjoint port spaces inside the binary), children killed and reaped
 //! on every exit path, TN_TEST_SKIP_GPU=1 everywhere, deterministic chains
 //! (fixed identity seeds, ts = prev_ts + 1 from 0).
+//!
+//! TLS note (mainnet identity): the node boots the RPC and gossip planes
+//! TLS-only on every face including localhost. Every dial here rides the
+//! shared pinned TLS helper (`common::node_tls`: the spawned node's data dir
+//! is registered under each dialled address, and `dial` pins the node's own
+//! tls-cert.der fingerprint through a TLS 1.3 handshake); a follower node
+//! that dials a peer needs `--pin <host>=<sha16>` of that peer's cert (the
+//! TLS-only identity refuses unpinned outbound dials, fail-closed).
 
 mod common;
 
 use serde_json::Value;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -112,7 +120,10 @@ impl Kid {
     /// fol-restart is a SAME-PORT restart (fc8 class) — the later tip and
     /// parity assertions keep using the learned rpc; restarts pass the
     /// learned address explicitly, ordinary spawns pass "127.0.0.1:0" and
-    /// learn the real one off the listening line.
+    /// learn the real one off the listening line. `pin` carries the peer's
+    /// cert fingerprint (`--pin <host>=<sha16>`) for follower spawns: the
+    /// mainnet identity boots the gossip plane TLS-only and a node refuses
+    /// to dial an unpinned peer (fail-closed).
     fn spawn(
         &mut self,
         mode: &str,
@@ -120,6 +131,7 @@ impl Kid {
         rpc: &str,
         gossip: Option<&str>,
         peer: Option<&str>,
+        pin: Option<&str>,
         tag: &str,
     ) -> PathBuf {
         let stdout_path = data_dir.join(format!("{tag}-stdout.log"));
@@ -141,6 +153,9 @@ impl Kid {
         }
         if let Some(p) = peer {
             cmd.arg("--peer").arg(p);
+        }
+        if let Some(pin) = pin {
+            cmd.arg("--pin").arg(pin);
         }
         cmd.arg("--rpc").arg(rpc);
         cmd.env("TN_TEST_SKIP_GPU", "1");
@@ -188,36 +203,34 @@ fn assert_alive(kid: &mut Kid, addr: &str, phase: &str) {
 
 /// One JSON-line rpc call: connect, write one line, read one line back.
 fn rpc_raw(addr: &str, request: &str) -> Value {
-    let stream = TcpStream::connect(addr).unwrap_or_else(|e| panic!("connect node rpc: {e}"));
+    // TLS-only rpc face (mainnet identity): pinned TLS 1.3 dial through the
+    // registered data dir. TLS has no half-close — no shutdown(Write) and no
+    // drain-to-EOF dance; the node closes when the stream drops.
+    //
+    // Read budget: a hit's answer serializes behind its own block broadcast,
+    // and on the TLS gossip plane the node's session reader holds the shared
+    // session mutex across its blocking read (GOSSIP_IDLE_TIMEOUT = 60s), so
+    // a fan write to a fully silent TLS peer waits behind that window (the
+    // FAN_WRITE_TIMEOUT cap bounds socket stalls, not this mutex wait). The
+    // drill's worst case — the chaos proxy's peer sends nothing for the whole
+    // degraded act — therefore needs the 60s idle window + the 10s fan write
+    // + margin, not the plaintext-era 30s.
+    let mut stream = common::node_tls::dial(addr)
+        .unwrap_or_else(|e| panic!("connect node rpc: {e}"));
     stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
+        .sock
+        .set_read_timeout(Some(Duration::from_secs(90)))
         .ok();
-    let mut stream = stream;
     stream
         .write_all(request.as_bytes())
         .expect("write rpc request");
     stream.write_all(b"\n").expect("write rpc newline");
     stream.flush().expect("flush rpc request");
-    let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader
         .read_line(&mut line)
         .unwrap_or_else(|e| panic!("read rpc response for {request}: {e}"));
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match reader.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     let line = line.trim();
     if line.is_empty() {
         panic!("empty rpc response for {request}");
@@ -226,12 +239,15 @@ fn rpc_raw(addr: &str, request: &str) -> Value {
         .unwrap_or_else(|e| panic!("bad rpc json for {request}: {e} ({line})"))
 }
 
-/// Block until the address stops accepting connections (fc6 same-port
+/// Block until the address stops accepting TLS connections (fc6 same-port
 /// respawn contract: the OS must have released the port before the rebind).
+/// The probe is a pinned TLS dial, not a bare TcpStream::connect: on the
+/// TLS-only mainnet identity a plaintext connect SUCCEEDS at the TCP level
+/// against a live listener, so only the handshake outcome says "serving".
 fn wait_port_closed(addr: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if TcpStream::connect(addr).is_err() {
+        if common::node_tls::dial(addr).is_err() {
             return;
         }
         if Instant::now() >= deadline {
@@ -345,6 +361,15 @@ fn hex32(s: &str) -> [u8; 32] {
 fn hex33_miner(s: &str) -> [u8; 33] {
     let b = hex_to_bytes(s).unwrap_or_else(|e| panic!("bad miner hex: {e}"));
     <[u8; 33]>::try_from(b.as_slice()).unwrap_or_else(|_| panic!("miner not 33B"))
+}
+
+/// sha256[:16] of a node's tls-cert.der — the value a `--pin` consumer pins
+/// (the mainnet identity boots the gossip plane TLS-only and a node refuses
+/// to dial an unpinned peer, fail-closed).
+fn peer_pin_of(dir: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let cert = std::fs::read(dir.join("tls-cert.der")).expect("peer tls-cert.der");
+    format!("vidi-peer={}", format!("{:x}", Sha256::digest(&cert))[..16].to_string())
 }
 
 /// The drill's miner identity: one synthetic ordering-point address (no keys
@@ -483,6 +508,31 @@ fn mine_to(
 }
 
 // ---------------- wire helpers ----------------
+// The frame helpers are generic over Read/Write so the SAME code drives a
+// plaintext peer socket and the node's pinned TLS gossip link
+// (`common::node_tls::Link`): on the TLS-only mainnet identity every gossip
+// session is a TLS 1.3 stream whose Read/Write faces behave like a socket's.
+
+/// Socket-level read timeout on either link type (a rustls session exposes
+/// its socket as `sock`; a plain TcpStream IS the socket).
+trait LinkTimeout {
+    fn set_link_read_timeout(&self, d: Duration);
+}
+
+impl LinkTimeout for TcpStream {
+    fn set_link_read_timeout(&self, d: Duration) {
+        self.set_read_timeout(Some(d))
+            .expect("set read timeout");
+    }
+}
+
+impl LinkTimeout for common::node_tls::Link {
+    fn set_link_read_timeout(&self, d: Duration) {
+        self.sock
+            .set_read_timeout(Some(d))
+            .expect("set read timeout");
+    }
+}
 
 fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     loop {
@@ -518,14 +568,14 @@ fn take_varint_at(buf: &[u8], pos: &mut usize) -> u64 {
     }
 }
 
-fn read_exact_n(stream: &mut TcpStream, n: usize) -> std::io::Result<Vec<u8>> {
+fn read_exact_n<S: Read>(stream: &mut S, n: usize) -> std::io::Result<Vec<u8>> {
     let mut buf = vec![0u8; n];
     stream.read_exact(&mut buf)?;
     Ok(buf)
 }
 
 /// Read one full framed message ([u32 LE len][ver][mtype][payload]).
-fn read_frame(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
+fn read_frame<S: Read>(stream: &mut S) -> std::io::Result<(u8, Vec<u8>)> {
     let hdr = read_exact_n(stream, 4)?;
     let len = u32::from_le_bytes(hdr.as_slice().try_into().expect("4-byte length")) as usize;
     let rest = read_exact_n(stream, len)?;
@@ -535,32 +585,38 @@ fn read_frame(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
     Ok((mtype, payload.to_vec()))
 }
 
-fn read_frame_expect(stream: &mut TcpStream, secs: u64, what: &str) -> (u8, Vec<u8>) {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(secs)))
-        .expect("set read timeout");
+fn read_frame_expect<S: Read + LinkTimeout>(
+    stream: &mut S,
+    secs: u64,
+    what: &str,
+) -> (u8, Vec<u8>) {
+    stream.set_link_read_timeout(Duration::from_secs(secs));
     match read_frame(stream) {
         Ok(f) => f,
         Err(e) => panic!("{what}: expected a frame within {secs}s, got io error: {e}"),
     }
 }
 
-fn write_frame(sock: &mut TcpStream, mtype: u8, payload: &[u8]) {
+fn write_frame<S: Write>(sock: &mut S, mtype: u8, payload: &[u8]) {
     sock.write_all(&frame(mtype, payload))
         .unwrap_or_else(|e| panic!("write frame mtype={mtype}: {e}"));
 }
 
-/// Read the socket until EOF; panic if the peer is STILL open after cap_secs
-/// (used where the node must have dropped a connection).
-fn wait_eof(mut stream: TcpStream, what: &str, cap_secs: u64) {
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+/// Read the link until the node drops the connection; panic if it is STILL
+/// open after cap_secs (used where the node must have dropped a connection).
+/// Over TLS an abrupt drop (no close_notify) surfaces as a read ERROR, not
+/// Ok(0) — both are the dropped verdict; only a read timeout (the link is
+/// still alive) keeps the loop running.
+fn wait_eof<S: Read + LinkTimeout>(mut stream: S, what: &str, cap_secs: u64) {
+    stream.set_link_read_timeout(Duration::from_millis(300));
     let deadline = Instant::now() + Duration::from_secs(cap_secs);
     let mut sink = [0u8; 4096];
     loop {
         match stream.read(&mut sink) {
-            Ok(0) => return, // EOF: the node dropped the connection
+            Ok(0) => return, // clean TLS close: the node dropped the connection
             Ok(_) => {}
-            Err(_) => {}
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {}
+            Err(_) => return, // abrupt TCP close under TLS: UnexpectedEof class
         }
         if Instant::now() >= deadline {
             panic!("{what}: connection was NOT dropped within {cap_secs}s");
@@ -596,12 +652,13 @@ fn parse_blks(payload: &[u8], what: &str) -> Vec<BlockV03> {
     out
 }
 
-/// Connect to the ordering gossip port and complete the handshake (the node
-/// speaks first on inbound connections). Returns the live session socket.
-fn dial_ordering(gossip_addr: &str) -> TcpStream {
-    let mut sock = TcpStream::connect(gossip_addr).unwrap_or_else(|e| panic!("dial gossip: {e}"));
-    sock.set_read_timeout(Some(Duration::from_secs(10)))
-        .expect("session read timeout");
+/// Connect to the ordering gossip port through the pinned TLS face and
+/// complete the hello handshake (the node speaks first on inbound
+/// connections). Returns the live session link (TLS-only mainnet gossip).
+fn dial_ordering(gossip_addr: &str) -> common::node_tls::Link {
+    let mut sock = common::node_tls::dial(gossip_addr)
+        .unwrap_or_else(|e| panic!("dial gossip (pinned TLS): {e}"));
+    sock.set_link_read_timeout(Duration::from_secs(10));
     let (mtype, payload) = read_frame_expect(&mut sock, 10, "node Hello");
     assert_eq!(mtype, MSG_HELLO, "first gossip frame from the node must be Hello");
     let (cid, ver, _role) =
@@ -659,8 +716,12 @@ impl ProxyShared {
 
 /// Read `len` payload bytes after the 4-byte length prefix, forwarding the
 /// raw frame bytes verbatim. Frames are read with a generous timeout: this is
-/// a test-side forwarder, its endpoints are the test and the node, and any
-/// 30s quiet is a dead test anyway.
+/// a test-side forwarder whose endpoints are the test and the node. The peer
+/// leg legitimately goes quiet for the whole of chaos act A — the h=4 hit
+/// answer serializes behind the block broadcast, and on the TLS gossip plane
+/// that fan write waits behind the node's 60s session-reader window (see the
+/// rpc_raw note) — so the timeout must cover that worst case, not the
+/// plaintext-era 30s.
 fn proxy_read_frame(r: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
     let hdr = read_exact_n(r, 4)?;
     let len = u32::from_le_bytes(hdr.as_slice().try_into().expect("4-byte length")) as usize;
@@ -677,19 +738,107 @@ fn proxy_read_frame(r: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
     Ok((mtype, buf)) // the FULL raw frame bytes, verbatim-forwarded
 }
 
-/// One direction of the proxy. `node_to_peer` selects which one-shot chaos
-/// rule applies (drop lives on the node->peer leg, swap on the peer->node
-/// leg); the delay applies to both while chaos is on.
-fn proxy_pump(
-    mut from: TcpStream,
-    mut to: TcpStream,
-    node_to_peer: bool,
+/// Pull one complete raw frame off the head of an accumulated byte buffer
+/// (None while the buffer holds only a partial frame). Errors on an
+/// out-of-range length prefix, exactly like the blocking reader above.
+fn proxy_try_take_frame(buf: &mut Vec<u8>) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+    if buf.len() < 4 {
+        return Ok(None);
+    }
+    let len = u32::from_le_bytes(buf[..4].try_into().expect("4-byte length")) as usize;
+    if !(2..=MAX_FRAME).contains(&len) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "proxy: frame length out of range",
+        ));
+    }
+    if buf.len() < 4 + len {
+        return Ok(None);
+    }
+    let raw: Vec<u8> = buf.drain(..4 + len).collect();
+    let (_ver, mtype, _payload) = unframe(&raw).expect("proxy: unframe");
+    Ok(Some((mtype, raw)))
+}
+
+/// One direction of the proxy over the TLS-only upstream. `node_to_peer`
+/// selects which leg owns which one-shot chaos rule (drop lives on the
+/// node->peer leg, swap on the peer->node leg); the delay applies to both
+/// while chaos is on. The upstream is the node's pinned TLS gossip link
+/// shared through an Arc<Mutex> (a rustls session cannot be try_clone'd);
+/// the reader polls with a short socket timeout so it never holds the
+/// session mutex long enough to starve the writer.
+fn proxy_pump_node_to_peer(
+    tls: Arc<Mutex<common::node_tls::Link>>,
+    mut to_peer: TcpStream,
     sh: Arc<ProxyShared>,
 ) {
-    let dir = if node_to_peer { "n2p" } else { "p2n" };
-    let _ = from.set_read_timeout(Some(Duration::from_secs(30)));
+    let dir = "n2p";
+    {
+        let g = tls.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = g.sock.set_read_timeout(Some(Duration::from_millis(300)));
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    let mut tmp = [0u8; 8192];
     loop {
-        let (mtype, raw) = match proxy_read_frame(&mut from) {
+        {
+            let mut g = tls.lock().unwrap_or_else(|p| p.into_inner());
+            match g.read(&mut tmp) {
+                Ok(0) => {
+                    sh.log(format!("eof {dir}"));
+                    return;
+                }
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                Err(e)
+                    if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {}
+                Err(_) => {
+                    sh.log(format!("eof {dir}"));
+                    return;
+                }
+            }
+        }
+        // forward every whole frame the buffer now holds
+        loop {
+            let (mtype, raw) = match proxy_try_take_frame(&mut buf) {
+                Ok(Some(x)) => x,
+                Ok(None) => break,
+                Err(_) => {
+                    sh.log(format!("eof {dir}"));
+                    return;
+                }
+            };
+            if sh.chaos_on.load(AtomicOrdering::SeqCst) {
+                std::thread::sleep(PROXY_DELAY);
+            }
+            // one-shot drop: the next block broadcast vanishes (node->peer only)
+            if mtype == MSG_BLOCK && sh.drop_next_block.swap(false, AtomicOrdering::SeqCst) {
+                sh.log("drop BLOCK".to_string());
+                continue;
+            }
+            if to_peer.write_all(&raw).and_then(|_| to_peer.flush()).is_err() {
+                sh.log(format!("eof {dir} write"));
+                return;
+            }
+            sh.log(format!("fwd {dir} mtype{mtype}"));
+        }
+    }
+}
+
+/// The peer->node leg: whole-frame reads off the plain peer socket, the
+/// one-shot swap rule, and TLS writes into the upstream session (the lock is
+/// held only for the duration of each frame write).
+fn proxy_pump_peer_to_node(
+    mut from_peer: TcpStream,
+    tls: Arc<Mutex<common::node_tls::Link>>,
+    sh: Arc<ProxyShared>,
+) {
+    let dir = "p2n";
+    // 90s, not 30s: act A's hit answer rides the node's TLS fan serialization
+    // (up to the 60s session-reader window + 10s fan write) and the peer leg
+    // sends nothing during it — a 30s timeout here kills the peer->node pump
+    // mid-drill and strands act B's GET+TIP in the socket buffer.
+    let _ = from_peer.set_read_timeout(Some(Duration::from_secs(90)));
+    loop {
+        let (mtype, raw) = match proxy_read_frame(&mut from_peer) {
             Ok(x) => x,
             Err(_) => {
                 sh.log(format!("eof {dir}"));
@@ -699,17 +848,11 @@ fn proxy_pump(
         if sh.chaos_on.load(AtomicOrdering::SeqCst) {
             std::thread::sleep(PROXY_DELAY);
         }
-        // one-shot drop: the next block broadcast vanishes (node->peer only)
-        if node_to_peer && mtype == MSG_BLOCK && sh.drop_next_block.swap(false, AtomicOrdering::SeqCst)
-        {
-            sh.log("drop BLOCK".to_string());
-            continue;
-        }
         // one-shot swap: hold this frame, forward the next one first
         // (peer->node only; the test drives both frames back-to-back so the
         // second read cannot stall)
-        if !node_to_peer && sh.swap_armed.swap(false, AtomicOrdering::SeqCst) {
-            let (mtype2, raw2) = match proxy_read_frame(&mut from) {
+        if sh.swap_armed.swap(false, AtomicOrdering::SeqCst) {
+            let (mtype2, raw2) = match proxy_read_frame(&mut from_peer) {
                 Ok(x) => x,
                 Err(_) => {
                     sh.log(format!("eof {dir} mid-swap"));
@@ -719,30 +862,39 @@ fn proxy_pump(
             if sh.chaos_on.load(AtomicOrdering::SeqCst) {
                 std::thread::sleep(PROXY_DELAY);
             }
-            if to.write_all(&raw2).and_then(|_| to.flush()).is_err() {
-                sh.log(format!("eof {dir} swap-write"));
-                return;
-            }
-            if to.write_all(&raw).and_then(|_| to.flush()).is_err() {
-                sh.log(format!("eof {dir} swap-write"));
-                return;
+            {
+                let mut g = tls.lock().unwrap_or_else(|p| p.into_inner());
+                if g.write_all(&raw2).and_then(|_| g.flush()).is_err() {
+                    sh.log(format!("eof {dir} swap-write"));
+                    return;
+                }
+                if g.write_all(&raw).and_then(|_| g.flush()).is_err() {
+                    sh.log(format!("eof {dir} swap-write"));
+                    return;
+                }
             }
             sh.log(format!("swap mtype{mtype2} before mtype{mtype}"));
             continue;
         }
-        if to.write_all(&raw).and_then(|_| to.flush()).is_err() {
-            sh.log(format!("eof {dir} write"));
-            return;
+        {
+            let mut g = tls.lock().unwrap_or_else(|p| p.into_inner());
+            if g.write_all(&raw).and_then(|_| g.flush()).is_err() {
+                sh.log(format!("eof {dir} write"));
+                return;
+            }
         }
         sh.log(format!("fwd {dir} mtype{mtype}"));
     }
 }
 
-/// Bind the proxy listener on a reserved port, dial the ordering's gossip,
-/// and pump both directions until either side dies. The held reservation
-/// drops on THIS line before the bind (the fc6-accepted microsecond-window
-/// shape). The returned guard owns the listener thread's lifetime; dropping
-/// it closes the sockets (the pumps observe EOF and log it).
+/// Bind the proxy listener on a reserved port, dial the ordering's gossip
+/// through the pinned TLS face (the node's gossip plane is TLS-only on the
+/// mainnet identity), and pump both directions until either side dies. The
+/// held reservation drops on THIS line before the bind (the fc6-accepted
+/// microsecond-window shape). The returned guard owns the listener thread's
+/// lifetime; dropping it closes the sockets (the pumps observe EOF and log
+/// it). The test-side peer leg stays plaintext: the proxy is the TLS
+/// endpoint, the peer talks plain TCP to it.
 fn spawn_chaos_proxy(port_r: common::ReservedPort, upstream: String) -> (String, Arc<ProxyShared>) {
     let port = port_r.port();
     drop(port_r);
@@ -760,12 +912,12 @@ fn spawn_chaos_proxy(port_r: common::ReservedPort, upstream: String) -> (String,
             Err(_) => return,
         };
         let sh = sh_t;
-        // dial the upstream (retry: the ordering binds gossip early, but do
-        // not race a still-starting node)
+        // dial the upstream through the pinned TLS face (retry: the ordering
+        // binds gossip early, but do not race a still-starting node)
         let deadline = Instant::now() + Duration::from_secs(10);
         let up = loop {
-            match TcpStream::connect(&upstream) {
-                Ok(s) => break s,
+            match common::node_tls::dial(&upstream) {
+                Ok(s) => break Arc::new(Mutex::new(s)),
                 Err(e) => {
                     if Instant::now() >= deadline {
                         sh.log(format!("proxy upstream dial failed: {e}"));
@@ -775,10 +927,6 @@ fn spawn_chaos_proxy(port_r: common::ReservedPort, upstream: String) -> (String,
                 }
             }
         };
-        let up2 = match up.try_clone() {
-            Ok(s) => s,
-            Err(_) => return,
-        };
         let peer2 = match sock.try_clone() {
             Ok(s) => s,
             Err(_) => return,
@@ -786,8 +934,10 @@ fn spawn_chaos_proxy(port_r: common::ReservedPort, upstream: String) -> (String,
         sh.log("proxy session up".to_string());
         let sh_a = sh.clone();
         let sh_b = sh.clone();
-        let t1 = std::thread::spawn(move || proxy_pump(sock, up, false, sh_a)); // peer -> node
-        let t2 = std::thread::spawn(move || proxy_pump(up2, peer2, true, sh_b)); // node -> peer
+        let up_a = Arc::clone(&up);
+        let up_b = Arc::clone(&up);
+        let t1 = std::thread::spawn(move || proxy_pump_peer_to_node(sock, up_a, sh_a)); // peer -> node
+        let t2 = std::thread::spawn(move || proxy_pump_node_to_peer(up_b, peer2, sh_b)); // node -> peer
         let _ = t1.join();
         let _ = t2.join();
         sh.log("proxy session down".to_string());
@@ -814,9 +964,12 @@ fn chaos_slow_peer_proxy_never_drags_the_ordering() {
 
     // ordering up first: the proxy dials its gossip port when the peer dials
     let mut kid = Kid::new();
-    let stdout1 = kid.spawn("ordering", &dir, "127.0.0.1:0", Some("127.0.0.1:0"), None, "ord");
+    let stdout1 = kid.spawn("ordering", &dir, "127.0.0.1:0", Some("127.0.0.1:0"), None, None, "ord");
     let rpc = common::wait_listening_port(&stdout1, "node rpc listening on ", &dir.join("ord-stderr.log"));
     let gossip = common::wait_listening_port(&stdout1, "gossip listening on ", &dir.join("ord-stderr.log"));
+    // TLS-only faces: pin the ordering's data dir under both learned ports
+    // (rpc is dialed throughout; the proxy dials the learned gossip)
+    common::node_tls::register(&dir, &[&rpc, &gossip]);
     let anchor = genesis_anchor().expect("genesis anchor");
     assert_eq!(
         tip_of(&rpc),
@@ -858,6 +1011,23 @@ fn chaos_slow_peer_proxy_never_drags_the_ordering() {
         "the proxy session must be up: {:?}",
         proxy.events_snapshot()
     );
+    // The hello crosses a delayed TLS proxy: wait until the ORDERING has
+    // actually finished the gossip handshake (its log line) before mining —
+    // a fan slot registered after act A would make the broadcast legitimately
+    // fanless and the drill vacuously green.
+    let reg_deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let log = std::fs::read_to_string(&stdout1).unwrap_or_default();
+        if log.contains("gossip: peer") {
+            break;
+        }
+        assert!(
+            Instant::now() < reg_deadline,
+            "ordering never completed the gossip handshake: {:?}",
+            proxy.events_snapshot()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 
     // ---- chaos act A: mine h=4; its broadcast PUSH is dropped by the proxy.
     // The ordering must accept the block and answer RPC normally — a peer
@@ -1021,20 +1191,26 @@ fn chaos_follower_hard_kill_restart_replays_and_catches_up() {
     // --peer points at the learned gossip_a.
     let mut ord = Kid::new();
     let stdout_a =
-        ord.spawn("ordering", &dir_ord, "127.0.0.1:0", Some("127.0.0.1:0"), None, "ord");
+        ord.spawn("ordering", &dir_ord, "127.0.0.1:0", Some("127.0.0.1:0"), None, None, "ord");
     let rpc_a =
         common::wait_listening_port(&stdout_a, "node rpc listening on ", &dir_ord.join("ord-stderr.log"));
     let gossip_a =
         common::wait_listening_port(&stdout_a, "gossip listening on ", &dir_ord.join("ord-stderr.log"));
+    // TLS-only faces: pin the ordering's data dir under both learned ports
+    // (rpc is dialed throughout; gossip is the follower's --peer target)
+    common::node_tls::register(&dir_ord, &[&rpc_a, &gossip_a]);
 
     // the follower joins via --peer BEFORE any block exists, so the very
     // first block already exercises the gossip push path.
-    // the follower's rpc rides `:0` and is learned.
+    // the follower's rpc rides `:0` and is learned. --pin carries the
+    // ordering's cert fingerprint: the TLS-only mainnet gossip refuses
+    // unpinned outbound dials (fail-closed).
     let mut fol = Kid::new();
     let stdout_f =
-        fol.spawn("follower", &dir_fol, "127.0.0.1:0", None, Some(&gossip_a), "fol-1");
+        fol.spawn("follower", &dir_fol, "127.0.0.1:0", None, Some(&gossip_a), Some(&peer_pin_of(&dir_ord)), "fol-1");
     let rpc_f =
         common::wait_listening_port(&stdout_f, "node rpc listening on ", &dir_fol.join("fol-1-stderr.log"));
+    common::node_tls::register(&dir_fol, &[&rpc_f]);
 
     let anchor = genesis_anchor().expect("genesis anchor");
     let mut prev = anchor;
@@ -1070,13 +1246,15 @@ fn chaos_follower_hard_kill_restart_replays_and_catches_up() {
     // the LEARNED address explicitly (--peer stays the ordering's learned
     // gossip); the listening-line learn doubles as the readiness gate and is
     // pinned to equal it.
-    let fol_out2 = fol.spawn("follower", &dir_fol, &rpc_f, None, Some(&gossip_a), "fol-restart");
+    let fol_out2 = fol.spawn("follower", &dir_fol, &rpc_f, None, Some(&gossip_a), Some(&peer_pin_of(&dir_ord)), "fol-restart");
     let rpc_f2 =
         common::wait_listening_port(&fol_out2, "node rpc listening on ", &dir_fol.join("fol-restart-stderr.log"));
     assert_eq!(
         rpc_f2, rpc_f,
         "the same-port restart must rebind the learned rpc address"
     );
+    // same port, same data dir: registration and pinned cert carry over
+    common::node_tls::register(&dir_fol, &[&rpc_f]);
     // the ledger replay pin: exactly the committed prefix (8 blocks, tip 8)
     // — nothing applied twice, nothing lost, no tail quarantine (the kill
     // landed at rest, between commits)
@@ -1245,8 +1423,9 @@ fn chaos_block_ts_boundaries_fail_closed() {
     // `:0` and the address is learned; gossip has no consumer and rides
     // `:0` via None.
     let mut kid = Kid::new();
-    let stdout3 = kid.spawn("ordering", &dir, "127.0.0.1:0", None, None, "ord");
+    let stdout3 = kid.spawn("ordering", &dir, "127.0.0.1:0", None, None, None, "ord");
     let rpc = common::wait_listening_port(&stdout3, "node rpc listening on ", &dir.join("ord-stderr.log"));
+    common::node_tls::register(&dir, &[&rpc]);
 
     let anchor = genesis_anchor().expect("genesis anchor");
     let mut prev = anchor;
@@ -1328,9 +1507,12 @@ fn chaos_bad_frame_session_recovery_on_one_socket() {
     // off the node's own listening lines — dial_ordering punches raw frames
     // at the learned gossip below.
     let mut kid = Kid::new();
-    let stdout4 = kid.spawn("ordering", &dir, "127.0.0.1:0", Some("127.0.0.1:0"), None, "ord");
+    let stdout4 = kid.spawn("ordering", &dir, "127.0.0.1:0", Some("127.0.0.1:0"), None, None, "ord");
     let rpc = common::wait_listening_port(&stdout4, "node rpc listening on ", &dir.join("ord-stderr.log"));
     let gossip = common::wait_listening_port(&stdout4, "gossip listening on ", &dir.join("ord-stderr.log"));
+    // TLS-only faces: pin the ordering's data dir under both learned ports
+    // (rpc is dialed throughout; dial_ordering punches frames at the TLS gossip)
+    common::node_tls::register(&dir, &[&rpc, &gossip]);
 
     let anchor = genesis_anchor().expect("genesis anchor");
     let mut prev = anchor;

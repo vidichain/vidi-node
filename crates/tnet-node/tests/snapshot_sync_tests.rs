@@ -29,7 +29,6 @@ mod limits;
 
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -104,37 +103,25 @@ impl Drop for Kid {
 // ---------------- rpc helpers ----------------
 
 /// One JSON-line rpc call: connect, write one line, read one line back.
+/// The RPC face is TLS-only under the mainnet identity, so the dial rides
+/// the shared pinned TLS helper (no half-close, no plaintext drain).
 fn rpc_raw(addr: &str, request: &str) -> Value {
-    let stream = TcpStream::connect(addr).unwrap_or_else(|e| panic!("connect node rpc: {e}"));
+    let mut stream = common::node_tls::dial(addr)
+        .unwrap_or_else(|e| panic!("connect node rpc {}: {}", addr, e));
     stream
+        .sock
         .set_read_timeout(Some(Duration::from_secs(30)))
         .ok();
-    let mut stream = stream;
     stream
         .write_all(request.as_bytes())
         .expect("write rpc request");
     stream.write_all(b"\n").expect("write rpc newline");
     stream.flush().expect("flush rpc request");
-    let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader
         .read_line(&mut line)
         .unwrap_or_else(|e| panic!("read rpc response for {request}: {e}"));
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match reader.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     let line = line.trim();
     if line.is_empty() {
         panic!("empty rpc response for {request}");
@@ -264,6 +251,7 @@ fn snapshot_sync_replica_drill() {
         "node rpc listening on ",
         &dir_a.join("node.err.log"),
     );
+    common::node_tls::register(&dir_a, &[&addr_a]);
 
     // fixed miner identity: version byte + filler, 33B
     let mut miner = [0u8; 33];
@@ -403,6 +391,7 @@ fn snapshot_sync_replica_drill() {
         "node rpc listening on ",
         &dir_b.join("node.err.log"),
     );
+    common::node_tls::register(&dir_b, &[&addr_b]);
 
     // a fresh replica serves nothing at h=50 (nothing installed yet)
     let r = rpc_raw(&addr_b, r#"{"snapshot":{"height":50}}"#);
@@ -612,6 +601,7 @@ fn snapshot_sync_replica_drill() {
         "node rpc listening on ",
         &dir_b.join("node.err.log"),
     );
+    common::node_tls::register(&dir_b, &[&addr_b]);
     let acct_rep2 = rpc_raw(&addr_b, &format!(r#"{{"acct":{{"a":"{miner_hex}"}}}}"#));
     assert_eq!(
         acct_rep2["acct"], acct_rep["acct"],
@@ -701,6 +691,7 @@ fn chunked_transfer_audit_regressions() {
         "node rpc listening on ",
         &dir_a.join("node.err.log"),
     );
+    common::node_tls::register(&dir_a, &[&addr_a]);
 
     let mut miner = [0u8; 33];
     miner[0] = 0x01;
@@ -755,6 +746,7 @@ fn chunked_transfer_audit_regressions() {
         "node rpc listening on ",
         &dir_b.join("node.err.log"),
     );
+    common::node_tls::register(&dir_b, &[&addr_b]);
 
     // ---- P0 probe: total=0 is a typed refusal, not a panic ----
     let r = rpc_raw(
@@ -1053,6 +1045,7 @@ fn chunked_install_marker_bytes_equal_single_shot() {
         "node rpc listening on ",
         &dir_a.join("node.err.log"),
     );
+    common::node_tls::register(&dir_a, &[&addr_a]);
     let mf = manifest_json(&manifest);
     for (i, c) in chunks.iter().enumerate() {
         let r = rpc_raw(&addr_a, &put_request(50, &root_hex, &croot_hex, i as u64, total, &to_hex(c), if i == 0 { Some(&mf) } else { None }));
@@ -1080,6 +1073,7 @@ fn chunked_install_marker_bytes_equal_single_shot() {
         "node rpc listening on ",
         &dir_b.join("node.err.log"),
     );
+    common::node_tls::register(&dir_b, &[&addr_b]);
     let r = rpc_raw(
         &addr_b,
         &format!(
@@ -1149,6 +1143,7 @@ fn chunked_resume_crash_tamper_and_gates() {
         "node rpc listening on ",
         &dir.join("node.err.log"),
     );
+    common::node_tls::register(&dir, &[&addr]);
 
     // ---- I3: commit with the MIDDLE chunks missing -> typed refusal ----
     // chunk 0 must come first (it stages the manifest — an index>0 put
@@ -1246,6 +1241,7 @@ fn chunked_resume_crash_tamper_and_gates() {
         "node rpc listening on ",
         &dir.join("node.err.log"),
     );
+    common::node_tls::register(&dir, &[&addr]);
     let r = rpc_raw(
         &addr,
         &format!(
@@ -1395,6 +1391,7 @@ fn chunked_quota_and_ttl_hygiene() {
         "node rpc listening on ",
         &dir.join("node.err.log"),
     );
+    common::node_tls::register(&dir, &[&addr]);
 
     let root_hex = "ab".repeat(32);
     let croot_hex = "cd".repeat(32);
@@ -1570,6 +1567,7 @@ fn marker_atomicity_drill() {
         "node rpc listening on ",
         &dir_b.join("node.err.log"),
     );
+    common::node_tls::register(&dir_b, &[&addr]);
     assert!(
         !dir_b.join("snapshot_state.tmp").exists(),
         "boot must sweep the crash residue"
@@ -1614,6 +1612,7 @@ fn marker_atomicity_drill() {
         "node rpc listening on ",
         &dir_b.join("node.err.log"),
     );
+    common::node_tls::register(&dir_b, &[&addr]);
     let acct = rpc_raw(&addr, r#"{"status":null}"#);
     assert!(acct.get("status").is_some(), "boot after the atomic write: {acct}");
 

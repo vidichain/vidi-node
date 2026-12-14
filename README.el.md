@@ -95,7 +95,7 @@ cargo build -p tnet-node --bin vidid-genesis
 TN_TEST_SKIP_GPU=1 vidid-genesis --mode solo --data <dir> --rpc 127.0.0.1:9211
 ```
 
-Το banner ανακοινώνει την ταυτότητα του δικτύου, την άγκυρα της genesis (`anchor=7b222f342bdc5cef`)
+Το banner ανακοινώνει την ταυτότητα του δικτύου, την άγκυρα της genesis (`anchor=6eb7f8a6602e234e`)
 και τη γραμμή ακρόασης RPC — αυτή η τελευταία γραμμή είναι ο έλεγχος ζωτικότητας.
 Το `--selftest --mode solo` εκτελεί το self-test εκκίνησης (`anchor OK`) και εξέρχεται.
 Για mesh πολλών nodes, εκκινήστε έναν ordering node και εντάξτε followers σε αυτόν με `--peer`

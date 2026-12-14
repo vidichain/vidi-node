@@ -31,27 +31,28 @@ use zeroize::Zeroizing;
 // never changes and never follows NETWORK.
 // ---------------------------------------------------------------------------
 
-/// The network this build targets (testnet today; a mainnet build flips this
-/// one value — everything below derives from it or is frozen by design).
-/// The mainnet VALUE is a launch-window decision (30c params file; e.g.
-/// "vidi/mainnet") — the derivation makes whatever it becomes byte-visible
-/// and cross-replay-rejecting, so nothing here needs to know it in advance.
-pub const NETWORK: &str = "vidi/test";
+/// The network this build targets. Flipped to the mainnet identity at the
+/// 2026-12-14 launch-window commit (the NETWORK and CHAIN_ID constants
+/// below): everything derives from these two values or is frozen by design;
+/// the derivation made the flip byte-visible and cross-replay-rejecting
+/// with no other edit site.
+pub const NETWORK: &str = "vidi/mainnet";
 
 /// chain id for the wire `hello` gate (v03.rs). Derived source adjacency:
 /// one flip site per network migration, adjacent to NETWORK by construction
 /// (see the `net_identity_consistent` test below).
-pub const CHAIN_ID: u64 = 1;
+pub const CHAIN_ID: u64 = 2;
 
 /// Frozen signature context of the PAUSED v0.2 chain — audit specimen, never
 /// derived, never changed (vidi-verify replays the frozen ledgers with it).
 ///
 /// **DO NOT** "unify" this with [`CTX_V03`], and **DO NOT** make it follow
-/// [`NETWORK`]: today the two happen to be the same bytes on the testnet
-/// build, but they are DIFFERENT THINGS — CTX_V02 is a network-independent
-/// frozen specimen (a mainnet build must still verify the paused TESTNET
-/// chain's signatures), while CTX_V03 follows the network. Unifying them
-/// silently kills the frozen-chain audit on every non-testnet build.
+/// [`NETWORK`]: on the pre-flip testnet build the two happened to be the
+/// same bytes, but they are DIFFERENT THINGS — CTX_V02 is a network-
+/// independent frozen specimen (a mainnet build must still verify the
+/// paused TESTNET chain's signatures), while CTX_V03 follows the network.
+/// On the mainnet build they differ and the frozen face rejects. Unifying
+/// them silently kills the frozen-chain audit on every non-testnet build.
 pub const CTX_V02: &[u8] = b"vidi/test/v0.1/sig/v1";
 
 /// The `/v0.1/` segment inside the context is the SIGNATURE-SCHEME generation
@@ -721,7 +722,7 @@ pub fn vr_sig_verify(pk: &[u8], f: &VrSignFields, sig: &[u8]) -> bool {
 /// preimage ([`DOM_VR_SIG_V1`]) — that preimage is frozen by an earlier
 /// ruling, and a pack report is a different fact that gets its own signed
 /// string.
-pub const DOM_PACK_REPORT_V1: &[u8] = b"vidi/test/v0.3/pack-report/v1";
+pub const DOM_PACK_REPORT_V1: &[u8] = b"vidi/mainnet/v0.3/pack-report/v1";
 
 /// The fields a pack report binds: the reporting miner's address, the
 /// full 64-hex wq digest of the pack it claims to run, and the height the
@@ -782,7 +783,7 @@ pub fn pack_report_verify(pk: &[u8], f: &PackReportFields, sig: &[u8]) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Recompute-receipt domain.
-pub const DOM_VERIFY_RECEIPT_V1: &[u8] = b"vidi/test/v0.3/verify-receipt/v1";
+pub const DOM_VERIFY_RECEIPT_V1: &[u8] = b"vidi/mainnet/v0.3/verify-receipt/v1";
 
 /// The fields a recompute receipt binds. Fixed slots, len-prefixed nowhere —
 /// the byte string is the preimage.
@@ -1351,14 +1352,15 @@ mod tests {
         let pk = ml_dsa_87::PublicKey::try_from_bytes(pk_arr).unwrap();
         let sig_arr: [u8; SIG_LEN] = sig.try_into().unwrap();
         assert!(pk.verify(msg, &sig_arr, &CTX_V03), "own context accepts");
-        // the cross-network pin: flipped-network contexts reject. The string
-        // below is what a NETWORK="vidi/mainnet" build derives — the exact
-        // shape a future mainnet flip produces, copied here so the example
-        // can never be mis-transcribed.
+        // the cross-network pin: any OTHER network's derived context rejects.
+        // The name is chosen against the build's own identity so the drill
+        // survives the identity flip (mainnet build -> the paused testnet;
+        // testnet build -> the mainnet example).
+        let other = if NETWORK == "vidi/test" { "vidi/mainnet" } else { "vidi/test" };
         assert!(!pk.verify(
             msg,
             &sig_arr,
-            format!("{}/v0.1/sig/v1", "vidi/mainnet").as_bytes()
+            format!("{other}/v0.1/sig/v1").as_bytes()
         ));
         // frozen-face behavior follows the context identity (testnet freeze)
         let same = &CTX_V03[..] == CTX_V02;
@@ -1371,17 +1373,17 @@ mod tests {
         assert_eq!(pk.verify(msg, &sig_v02_arr, &CTX_V03), same);
     }
 
-    /// Structural guarantee: on the testnet build the
-    /// DERIVED v0.3 context must be BYTE-IDENTICAL to the historical
-    /// `vidi/test/v0.1/sig/v1` — this is what keeps the frozen-ledger audits
-    /// (DoubleSeal evidence package, v0.2 replay) alive across the refactor.
-    /// If this goes red, frozen ledgers signed before the change can no
-    /// longer be verified — stop and re-adjudicate.
+    /// Structural guarantee, re-pinned at the mainnet flip (2026-12-14):
+    /// the DERIVED v0.3 context is the mainnet context bytes, and the
+    /// frozen v0.2 specimen stays at the historical testnet bytes — old
+    /// ledgers keep auditing under `--network vidi/test` / CTX_V02.
+    /// If this goes red, mainnet and testnet signatures have bled into
+    /// each other — stop and re-adjudicate.
     #[test]
-    fn ctx_v03_testnet_bytes_are_frozen() {
+    fn ctx_v03_mainnet_bytes_are_frozen() {
         assert_eq!(
             &CTX_V03,
-            b"vidi/test/v0.1/sig/v1",
+            b"vidi/mainnet/v0.1/sig/v1",
             "CTX_V03 must derive to the historical testnet bytes"
         );
         assert_eq!(CTX_V02, b"vidi/test/v0.1/sig/v1");
@@ -1394,8 +1396,8 @@ mod tests {
     fn net_identity_consistent() {
         let derived = format!("{NETWORK}/v0.1/sig/v1");
         assert_eq!(&CTX_V03, derived.as_bytes());
-        assert_eq!(NETWORK, "vidi/test");
-        assert_eq!(CHAIN_ID, 1);
+        assert_eq!(NETWORK, "vidi/mainnet");
+        assert_eq!(CHAIN_ID, 2);
     }
 
     /// Deterministic signing makes the block hash cross-machine reproducible:

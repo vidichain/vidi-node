@@ -66,7 +66,7 @@ cargo build -p tnet-node --bin vidid-genesis
 TN_TEST_SKIP_GPU=1 vidid-genesis --mode solo --data <dir> --rpc 127.0.0.1:9211
 ```
 
-O banner anuncia a identidade da rede, a âncora de genesis (`anchor=7b222f342bdc5cef`) e a linha de escuta RPC — essa última linha é o cheque de vida. `--selftest --mode solo` roda o autoteste de inicialização (`anchor OK`) e sai. Para uma malha de vários nodes, inicie um node ordering e junte followers a ele com `--peer` (veja `--gossip` abaixo) — a mesma linha de inicialização que os inícios rápidos do [`vidi-wallet`](https://github.com/vidichain/vidi-wallet) e do [`vidi-sdk`](https://github.com/vidichain/vidi-sdk) usam. As tabelas de flags e de variáveis de ambiente abaixo são toda a superfície de operação.
+O banner anuncia a identidade da rede, a âncora de genesis (`anchor=6eb7f8a6602e234e`) e a linha de escuta RPC — essa última linha é o cheque de vida. `--selftest --mode solo` roda o autoteste de inicialização (`anchor OK`) e sai. Para uma malha de vários nodes, inicie um node ordering e junte followers a ele com `--peer` (veja `--gossip` abaixo) — a mesma linha de inicialização que os inícios rápidos do [`vidi-wallet`](https://github.com/vidichain/vidi-wallet) e do [`vidi-sdk`](https://github.com/vidichain/vidi-sdk) usam. As tabelas de flags e de variáveis de ambiente abaixo são toda a superfície de operação.
 
 ## 6. Operando o node (vidid-genesis)
 

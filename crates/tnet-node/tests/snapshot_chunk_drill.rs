@@ -26,7 +26,6 @@ mod snapshot;
 
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -56,6 +55,7 @@ impl Kid {
         data_dir: &std::path::Path,
         gossip: Option<&str>,
         peer: Option<&str>,
+        pin: Option<&str>,
     ) -> std::path::PathBuf {
         let stdout_path = data_dir.join("node.out.log");
         let stderr_path = data_dir.join("node.err.log");
@@ -76,6 +76,11 @@ impl Kid {
         }
         if let Some(p) = peer {
             cmd.arg("--peer").arg(p);
+        }
+        if let Some(pin) = pin {
+            // TLS-only network: a follower dial without a pin is refused
+            // fail-closed, so every dialing follower carries its peer pin
+            cmd.arg("--pin").arg(pin);
         }
         // the rpc side always rides `:0` — the caller learns
         // the real address off the node's own listening line (bind precedes
@@ -108,43 +113,40 @@ impl Drop for Kid {
 // ---------------- rpc helpers ----------------
 
 /// One JSON-line rpc call: connect, write one line, read one line back.
+/// The RPC face is TLS-only under the mainnet identity, so the dial rides
+/// the shared pinned TLS helper (no half-close, no plaintext drain).
 fn rpc_raw(addr: &str, request: &str) -> Value {
-    let stream = TcpStream::connect(addr).unwrap_or_else(|e| panic!("connect node rpc: {e}"));
+    let mut stream = common::node_tls::dial(addr)
+        .unwrap_or_else(|e| panic!("connect node rpc {}: {}", addr, e));
     stream
+        .sock
         .set_read_timeout(Some(Duration::from_secs(30)))
         .ok();
-    let mut stream = stream;
     stream
         .write_all(request.as_bytes())
         .expect("write rpc request");
     stream.write_all(b"\n").expect("write rpc newline");
     stream.flush().expect("flush rpc request");
-    let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader
         .read_line(&mut line)
         .unwrap_or_else(|e| panic!("read rpc response for {request}: {e}"));
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match reader.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     let line = line.trim();
     if line.is_empty() {
         panic!("empty rpc response for {request}");
     }
     serde_json::from_str(line)
         .unwrap_or_else(|e| panic!("bad rpc json for {request}: {e} ({line})"))
+}
+
+/// The sha256[:16] fingerprint of a node's data-dir TLS certificate — the
+/// value a follower's `--pin peer=<fp>` must carry to dial it on the
+/// TLS-only network.
+fn cert_fp(data_dir: &std::path::Path) -> String {
+    use sha2::{Digest, Sha256};
+    let der = std::fs::read(data_dir.join("tls-cert.der")).expect("read tls-cert.der");
+    format!("{:x}", Sha256::digest(&der))[..16].to_string()
 }
 
 fn tip_of(addr: &str) -> (u64, String) {
@@ -313,12 +315,13 @@ fn chunked_snapshot_e2e_drill() {
     // learn IS the readiness). the gossip address has a real consumer below
     // (the rep_c follower's `--peer`), so it must be learned, not guessed.
     let mut src = Kid { node: None };
-    let stdout_a = src.spawn("ordering", &dir_a, Some("127.0.0.1:0"), None);
+    let stdout_a = src.spawn("ordering", &dir_a, Some("127.0.0.1:0"), None, None);
     let addr_a = common::wait_listening_port(
         &stdout_a,
         "node rpc listening on ",
         &dir_a.join("node.err.log"),
     );
+    common::node_tls::register(&dir_a, &[&addr_a]);
     let gossip_a = common::wait_listening_port(
         &stdout_a,
         "gossip listening on ",
@@ -373,12 +376,13 @@ fn chunked_snapshot_e2e_drill() {
     // own listening line; its gossip listener has no consumer (None rides
     // `:0`)
     let mut rep_b = Kid { node: None };
-    let stdout_b = rep_b.spawn("ordering", &dir_b, None, None);
+    let stdout_b = rep_b.spawn("ordering", &dir_b, None, None, None);
     let addr_b = common::wait_listening_port(
         &stdout_b,
         "node rpc listening on ",
         &dir_b.join("node.err.log"),
     );
+    common::node_tls::register(&dir_b, &[&addr_b]);
     // E2: a manifest bound to the WRONG height is refused on the first put,
     // before anything lands on disk
     let croot_wrong = {
@@ -489,12 +493,13 @@ fn chunked_snapshot_e2e_drill() {
     // ---- replica C: crash between staging and commit, resume, install ----
     // each spawn rides `:0` and learns its fresh port anew
     let mut rep_c = Kid { node: None };
-    let stdout_c = rep_c.spawn("ordering", &dir_c, None, None);
+    let stdout_c = rep_c.spawn("ordering", &dir_c, None, None, None);
     let addr_c = common::wait_listening_port(
         &stdout_c,
         "node rpc listening on ",
         &dir_c.join("node.err.log"),
     );
+    common::node_tls::register(&dir_c, &[&addr_c]);
     let r = rpc_raw(
         &addr_c,
         &format!(
@@ -506,12 +511,13 @@ fn chunked_snapshot_e2e_drill() {
     rep_c.kill();
     // restart: boots as a fresh replica (marker absent), staging intact —
     // a fresh `:0` port, learned anew
-    let stdout_c2 = rep_c.spawn("ordering", &dir_c, None, None);
+    let stdout_c2 = rep_c.spawn("ordering", &dir_c, None, None, None);
     let addr_c = common::wait_listening_port(
         &stdout_c2,
         "node rpc listening on ",
         &dir_c.join("node.err.log"),
     );
+    common::node_tls::register(&dir_c, &[&addr_c]);
     let r = rpc_raw(
         &addr_c,
         &format!(
@@ -556,13 +562,22 @@ fn chunked_snapshot_e2e_drill() {
     let t2 = Instant::now();
     rep_c.kill();
     // the follower rides `:0` on rpc (learned anew) and its
-    // `--peer` is the source's LEARNED gossip address
-    let stdout_c3 = rep_c.spawn("follower", &dir_c, None, Some(&gossip_a));
+    // `--peer` is the source's LEARNED gossip address. On the TLS-only
+    // network a dial without a pin is refused fail-closed, so the follower
+    // pins the source's data-dir certificate fingerprint.
+    let stdout_c3 = rep_c.spawn(
+        "follower",
+        &dir_c,
+        None,
+        Some(&gossip_a),
+        Some(&format!("peer={}", cert_fp(&dir_a))),
+    );
     let addr_c = common::wait_listening_port(
         &stdout_c3,
         "node rpc listening on ",
         &dir_c.join("node.err.log"),
     );
+    common::node_tls::register(&dir_c, &[&addr_c]);
     let c_hash = wait_tip(&addr_c, 60, "fast-synced replica tail catch-up");
     let catchup_ms = t2.elapsed().as_millis();
     assert_eq!(

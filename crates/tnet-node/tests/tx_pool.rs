@@ -27,7 +27,6 @@
 // compliance with the License.
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -86,6 +85,7 @@ impl Kids {
         rpc_addr: &str,
         gossip_addr_opt: Option<&str>,
         peer_addr_opt: Option<&str>,
+        pin_opt: Option<&str>,
     ) -> usize {
         let stdout_path = data_dir.join(format!("node_{}.out.log", self.nodes.len()));
         let stderr_path = data_dir.join(format!("node_{}.err.log", self.nodes.len()));
@@ -105,6 +105,10 @@ impl Kids {
         }
         if let Some(peer) = peer_addr_opt {
             cmd.arg("--peer").arg(peer);
+        }
+        if let Some(pin) = pin_opt {
+            // mainnet identity: a gossip dial is fail-closed without a pin
+            cmd.arg("--pin").arg(pin);
         }
         cmd.env("TN_TEST_SKIP_GPU", "1");
         cmd.stdout(Stdio::from(out_file));
@@ -160,37 +164,43 @@ fn wait_follower_connected(kids: &Kids, ordering_idx: usize) {
     }
 }
 
+/// The ordering's pinned-cert fingerprint, read off its own boot stdout
+/// (`tls: gossip plane TLS 1.3 fingerprint=<sha16> ...`). Mainnet identity:
+/// a follower's gossip dial is fail-closed without `--pin`, so every peer
+/// spawn below carries this pin.
+fn ordering_pin(stdout_path: &PathBuf, stderr_path: &PathBuf) -> String {
+    let line = common::wait_listening_port(
+        stdout_path,
+        "tls: gossip plane TLS 1.3 fingerprint=",
+        stderr_path,
+    );
+    line.split_whitespace()
+        .next()
+        .expect("fingerprint token on the tls boot line")
+        .to_string()
+}
+
 /// One JSON-line rpc call: connect, write one line, read one line back.
+/// The rpc face is TLS-only under the mainnet identity — pinned TLS 1.3
+/// dial via the registered data dir; TLS has no half-close, so no
+/// shutdown/drain: the node closes when the stream drops.
 fn rpc_call(addr: &str, request: &str) -> Value {
-    let stream =
-        TcpStream::connect(addr).unwrap_or_else(|e| panic!("connect node rpc {}: {}", addr, e));
-    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
-    let mut stream = stream;
+    let mut stream = common::node_tls::dial(addr)
+        .unwrap_or_else(|e| panic!("connect node rpc {}: {}", addr, e));
+    stream
+        .sock
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .ok();
     stream
         .write_all(request.as_bytes())
         .expect("write rpc request");
     stream.write_all(b"\n").expect("write rpc newline");
     stream.flush().expect("flush rpc request");
-    let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader
         .read_line(&mut line)
         .unwrap_or_else(|e| panic!("read rpc response from {} for {}: {}", addr, request, e));
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match reader.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     let line = line.trim();
     if line.is_empty() {
         panic!("empty rpc response from {} for {}", addr, request);
@@ -263,7 +273,7 @@ fn tx_pool_rpc_submit_gossip_relay_and_dedupe() {
     // ordering's LEARNED gossip address — spawning order makes it exact.
     let dir_o = unique_dir("ordering");
     let dir_f = unique_dir("follower");
-    let io = kids.spawn("ordering", &dir_o, "127.0.0.1:0", Some("127.0.0.1:0"), None);
+    let io = kids.spawn("ordering", &dir_o, "127.0.0.1:0", Some("127.0.0.1:0"), None, None);
     let rpc_o = common::wait_listening_port(
         &kids.nodes[io].stdout_path,
         "node rpc listening on ",
@@ -274,12 +284,21 @@ fn tx_pool_rpc_submit_gossip_relay_and_dedupe() {
         "gossip listening on ",
         &kids.nodes[io].stderr_path,
     );
-    let _if = kids.spawn("follower", &dir_f, "127.0.0.1:0", None, Some(&gossip_o));
+    // TLS-only rpc face (mainnet identity): pin each node's data dir under
+    // the rpc address the drill dials (the ordering's gossip is consumed by
+    // the follower process itself, not by test code)
+    common::node_tls::register(&dir_o, &[&rpc_o]);
+    // the follower's outbound gossip dial is fail-closed without a pin on
+    // the mainnet identity — carry the ordering's fingerprint
+    let pin_o = ordering_pin(&kids.nodes[io].stdout_path, &kids.nodes[io].stderr_path);
+    let pin_arg = format!("ordering={pin_o}");
+    let _if = kids.spawn("follower", &dir_f, "127.0.0.1:0", None, Some(&gossip_o), Some(&pin_arg));
     let rpc_f = common::wait_listening_port(
         &kids.nodes[_if].stdout_path,
         "node rpc listening on ",
         &kids.nodes[_if].stderr_path,
     );
+    common::node_tls::register(&dir_f, &[&rpc_f]);
     wait_follower_connected(&kids, io);
     let o_out = kids.stdout_of(io);
     assert!(
@@ -511,12 +530,14 @@ fn duplicate_submit_sequence_never_mutates_the_pool() {
     let _fleet = common::FleetLock::acquire("tx_pool");
     let mut kids = Kids::new();
     let dir_o = unique_dir("ordering-dupseq");
-    let io = kids.spawn("ordering", &dir_o, "127.0.0.1:0", None, None);
+    let io = kids.spawn("ordering", &dir_o, "127.0.0.1:0", None, None, None);
     let rpc_o = common::wait_listening_port(
         &kids.nodes[io].stdout_path,
         "node rpc listening on ",
         &kids.nodes[io].stderr_path,
     );
+    // TLS-only rpc face (mainnet identity): pin the data dir's cert
+    common::node_tls::register(&dir_o, &[&rpc_o]);
 
     let seed: [u8; 32] = std::array::from_fn(|i| (i as u8) + 7);
     let (sk, pk) = keys::keypair_from_seed(&seed);

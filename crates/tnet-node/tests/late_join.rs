@@ -17,7 +17,6 @@
 use serde_json::Value;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -99,41 +98,40 @@ impl Drop for ChildGuard {
 }
 
 fn rpc_call(addr: &str, body: &str) -> Result<Value, String> {
-    let stream = TcpStream::connect(addr).map_err(|e| format!("rpc connect {addr}: {e}"))?;
+    // TLS-only RPC face (mainnet identity): pinned TLS 1.3 dial via the
+    // registered data dir; no half-close on TLS, so no plaintext
+    // drain-to-EOF dance — the node closes when the stream drops.
+    let mut stream =
+        common::node_tls::dial(addr).map_err(|e| format!("rpc connect {addr}: {e}"))?;
     stream
+        .sock
         .set_read_timeout(Some(Duration::from_secs(10)))
         .map_err(|e| format!("rpc {addr}: timeout: {e}"))?;
-    let mut writer = stream
-        .try_clone()
-        .map_err(|e| format!("rpc {addr}: clone: {e}"))?;
-    writeln!(writer, "{body}").map_err(|e| format!("rpc {addr}: send: {e}"))?;
-    writer
-        .flush()
-        .map_err(|e| format!("rpc {addr}: flush: {e}"))?;
-    let _ = stream.shutdown(std::net::Shutdown::Write);
-    let mut line = String::new();
+    stream
+        .write_all(body.as_bytes())
+        .map_err(|e| format!("rpc {addr}: send: {e}"))?;
+    stream
+        .write_all(b"\n")
+        .map_err(|e| format!("rpc {addr}: send: {e}"))?;
+    stream.flush().map_err(|e| format!("rpc {addr}: flush: {e}"))?;
     let mut reader = BufReader::new(stream);
+    let mut line = String::new();
     let n = reader
         .read_line(&mut line)
         .map_err(|e| format!("rpc {addr}: read: {e}"))?;
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match reader.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     if n == 0 {
         return Err(format!("rpc {addr}: closed without a response"));
     }
     serde_json::from_str(line.trim()).map_err(|e| format!("rpc {addr}: decode: {e}"))
+}
+
+/// The sha256[:16] fingerprint of a node's data-dir TLS certificate — the
+/// value a follower's `--pin peer=<fp>` must carry to dial it on the
+/// TLS-only network.
+fn cert_fp(data_dir: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let der = std::fs::read(data_dir.join("tls-cert.der")).expect("read tls-cert.der");
+    format!("{:x}", Sha256::digest(&der))[..16].to_string()
 }
 
 fn get_tip(addr: &str) -> (u64, String) {
@@ -229,6 +227,7 @@ fn late_follower_backfills_then_follows() {
     ];
     let (ordering, olog, oerr) = spawn_node(exe, &ordering_args, &dir_o, "ordering");
     let rpc_o = common::wait_listening_port(&olog, "node rpc listening on ", &oerr);
+    common::node_tls::register(&dir_o, &[&rpc_o]);
     let gossip_o = common::wait_listening_port(&olog, "gossip listening on ", &oerr);
 
     // ---- the ordering runs alone for five blocks ----
@@ -250,7 +249,9 @@ fn late_follower_backfills_then_follows() {
     // the follower's rpc rides `:0` and is learned off its
     // own listening line; its gossip listener has no consumer and rides
     // `:0` explicitly (no hardcoded-default race); --peer is the ordering's
-    // LEARNED gossip address.
+    // LEARNED gossip address. On the TLS-only network a dial without a pin
+    // is refused fail-closed, so the follower pins the ordering's
+    // data-dir certificate fingerprint.
     let follower_args: Vec<String> = vec![
         "--mode".into(),
         "follower".into(),
@@ -262,9 +263,12 @@ fn late_follower_backfills_then_follows() {
         "127.0.0.1:0".into(),
         "--peer".into(),
         gossip_o.clone(),
+        "--pin".into(),
+        format!("peer={}", cert_fp(&dir_o)),
     ];
     let (follower, _flog, ferr) = spawn_node(exe, &follower_args, &dir_f, "late-follower");
     let rpc_f = common::wait_listening_port(&_flog, "node rpc listening on ", &ferr);
+    common::node_tls::register(&dir_f, &[&rpc_f]);
 
     // backfill: TIP cadence -> GET -> BLKS -> parity at 5 with the same hash
     let (h, hash) = wait_tips_equal(&rpc_o, &rpc_f, 5, 60);

@@ -31,7 +31,6 @@
 use serde_json::Value;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -159,35 +158,25 @@ fn kill_and_reap(kids: &mut Kids, i: usize, tag: &str) {
 // ---------------- rpc helpers ----------------
 
 fn rpc_call(addr: &str, request: &str) -> Value {
-    let stream =
-        TcpStream::connect(addr).unwrap_or_else(|e| panic!("f4wr: connect node rpc {addr}: {e}"));
-    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
-    let mut stream = stream;
+    // TLS-only rpc face (mainnet identity): pinned TLS 1.3 dial via the
+    // registered data dir; TLS has no half-close, so no shutdown/drain —
+    // the node closes when the stream drops.
+    let mut stream = common::node_tls::dial(addr)
+        .unwrap_or_else(|e| panic!("f4wr: connect node rpc {addr}: {e}"));
+    stream
+        .sock
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .ok();
     stream
         .write_all(request.as_bytes())
         .expect("f4wr: write rpc request");
     stream.write_all(b"\n").expect("f4wr: write rpc newline");
     stream.flush().expect("f4wr: flush rpc request");
-    let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader
         .read_line(&mut line)
         .unwrap_or_else(|e| panic!("f4wr: read rpc response from {addr}: {e}"));
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match reader.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     let line = line.trim();
     if line.is_empty() {
         panic!("f4wr: empty rpc response from {addr} for {request}");
@@ -304,6 +293,8 @@ fn f4_mempool_wal_write_refusal_is_loud_and_recoverable() {
         "node rpc listening on ",
         &dir.join("ordering-stderr.log"),
     );
+    // TLS-only rpc face (mainnet identity): pin the data dir's cert
+    common::node_tls::register(&dir, &[&rpc]);
 
     // startup: the blocked WAL is tolerated — the read fails, so the pool
     // starts empty and the compaction SKIPS (the honest face prints on
@@ -379,6 +370,7 @@ fn f4_mempool_wal_write_refusal_is_loud_and_recoverable() {
         "node rpc listening on ",
         &dir.join("restart-stderr.log"),
     );
+    common::node_tls::register(&dir, &[&rpc2]);
     let out2 = kids.stdout_of(inode2);
     assert!(
         out2.contains("mempool WAL: 2 line(s) replayed, 2 tx(s) live, 0 skipped"),

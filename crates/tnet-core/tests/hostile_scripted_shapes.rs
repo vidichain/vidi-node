@@ -465,13 +465,18 @@ fn decoder_hostile_shapes_are_typed() {
         "block version 255 != 3 (fail-closed)",
     );
 
-    // chain_id lie (header[1])
+    // chain_id lie (header[1]) — the lie is the build's id + 1 so the drill
+    // survives an identity flip (mainnet today: 3 vs 2)
     let mut hdr = header.clone();
-    hdr[1] = 0x02;
+    let wrong = tnet_core::keys::CHAIN_ID as u8 + 1;
+    hdr[1] = wrong;
     pin_err(
         "block chain_id lie fail-closed",
         decode_block_v03(&rebuild(&hdr, &body_id, &body)),
-        "chain_id 2 != 1 (fail-closed)",
+        &format!(
+            "chain_id {wrong} != {} (fail-closed)",
+            tnet_core::keys::CHAIN_ID
+        ),
     );
 
     // chain_id non-canonical varint (header grows by one byte; rebuild handles it)

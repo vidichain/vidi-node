@@ -145,35 +145,26 @@ fn wait_rpc_ready(addr: &str) {
 }
 
 /// One JSON-line rpc call: connect, write one line, read one line back.
+/// The rpc face is TLS-only under the mainnet identity — pinned TLS 1.3
+/// dial via the registered data dir; TLS has no half-close, so no
+/// shutdown/drain: the node closes when the stream drops.
 fn rpc_call(addr: &str, request: &str) -> Value {
-    let stream = TcpStream::connect(addr).unwrap_or_else(|e| panic!("connect node rpc: {e}"));
-    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
-    let mut stream = stream;
+    let mut stream =
+        common::node_tls::dial(addr).unwrap_or_else(|e| panic!("connect node rpc: {e}"));
+    stream
+        .sock
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .ok();
     stream
         .write_all(request.as_bytes())
         .expect("write rpc request");
     stream.write_all(b"\n").expect("write rpc newline");
     stream.flush().expect("flush rpc request");
-    let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader
         .read_line(&mut line)
         .unwrap_or_else(|e| panic!("read rpc response for {request}: {e}"));
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match reader.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     let line = line.trim();
     if line.is_empty() {
         panic!("empty rpc response for {request}");
@@ -428,6 +419,9 @@ fn tx_template_shape_eviction_and_checkpoint_mining() {
     std::fs::create_dir_all(&dir).expect("temp data dir");
     kid.spawn(&dir, RPC_A, GOSSIP_A);
     wait_rpc_ready(RPC_A);
+    // TLS-only rpc face (mainnet identity): pin the data dir's cert under
+    // the fixed drill port before the first rpc_call
+    common::node_tls::register(&dir, &[RPC_A]);
 
     // ---- phase 1: shape at h=1 ----
     let tpl = template_call(RPC_A, None, &[]);
@@ -558,6 +552,7 @@ fn tx_template_seals_release_and_checkpoint() {
     std::fs::create_dir_all(&dir).expect("temp data dir");
     kid.spawn(&dir, RPC_B, GOSSIP_B);
     wait_rpc_ready(RPC_B);
+    common::node_tls::register(&dir, &[RPC_B]);
 
     // miner identity: a real keypair whose blocks (and seals) all match
     let seed: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(31).wrapping_add(7));

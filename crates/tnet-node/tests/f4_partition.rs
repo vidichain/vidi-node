@@ -106,6 +106,7 @@ impl Kids {
         rpc_addr: &str,
         gossip_addr_opt: Option<&str>,
         peer_addr_opt: Option<&str>,
+        pin_opt: Option<&str>,
         tag: &str,
     ) -> usize {
         let stdout_path = data_dir.join(format!("{tag}-stdout.log"));
@@ -126,6 +127,10 @@ impl Kids {
         }
         if let Some(peer) = peer_addr_opt {
             cmd.arg("--peer").arg(peer);
+        }
+        if let Some(pin) = pin_opt {
+            // mainnet identity: a gossip dial is fail-closed without a pin
+            cmd.arg("--pin").arg(pin);
         }
         cmd.env("TN_TEST_SKIP_GPU", "1");
         cmd.stdout(Stdio::from(out_file));
@@ -165,9 +170,26 @@ fn kill_and_reap(kids: &mut Kids, i: usize, tag: &str) {
         .unwrap_or_else(|e| panic!("f4pt: reap {tag}: {e}"));
 }
 
+/// The ordering's pinned-cert fingerprint, read off its own boot stdout
+/// (`tls: gossip plane TLS 1.3 fingerprint=<sha16> ...`). Mainnet identity:
+/// a follower's gossip dial is fail-closed without `--pin`, so every peer
+/// spawn below carries this pin.
+fn ordering_pin(stdout_path: &PathBuf, stderr_path: &PathBuf) -> String {
+    let line = common::wait_listening_port(
+        stdout_path,
+        "tls: gossip plane TLS 1.3 fingerprint=",
+        stderr_path,
+    );
+    line.split_whitespace()
+        .next()
+        .expect("fingerprint token on the tls boot line")
+        .to_string()
+}
+
 // ---------------- readiness / rpc helpers ----------------
 
-/// Poll the node's rpc port until connects FAIL (the process is gone), 10s cap.
+/// Poll the node's rpc port until TCP connects FAIL (the process is gone, so
+/// the TLS listener's socket is closed with it), 10s cap.
 fn wait_rpc_down(addr: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -182,35 +204,25 @@ fn wait_rpc_down(addr: &str) {
 }
 
 fn rpc_call(addr: &str, request: &str) -> Value {
-    let stream =
-        TcpStream::connect(addr).unwrap_or_else(|e| panic!("f4pt: connect node rpc {addr}: {e}"));
-    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
-    let mut stream = stream;
+    // TLS-only rpc face (mainnet identity): pinned TLS 1.3 dial via the
+    // registered data dir; TLS has no half-close, so no shutdown/drain —
+    // the node closes when the stream drops.
+    let mut stream = common::node_tls::dial(addr)
+        .unwrap_or_else(|e| panic!("f4pt: connect node rpc {addr}: {e}"));
+    stream
+        .sock
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .ok();
     stream
         .write_all(request.as_bytes())
         .expect("f4pt: write rpc request");
     stream.write_all(b"\n").expect("f4pt: write rpc newline");
     stream.flush().expect("f4pt: flush rpc request");
-    let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader
         .read_line(&mut line)
         .unwrap_or_else(|e| panic!("f4pt: read rpc response from {addr}: {e}"));
-    // drain to EOF before dropping - the node then closes first, so
-    // this client never lands in TIME_WAIT on its ephemeral port (Windows
-    // reuses the same source port for the next connect to the same node
-    // port -> WSAEADDRINUSE under gate pressure; drain-first doctrine).
-    {
-        use std::io::Read as _;
-        loop {
-            let mut sink = [0u8; 4096];
-            match reader.read(&mut sink) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
     let line = line.trim();
     if line.is_empty() {
         panic!("f4pt: empty rpc response from {addr} for {request}");
@@ -373,7 +385,7 @@ fn f4_partition_follower_cut_ordering_unaffected_rejoin_catches_up() {
     // the handoff exact (no reserve->drop->spawn window anywhere).
     let dir_o = unique_temp_dir("ordering");
     let dir_f = unique_temp_dir("follower");
-    let io = kids.spawn("ordering", &dir_o, "127.0.0.1:0", Some("127.0.0.1:0"), None, "ordering");
+    let io = kids.spawn("ordering", &dir_o, "127.0.0.1:0", Some("127.0.0.1:0"), None, None, "ordering");
     let rpc_o = common::wait_listening_port(
         &kids.nodes[io].stdout_path,
         "node rpc listening on ",
@@ -384,12 +396,21 @@ fn f4_partition_follower_cut_ordering_unaffected_rejoin_catches_up() {
         "gossip listening on ",
         &dir_o.join("ordering-stderr.log"),
     );
-    let ifol = kids.spawn("follower", &dir_f, "127.0.0.1:0", None, Some(&gossip_o), "follower");
+    // TLS-only rpc face (mainnet identity): pin each node's data dir under
+    // the rpc address the drill dials (the ordering's gossip is consumed by
+    // the follower process itself, not by test code)
+    common::node_tls::register(&dir_o, &[&rpc_o]);
+    // the follower's outbound gossip dial is fail-closed without a pin on
+    // the mainnet identity — carry the ordering's fingerprint
+    let pin_o = ordering_pin(&kids.nodes[io].stdout_path, &dir_o.join("ordering-stderr.log"));
+    let pin_arg = format!("ordering={pin_o}");
+    let ifol = kids.spawn("follower", &dir_f, "127.0.0.1:0", None, Some(&gossip_o), Some(&pin_arg), "follower");
     let rpc_f = common::wait_listening_port(
         &kids.nodes[ifol].stdout_path,
         "node rpc listening on ",
         &dir_f.join("follower-stderr.log"),
     );
+    common::node_tls::register(&dir_f, &[&rpc_f]);
     // the fan writer must exist on the ordering before any relayed traffic
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -488,12 +509,13 @@ fn f4_partition_follower_cut_ordering_unaffected_rejoin_catches_up() {
     );
 
     // ---- phase 5: REJOIN — respawn the follower from its own data dir ----
-    let ifol2 = kids.spawn("follower", &dir_f, "127.0.0.1:0", None, Some(&gossip_o), "follower-rejoin");
+    let ifol2 = kids.spawn("follower", &dir_f, "127.0.0.1:0", None, Some(&gossip_o), Some(&pin_arg), "follower-rejoin");
     let rpc_f2 = common::wait_listening_port(
         &kids.nodes[ifol2].stdout_path,
         "node rpc listening on ",
         &dir_f.join("follower-rejoin-stderr.log"),
     );
+    common::node_tls::register(&dir_f, &[&rpc_f2]);
     let f_out = fs::read_to_string(&kids.nodes[ifol2].stdout_path).unwrap_or_default();
     assert!(
         f_out.contains("genesis ledger replay: 2 blocks ok (tip=2)"),

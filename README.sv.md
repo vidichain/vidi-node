@@ -105,7 +105,7 @@ TN_TEST_SKIP_GPU=1 vidid-genesis --mode solo --data <dir> --rpc 127.0.0.1:9211
 ```
 
 Bannern meddelar nätverksidentiteten, genesis-ankaret
-(`anchor=7b222f342bdc5cef`) och RPC-lyssnarraden — den sista raden är
+(`anchor=6eb7f8a6602e234e`) och RPC-lyssnarraden — den sista raden är
 liveness-kontrollen. `--selftest --mode solo` kör självtestet vid uppstart
 (`anchor OK`) och avslutar. För ett mesh av flera noder startar du en
 ordering-nod och låter följare ansluta med `--peer` (se `--gossip` nedan) —
