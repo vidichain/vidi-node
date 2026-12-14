@@ -4054,6 +4054,64 @@ fn commit_row(
     Ok(hash)
 }
 
+/// In-flight height reservations (2026-12-14).
+///
+/// accept_block runs its MOST EXPENSIVE gate — the committee GPU recompute —
+/// OUTSIDE the chain lock (its contract: cheap gates under the lock, the
+/// expensive gate after every cheap rejection has passed, the commit back
+/// under the lock). Two CONCURRENT hits for the SAME height therefore both
+/// pass the cheap height check while the tip still holds the old value, and
+/// the same height gets verified by the full committee TWICE: the second
+/// verdict lands after the first committed and is dropped as "chain advanced
+/// during verification" — both committee legs' work burned for nothing, with
+/// the valid next height queued behind it. That is what froze the chain for
+/// ten minutes on 2026-12-14 (h=648 accepted 13:28:07Z, h=649 accepted
+/// 13:38:34Z; two DISTINCT candidate seeds for h=648 in the miner log).
+///
+/// The reservation is rejection-only: a duplicate is refused BEFORE any
+/// committee window is spent. It changes no acceptance semantics — the second
+/// candidate was rejected before, only four minutes later and at full cost.
+static INFLIGHT_HEIGHTS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<u64>>,
+> = std::sync::OnceLock::new();
+
+fn inflight_heights() -> &'static std::sync::Mutex<std::collections::HashSet<u64>> {
+    INFLIGHT_HEIGHTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// RAII release: the height is freed when the guard drops, so the GPU-reject
+/// and commit-failure paths free it too (a leaked reservation would wedge
+/// that height forever).
+struct HeightReservation {
+    height: u64,
+}
+
+impl Drop for HeightReservation {
+    fn drop(&mut self) {
+        let mut set = match inflight_heights().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        set.remove(&self.height);
+    }
+}
+
+/// Reserve `height` for the expensive section (committee recompute + commit).
+/// Typed rejection when a verification for the same height is already in
+/// flight: the caller must not spend a committee window on it.
+fn reserve_height(height: u64) -> Result<HeightReservation, String> {
+    {
+        let mut set = match inflight_heights().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if !set.insert(height) {
+            return Err(format!("duplicate height in flight: {height}"));
+        }
+    }
+    Ok(HeightReservation { height })
+}
+
 /// The single choke point for chain mutation on ANY accepting mode (contract §5:
 /// local rpc hits and relayed gossip hits take the same entry). Phase 1 under
 /// the lock, the state transition without it, GPU recompute LAST (contract §6 —
@@ -4085,6 +4143,12 @@ fn accept_block(
         (c.state.clone(), releases, offenders)
     };
     state_transition(&mut proj, b, &releases, &offenders)?;
+    // Reserve the height across the expensive section (committee recompute +
+    // commit). A second concurrent hit for the same height is refused here,
+    // typed and free — it would otherwise burn a full committee window and be
+    // dropped afterwards as "chain advanced during verification". The guard
+    // releases the height on every exit path.
+    let _height_reservation = reserve_height(b.header.height)?;
     let gpu_flag = if !skip_gpu && mode.is_ordering_family() {
         let mut pack_obs: Vec<PackObservation> = Vec::new();
         let gpu = gpu_recompute(
@@ -7094,6 +7158,12 @@ fn classify_block_reject(err: &str) -> metrics::BlockRejectReason {
     if e.contains("snapshot fast-sync state installed") {
         R::SnapshotGuard
     } else if e.contains("height mismatch") {
+        R::HeightMismatch
+    } else if e.contains("duplicate height in flight") {
+        // 2026-12-14: a second concurrent hit for a height already under
+        // committee verification — refused BEFORE any committee window is
+        // spent (it used to be dropped later as "chain advanced", at the
+        // cost of both legs). Height-based, so it shares the bucket.
         R::HeightMismatch
     } else if e.contains("prev != tip hash") {
         R::PrevMismatch
@@ -18758,4 +18828,97 @@ mod verify_committee_sig_tests {
         ));
     }
 
+}
+
+#[cfg(test)]
+mod inflight_height_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::sync::Arc;
+
+    /// 2026-12-14 regression: the same height must never be handed to the
+    /// committee twice at once.
+    ///
+    /// The production shape under test is accept_block's order — cheap gates,
+    /// then RESERVE the height, then the expensive committee recompute, then
+    /// the commit — with the committee step replaced by a counting stand-in.
+    /// The three properties asserted are the ones the freeze depended on:
+    ///   1. exactly ONE committee pass for the contended height;
+    ///   2. the second, concurrent attempt gets the TYPED rejection and costs
+    ///      ZERO committee work;
+    ///   3. the valid next height is NOT queued behind the contended one.
+    #[test]
+    fn duplicate_height_in_flight_is_typed_and_costs_no_second_committee_pass() {
+        let committee_calls = Arc::new(AtomicUsize::new(0));
+        let (reserved_tx, reserved_rx) = mpsc::channel::<u64>();
+
+        // The first accept: reserves h=650, then runs the committee.
+        let calls = Arc::clone(&committee_calls);
+        let first = std::thread::spawn(move || {
+            let reservation = reserve_height(650).expect("first reservation");
+            reserved_tx.send(650).expect("signal");
+            // the committee window: the second attempt arrives inside it
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            calls.fetch_add(1, Ordering::SeqCst);
+            drop(reservation);
+        });
+
+        // wait until the first attempt holds the reservation
+        assert_eq!(reserved_rx.recv().expect("reserved signal"), 650);
+
+        // (2) the concurrent duplicate: typed rejection, no committee work
+        let err = match reserve_height(650) {
+            Ok(_) => panic!("duplicate must be refused"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("duplicate height in flight"),
+            "typed rejection expected, got: {err}"
+        );
+        assert_eq!(
+            committee_calls.load(Ordering::SeqCst),
+            0,
+            "the refused duplicate must not reach the committee"
+        );
+
+        // (3) the valid next height is not queued behind the contended one
+        let next = reserve_height(651).expect("the next height must not be blocked");
+        drop(next);
+
+        first.join().expect("first thread");
+
+        // (1) exactly one committee pass for h=650
+        assert_eq!(
+            committee_calls.load(Ordering::SeqCst),
+            1,
+            "exactly one committee pass for the contended height"
+        );
+
+        // the reservation is released on the happy path
+        let again = reserve_height(650).expect("height released after the accept");
+        drop(again);
+    }
+
+    /// The error path must release the height too: a leaked reservation would
+    /// wedge that height forever (every later hit for it refused).
+    #[test]
+    fn inflight_reservation_is_released_when_the_committee_fails() {
+        let reservation = reserve_height(700).expect("reservation");
+        assert!(reserve_height(700).is_err(), "second attempt refused");
+        drop(reservation); // the guard drops on the error path too
+        let again = reserve_height(700).expect("released after the failure");
+        drop(again);
+    }
+
+    /// The typed rejection keeps the block-reject metric on a height bucket
+    /// (never on the catch-all "Other").
+    #[test]
+    fn duplicate_height_rejection_classifies_as_height_mismatch() {
+        use metrics::BlockRejectReason as R;
+        assert_eq!(
+            classify_block_reject("duplicate height in flight: 651"),
+            R::HeightMismatch
+        );
+    }
 }

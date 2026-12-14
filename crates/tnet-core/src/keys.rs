@@ -403,7 +403,8 @@ pub fn sk_permissions_ok(path: &std::path::Path) -> Result<(), String> {
         if !path.exists() {
             return Err(format!(
                 "key file {} does not exist — the permission gate inspects the \
-                 file itself; generate it first (run the miner once, or keygen)",
+                 file itself; generate it first (run the miner once; the \
+                 first start generates miner.key)",
                 path.display()
             ));
         }

@@ -27,8 +27,9 @@
 //! - T2 semantic reject       -> rejected; NO fallback (semantic is final)
 //! - T3 transport failure     -> exactly one fallback attempt -> accepted
 //! - T4 both unreachable      -> rejected (fail-closed)
-//! - T5 stale race            -> primary stalls, chain advances, released
-//!   primary's Ok still loses ("chain advanced")
+//! - T5 in-flight guard       -> a duplicate candidate is refused WHILE
+//!   the first attempt is in flight; a first attempt that ends PENDING
+//!   releases the height and the fresh candidate is accepted
 //! - T6 recompute divergence  -> rejected (toks mismatch)
 
 use serde_json::Value;
@@ -328,6 +329,52 @@ fn spawn_fake_miner_hb(
         addr,
         requests,
         release: if park { Some(release_tx) } else { None },
+    }
+}
+
+/// A parked fake that, once released, CLOSES the connection WITHOUT
+/// answering — the transport-failure face (the leg went silent).
+///
+/// The amended T5 needs the first attempt to end PENDING (no attributable
+/// verdict) so the in-flight guard releases the height and the newer
+/// candidate can take it.
+fn spawn_fake_miner_silent() -> FakeMiner {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .unwrap_or_else(|e| panic!("vdel: fake miner bind: {e}"));
+    let addr = listener
+        .local_addr()
+        .expect("vdel: fake miner local_addr")
+        .to_string();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let gate: Arc<Mutex<Option<mpsc::Receiver<()>>>> = Arc::new(Mutex::new(Some(release_rx)));
+    let req_c = requests.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { break };
+            if req_c.fetch_add(1, Ordering::SeqCst) == usize::MAX {
+                break;
+            }
+            let mut req_line = String::new();
+            {
+                let mut reader =
+                    BufReader::new(stream.try_clone().expect("vdel: fake try_clone"));
+                if reader.read_line(&mut req_line).is_err() || req_line.is_empty() {
+                    continue;
+                }
+            }
+            // Park until the drill releases, then go SILENT: the connection
+            // closes with no verdict at all — the transport-failure face.
+            if let Some(rx) = gate.lock().expect("vdel: gate lock").take() {
+                let _ = rx.recv();
+            }
+            drop(stream);
+        }
+    });
+    FakeMiner {
+        addr,
+        requests,
+        release: Some(release_tx),
     }
 }
 
@@ -884,36 +931,42 @@ fn vdel_t4_both_unreachable_rejects() {
     std::fs::remove_dir_all(&rig.dir).ok();
 }
 
-/// T5: stale race — the primary stalls mid-verify, another hit advances the
-/// chain, the released primary's Ok still loses with the stale error.
+/// T5 (amended 2026-12-14 — the in-flight height guard).
+///
+/// OLD semantics ("stale race loses after chain advances"): the primary
+/// stalls mid-verify, another hit advances the chain, and the released
+/// primary's Ok still loses with the stale error. That shape is gone: the
+/// in-flight guard refuses a duplicate candidate BEFORE any committee
+/// window is spent, so a second candidate can no longer win the height
+/// while the first one is parked.
+///
+/// NEW semantics:
+///   1. while the first attempt is in flight, a duplicate candidate for the
+///      same height is REFUSED with the typed "duplicate height in flight"
+///      error, and the duplicate never reaches the committee;
+///   2. when the first attempt's verify ends PENDING (its leg went silent —
+///      no attributable verdict), the RAII guard releases the height;
+///   3. the fresh candidate for that height is then ACCEPTED — the liveness
+///      property survives as the budget-expiry takeover.
 #[test]
-fn vdel_t5_stale_race_loses_after_chain_advances() {
+fn vdel_t5_duplicate_refused_in_flight_then_pending_release_admits_the_fresh_candidate() {
     let _fleet = common::FleetLock::acquire("vdel");
     let exe = env!("CARGO_BIN_EXE_vidid-genesis");
     let toks = base_toks();
 
-    let primary_cfg = FakeCfg::honest(Vec::new(), String::new(), String::new());
-    let primary = spawn_fake_miner(primary_cfg.clone(), true);
-    let mut rig = rig(exe, None); // fallback dead: race drill must not need it
+    // The primary parks and then goes SILENT: its verify must end PENDING.
+    let primary = spawn_fake_miner_silent();
+    let mut rig = rig(exe, None); // fallback dead: the pending face comes from the primary alone
 
     let (tip_height, tip_hash) =
         get_tip(&rig.ordering_rpc).unwrap_or_else(|e| panic!("vdel t5: initial tip: {e}"));
 
-    // Block A (slow): parked at the fake primary.
-    let (face_a, _hash_a, ld_a, ps_a, toks_a) =
+    // Block A (slow): parked at the fake primary, never answered.
+    let (face_a, _hash_a, _ld_a, _ps_a, _toks_a) =
         build_hit_block(tip_height + 1, &tip_hash, drill_miner(), toks);
     // Block B (fast): same height, same prev — its verify is served instantly.
     let (face_b, _hash_b, ld_b, ps_b, toks_b) =
         build_hit_block(tip_height + 1, &tip_hash, drill_miner(), toks);
-
-    {
-        let mut c = primary_cfg.lock().unwrap();
-        c.toks = toks_a;
-        c.ld = ld_a;
-        c.ps = ps_a;
-    }
-    // B needs its own fast fake: block B's verify goes to B's advertised
-    // address, so the parked primary never has to multiplex two blocks.
     let b_cfg = FakeCfg::honest(toks_b, ld_b, ps_b);
     let fast = spawn_fake_miner(b_cfg, false);
 
@@ -937,11 +990,12 @@ fn vdel_t5_stale_race_loses_after_chain_advances() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    // The gate is taken by A's connection on first serve; give the responder
-    // a beat to reach the park point before B advances the chain.
+    // The primary holds its answer; give the responder a beat to reach the
+    // park point before the duplicate arrives.
     std::thread::sleep(Duration::from_millis(300));
 
-    // Submit B: fast Ok -> accepted -> chain advances past A's height.
+    // (1) The duplicate arrives while A is in flight: refused, typed, and it
+    // never reaches the committee.
     let hitr_b = submit_hit(
         &rig.ordering_rpc,
         &face_b,
@@ -951,11 +1005,22 @@ fn vdel_t5_stale_race_loses_after_chain_advances() {
     .unwrap_or_else(|e| panic!("vdel t5: hit B rpc: {e}"));
     assert_eq!(
         hitr_b["hitr"]["ok"].as_bool(),
-        Some(true),
-        "vdel t5: block B must be accepted while A stalls: {hitr_b}"
+        Some(false),
+        "vdel t5: the duplicate must be refused while the first attempt is in flight: {hitr_b}"
+    );
+    let err_b = hitr_b["hitr"]["err"].as_str().unwrap_or("");
+    assert!(
+        err_b.contains("duplicate height in flight"),
+        "vdel t5: the refusal must be typed (got {err_b:?})"
+    );
+    assert_eq!(
+        fast.requests.load(Ordering::SeqCst),
+        0,
+        "vdel t5: the refused duplicate must not spend a committee window"
     );
 
-    // Release A: its verify now answers ok — but the chain moved on.
+    // (2) Release A: the leg goes silent, so its verify ends PENDING (no
+    // attributable verdict) and the RAII guard releases the height.
     if let Some(r) = &primary.release {
         let _ = r.send(());
     }
@@ -966,12 +1031,38 @@ fn vdel_t5_stale_race_loses_after_chain_advances() {
     assert_eq!(
         hitr_a["hitr"]["ok"].as_bool(),
         Some(false),
-        "vdel t5: block A must lose the stale race: {hitr_a}"
+        "vdel t5: the stalled attempt must not be accepted: {hitr_a}"
     );
     let err_a = hitr_a["hitr"]["err"].as_str().unwrap_or("");
     assert!(
-        err_a.contains("chain advanced"),
-        "vdel t5: stale error must name the race (got {err_a:?})"
+        err_a.contains("GPU verify unavailable (no attributable verdict"),
+        "vdel t5: the stalled attempt must end as PENDING (got {err_a:?})"
+    );
+
+    // (3) The fresh candidate takes the released height and is accepted.
+    // Its own honest fake answers it: a fresh block's prompt_sha differs
+    // from B's, so the canned verdict must match C's own header values.
+    let (face_c, _hash_c, ld_c, ps_c, toks_c) =
+        build_hit_block(tip_height + 1, &tip_hash, drill_miner(), toks);
+    let fast_c = spawn_fake_miner(FakeCfg::honest(toks_c, ld_c, ps_c), false);
+    let hitr_c = submit_hit(
+        &rig.ordering_rpc,
+        &face_c,
+        Some(&fast_c.addr),
+        Duration::from_secs(60),
+    )
+    .unwrap_or_else(|e| panic!("vdel t5: hit C rpc: {e}"));
+    assert_eq!(
+        hitr_c["hitr"]["ok"].as_bool(),
+        Some(true),
+        "vdel t5: the fresh candidate must be accepted after the pending release: {hitr_c}"
+    );
+    let (tip_after, _hash_after) =
+        get_tip(&rig.ordering_rpc).unwrap_or_else(|e| panic!("vdel t5: tip after C: {e}"));
+    assert_eq!(
+        tip_after,
+        tip_height + 1,
+        "vdel t5: the accepted candidate must have advanced the chain"
     );
     rig.node = None;
     std::fs::remove_dir_all(&rig.dir).ok();
