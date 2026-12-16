@@ -9054,7 +9054,21 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                                         "hit forwarded to ordering h={}",
                                                         b.header.height
                                                     );
-                                                    serde_json::json!({"hitr": {"ok": true, "forwarded": true}})
+                                                    // The miner's wire-equality gate
+                                                    // judges ok:true against the hitr
+                                                    // hash; a forwarded ack without a
+                                                    // hash echo reads as a wire-face
+                                                    // mismatch and kills the miner.
+                                                    // The header hash is a pure local
+                                                    // computation — ride it on the
+                                                    // forwarded ack (additive field;
+                                                    // ordering's accept result still
+                                                    // governs the chain).
+                                                    let fwd_hash =
+                                                        block_hash_v03(&b).map(|h| hexs(&h));
+                                                    serde_json::json!({"hitr": {"ok": true, "forwarded": true,
+                                                        "hash": fwd_hash.as_deref().unwrap_or(""),
+                                                        "height": b.header.height}})
                                                 } else {
                                                     degraded_accept(&b, face, &ctx)
                                                 }

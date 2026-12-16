@@ -1,0 +1,1 @@
+- Added HTLC activation from mainnet block 1 (HTLC_ACTIVATION_HEIGHT = Some(1)) — day-one escrow.
