@@ -62,7 +62,7 @@ const CTX_V03_TAIL: &[u8] = b"/v0.1/sig/v1";
 
 /// v0.3 signature context, DERIVED from NETWORK: `NETWORK || "/v0.1/sig/v1"`.
 /// On testnet this is byte-identical to the historical `vidi/test/v0.1/sig/v1`
-/// (pinned by the `ctx_v03_testnet_bytes_are_frozen` test — the structural
+/// (pinned by the `ctx_v03_mainnet_bytes_are_frozen` test — the structural
 /// guarantee behind the frozen-ledger audits).
 pub const CTX_V03: [u8; CTX_V03_LEN] = make_ctx_v03();
 
@@ -1318,8 +1318,10 @@ mod tests {
         assert_eq!(sig, sig2);
     }
 
-    /// The pinned fips204 version is 0.5.0 — a dependency bump changes ML-DSA
-    /// wire bytes and must be a conscious protocol event, never an accident.
+    /// The pinned fips204 version is 0.5.1 (RUSTSEC-2026-0682: possible 32-bit
+    /// overflow in ML-DSA verification, no triggering input known). The bump was
+    /// re-baselined against the frozen signing KAT: signature output bytes are
+    /// unchanged, so this remains a dependency event, not a protocol event.
     #[test]
     fn fips204_version_pinned() {
         let lock =
@@ -1330,7 +1332,7 @@ mod tests {
             .find(|b| b.contains("name = \"fips204\""))
             .expect("fips204 in Cargo.lock");
         assert!(
-            block.contains("version = \"0.5.0\""),
+            block.contains("version = \"0.5.1\""),
             "fips204 version changed: re-baseline the signing KAT first"
         );
     }

@@ -255,19 +255,30 @@ pub const TX_KIND_GOV_CHALLENGE: u8 = 6;
 
 /// HTLC primitives. Absolute-height timeouts: our
 /// height math IS the clock, no new time base. Activation is gated by
-/// `htlc_activation_h` (gov-set); admission and apply both check it.
+/// the compile-time [`HTLC_ACTIVATION_HEIGHT`]; admission and apply
+/// both check it.
 pub const TX_KIND_HTLC_CREATE: u8 = 7;
 /// Claim arm: reveals `secret` with sha256(secret) == hash.
 pub const TX_KIND_HTLC_CLAIM: u8 = 8;
 /// Refund arm: valid at/after the timeout height (exclusive with claim).
 pub const TX_KIND_HTLC_REFUND: u8 = 9;
 
-/// HTLC activation (GOV/VOUCH activation-constant doctrine): `None`
-/// keeps every height fail-closed until the Forks table sets the upgrade
-/// height; `Some(a)` activates from `a` on. Admission AND apply both check.
-pub const HTLC_ACTIVATION_HEIGHT: Option<u64> = None;
+/// HTLC activation (GOV/VOUCH activation-constant doctrine): the
+/// activation height is a COMPILE-TIME CONSTANT burned into the release
+/// binary — it is NOT a genesis parameter, NOT governable (the GOV
+/// doctrine: the activation heights stay outside the governable set) and
+/// NOT set by a Forks table. `None` would keep every height fail-closed;
+/// `Some(a)` activates from `a` on. Admission AND apply both check.
+/// Changing the constant after launch is a hard fork.
+///
+/// Owner ruling 2026-12-15 (day-one escrow): `Some(1)` — HTLC is live
+/// from mainnet block 1.
+pub const HTLC_ACTIVATION_HEIGHT: Option<u64> = Some(1);
 
-/// [`HTLC_ACTIVATION_HEIGHT`] verdict for a height.
+/// [`HTLC_ACTIVATION_HEIGHT`] verdict for a height: `true` from the
+/// activation height on (`Some(1)` — every height >= 1 is live, so HTLC
+/// escrows work from mainnet block 1); `None` would keep every height
+/// fail-closed.
 pub fn htlc_active_at(height: u64) -> bool {
     match HTLC_ACTIVATION_HEIGHT {
         None => false,

@@ -802,9 +802,9 @@ impl StateV03 {
         miner: &[u8; 33],
     ) -> Result<(), String> {
         // governance-activation gate + lifecycle tick, both reading the
-        // shipped (None)
-        // activation constant. The `_with` variant is the TEST
-        // SEAM: judgment-for-judgment identical while the constant is None.
+        // shipped activation constants (gov: `None`; htlc: `Some(1)`).
+        // The `_with` variant is the TEST SEAM: judgment-for-judgment
+        // identical to the production entry.
         self.apply_tx_with_verdicts(h, t, base_fee, miner, gov_active_at(h), htlc_active_at(h))
     }
 
@@ -826,10 +826,12 @@ impl StateV03 {
     }
 
     /// [`Self::apply_tx_with_gov_verdict`] with BOTH activation verdicts
-    /// INJECTED — the htlc twin of the verdict-injected seam: the positive HTLC path never
-    /// executes against the shipped (`None`) constant, and launch day must
-    /// not be its first run. `htlc_active = false` refuses with the exact
-    /// production text (same discipline as the gov seam — not a relaxation).
+    /// INJECTED — the htlc twin of the verdict-injected seam: the
+    /// positive HTLC path now runs against the shipped constant from the
+    /// activation height on (`Some(1)`), and the seam stays available so
+    /// the pre-activation refusal is still rehearsable. `htlc_active =
+    /// false` refuses with the exact production text (same discipline as
+    /// the gov seam — not a relaxation).
     fn apply_tx_with_verdicts(
         &mut self,
         h: u64,
@@ -4637,7 +4639,9 @@ mod gov_lifecycle_tests {
 
 /// HTLC: the apply face of kinds 7/8/9, exercised through the injected
 /// seam (`apply_tx_with_verdicts` with htlc_active=true); the shipped-
-/// constant gate is pinned separately. Apply performs no signature checks
+/// constant gate is pinned separately. Since the shipped constant
+/// activates at height 1, the positive path also runs against the
+/// production entry (`apply_tx`). Apply performs no signature checks
 /// (the caller verifies), so builders here carry registry entries and zero
 /// fees (base_fee=0 -> base_charge=0 -> tip=0: money assertions stay exact).
 #[cfg(test)]
@@ -4977,23 +4981,44 @@ mod htlc_apply_tests {
         st.htlc_conservation_v03().unwrap();
     }
 
+    /// The shipped constant activates at height 1 (owner ruling
+    /// 2026-12-15, day-one escrow): the apply face refuses below it and
+    /// is live from it on. The fail-closed machine (admission / apply /
+    /// sweep / DOS caps / conservation) is untouched — only the gate's
+    /// verdict moves.
     #[test]
-    fn activation_gate_apply_face_is_fail_closed_none() {
+    fn activation_gate_apply_face_refuses_below_height_one_and_is_live_from_one() {
         assert_eq!(
-            HTLC_ACTIVATION_HEIGHT, None,
-            "the shipped constant stays fail-closed until the Forks table sets it"
+            HTLC_ACTIVATION_HEIGHT,
+            Some(1),
+            "the shipped constant activates htlc from mainnet block 1"
         );
         let st = htlc_state();
         let t = create(addr(1), 0, addr(2), 5, 200, 0xA9);
-        // production entry (shipped constant): refused at EVERY height
+        // h=0 (below the activation height): the production entry refuses
+        // with the exact text and leaves the state untouched
         let mut probe = st.clone();
-        let r = probe.apply_tx(10, &t, 0, &addr(9));
+        let r = probe.apply_tx(0, &t, 0, &addr(9));
         assert_eq!(
             r.unwrap_err(),
             "htlc txs are fail-closed to zero until the activation height"
         );
         assert_eq!(probe, st);
-        // injected verdict false: the exact same deterministic text
+        // h=1 (the activation height): the production entry accepts
+        let mut live = st.clone();
+        live.apply_tx(1, &t, 0, &addr(9))
+            .expect("htlc create is live at the activation height");
+        assert_eq!(live.htlc.len(), 1);
+        assert_eq!(live.htlc_created, 5);
+        live.htlc_conservation_v03().unwrap();
+        // h=2 (above the activation height): still live
+        let mut next = st.clone();
+        next.apply_tx(2, &t, 0, &addr(9))
+            .expect("htlc create is live above the activation height");
+        assert_eq!(next.htlc.len(), 1);
+        assert_eq!(next.htlc_created, 5);
+        // injected verdict false: the exact same deterministic text (the
+        // fail-closed machine is unchanged)
         let mut probe = st.clone();
         let r = probe.apply_tx_with_verdicts(10, &t, 0, &addr(9), false, false);
         assert_eq!(
