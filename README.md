@@ -1,5 +1,3 @@
-<p><strong>English</strong> · <a href="README.ar.md">العربية</a> · <a href="README.de.md">Deutsch</a> · <a href="README.el.md">Ελληνικά</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a> · <a href="README.he.md">עברית</a> · <a href="README.hr.md">Hrvatski</a> · <a href="README.id.md">Bahasa Indonesia</a> · <a href="README.it.md">Italiano</a> · <a href="README.ja.md">日本語</a> · <a href="README.ko.md">한국어</a> · <a href="README.nl.md">Nederlands</a> · <a href="README.pl.md">Polski</a> · <a href="README.pt.md">Português</a> · <a href="README.ro.md">Română</a> · <a href="README.ru.md">Русский</a> · <a href="README.sk.md">Slovenčina</a> · <a href="README.sv.md">Svenska</a> · <a href="README.tr.md">Türkçe</a> · <a href="README.zh.md">中文</a></p>
-
 # vidi-node — the node and consensus library of the VIDI chain
 
 This repository holds the two programs that make VIDI a chain: **`tnet-core`**,
@@ -137,6 +135,7 @@ Environment variables (all optional; unset = defaults):
 | `TN_EXPECT_NETWORK` | expected network id — refuse to start (fail-closed) if the chain answers with a different one |
 | `TN_VERIFY_QUIET_SECS` | verifier-endpoint read timeout in seconds (the quiet window before an endpoint is judged dead; a total per-call budget backs it up, so a slow-drip endpoint cannot hold acceptance forever) |
 | `TN_VERIFY_TOTAL_SECS` | total wall-clock budget for one verifier-endpoint verify call (default `600`) — the quiet window is the per-read face inside it; a slow-drip endpoint cannot hold acceptance beyond the total. Literal `0` budgets every call out immediately (test face) |
+| `TN_VERIFY_TOKEN` | shared verify-face token: every consult attaches it as the request's top-level `auth` field, and a face configured with the same token refuses anything else. At least 32 hex chars (16 bytes); an invalid or too-short value refuses to start. Unset = the open face, which only stays safe on loopback binds |
 | `TN_RPC_MAX_CONNS` | node RPC concurrent connection cap (default 64; gossip has its own limits) |
 | `TN_RPC_MAX_CONNS_PER_IP` | node RPC per-source-IP cap (default 16 — a NAT household with in-flight hit connections plus tip polls needs the headroom) |
 | `TN_HIT_HEARTBEAT` | presence enables the hit-heartbeat thread (verify-recompute liveness line) |
