@@ -98,6 +98,12 @@ pub enum StateLeafComp {
     /// locked amount. Appended last so the pre-HTLC leaf sequence
     /// is a strict prefix of the new one (same convention as 12-16).
     Htlc = 17,
+    /// one leaf per duty-log entry per roster address, appended after Htlc
+    /// under the strict-prefix convention: key = height LE8 || addr, value =
+    /// packed flags (bit0 = drawn for duty, bit1 = vouched). The map is
+    /// structurally empty before the stake-gate activation height, so every
+    /// pre-gate state_root is bit-identical (zero new leaves).
+    DutyLog = 18,
 }
 
 /// One live HTLC. Keyed by H in `StateV03.htlc`; H is
@@ -183,6 +189,78 @@ pub struct StateV03 {
     /// the idempotency key (one crime, one slash); the amount records the
     /// applied `vouch_slash_bps` at conviction time.
     pub slashed_vouch: BTreeMap<([u8; 33], u64), u64>,
+    /// Per-block duty rosters for the stake gate: height -> the drawn set
+    /// (this block's duty roster from [`crate::committee::select_committee`])
+    /// and the vouched subset (drawn addresses whose vouch was carried in
+    /// this block's header). Bounded: entries older than
+    /// STAKE_GATE_WINDOW_W are trimmed after each settlement. Structurally
+    /// empty before the activation height — every pre-gate state_root is
+    /// bit-identical (zero new leaves), same convention as `htlc`.
+    pub duty_log: BTreeMap<u64, DutyBlock>,
+}
+
+/// One block's duty face for the stake gate.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DutyBlock {
+    /// addresses drawn for duty at this height (deterministic roster)
+    pub drawn: std::collections::BTreeSet<[u8; 33]>,
+    /// drawn addresses whose vouch was carried in this block's header
+    pub vouched: std::collections::BTreeSet<[u8; 33]>,
+}
+
+/// The duty face a caller hands the per-block transition: the previous
+/// header hash (the duty roster's draw seed input) and the carried vouch
+/// entries as `(signer, anchor_height)` pairs — the ruled resolver output
+/// shape (the anchor height is the height whose hash the claim's anchor
+/// names, proven by the caller's K-step prev-walk / spine resolution
+/// before the call). The core does its own window arithmetic on the pairs
+/// (defense in depth: the acceptance layer's refusal is the outer gate).
+/// `NONE` = the pre-gate face: the duty branch is dead at every height
+/// while the activation constant is `None`, so the values are ignored and
+/// replay stays bit-identical.
+#[derive(Clone, Copy, Debug)]
+pub struct BlockDuty<'a> {
+    pub prev_hash: [u8; 32],
+    pub vouches: &'a [([u8; 33], u64)],
+}
+
+impl<'a> BlockDuty<'a> {
+    pub const fn none() -> Self {
+        BlockDuty {
+            prev_hash: [0u8; 32],
+            vouches: &[],
+        }
+    }
+}
+
+/// Batched claim-counting rule: the pure function of (height, roster,
+/// carried pairs) that decides who is vouched at block h. A pair counts
+/// when the claim is inside its window at this body — `1 <= h - anchor_height
+/// <= window_k` (checked arithmetic: an anchor at or after h or an
+/// overflowing distance never counts, and the claim expires at
+/// `anchor_height + window_k`) — and the signer is drawn for duty at h.
+/// The signer set deduplicates by construction (BTreeSet): one credit per
+/// signer per body no matter how many of its claims ride the segment
+/// (acceptance's duplicate-signer rule is the outer gate; this is the
+/// inner one). One implementation, shared by [`StateV03::settle_stake_share`],
+/// the replay consumers and the pins.
+pub fn duty_vouched_set(
+    h: u64,
+    window_k: u64,
+    drawn: &std::collections::BTreeSet<[u8; 33]>,
+    carried: &[([u8; 33], u64)],
+) -> std::collections::BTreeSet<[u8; 33]> {
+    carried
+        .iter()
+        .filter(|(signer, anchor)| {
+            let in_window = match h.checked_sub(*anchor) {
+                Some(d) => d >= 1 && d <= window_k,
+                None => false, // anchor at/after h: never counts
+            };
+            in_window && drawn.contains(signer)
+        })
+        .map(|(signer, _)| *signer)
+        .collect()
 }
 
 fn state_leaf(comp: StateLeafComp, key: &[u8], value: u64) -> [u8; 32] {
@@ -343,6 +421,29 @@ fn collect_state_leaves(st: &StateV03, legacy: bool) -> Vec<[u8; 32]> {
     // — every pre-HTLC state_root fixture is bit-identical (pinned by test).
     for (hh, e) in &st.htlc {
         leaves.push(state_leaf(StateLeafComp::Htlc, hh, e.amount));
+    }
+    // duty log: appended AFTER Htlc under the same strict-prefix convention.
+    // An empty duty_log mints zero leaves — every pre-gate state_root
+    // fixture stays bit-identical. Key = height LE8 || addr so entries are
+    // deterministic in (height, addr) byte order; value = packed flags
+    // (bit0 drawn, bit1 vouched) — one leaf per address per block keeps
+    // each duty face independently auditable, never a packed block leaf.
+    for (height, duty) in &st.duty_log {
+        let key = height.to_le_bytes().to_vec();
+        let mut members: std::collections::BTreeSet<[u8; 33]> = duty.drawn.clone();
+        members.extend(duty.vouched.iter().copied());
+        for addr in members {
+            let mut k = key.clone();
+            k.extend_from_slice(&addr);
+            let mut flags = 0u64;
+            if duty.drawn.contains(&addr) {
+                flags |= 1;
+            }
+            if duty.vouched.contains(&addr) {
+                flags |= 2;
+            }
+            leaves.push(state_leaf(StateLeafComp::DutyLog, &k, flags));
+        }
     }
     leaves
 }
@@ -548,6 +649,24 @@ impl StateV03 {
         base_fee: u64,
         seal_releases: &[SealRelease],
     ) -> Result<(), String> {
+        // pre-gate face: the duty branch is dead at every height while
+        // STAKE_GATE_ACTIVATION_HEIGHT is None, so this wrapper is
+        // bit-identical to the duty-aware body with an empty duty face.
+        // Post-activation callers (node acceptance, index replay) must move
+        // to advance_block_v03_duty and hand the real prev_hash + vouch
+        // signers.
+        self.advance_block_v03_duty(h, miner, txs, base_fee, seal_releases, &BlockDuty::none())
+    }
+
+    pub fn advance_block_v03_duty(
+        &mut self,
+        h: u64,
+        miner: [u8; 33],
+        txs: &[crate::v03::TxV03],
+        base_fee: u64,
+        seal_releases: &[SealRelease],
+        duty: &BlockDuty,
+    ) -> Result<(), String> {
         // governance lifecycle tick — effectuate-due scheduled
         // entries, then finalize-due proposals — runs at the START of the
         // shared per-block transition, BEFORE this block's txs, so replay,
@@ -718,37 +837,188 @@ impl StateV03 {
             .coinbase_stake_total
             .checked_add(coinbase_stake)
             .ok_or_else(|| "coinbase_stake_total overflow".to_string())?;
-        let total_locked: u64 = self.locked.values().sum();
-        let mut paid = 0u64;
-        if total_locked > 0 {
-            let mut distributed: BTreeMap<[u8; 33], u64> = BTreeMap::new();
-            for (addr, amt) in &self.locked {
-                let share =
-                    ((coinbase_stake as u128) * (*amt as u128) / (total_locked as u128)) as u64;
-                if share > 0 {
-                    let cur = distributed.entry(*addr).or_insert(0);
+        let gate_on = crate::v03::stake_gate_active_at(h);
+        if gate_on {
+            // Stake-gate settlement (post-activation): duty rosters are
+            // recorded, compliance is counted over the trailing window and
+            // only duty-eligible, compliant stakers earn — everything else
+            // BURNS (never the pool accumulator). See settle_stake_share.
+            self.settle_stake_share(
+                h,
+                coinbase_stake,
+                duty.prev_hash,
+                duty.vouches,
+                crate::v03::STAKE_GATE_ACTIVATION_HEIGHT,
+            )?;
+        } else {
+            let total_locked: u64 = self.locked.values().sum();
+            let mut paid = 0u64;
+            if total_locked > 0 {
+                let mut distributed: BTreeMap<[u8; 33], u64> = BTreeMap::new();
+                for (addr, amt) in &self.locked {
+                    let share =
+                        ((coinbase_stake as u128) * (*amt as u128) / (total_locked as u128)) as u64;
+                    if share > 0 {
+                        let cur = distributed.entry(*addr).or_insert(0);
+                        *cur = cur
+                            .checked_add(share)
+                            .ok_or_else(|| "stake share overflow (distributed)".to_string())?;
+                        paid = paid
+                            .checked_add(share)
+                            .ok_or_else(|| "stake share overflow (paid)".to_string())?;
+                    }
+                }
+                for (addr, share) in distributed {
+                    let cur = self.balances.entry(addr).or_insert(0);
                     *cur = cur
                         .checked_add(share)
-                        .ok_or_else(|| "stake share overflow (distributed)".to_string())?;
-                    paid = paid
-                        .checked_add(share)
-                        .ok_or_else(|| "stake share overflow (paid)".to_string())?;
+                        .ok_or_else(|| "balance overflow (stake share)".to_string())?;
                 }
             }
-            for (addr, share) in distributed {
-                let cur = self.balances.entry(addr).or_insert(0);
-                *cur = cur
-                    .checked_add(share)
-                    .ok_or_else(|| "balance overflow (stake share)".to_string())?;
-            }
+            let carry = coinbase_stake.saturating_sub(paid);
+            self.pool = self
+                .pool
+                .checked_add(carry)
+                .ok_or_else(|| "pool carry overflow".to_string())?;
         }
-        let carry = coinbase_stake.saturating_sub(paid);
-        self.pool = self
-            .pool
-            .checked_add(carry)
-            .ok_or_else(|| "pool carry overflow".to_string())?;
         // tips are miner income outside the 350 share — now credited inside
         // apply_tx's projection; nothing accumulates here.
+        Ok(())
+    }
+
+    /// Stake-gate settlement core (post-activation only; the caller gates on
+    /// `stake_gate_active`). Sequence at block h:
+    ///
+    /// 1. roster: the eligible locked table (amount >= min_stake) is drawn
+    ///    by [`crate::committee::select_committee`] — deterministic,
+    ///    stake-weighted, integer; roster size = min(MAX_VOUCHES, eligible).
+    ///    The draw runs on the post-tx locked table (txs applied earlier in
+    ///    the transition), so every replay of block h draws the same roster.
+    /// 2. record: (drawn, vouched∩drawn) enters `duty_log` at h — this
+    ///    block's carried vouches credit THIS block's duty.
+    /// 3. compliance: over the trailing window (the last W entries
+    ///    including h): an address with drawn D > 0 must hold
+    ///    vouched * NUM >= D * DEN; D == 0 passes (grace — never sampled).
+    /// 4. split: pro-rata over the eligible AND compliant locked table;
+    ///    floor leftovers and every ineligible/non-compliant slice BURN
+    ///    (`paid + burned == budget`, exact conservation — the pool
+    ///    accumulator is untouched by the gate).
+    /// 5. trim: duty_log entries below h - W + 1 leave the window and the
+    ///    map (bounded state).
+    fn settle_stake_share(
+        &mut self,
+        h: u64,
+        budget: u64,
+        prev_hash: [u8; 32],
+        carried: &[([u8; 33], u64)],
+        activation: Option<u64>,
+    ) -> Result<(), String> {
+        let min_stake = crate::v03::STAKE_GATE_MIN_STAKE;
+        let window = crate::v03::STAKE_GATE_WINDOW_W;
+        // 1) eligible table + roster (post-tx locked table; deterministic)
+        let eligible: Vec<([u8; 33], u64)> = self
+            .locked
+            .iter()
+            .filter(|(_, &amt)| amt >= min_stake)
+            .map(|(a, &amt)| (*a, amt))
+            .collect();
+        let roster = crate::committee::select_committee(
+            &self.locked,
+            &prev_hash,
+            h,
+            crate::v03::stake_gate_roster_size(eligible.len()),
+            min_stake,
+        )?;
+        // 2) record this block's duty face: carried vouch entries in block h
+        //    credit block h's duty through the window arithmetic of
+        //    [`duty_vouched_set`] — a claim counts in each body of its
+        //    window (`1 <= h - anchor <= vouch_window_at(h)`, expiry at
+        //    anchor + K), deduped per signer. Signers outside the roster
+        //    are not duty faces — they neither help nor hurt compliance.
+        let drawn: std::collections::BTreeSet<[u8; 33]> = roster.iter().copied().collect();
+        let vouched: std::collections::BTreeSet<[u8; 33]> = duty_vouched_set(
+            h,
+            crate::v03::vouch_window_at(h),
+            &drawn,
+            carried,
+        );
+        self.duty_log.insert(
+            h,
+            DutyBlock {
+                drawn: drawn.clone(),
+                vouched,
+            },
+        );
+        // 3+4) compliance over the trailing window INCLUDING h, then the
+        // gated split. The parameterized activation keeps the core
+        // testable (gov_active_from convention); `gate_on` is true here by
+        // the caller's own gate.
+        let gate_on = crate::v03::stake_gate_active_from(activation, h);
+        debug_assert!(gate_on);
+        let mut paid = 0u64;
+        {
+            let compliant: std::collections::BTreeSet<[u8; 33]> = eligible
+                .iter()
+                .filter(|(addr, _)| {
+                    let (mut d, mut v) = (0u64, 0u64);
+                    for (_, duty) in self
+                        .duty_log
+                        .range(h.saturating_sub(window - 1)..=h)
+                    {
+                        if duty.drawn.contains(addr) {
+                            d += 1;
+                            if duty.vouched.contains(addr) {
+                                v += 1;
+                            }
+                        }
+                    }
+                    // D == 0: never sampled in the window — grace, earns.
+                    // D > 0: at least DEN of every NUM drawn duties met.
+                    d == 0 || v * crate::v03::STAKE_GATE_NUM >= d * crate::v03::STAKE_GATE_DEN_QUAL
+                })
+                .map(|(addr, _)| *addr)
+                .collect();
+            let base: u128 = eligible
+                .iter()
+                .filter(|(addr, _)| compliant.contains(addr))
+                .map(|(_, amt)| *amt as u128)
+                .sum();
+            if base > 0 {
+                let mut distributed: BTreeMap<[u8; 33], u64> = BTreeMap::new();
+                for (addr, amt) in &eligible {
+                    if !compliant.contains(addr) {
+                        continue;
+                    }
+                    let share = ((budget as u128) * (*amt as u128) / base) as u64;
+                    if share > 0 {
+                        let cur = distributed.entry(*addr).or_insert(0);
+                        *cur = cur
+                            .checked_add(share)
+                            .ok_or_else(|| "stake share overflow (gated distributed)".to_string())?;
+                        paid = paid
+                            .checked_add(share)
+                            .ok_or_else(|| "stake share overflow (gated paid)".to_string())?;
+                    }
+                }
+                for (addr, share) in distributed {
+                    let cur = self.balances.entry(addr).or_insert(0);
+                    *cur = cur
+                        .checked_add(share)
+                        .ok_or_else(|| "balance overflow (gated stake share)".to_string())?;
+                }
+            }
+        }
+        // every atom of the budget that did not land in a compliant
+        // balance BURNS: floor leftovers, ineligible slices, missed-duty
+        // slices. `paid + burned == budget` is exact by construction.
+        let gate_burn = budget.saturating_sub(paid);
+        self.burned = self
+            .burned
+            .checked_add(gate_burn)
+            .ok_or_else(|| "stake-gate burn overflow".to_string())?;
+        // 5) trim: the window is the last W entries; anything older leaves
+        let keep_from = h.saturating_sub(window - 1);
+        self.duty_log.retain(|&hh, _| hh >= keep_from);
         Ok(())
     }
 
@@ -3941,12 +4211,16 @@ mod gov_lifecycle_tests {
         let mut va = VouchV03 {
             signer,
             block_hash: header_hash_v03(&ha).expect("hash a"),
+            work_nonce: [0u8; 32],
+            work_logits: [0u8; 32],
             sig: Vec::new(),
         };
         crate::v03::sign_vouch(&sk, &pk, &mut va).expect("sign a");
         let mut vb = VouchV03 {
             signer,
             block_hash: header_hash_v03(&hb).expect("hash b"),
+            work_nonce: [0u8; 32],
+            work_logits: [0u8; 32],
             sig: Vec::new(),
         };
         crate::v03::sign_vouch(&sk, &pk, &mut vb).expect("sign b");
@@ -4163,6 +4437,8 @@ mod gov_lifecycle_tests {
             let mut vb = VouchV03 {
                 signer: addr_bytes_of_pk(&pk3b),
                 block_hash: vouch_b.block_hash,
+                work_nonce: [0u8; 32],
+                work_logits: [0u8; 32],
                 sig: Vec::new(),
             };
             crate::v03::sign_vouch(&sk3, &pk3b, &mut vb).expect("re-sign");
@@ -4338,6 +4614,38 @@ mod gov_lifecycle_tests {
     /// way (proven: empty production advances never finalize the open
     /// proposal), and the whole run replays with byte-identical per-height
     /// state roots.
+
+    /// Advance with a COMPLIANT duty face: every currently-locked address is
+    /// drawn (roster k >= eligible) and signs, so the gate pays pro-rata
+    /// exactly like the pre-gate split. Fixtures for governance semantics —
+    /// not gate semantics — ride this so their balance math stays
+    /// height-independent whatever the gate constant ships (None today,
+    /// any future `Some(a)` then).
+    fn advance_compliant(
+        st: &mut StateV03,
+        h: u64,
+        miner: [u8; 33],
+        txs: &[crate::v03::TxV03],
+        base_fee: u64,
+    ) -> Result<(), String> {
+        // carried pairs anchored at h-1: d=1, inside every window shape
+        let pairs: Vec<([u8; 33], u64)> = st
+            .locked
+            .keys()
+            .copied()
+            .map(|a| (a, h.saturating_sub(1)))
+            .collect();
+        let prev = [ (h as u8); 32 ];
+        st.advance_block_v03_duty(
+            h,
+            miner,
+            txs,
+            base_fee,
+            &[],
+            &BlockDuty { prev_hash: prev, vouches: &pairs },
+        )
+    }
+
     #[test]
     fn gov_lifecycle_full_pass_real_signed() {
         const PROPOSE_H: u64 = 100;
@@ -4348,19 +4656,22 @@ mod gov_lifecycle_tests {
         fn run_pass(miner: [u8; 33], roots: &mut Vec<[u8; 32]>) -> StateV03 {
             let mut st = StateV03::default();
             let (proposer, sk_p) = real_key(0xE1, &mut st, GOV_PROPOSAL_DEPOSIT * 10);
-            let (a, sk_a) = real_key(0xE2, &mut st, 100_000);
-            let (b, sk_b) = real_key(0xE3, &mut st, 100_000);
+            // locks sit far above STAKE_GATE_MIN_STAKE and sum to 5e9, a
+            // divisor of the constant 15e9 post-gate stake share, so
+            // advance_compliant pays exact pro-rata with zero gate burn
+            let (a, sk_a) = real_key(0xE2, &mut st, 10_000_000_000);
+            let (b, sk_b) = real_key(0xE3, &mut st, 10_000_000_000);
             let pk = |st: &StateV03, w: &[u8; 33]| st.pubkeys[w].clone();
 
             // h=50: the voters stake BEFORE the proposal exists — the vote
             // eligibility rule requires locked_since <= proposed_at (the
             // anti-flash-stake rule), so the locks come first
-            let lock_a = signed_real(&sk_a, &pk(&st, &a), unsigned_lock(a, 0, 500));
-            let lock_b = signed_real(&sk_b, &pk(&st, &b), unsigned_lock(b, 0, 400));
-            st.advance_block_v03(50, miner, &[lock_a, lock_b], 0, &[])
+            let lock_a = signed_real(&sk_a, &pk(&st, &a), unsigned_lock(a, 0, 3_000_000_000));
+            let lock_b = signed_real(&sk_b, &pk(&st, &b), unsigned_lock(b, 0, 2_000_000_000));
+            advance_compliant(&mut st, 50, miner, &[lock_a, lock_b], 0)
                 .expect("production advance with real-signed locks");
-            assert_eq!(st.locked[&a], 500);
-            assert_eq!(st.locked[&b], 400);
+            assert_eq!(st.locked[&a], 3_000_000_000);
+            assert_eq!(st.locked[&b], 2_000_000_000);
             assert_eq!(st.locked_since[&a], 50);
             roots.push(state_root_v03(&st));
 
@@ -4394,7 +4705,7 @@ mod gov_lifecycle_tests {
             // false at every height, so the open proposal must survive
             // every production advance untouched
             for h in (PROPOSE_H + 3)..FINALIZE_H {
-                st.advance_block_v03(h, miner, &[], 0, &[])
+                advance_compliant(&mut st, h, miner, &[], 0)
                     .expect("empty production advance");
                 roots.push(state_root_v03(&st));
             }
@@ -4405,7 +4716,8 @@ mod gov_lifecycle_tests {
             );
 
             // finalize at proposed_at + window + 1: CURRENT locked weights
-            // settle it (yes 500 > no 400, participation 900 >= 900/3)
+            // settle it (yes 3_000_000_000 > no 2_000_000_000, participation
+            // 5_000_000_000 >= 5_000_000_000/3)
             step_active(&mut st, FINALIZE_H, &[]);
             assert!(st.proposals.is_empty(), "finalized");
             assert_eq!(
@@ -4419,12 +4731,12 @@ mod gov_lifecycle_tests {
                 "deposit refunded on pass"
             );
             assert_eq!(st.burned, 0, "nothing burned on pass");
-            assert_eq!(st.locked[&a], 500, "voter stake untouched by the lifecycle");
+            assert_eq!(st.locked[&a], 3_000_000_000, "voter stake untouched by the lifecycle");
             roots.push(state_root_v03(&st));
 
             // timelock wait on the production face
             for h in (FINALIZE_H + 1)..EFFECT_H {
-                st.advance_block_v03(h, miner, &[], 0, &[])
+                advance_compliant(&mut st, h, miner, &[], 0)
                     .expect("timelock advance");
                 roots.push(state_root_v03(&st));
             }
@@ -4471,21 +4783,24 @@ mod gov_lifecycle_tests {
         const FINALIZE_H: u64 = PROPOSE_H + GOV_VOTE_WINDOW_BLOCKS + 1;
         let mut st = StateV03::default();
         let (proposer, sk_p) = real_key(0xE4, &mut st, GOV_PROPOSAL_DEPOSIT * 10);
-        let (a, sk_a) = real_key(0xE5, &mut st, 100_000); // no 500, stands
-        let (b, sk_b) = real_key(0xE6, &mut st, 100_000); // yes 400, stands
-        let (c, sk_c) = real_key(0xE7, &mut st, 100_000); // yes 500, DUMPS
+        // locks sit far above STAKE_GATE_MIN_STAKE; a+c lock the same amount
+        // and a+b sums to 5e9, a divisor of the constant 15e9 post-gate
+        // stake share, so the gated wait burns nothing beyond the deposit
+        let (a, sk_a) = real_key(0xE5, &mut st, 10_000_000_000); // no 3_000_000_000, stands
+        let (b, sk_b) = real_key(0xE6, &mut st, 10_000_000_000); // yes 2_000_000_000, stands
+        let (c, sk_c) = real_key(0xE7, &mut st, 10_000_000_000); // yes 3_000_000_000, DUMPS
         let pk = |st: &StateV03, w: &[u8; 33]| st.pubkeys[w].clone();
 
         // h=50: the voters stake BEFORE the proposal (locked_since must
         // predate proposed_at — the anti-flash-stake rule)
         let locks = [
-            signed_real(&sk_a, &pk(&st, &a), unsigned_lock(a, 0, 500)),
-            signed_real(&sk_b, &pk(&st, &b), unsigned_lock(b, 0, 400)),
-            signed_real(&sk_c, &pk(&st, &c), unsigned_lock(c, 0, 500)),
+            signed_real(&sk_a, &pk(&st, &a), unsigned_lock(a, 0, 3_000_000_000)),
+            signed_real(&sk_b, &pk(&st, &b), unsigned_lock(b, 0, 2_000_000_000)),
+            signed_real(&sk_c, &pk(&st, &c), unsigned_lock(c, 0, 3_000_000_000)),
         ];
         st.advance_block_v03(50, miner, &locks, 0, &[])
             .expect("real-signed locks");
-        assert_eq!(st.locked[&c], 500);
+        assert_eq!(st.locked[&c], 3_000_000_000);
         assert_eq!(st.locked_since[&c], 50);
 
         // h=100: real-signed PROPOSE
@@ -4505,11 +4820,11 @@ mod gov_lifecycle_tests {
         ];
         step_active(&mut st, PROPOSE_H + 2, &votes);
         assert_eq!(st.proposals[&id].voters.len(), 3);
-        // vote-time weights: yes 900 > no 500 — this passes as voted
+        // vote-time weights: yes 5_000_000_000 > no 3_000_000_000 — this passes as voted
 
         // c dumps the WHOLE stake after voting (production face, real sig)
-        let dump = signed_real(&sk_c, &pk(&st, &c), unsigned_unlock(c, 2, 500));
-        st.advance_block_v03(130, miner, &[dump], 0, &[]).expect("unlock");
+        let dump = signed_real(&sk_c, &pk(&st, &c), unsigned_unlock(c, 2, 3_000_000_000));
+        advance_compliant(&mut st, 130, miner, &[dump], 0).expect("unlock");
         assert_eq!(
             st.locked[&c], 0,
             "locked amount dropped to zero at unlock request (the entry stays)"
@@ -4521,7 +4836,7 @@ mod gov_lifecycle_tests {
         );
 
         for h in 131..FINALIZE_H {
-            st.advance_block_v03(h, miner, &[], 0, &[]).expect("wait");
+            advance_compliant(&mut st, h, miner, &[], 0).expect("wait");
         }
         // the matured unlock (130 + MATURITY) was claimed by the production
         // face along the way — `unlocking` is drained. (Production advance
@@ -4535,12 +4850,12 @@ mod gov_lifecycle_tests {
         );
         assert_eq!(st.locked[&c], 0);
 
-        // settle-time weights: yes 400 < no 500 — the would-pass proposal fails
+        // settle-time weights: yes 2_000_000_000 < no 3_000_000_000 — the would-pass proposal fails
         step_active(&mut st, FINALIZE_H, &[]);
         assert!(st.proposals.is_empty(), "finalized");
         assert!(
             st.scheduled.is_empty(),
-            "vote-time pass (900>500) flipped to settle-time fail (400<500)"
+            "vote-time pass (5_000_000_000>3_000_000_000) flipped to settle-time fail (2_000_000_000<3_000_000_000)"
         );
         assert_eq!(
             st.burned,
@@ -4574,12 +4889,27 @@ mod gov_lifecycle_tests {
         step_active(&mut st, PROPOSE_H, &[propose]);
         assert_eq!(st.balances[&proposer], GOV_PROPOSAL_DEPOSIT * 9);
         for h in (PROPOSE_H + 1)..FINALIZE_H {
-            st.advance_block_v03(h, miner, &[], 0, &[]).expect("wait");
+            advance_compliant(&mut st, h, miner, &[], 0).expect("wait");
         }
         step_active(&mut st, FINALIZE_H, &[]);
         assert!(st.proposals.is_empty(), "finalized");
         assert!(st.scheduled.is_empty(), "a failed change schedules nothing");
-        assert_eq!(st.burned, GOV_PROPOSAL_DEPOSIT, "deposit burned");
+        // the stake gate joins the deposit burn only while it ships active:
+        // read the shipped constant instead of assuming an activation, so the
+        // assertion is exact in the pre-activation world (None: deposit only)
+        // and in any future re-activation world (Some(a): deposit plus the
+        // full 30% share of every gated wait block — empty locked table burns)
+        let gate_burn = match crate::v03::STAKE_GATE_ACTIVATION_HEIGHT {
+            Some(gate_h) if FINALIZE_H > gate_h => {
+                (FINALIZE_H - gate_h) * crate::v03::coinbase_for(FINALIZE_H).1
+            }
+            _ => 0,
+        };
+        assert_eq!(
+            st.burned,
+            GOV_PROPOSAL_DEPOSIT + gate_burn,
+            "deposit burned, plus the full stake share of every gated wait block"
+        );
         assert_eq!(
             st.balances[&proposer],
             GOV_PROPOSAL_DEPOSIT * 9,
@@ -5039,5 +5369,269 @@ mod htlc_apply_tests {
         // one entry moves the root
         apply_ok(&mut st, 10, &create(addr(1), 0, addr(2), 5, 200, 0x77));
         assert_ne!(state_root_v03(&st), base_root);
+    }
+}
+
+#[cfg(test)]
+mod stake_gate_tests {
+    use super::*;
+    use crate::v03::{
+        stake_gate_active_from, stake_gate_roster_size, STAKE_GATE_MIN_STAKE,
+        STAKE_GATE_WINDOW_W, MAX_VOUCHES,
+    };
+
+    const A: u64 = 100; // test activation height
+    const BUDGET: u64 = 15_000_000_000; // the 30% share (test budget)
+
+    fn addr(tag: u8) -> [u8; 33] {
+        let mut a = [0u8; 33];
+        a[0] = 0x01;
+        a[1] = tag;
+        a
+    }
+
+    fn h32(tag: u8) -> [u8; 32] {
+        [tag; 32]
+    }
+
+    fn gate_state(stakes: &[(u8, u64)]) -> StateV03 {
+        let mut st = StateV03::default();
+        for (tag, amt) in stakes {
+            st.locked.insert(addr(*tag), *amt);
+        }
+        st
+    }
+
+    fn settle(st: &mut StateV03, h: u64, signers: &[[u8; 33]]) {
+        let pairs: Vec<([u8; 33], u64)> = signers.iter().map(|a| (*a, h - 1)).collect();
+        st.settle_stake_share(h, BUDGET, h32(1), &pairs, Some(A))
+            .unwrap();
+    }
+
+    #[test]
+    fn activation_branches() {
+        assert!(!stake_gate_active_from(None, 0));
+        assert!(!stake_gate_active_from(None, u64::MAX));
+        assert!(!stake_gate_active_from(Some(100), 99));
+        assert!(stake_gate_active_from(Some(100), 100));
+    }
+
+    #[test]
+    fn roster_size_caps_at_vouch_face() {
+        assert_eq!(stake_gate_roster_size(0), 0);
+        assert_eq!(stake_gate_roster_size(5), 5);
+        assert_eq!(stake_gate_roster_size(10_000), MAX_VOUCHES);
+    }
+
+    /// Window-arithmetic edges of the batched counting rule, all four
+    /// boundaries: d=0 (anchor at the carrying height) and d=K+1 (expired)
+    /// never count; d=1 and d=K count; a future anchor never counts; a
+    /// claim carried in every body of its window earns exactly K credits
+    /// (one per body), and the K+1st body earns none. Dedupe: two pairs of
+    /// the same signer (two live claims) still credit one vote in a body.
+    #[test]
+    fn duty_window_edges_are_anchor_relative() {
+        let k = crate::v03::VOUCH_BATCH_K;
+        let drawn: std::collections::BTreeSet<[u8; 33]> = [addr(1), addr(2)]
+            .into_iter()
+            .collect();
+        let h = A + 50;
+        // d = 0: the anchor IS this block — not a carried claim yet
+        assert!(duty_vouched_set(h, k, &drawn, &[(addr(1), h)]).is_empty());
+        // future anchor: never counts (checked_sub underflow)
+        assert!(duty_vouched_set(h, k, &drawn, &[(addr(1), h + 1)]).is_empty());
+        // d = 1 and d = K: the closed window counts at both ends
+        assert_eq!(
+            duty_vouched_set(h, k, &drawn, &[(addr(1), h - 1)])
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![addr(1)]
+        );
+        assert_eq!(
+            duty_vouched_set(h, k, &drawn, &[(addr(1), h - k)])
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![addr(1)]
+        );
+        // d = K + 1: expired — the claim left its window
+        assert!(duty_vouched_set(h, k, &drawn, &[(addr(1), h - k - 1)]).is_empty());
+        // one claim across the whole window: exactly K bodies credit it
+        let mut credits = 0u64;
+        for hh in (h - k + 1)..=h {
+            if !duty_vouched_set(hh, k, &drawn, &[(addr(1), h - k)])
+                .is_empty()
+            {
+                credits += 1;
+            }
+        }
+        assert_eq!(credits, k, "a claim counts in each body of its window");
+        // window overflow: the K+1st body does not credit it
+        assert!(duty_vouched_set(h + 1, k, &drawn, &[(addr(1), h - k)]).is_empty());
+        // per-body dedupe: two live claims of one signer, one vote
+        assert_eq!(
+            duty_vouched_set(
+                h,
+                k,
+                &drawn,
+                &[(addr(1), h - 1), (addr(1), h - 2)],
+            )
+            .len(),
+            1
+        );
+        // drawn gate: a carried signer outside the roster is no duty face
+        assert!(duty_vouched_set(h, k, &drawn, &[(addr(9), h - 1)]).is_empty());
+    }
+
+    /// The shipped-None replay bit-identity under the pairs interface: with
+    /// the activation gate at its shipped `None`, a duty face carrying
+    /// (signer, anchor) pairs must leave the state bit-identical to the
+    /// legacy wrapper that never saw it — the duty branch is dead at every
+    /// height, the pairs are never consumed, and no duty_log leaf exists.
+    /// This pins the struct-shape change itself (the old pin proved the
+    /// branch dead; this one proves the new interface did not wake it).
+    #[test]
+    fn shipped_none_pairs_face_is_bit_identical_to_the_legacy_replay() {
+        let mut s1 = gate_state(&[(1, 10 * STAKE_GATE_MIN_STAKE)]);
+        let mut s2 = s1.clone();
+        let pairs = vec![(addr(1), 1), (addr(2), 2), (addr(9), 0)];
+        s1.advance_block_v03_duty(
+            7,
+            addr(9),
+            &[],
+            0,
+            &[],
+            &BlockDuty {
+                prev_hash: h32(7),
+                vouches: &pairs,
+            },
+        )
+        .unwrap();
+        s2.advance_block_v03(7, addr(9), &[], 0, &[]).unwrap();
+        assert_eq!(
+            state_root_v03(&s1),
+            state_root_v03(&s2),
+            "shipped-None: the pairs duty face is inert bit-for-bit"
+        );
+        assert_eq!(s1.pool, s2.pool);
+        assert_eq!(s1.balances, s2.balances);
+        assert!(s1.duty_log.is_empty());
+        assert_eq!(s1.burned, s2.burned);
+    }
+
+    #[test]
+    fn compliant_lone_staker_earns_full_budget() {
+        let a = addr(1);
+        let mut st = gate_state(&[(1, 10 * STAKE_GATE_MIN_STAKE)]);
+        for h in A..A + 5 {
+            settle(&mut st, h, &[a]);
+            let want = BUDGET * (h - A + 1);
+            assert_eq!(st.balances.get(&a), Some(&want), "h={h}");
+        }
+        // a lone always-compliant staker leaves nothing on the table
+        assert_eq!(st.burned, 0);
+        // the duty log stays window-bounded
+        assert!((st.duty_log.len() as u64) <= STAKE_GATE_WINDOW_W);
+    }
+
+    #[test]
+    fn missed_duty_burns_after_threshold() {
+        let a = addr(1);
+        let mut st = gate_state(&[(1, 10 * STAKE_GATE_MIN_STAKE)]);
+        // vouch exactly once, then go silent: d grows past the 3-in-4 line
+        settle(&mut st, A, &[a]);
+        assert_eq!(st.balances.get(&a), Some(&BUDGET));
+        for h in A + 1..A + STAKE_GATE_WINDOW_W {
+            settle(&mut st, h, &[]);
+        }
+        // silence never earns again; every silent block's slice burned
+        assert_eq!(st.balances.get(&a), Some(&BUDGET));
+        assert_eq!(st.burned, BUDGET * (STAKE_GATE_WINDOW_W - 1));
+    }
+
+    #[test]
+    fn dust_stake_is_ineligible_and_burns() {
+        let big = addr(1);
+        let dust = addr(2);
+        let mut st = gate_state(&[(1, 10 * STAKE_GATE_MIN_STAKE), (2, STAKE_GATE_MIN_STAKE / 2)]);
+        settle(&mut st, A, &[big]);
+        // roster = the eligible table only; the dust slice burns whole
+        assert_eq!(st.balances.get(&big), Some(&BUDGET));
+        assert_eq!(st.balances.get(&dust), None);
+        assert_eq!(st.burned, 0); // single-staker base takes the budget exactly
+    }
+
+    #[test]
+    fn non_compliant_slice_burns_not_carries() {
+        let a = addr(1);
+        let b = addr(2);
+        let mut st = gate_state(&[(1, 10 * STAKE_GATE_MIN_STAKE), (2, 10 * STAKE_GATE_MIN_STAKE)]);
+        // both drawn every block (roster = whole table); only `a` vouches
+        settle(&mut st, A, &[a]);
+        // base = a's locked alone -> a takes the budget, b's slice burns
+        assert_eq!(st.balances.get(&a), Some(&BUDGET));
+        assert_eq!(st.balances.get(&b), None);
+        assert_eq!(st.burned, 0); // exact: a's share consumed the whole budget
+        // and b stays unpaid while silent
+        settle(&mut st, A + 1, &[a]);
+        assert_eq!(st.balances.get(&b), None);
+    }
+
+    #[test]
+    fn duty_log_window_trim() {
+        let a = addr(1);
+        let mut st = gate_state(&[(1, 10 * STAKE_GATE_MIN_STAKE)]);
+        for h in A..A + STAKE_GATE_WINDOW_W + 7 {
+            settle(&mut st, h, &[a]);
+        }
+        assert_eq!(st.duty_log.len() as u64, STAKE_GATE_WINDOW_W);
+        assert_eq!(*st.duty_log.keys().next().unwrap(), A + 7);
+    }
+
+    #[test]
+    fn pre_activation_duty_face_is_inert() {
+        let mut s1 = gate_state(&[(1, 10 * STAKE_GATE_MIN_STAKE)]);
+        let mut s2 = s1.clone();
+        // below the (test) activation: a duty face must change nothing
+        s1.advance_block_v03_duty(
+            1,
+            addr(9),
+            &[],
+            0,
+            &[],
+            &BlockDuty {
+                prev_hash: h32(1),
+                vouches: &[(addr(1), 0)],
+            },
+        )
+        .unwrap();
+        s2.advance_block_v03(1, addr(9), &[], 0, &[]).unwrap();
+        assert_eq!(state_root_v03(&s1), state_root_v03(&s2));
+        assert_eq!(s1.pool, s2.pool);
+        assert_eq!(s1.balances, s2.balances);
+        assert!(s1.duty_log.is_empty());
+    }
+
+    #[test]
+    fn budget_conservation_exact_under_mixed_compliance() {
+        let a = addr(1);
+        let b = addr(2);
+        let c = addr(3);
+        // a vouches always; b vouches never; c is dust
+        let mut st =
+            gate_state(&[(1, 10 * STAKE_GATE_MIN_STAKE), (2, 10 * STAKE_GATE_MIN_STAKE), (3, STAKE_GATE_MIN_STAKE / 4)]);
+        let mut total_paid = 0u64;
+        for h in A..A + 10 {
+            let before = st.balances.get(&a).copied().unwrap_or(0);
+            settle(&mut st, h, &[a]);
+            total_paid += st.balances.get(&a).copied().unwrap_or(0) - before;
+        }
+        // base = a's locked only (b non-compliant, c ineligible) -> a takes
+        // the budget exactly every block; everything else burned
+        assert_eq!(total_paid, BUDGET * 10);
+        assert_eq!(st.balances.get(&b), None);
+        assert_eq!(st.balances.get(&c), None);
+        assert_eq!(st.burned + total_paid, BUDGET * 10);
     }
 }

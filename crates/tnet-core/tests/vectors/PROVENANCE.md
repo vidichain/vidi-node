@@ -32,6 +32,18 @@ lock/unlock/gov/vouch); locally synthesized rows would be labeled
 ENCODER truth, never historical blocks, and this file gains a matching
 section the day that happens.
 
+## 2026-12-18: vouch wire grew the work claim (rows synth-gov-ch-48 / synth-vouch-49)
+
+The vouch face gained `work_nonce`+`work_logits` (64 B; face 4692 → 4756 B) as a
+pre-activation change, so the two rows embedding vouch faces now pin the OLD
+layout. They were NOT re-synthesized the same day: a faithful rebake requires a
+testnet-identity build (CHAIN_ID is compile-time; fresh synthesis under the
+mainnet tree would trip the no-mix assert against the 9 real rows), and both
+rows are inert under the current tree anyway — every row refuses at the chain-id
+gate, matrix stays 0 checked / 14 refused. Re-synthesis is scheduled with the
+conformance sweep before vouch activation; until then the stale rows pin the
+historical encoder, clearly dated here and in the TSV header.
+
 ## Row inventory (14 rows as of 2026-12-02)
 
 `empty-first`(h1), `checkpoint-50`(h50), `seal-bearing-80`(h80),

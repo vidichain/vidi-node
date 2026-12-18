@@ -5,12 +5,16 @@
 // compliance with the License.
 //! Committee SELECTION for the vouch confidence policy — a PURE function with no node types.
 //!
-//! **This is a CLIENT/RELAY confidence strategy, not a consensus rule.** The
-//! consensus layer only ever reads `check_vouch_set` (signature, registry,
-//! window — v03.rs); nothing here gates a block, an RPC, or a template. A
-//! wallet or relay uses `select_committee` to decide WHICH staked addresses'
-//! vouches it counts toward its own k-of-confidence view; the parameters
-//! (k, min_stake) are policy dials, never consensus rejection rules.
+//! **Two consumers, one implementation.** (1) The CLIENT/RELAY confidence
+//! strategy: a wallet or relay uses `select_committee` to decide WHICH
+//! staked addresses' vouches it counts toward its own k-of-confidence view;
+//! the parameters (k, min_stake) are policy dials, never consensus
+//! rejection rules. (2) From the stake-gate activation height
+//! (2026-12-17 ruling: staking work requirement) the SAME draw is the
+//! consensus duty scheduler — the per-block duty roster the 30% stake
+//! share's compliance gate counts against (state_v03::settle_stake_share).
+//! Determinism is what makes both faces safe: same inputs, same committee,
+//! on every machine, forever.
 //!
 //! Determinism contract: same `(locked, prev_hash, height, k, min_stake)` →
 //! the same committee, on every machine, forever. All arithmetic is integer

@@ -158,6 +158,8 @@ fn vouch_rpc_is_fail_closed_while_inactive() {
     let mut v = VouchV03 {
         signer: addr_bytes_of_pk(&pk),
         block_hash: genesis_anchor().expect("genesis anchor"),
+        work_nonce: [0u8; 32],
+        work_logits: [0u8; 32],
         sig: vec![],
     };
     sign_vouch(&sk, &pk, &mut v).expect("vouch sign");

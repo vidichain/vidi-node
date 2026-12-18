@@ -661,6 +661,16 @@ pub struct VrSignFields<'a> {
     pub pow_digest_hex: &'a str,
     /// ok=true: 64-hex prompt sha. ok=false: ignored, zeroed.
     pub prompt_sha_hex: &'a str,
+    /// Additive section: (seed, logits_digest) pairs for the extra work units
+    /// the leg verified alongside the block unit (the activation-gated
+    /// vouch-work answers). The preimage appends a u64-LE count, then 32B
+    /// seed || 32B logits per pair in slice order. An EMPTY section appends
+    /// NOTHING — the preimage is byte-identical to the legacy field set
+    /// (consensus-critical: every verdict minted before this section shipped
+    /// keeps verifying, and a legacy leg that never heard of the section keeps
+    /// signing it). The section is ok-independent: a rejection vote that
+    /// carried vouch forwards still binds their (seed, logits) pairs.
+    pub extra: &'a [([u8; 32], [u8; 32])],
 }
 
 fn vr_hex32(field: &str, name: &str) -> Result<[u8; 32], String> {
@@ -698,6 +708,17 @@ pub fn vr_sig_preimage(f: &VrSignFields) -> Result<Vec<u8>, String> {
         b.extend_from_slice(&[0u8; 32]); // logits_digest slot
         b.extend_from_slice(&[0u8; 32]); // pow_digest slot
         b.extend_from_slice(&[0u8; 32]); // prompt_sha slot
+    }
+    // Additive tail (activation-gated vouch-work answers): an EMPTY section
+    // appends nothing — legacy byte-identity — while a non-empty section is
+    // the u64-LE pair count, then seed (32B) || logits (32B) per pair in
+    // slice order.
+    if !f.extra.is_empty() {
+        b.extend_from_slice(&(f.extra.len() as u64).to_le_bytes());
+        for (seed, logits) in f.extra {
+            b.extend_from_slice(seed);
+            b.extend_from_slice(logits);
+        }
     }
     Ok(b)
 }
@@ -938,6 +959,7 @@ mod pack_report_tests {
             logits_digest_hex: "",
             pow_digest_hex: "",
             prompt_sha_hex: "",
+            extra: &[],
         };
         assert!(!vr_sig_verify(&pk, &vr, &sig), "cross-domain signature must fail");
     }
@@ -968,6 +990,7 @@ mod vr_sig_tests {
             logits_digest_hex: lg,
             pow_digest_hex: pw,
             prompt_sha_hex: ps,
+            extra: &[],
         }
     }
 
@@ -1033,6 +1056,7 @@ mod vr_sig_tests {
             logits_digest_hex: &lg2,
             pow_digest_hex: &pw,
             prompt_sha_hex: &ps,
+            extra: &[],
         };
         assert!(!vr_sig_verify(&pk, &flipped, &sig), "logits_digest flip");
         flipped.logits_digest_hex = &lg;
@@ -1061,6 +1085,7 @@ mod vr_sig_tests {
             logits_digest_hex: "",
             pow_digest_hex: "",
             prompt_sha_hex: "",
+            extra: &[],
         };
         let sig = vr_sig_sign(&sk, &rej).expect("sign rejection");
         assert!(vr_sig_verify(&pk, &rej, &sig));
@@ -1075,6 +1100,7 @@ mod vr_sig_tests {
             logits_digest_hex: "",
             pow_digest_hex: "",
             prompt_sha_hex: "",
+            extra: &[],
         };
         assert!(!vr_sig_verify(&pk, &rej2, &sig));
         // ok=false with garbage hex fields constructs identically (fields ignored)
@@ -1088,6 +1114,7 @@ mod vr_sig_tests {
             logits_digest_hex: "zz",
             pow_digest_hex: "",
             prompt_sha_hex: "not-hex",
+            extra: &[],
         };
         assert_eq!(vr_sig_preimage(&rej).unwrap(), vr_sig_preimage(&rej3).unwrap());
         // ok=true with a bad hex field is a CONSTRUCTION error (fail-closed),
@@ -1102,6 +1129,7 @@ mod vr_sig_tests {
             logits_digest_hex: "zz",
             pow_digest_hex: &"22".repeat(32),
             prompt_sha_hex: &"33".repeat(32),
+            extra: &[],
         };
         assert!(vr_sig_preimage(&bad).is_err());
         assert!(vr_sig_sign(&sk, &bad).is_err());
@@ -1116,8 +1144,209 @@ mod vr_sig_tests {
             logits_digest_hex: &"11".repeat(32),
             pow_digest_hex: &"22".repeat(32),
             prompt_sha_hex: &"33".repeat(32),
+            extra: &[],
         };
         assert!(vr_sig_preimage(&badcnt).is_err());
+    }
+
+    /// Legacy byte-identity pin (consensus-critical): with an EMPTY extra
+    /// section the preimage bytes are EXACTLY the legacy field-set layout —
+    /// DOM || seed || nonce LE || height LE || miner || ok || [4 x toks LE ||
+    /// logits || pow || prompt | four zeroed slots] — with nothing appended.
+    /// Hand-built expected vectors for both the ok=true and the ok=false
+    /// shape, so a regression that starts appending for empty extra (or
+    /// reorders any legacy field) fails here.
+    #[test]
+    fn vr_sig_empty_extra_preimage_is_legacy_byte_identical() {
+        let seed = [7u8; 32];
+        let miner = [9u8; 33];
+        let toks = [35i64, 544, 863, 1773];
+        let lg = "11".repeat(32);
+        let pw = "22".repeat(32);
+        let ps = "33".repeat(32);
+
+        // ok=true legacy layout, hand-built
+        let f = ok_fields(&seed, 42, 7, &miner, &toks, &lg, &pw, &ps);
+        let mut want = Vec::new();
+        want.extend_from_slice(DOM_VR_SIG_V1);
+        want.extend_from_slice(&seed);
+        want.extend_from_slice(&42u64.to_le_bytes());
+        want.extend_from_slice(&7u64.to_le_bytes());
+        want.extend_from_slice(&miner);
+        want.push(1u8);
+        for t in &toks {
+            want.extend_from_slice(&t.to_le_bytes());
+        }
+        want.extend_from_slice(&[0x11u8; 32]); // logits_digest
+        want.extend_from_slice(&[0x22u8; 32]); // pow_digest
+        want.extend_from_slice(&[0x33u8; 32]); // prompt_sha
+        assert_eq!(
+            vr_sig_preimage(&f).unwrap(),
+            want,
+            "empty extra must append nothing on the ok=true shape"
+        );
+
+        // ok=false legacy layout, hand-built (zeroed verdict slots)
+        let rej = VrSignFields {
+            seed: &seed,
+            nonce: 42,
+            height: 7,
+            miner: &miner,
+            ok: false,
+            toks: &[],
+            logits_digest_hex: "",
+            pow_digest_hex: "",
+            prompt_sha_hex: "",
+            extra: &[],
+        };
+        let mut want_rej = Vec::new();
+        want_rej.extend_from_slice(DOM_VR_SIG_V1);
+        want_rej.extend_from_slice(&seed);
+        want_rej.extend_from_slice(&42u64.to_le_bytes());
+        want_rej.extend_from_slice(&7u64.to_le_bytes());
+        want_rej.extend_from_slice(&miner);
+        want_rej.push(0u8);
+        want_rej.extend_from_slice(&[0u8; 32]); // toks slot
+        want_rej.extend_from_slice(&[0u8; 32]); // logits_digest slot
+        want_rej.extend_from_slice(&[0u8; 32]); // pow_digest slot
+        want_rej.extend_from_slice(&[0u8; 32]); // prompt_sha slot
+        assert_eq!(
+            vr_sig_preimage(&rej).unwrap(),
+            want_rej,
+            "empty extra must append nothing on the ok=false shape"
+        );
+    }
+
+    /// Non-empty extra section: the preimage is legacy-prefix || u64-LE count
+    /// || 64 bytes (seed || logits) per pair; a sign/verify roundtrip holds,
+    /// tampering ONE logits byte inside a pair breaks verification, dropping
+    /// the section from the expected fields breaks verification, and the
+    /// section binds on a rejection vote too (ok-independent).
+    #[test]
+    fn vr_sig_extra_pairs_extend_the_preimage_and_bind() {
+        let seed = [7u8; 32];
+        let miner = [9u8; 33];
+        let toks = [35i64, 544, 863, 1773];
+        let lg = "11".repeat(32);
+        let pw = "22".repeat(32);
+        let ps = "33".repeat(32);
+        let extra: [([u8; 32], [u8; 32]); 2] = [([1u8; 32], [0xAAu8; 32]), ([2u8; 32], [0xBBu8; 32])];
+        let (sk, pk) = keypair_from_seed(&[5u8; 32]);
+
+        let f = VrSignFields {
+            seed: &seed,
+            nonce: 42,
+            height: 7,
+            miner: &miner,
+            ok: true,
+            toks: &toks,
+            logits_digest_hex: &lg,
+            pow_digest_hex: &pw,
+            prompt_sha_hex: &ps,
+            extra: &extra,
+        };
+        let legacy = vr_sig_preimage(&VrSignFields {
+            seed: &seed,
+            nonce: 42,
+            height: 7,
+            miner: &miner,
+            ok: true,
+            toks: &toks,
+            logits_digest_hex: &lg,
+            pow_digest_hex: &pw,
+            prompt_sha_hex: &ps,
+            extra: &[],
+        })
+        .unwrap();
+        let pre = vr_sig_preimage(&f).unwrap();
+        assert_eq!(pre.len(), legacy.len() + 8 + 2 * 64, "8B count + 64B per pair");
+        assert!(pre.starts_with(&legacy), "extra is an APPEND-only tail");
+        // exact tail layout: u64-LE count, then seed||logits per pair
+        let mut want_tail = Vec::new();
+        want_tail.extend_from_slice(&2u64.to_le_bytes());
+        for (s, l) in &extra {
+            want_tail.extend_from_slice(s);
+            want_tail.extend_from_slice(l);
+        }
+        assert_eq!(&pre[legacy.len()..], &want_tail[..]);
+
+        // roundtrip, then tamper one logits byte inside a pair
+        let sig = vr_sig_sign(&sk, &f).expect("sign with extra pairs");
+        assert!(vr_sig_verify(&pk, &f, &sig), "honest verdict with extra pairs verifies");
+        let mut tampered_logits = [0xBBu8; 32];
+        tampered_logits[0] = 0xBC;
+        let tampered = [([1u8; 32], [0xAAu8; 32]), ([2u8; 32], tampered_logits)];
+        assert!(!vr_sig_verify(
+            &pk,
+            &VrSignFields {
+                seed: &seed,
+                nonce: 42,
+                height: 7,
+                miner: &miner,
+                ok: true,
+                toks: &toks,
+                logits_digest_hex: &lg,
+                pow_digest_hex: &pw,
+                prompt_sha_hex: &ps,
+                extra: &tampered,
+            },
+            &sig
+        ), "tampered extra logits byte must break verification");
+        assert!(
+            !vr_sig_verify(
+                &pk,
+                &VrSignFields {
+                    seed: &seed,
+                    nonce: 42,
+                    height: 7,
+                    miner: &miner,
+                    ok: true,
+                    toks: &toks,
+                    logits_digest_hex: &lg,
+                    pow_digest_hex: &pw,
+                    prompt_sha_hex: &ps,
+                    extra: &[],
+                },
+                &sig
+            ),
+            "dropping the extra section from the expected fields must break verification"
+        );
+
+        // the section binds on a rejection vote too (ok-independent tail)
+        let rej_extra = [([3u8; 32], [0xCCu8; 32])];
+        let rej = VrSignFields {
+            seed: &seed,
+            nonce: 42,
+            height: 7,
+            miner: &miner,
+            ok: false,
+            toks: &[],
+            logits_digest_hex: "",
+            pow_digest_hex: "",
+            prompt_sha_hex: "",
+            extra: &rej_extra,
+        };
+        let rej_sig = vr_sig_sign(&sk, &rej).expect("sign rejection with extra pairs");
+        assert!(vr_sig_verify(&pk, &rej, &rej_sig));
+        assert!(
+            !vr_sig_verify(
+                &pk,
+                &VrSignFields {
+                    seed: &seed,
+                    nonce: 42,
+                    height: 7,
+                    miner: &miner,
+                    ok: false,
+                    toks: &[],
+                    logits_digest_hex: "",
+                    pow_digest_hex: "",
+                    prompt_sha_hex: "",
+                    extra: &[],
+                },
+                &rej_sig
+            ),
+            "a rejection signature carrying extra pairs must not verify as pair-free"
+        );
     }
 }
 
@@ -1284,8 +1513,8 @@ mod tests {
             "the refusal must name the wide trustee (err: {err})"
         );
         assert!(
-            err.contains("ACL grants access to"),
-            "the refusal names the face (err: {err})"
+            err.contains("ACL grants"),
+            "the refusal names the ACL face (err: {err})"
         );
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -973,7 +973,7 @@ fn synthetic_anchor(height: u64, root: [u8; 32]) -> Value {
 type ChunkMaterial = (Vec<u8>, [u8; 32], Vec<Vec<u8>>, Vec<[u8; 32]>, [u8; 32], Value);
 fn chunk_material(height: u64, addrs: usize) -> ChunkMaterial {
     let st = synthetic_big_state(addrs);
-    let env = snapshot::encode_snapshot(height, &st).expect("encode synthetic envelope");
+    let env = snapshot::encode_snapshot(height, &st, &Default::default(), &[]).expect("encode synthetic envelope");
     let root = state_root_v03(&st);
     let (chunks, manifest) =
         snapshot::chunk_envelope(&env, limits::SNAPSHOT_CHUNK_MAX_BYTES).expect("chunk envelope");
@@ -1579,7 +1579,7 @@ fn marker_atomicity_drill() {
 
     // honest single-shot install of a small synthetic checkpoint
     let st = synthetic_big_state(10);
-    let env = snapshot::encode_snapshot(50, &st).expect("encode");
+    let env = snapshot::encode_snapshot(50, &st, &Default::default(), &[]).expect("encode");
     let root = state_root_v03(&st);
     let anchor = synthetic_anchor(50, root);
     let apply = rpc_raw(

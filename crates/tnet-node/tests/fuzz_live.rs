@@ -400,6 +400,7 @@ fn signed_vr(
             logits_digest_hex: if ok { ld } else { "" },
             pow_digest_hex: if ok { pd.as_str() } else { "" },
             prompt_sha_hex: if ok { ps } else { "" },
+            extra: &[],
         };
         if let Ok(sig) = tnet_core::keys::vr_sig_sign(sk, &fields) {
             vr["pk"] = Value::from(to_hex(pk));

@@ -546,6 +546,7 @@ fn signed_vr(req: &Value, cfg: &FakeCfg, sk: &[u8], pk: &[u8]) -> Value {
             logits_digest_hex: if ok { cfg.ld.as_str() } else { "" },
             pow_digest_hex: if ok { pd.as_str() } else { "" },
             prompt_sha_hex: if ok { cfg.ps.as_str() } else { "" },
+            extra: &[],
         };
         if let Ok(sig) = tnet_core::keys::vr_sig_sign(sk, &fields) {
             vr["pk"] = Value::from(to_hex(pk));

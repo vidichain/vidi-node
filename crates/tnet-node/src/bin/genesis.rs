@@ -110,7 +110,7 @@ fn gossip_txs_rate_admit_key(key: &[u8]) -> bool {
 }
 
 /// Gossip MSG_VOUCH rate limiter, per peer IP (120/min — the same
-/// magnitude as the MSG_TXS backstop; at 4,692 B/frame that is ~564 KB/min
+/// magnitude as the MSG_TXS backstop; at 4,756 B/frame that is ~571 KB/min
 /// per peer). Every admitted frame takes the chain lock (verify + buffer),
 /// so the raw wire must be capped before it gets there.
 static GOSSIP_VOUCH_RATE: std::sync::OnceLock<Mutex<limits::RateLimiter>> =
@@ -296,15 +296,21 @@ use tnet_core::gov::gov_active_at;
 use tnet_core::state_v03::{state_root_v03, StateV03};
 use tnet_core::v03::{
     assemble_block, bits_for_height_v03, block_hash_v03, check_header_fee_burned,
+    check_vouch_entry_batch_gated, check_vouch_set, claim_digest_of_full,
     decode_block_v03, decode_seal_v03, decode_tx_v03, encode_block_v03, encode_seal_v03,
     encode_tx_v03, genesis_anchor, merkle_root, pow_seed_v03, seal_id_v03, tx_id_v03,
     tx_root_of_body, tx_weight, validate_seal, validate_state_root_rule, validate_ts_v03,
-    vouch_id_v03, decode_vouch_v03, expected_base_fee, AssembleParams, BlockV03, HeaderV03,
-    BodyV03, SealCtx, SealRelease,
+    vouch_entry_face_bytes, vouch_target_bits_at, vouch_window_at,
+    vouches_root_of_entries,
+    decode_vouch_v03, expected_base_fee, AssembleParams, BlockV03, HeaderV03, BodyV03,
+    SealCtx, SealRelease, VouchClaimRecordV03, VouchClaimTableV03, VouchEntryV03,
+    VouchFirstSightingV03,
     SealV03, SealVerdict, SealedRange, TxV03, CHAIN_ID_TESTNET, FEES_ACTIVE, MAX_SEALS, MAX_TXS,
+    MAX_VOUCHES,
     STATE_ROOT_EVERY, TX_KIND_GOV_CHALLENGE, TX_KIND_GOV_PROPOSE, TX_KIND_GOV_VOTE,
-    check_vouch_set, vouches_active_at,
-    encode_vouch_v03, VouchV03, VOUCH_WINDOW,
+    vouches_active_at,
+    vouch_batch_active_at, VouchV03, VOUCH_BATCH_K,
+    VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST, vouch_batch_snapshot_pins_needed_from,
 };
 use tnet_core::wire_bin::{
     frame, hello_decode, hello_encode, unframe, MAX_FRAME, MSG_BLKS, MSG_BLOCK, MSG_GET, MSG_HELLO,
@@ -534,6 +540,12 @@ const _: () = assert!(
     TAIL_WINDOW >= tnet_core::v03::VOUCH_WINDOW + 2 && TAIL_WINDOW >= SYNC_WINDOW,
     "TAIL_WINDOW must dominate every in-RAM body lookback (vouch +2, BLKS window)"
 );
+const _: () = assert!(
+    TAIL_WINDOW >= VOUCH_BATCH_K,
+    "the batch carrying window must fit the in-RAM body lookback: the tail cache \
+     holds the bodies a claim-table rebuild (boot/reorg replay, snapshot tail \
+     catch-up) walks, so K may never exceed TAIL_WINDOW"
+);
 
 /// One accepted block, HEAD-ONLY in RAM: the header, its hash, the
 /// honest gpu flag, the block's byte offset in the ledger record file (the
@@ -570,6 +582,28 @@ struct Chain {
     /// advisory (an entry past TTL is dead weight, never a correctness
     /// input). Verified-before-stored by `check_vouch_one`; bounded by cap.
     vouch_buffer: vouch_buffer::VouchBuffer,
+    /// Window-batched verified-claim table — the node-local DERIVED CACHE
+    /// behind the batch vouch face (claim_digest → record). Installed ONLY
+    /// at commit of a first-sighting block (single live write point in
+    /// [`commit_row`]), rebuilt by the ledger replay ([`replay_row`]) at
+    /// boot, seeded from the snapshot envelope on a checkpoint boot, and
+    /// reset by a reorg through the same rebuild. NEVER consensus state: it
+    /// does not enter StateV03/state_root, and losing it only costs
+    /// re-verification (a claim would present as an unverified first
+    /// sighting and re-earn its committee forward), never a wrong accept —
+    /// a REF whose record is missing is a typed reject, fail-closed.
+    claim_verified: VouchClaimTableV03,
+    /// Window-batched poison set — claim digests a committee rejected with
+    /// a DETERMINISTIC, attributable semantic failure (a leg-signed ok=false
+    /// or a pow-below-target answer; per the ruled narrowing, a logits
+    /// divergence — the sm_89/86-class hardware/kernel disagreement — and
+    /// every transport Pending NEVER poison). A poisoned digest early-rejects
+    /// at the cheap layer for the rest of its carrying window (same
+    /// (anchor, signer, nonce) recomputes to the same failure — a retry
+    /// would only burn a committee window); the producer's honest recovery
+    /// is a new nonce, i.e. a new digest. Node-local like the verified
+    /// table, never consensus state, bounded by window expiry.
+    claim_poisoned: HashMap<[u8; 32], u64>,
     /// Incremental tx_id index over `mempool`. Admission
     /// dedupe used to rescan the whole pool (one body re-encode + hash per
     /// pooled tx per submit, O(pool) under the chain lock). Maintained at
@@ -718,12 +752,23 @@ struct CatchupState {
 }
 
 /// See [`Chain::snapshot_anchor`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// `pre_anchors` carries the checkpoint envelope's PRE-CHECKPOINT spine
+/// pins — the chain hashes at heights C−1..C−(K−1), ascending `(height,
+/// hash)` (the wire face is descending; the installer maps the implied
+/// heights). The pinned checkpoint hash answers the walk at C itself;
+/// these pins answer it at C−1..C−(K−1), so a marker-joined boot resolves
+/// claims anchored below its checkpoint exactly like a full-history node
+/// (the binding is pinned against the ledger via the SAME envelope trust
+/// anchor: checksum + canonical re-encode + root re-verify). Empty below
+/// the batch pin horizon and on rolling catch-up window anchors.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct SnapshotAnchor {
     height: u64,
     hash: [u8; 32],
     ts: u64,
     bits: u8,
+    pre_anchors: Vec<(u64, [u8; 32])>,
 }
 
 /// Per-address observed vouch participation (see
@@ -1317,6 +1362,8 @@ fn fresh_replay_chain() -> Chain {
         prunable_body_bytes: 0,
         prunable_pending: None,
         vouch_buffer: Default::default(),
+        claim_verified: Default::default(),
+        claim_poisoned: Default::default(),
         fee_prev_base: 0,
         fee_prev_weight: 0,
         expected_committees: BTreeMap::new(),
@@ -2074,6 +2121,15 @@ fn pruned_boot_build(
         return Err("first ledger record names height 0 (blocks start at 1)".into());
     }
     let mut c = fresh_replay_chain();
+    // The marker envelope's still-carriable claim records seed the table
+    // before the ledger walk: a claim whose first sighting rode a block
+    // BELOW the pruned ledger's base record cannot be rebuilt by the replay
+    // (no held body carries it), yet a post-boot REF can still name it. The
+    // replay's own installs are idempotent on the same digest (first wins),
+    // so seeding + replay compose exactly.
+    for (digest, rec) in &dec.claim_table {
+        c.claim_verified.insert(*digest, rec.clone());
+    }
     let mut savings: Vec<(u64, u64)> = Vec::new();
     let mut earliest_full = 0u64;
     let mut prefix_len = 0usize;
@@ -2204,6 +2260,9 @@ fn pruned_boot_build(
             hash: anchor_hash,
             ts: anchor_ts,
             bits: anchor_bits,
+            // the envelope's pre-checkpoint spine pins — the K-walk answers
+            // below the checkpoint exactly like a full-history node's
+            pre_anchors: pre_anchor_pin_pairs(height, &dec.pre_anchor_hashes),
         });
         c.fee_prev_base = carrier.header.base_fee;
         let mut w: u64 = 0;
@@ -2485,6 +2544,18 @@ fn install_snapshot_marker(data: &Path) -> Chain {
         dec.height,
         &hexs(&dec.state_root)[..16]
     );
+    // The envelope's still-carriable claim records seed the node-local
+    // table: a checkpoint boot holds no pre-boot bodies, so REF entries
+    // naming pre-boot first sightings would be unresolvable for the first
+    // K blocks (walk horizon miss, and no held body can rebuild the
+    // record) — every such block would be typed-rejected and the boot node
+    // would stall behind its first height. The records ride the SAME
+    // trusted envelope as the state (checksum + canonical re-encode + root
+    // re-verify), fail-closed decoded against the checkpoint height.
+    let mut claim_verified = VouchClaimTableV03::new();
+    for (digest, rec) in &dec.claim_table {
+        claim_verified.insert(*digest, rec.clone());
+    }
     Chain {
         rows: vec![],
         hashes: vec![],
@@ -2494,6 +2565,8 @@ fn install_snapshot_marker(data: &Path) -> Chain {
         mempool_ids: HashSet::new(),
         snapshot_at: Some(dec.height),
         vouch_buffer: Default::default(),
+        claim_verified,
+        claim_poisoned: HashMap::new(),
         // The schedule's carry-in comes from the ANCHOR FACE
         // (the only header a snapshot-booted chain retains): its base_fee and
         // its body weight — the face is an empty-body carrier, so the weight
@@ -2515,6 +2588,9 @@ fn install_snapshot_marker(data: &Path) -> Chain {
             hash: anchor_hash,
             ts: anchor_ts,
             bits: anchor_bits,
+            // the envelope's pre-checkpoint spine pins — the K-walk answers
+            // below the checkpoint exactly like a full-history node's
+            pre_anchors: pre_anchor_pin_pairs(dec.height, &dec.pre_anchor_hashes),
         }),
         pruned: false,
         pruned_before: 0,
@@ -2557,6 +2633,47 @@ fn replace_snapshot_marker(marker: &Path, record: &[u8]) -> Result<(), String> {
     std::fs::rename(&tmp, marker).map_err(|e| format!("marker rename: {e}"))
 }
 
+/// The checkpoint envelope's pre-checkpoint spine pins — the chain hashes
+/// at heights C−1..C−(K−1) in DESCENDING height order (the wire format's
+/// order; index i is height C−1−i). The list rides only when the batch
+/// gate's pin horizon covers the checkpoint
+/// ([`vouch_batch_snapshot_pins_needed_from`]: a batch-active height sits
+/// within K−1 blocks after C — shipped `None` ⇒ empty ⇒ the payload stays
+/// byte-identical to the pre-pin format). The walk stops at the first
+/// height the writer does not hold (a short list is honest — the missing
+/// heights fail the boot walk typed, exactly like today) and never
+/// descends past height 1.
+fn pre_checkpoint_anchor_pins(c: &Chain, checkpoint_height: u64) -> Vec<[u8; 32]> {
+    if !vouch_batch_snapshot_pins_needed_from(
+        tnet_core::v03::VOUCH_BATCH_ACTIVATION_HEIGHT,
+        checkpoint_height,
+    ) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut h = checkpoint_height;
+    while h > 1
+        && checkpoint_height - h + 1 <= VOUCH_BATCH_K.saturating_sub(1)
+    {
+        h -= 1;
+        match row_at(c, h) {
+            Some(r) => out.push(r.hash),
+            None => break, // the writer's held rows end here — pin no further
+        }
+    }
+    out
+}
+
+/// Map the envelope's DESCENDING pin list onto the anchor's ASCENDING
+/// `(height, hash)` pairs — index i of the wire is height C−1−i (the
+/// decode face guarantees C−1−i ≥ 1).
+fn pre_anchor_pin_pairs(checkpoint_height: u64, pins: &[[u8; 32]]) -> Vec<(u64, [u8; 32])> {
+    (0..pins.len())
+        .rev()
+        .map(|i| (checkpoint_height - 1 - i as u64, pins[i]))
+        .collect()
+}
+
 /// The pruned node's own checkpoint marker ("the only
 /// genuinely new file"). At every STATE_ROOT_EVERY commit the node snapshots
 /// its post-block state into the EXISTING VSNAP1 envelope format and rolls
@@ -2582,7 +2699,8 @@ fn pruned_write_marker(c: &Chain, data: &Path, b: &BlockV03) -> Result<(), Strin
             &hexs(&root)[..16]
         ));
     }
-    let env = snapshot::encode_snapshot(h, &c.state)?;
+    let pins = pre_checkpoint_anchor_pins(c, h);
+    let env = snapshot::encode_snapshot(h, &c.state, &c.claim_verified, &pins)?;
     let face = encode_block_v03(b).map_err(|e| format!("pruned marker anchor face: {e}"))?;
     let hash = block_hash_v03(b).map_err(|e| format!("pruned marker anchor hash: {e}"))?;
     let marker = serde_json::json!({
@@ -3035,6 +3153,124 @@ fn replay_ledger_record(
     replay_row(c, block, hash, rec.gpu, ledger_offset, &rec.face)
 }
 
+/// The boot replay's duty face + batch claim-table advance — extracted from
+/// [`replay_row`] so the replay/live parity is directly pinnable. Trusted
+/// input: the live path already ran the full acceptance on these rows, so
+/// the replay rebuilds the derived faces WITHOUT re-paying the signatures
+/// or the committee forwards (it cannot call the signature-checking batch
+/// checker; it mirrors the checker's outcome shape instead — Phase 4's cap
+/// rides here exactly as the checker produces it).
+///
+/// Per carried entry the anchor height resolves off the replayed spine
+/// ([`resolve_claim_anchor`]: `hash_to_height` covers every row below the
+/// current one — inserted AFTER this row's advance, so the map is strictly
+/// the pre-commit view — plus the pinned snapshot-anchor facts). Then, at a
+/// batch-active height, the checker's semantics replay identically:
+/// - a FULL entry whose digest is absent is a FRESH SIGHTING; only the
+///   first [`VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST`] fresh sightings of
+///   the body (body order) install AND earn their duty pair — the overflow
+///   is the DEFERRED tail: no install (the digest stays out of the table),
+///   no pair (duty is committee-backed or nothing) — identical to the live
+///   outcome, so a replayed chain derives the identical duty face and the
+///   identical claim table (a >4-sighting body no longer diverges at
+///   restart);
+/// - a tabled FULL entry is the tolerated duplicate: pair, no install;
+/// - a REF entry must hit the table with matching signer AND anchor (a
+///   miss is ledger corruption — fail-closed boot refusal, never a silent
+///   skip); a REF can never name a deferred claim (the live face requires
+///   a table hit), so the cap cannot orphan one.
+/// Both products are ignored while the gates are None (the duty branch is
+/// dead, the batch face does not exist): the boot replay stays
+/// bit-identical.
+fn boot_replay_duty_face(
+    c: &mut Chain,
+    block: &BlockV03,
+) -> Result<Vec<([u8; 33], u64)>, String> {
+    boot_replay_duty_face_gated(c, block, vouch_batch_active_at(block.header.height))
+}
+
+/// The injectable seam of [`boot_replay_duty_face`] (the
+/// `accept_phase1_with_batch` convention): `batch_active` overrides the
+/// shipped gate so the batch-active replay rules are testable while the
+/// shipped constant is `None`. Production passes the shipped read
+/// unchanged; not a relaxation — `batch_active=false` keeps today's
+/// pre-batch judgments verbatim.
+fn boot_replay_duty_face_gated(
+    c: &mut Chain,
+    block: &BlockV03,
+    batch_face_on: bool,
+) -> Result<Vec<([u8; 33], u64)>, String> {
+    let mut pairs = Vec::with_capacity(block.body.vouches.len());
+    // fresh sightings so far in this body — the checker's cap counts these
+    // in body order, tabled duplicates and refs never consume one
+    let mut fresh_seen = 0usize;
+    for e in &block.body.vouches {
+        let Some(anchor_height) =
+            resolve_claim_anchor(c, block.header.height, e.anchor_hash())
+        else {
+            if batch_face_on {
+                return Err(format!(
+                    "claim anchor not within the K window at replay h={}",
+                    block.header.height
+                ));
+            }
+            continue; // pre-batch heights: no anchor semantics to rebuild
+        };
+        // every entry earns its pair UNLESS it is a deferred fresh sighting
+        let mut pair = Some((*e.signer(), anchor_height));
+        match e {
+            VouchEntryV03::Full(v) => {
+                if batch_face_on {
+                    let digest = claim_digest_of_full(v);
+                    if c.claim_verified.contains(&digest) {
+                        // tolerated duplicate full sighting: Ref semantics
+                    } else if fresh_seen < VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST
+                    {
+                        fresh_seen += 1;
+                        c.claim_verified.insert(
+                            digest,
+                            VouchClaimRecordV03 {
+                                signer: v.signer,
+                                anchor_hash: v.block_hash,
+                                anchor_height,
+                                first_seen_height: block.header.height,
+                            },
+                        );
+                    } else {
+                        // the deferred tail: zero seed (no install — the
+                        // digest stays out of the table so later bodies
+                        // re-present it as a first sighting), zero duty
+                        pair = None;
+                    }
+                }
+            }
+            VouchEntryV03::Ref(r) => {
+                if batch_face_on {
+                    let record = c.claim_verified.get(&r.claim_digest).ok_or_else(|| {
+                        format!(
+                            "claim reference unknown at replay h={} (ledger corruption)",
+                            block.header.height
+                        )
+                    })?;
+                    if record.signer != r.signer || record.anchor_hash != r.anchor_hash {
+                        return Err(format!(
+                            "claim reference signer/anchor mismatch at replay h={} (ledger corruption)",
+                            block.header.height
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(p) = pair {
+            pairs.push(p);
+        }
+    }
+    if batch_face_on {
+        c.claim_verified.retain_in_window(block.header.height);
+    }
+    Ok(pairs)
+}
+
 /// Apply one block to a replay chain: the shared body of the ledger-line
 /// replay and the in-memory row replay (D1 snapshot serve at pre-tip
 /// checkpoint heights).
@@ -3092,12 +3328,22 @@ fn replay_row(
     // replayed by a fee-activated node fails loudly HERE, which is the
     // documented "old chains are audit-only" contract, not a silent accept)
     check_fee_schedule(c, &block)?;
-    proj.advance_block_v03(
+    // duty face + batch claim-table advance, from the COMMITTED ledger —
+    // trusted input at boot (the same posture as the rest of the replay:
+    // the live path already ran the full acceptance on these rows, so the
+    // replay rebuilds the derived faces without re-paying the signatures or
+    // the committee forwards)
+    let duty_pairs = boot_replay_duty_face(c, &block)?;
+    proj.advance_block_v03_duty(
         block.header.height,
         block.header.miner,
         &block.body.txs,
         block.header.base_fee,
         &releases,
+        &tnet_core::state_v03::BlockDuty {
+            prev_hash: block.header.prev,
+            vouches: &duty_pairs,
+        },
     )
     .map_err(|e| format!("state advance failed: {e}"))?;
     // Same fee_burned claim check as live acceptance — a
@@ -3130,7 +3376,14 @@ fn replay_row(
 /// accepted rows in memory (snapshot serve at h < tip). Same code path as
 /// the ledger replay, so the served state is bit-identical to what a node
 /// at that height would have held.
-fn replay_rows_upto(data: &Path, rows: &[Row], upto: u64) -> Result<StateV03, String> {
+/// Returns `(state, claim_table)` — the replayed claim table rides the
+/// state so a below-tip snapshot serve can carry the records carriable at
+/// exactly that height (the same derived cache the boot face seeds from).
+fn replay_rows_upto(
+    data: &Path,
+    rows: &[Row],
+    upto: u64,
+) -> Result<(StateV03, VouchClaimTableV03), String> {
     let mut c = fresh_replay_chain();
     for row in rows.iter().take(upto as usize) {
         // Bodies are no longer in RAM — decode each row's body on
@@ -3148,7 +3401,7 @@ fn replay_rows_upto(data: &Path, rows: &[Row], upto: u64) -> Result<StateV03, St
             &face,
         )?;
     }
-    Ok(c.state)
+    Ok((c.state, c.claim_verified))
 }
 
 fn append_ledger(data: &Path, hash: &[u8; 32], gpu: bool, face: &[u8]) -> Result<u64, String> {
@@ -3283,15 +3536,45 @@ fn validate_body_seals(
     Ok((releases, offenders))
 }
 
+/// The cheap acceptance layer's output: seal verdicts, double-seal
+/// offenders, and the batch vouch face (duty pairs + committee forwards).
+type AcceptPhase1Out = (Vec<SealRelease>, Vec<[u8; 33]>, VouchBatchFace);
+
+// NOTE: the committee-budget forward cap constant lives in tnet-core
+// ([`VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST`], next to VOUCH_BATCH_K) —
+// Phase 4 moved it INTO the shared batch checker so the live face and every
+// replay rebuild derive the identical capped outcome from the same code.
+
+/// The batch vouch face the cheap acceptance layer hands the rest of the
+/// accept path: what the state advance counts, and what the committee leg
+/// must forward. Node-local plumbing only — every field is derived from
+/// consensus data (the body + the committed ledger), so every honest node
+/// derives the identical face.
+#[derive(Clone, Debug, Default)]
+struct VouchBatchFace {
+    /// `(signer, anchor_height)` per counted carried entry, body order —
+    /// the ruled duty interface the state core consumes. A deferred
+    /// (un-forwarded) first sighting is NOT here: duty is committee-backed
+    /// or nothing.
+    duty_pairs: Vec<([u8; 33], u64)>,
+    /// The committee forwards this block's verdict request carries — at
+    /// most [`VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST`], body order.
+    /// Commit installs exactly these into the claim table (a verified
+    /// sighting exists only where a committee PASS landed).
+    forwards: Vec<VouchFirstSightingV03>,
+}
+
 /// Acceptance phase 1 (cheap layer, pure with respect to the chain): continuity,
 /// ts, bits, state-root flag rule, ALL THREE body roots recomputed against the
 /// header, caps, target check, seal verdicts. Contract §6 order. The vouch gate
 /// reads the shipped activation height; production callers keep this entry.
+/// Returns the batch vouch face (duty pairs + committee forwards) — empty at
+/// every pre-batch height.
 fn accept_phase1(
     c: &Chain,
     b: &BlockV03,
     target_check: bool,
-) -> Result<(Vec<SealRelease>, Vec<[u8; 33]>), String> {
+) -> Result<AcceptPhase1Out, String> {
     accept_phase1_with(c, b, target_check, vouches_active_at(b.header.height))
 }
 
@@ -3308,7 +3591,55 @@ fn accept_phase1_with(
     b: &BlockV03,
     target_check: bool,
     vouch_active: bool,
-) -> Result<(Vec<SealRelease>, Vec<[u8; 33]>), String> {
+) -> Result<AcceptPhase1Out, String> {
+    accept_phase1_with_batch(
+        c,
+        b,
+        target_check,
+        vouch_active,
+        vouch_batch_active_at(b.header.height),
+    )
+}
+
+/// TEST SEAM (batch face): the acceptance body with BOTH vouch gates
+/// injected — the per-block activation verdict and the window-batch
+/// verdict — the `assemble_block_with_vouch_verdict` convention applied to
+/// the batch gate. The shipped batch constant is `None`, so the batch
+/// branch has never executed at any height; the pins run it through here
+/// while every production entry reads the shipped constants and stays
+/// judgment-for-judgment identical (both verdicts false at every shipped
+/// height). Not a relaxation: `batch_active=false` runs the legacy
+/// per-block rules verbatim.
+fn accept_phase1_with_batch(
+    c: &Chain,
+    b: &BlockV03,
+    target_check: bool,
+    vouch_active: bool,
+    batch_active: bool,
+) -> Result<AcceptPhase1Out, String> {
+    accept_phase1_with_batch_poison(
+        c,
+        b,
+        target_check,
+        vouch_active,
+        batch_active,
+        true,
+    )
+}
+
+/// The poison-enforcement seam under [`accept_phase1_with_batch`]: the
+/// reorg apply path passes `poison_enforced = false` — see
+/// [`execute_reorg`] for why node-local poison is advisory there. Every
+/// other caller enforces (the shipped behavior, judgment-for-judgment).
+#[allow(clippy::too_many_arguments)]
+fn accept_phase1_with_batch_poison(
+    c: &Chain,
+    b: &BlockV03,
+    target_check: bool,
+    vouch_active: bool,
+    batch_active: bool,
+    poison_enforced: bool,
+) -> Result<AcceptPhase1Out, String> {
     // Acceptance builds a continuing block onto the
     // local tip, which needs (a) the tip state, (b) the tip hash for prev,
     // and (c) the retarget epoch timestamps the bits check walks below. A
@@ -3404,14 +3735,11 @@ fn accept_phase1_with(
     if seals_root != b.header.seals_root {
         return Err("seals_root mismatch (body vs header)".into());
     }
-    let mut vouch_ids: Vec<(Vec<u8>, [u8; 32])> = b
-        .body
-        .vouches
-        .iter()
-        .map(|v| Ok((v.signer.to_vec(), vouch_id_v03(v)?)))
-        .collect::<Result<_, String>>()?;
-    vouch_ids.sort_by(|a, z| a.0.cmp(&z.0));
-    let vouches_root = merkle_root(&vouch_ids.iter().map(|e| e.1).collect::<Vec<_>>());
+    // ONE leaf-id helper for assemble and acceptance: FULL faces keep
+    // vouch_id = sha256(face) (the pre-batch root, byte-identical), REF
+    // faces hash the 0x02-domain leaf — the body carries the dual-form
+    // entries directly, so this is the same one call assemble makes.
+    let vouches_root = vouches_root_of_entries(&b.body.vouches)?;
     if vouches_root != b.header.vouches_root {
         return Err("vouches_root mismatch (body vs header)".into());
     }
@@ -3469,34 +3797,70 @@ fn accept_phase1_with(
     if !vouch_active && !b.body.vouches.is_empty() {
         return Err("vouches are fail-closed to zero until vouches activate".into());
     }
-    // Production verify path (runs only AT/AFTER the activation
-    // height — dead code until `VOUCH_ACTIVATION_HEIGHT` is set). pk_of is
-    // the state registry; hash_at is a two-step prev-walk — exactly
-    // VOUCH_WINDOW deep, NOT heights into `c.hashes` (tail-relative on a
-    // fast-sync replica): d=1 is the block's own parent hash; d=2 is the
-    // parent's prev, taken from the tip row only when that row IS the parent
-    // (else unresolvable -> fail-closed). If VOUCH_WINDOW ever widens, this
-    // walk must widen with it.
+    // Production verify path (runs only AT/AFTER the activation height —
+    // dead code until `VOUCH_ACTIVATION_HEIGHT` is set). Two regimes:
+    //
+    // BATCH (the window-batched face): the dual-form entries go through the
+    // core batch checker — per entry the anchor resolves by a K-step
+    // prev-walk (the old two-step walk widened to the carrying window;
+    // `hash_at` below reads d=1 from the block's own prev field, deeper
+    // ancestors from the held tail rows, and the pinned snapshot-anchor
+    // facts for the one height a checkpoint-booted chain holds no row for),
+    // then FULL faces pay registered-signer + ML-DSA + digest legs and REF
+    // faces pay the claim-table hit with bound signer/anchor. The
+    // node-local poison set early-rejects digests a committee already
+    // failed deterministically, and the forward cap defers overflow first
+    // sightings (see `batch_acceptance_face`).
+    //
+    // LEGACY (pre-batch vouch-activated heights): the per-block checker,
+    // byte-identical judgments — pk_of is the state registry; hash_at is
+    // the two-step prev-walk exactly VOUCH_WINDOW deep: d=1 is the block's
+    // own parent hash; d=2 is the parent's prev, taken from the tip row
+    // only when that row IS the parent (else unresolvable -> fail-closed).
+    // The entries at these heights are FULL by construction (the codec
+    // refuses a REF outside the batch face); a REF here is a typed reject
+    // (defense in depth, never a silent reinterpretation).
+    let mut vouch_face = VouchBatchFace::default();
     if vouch_active && !b.body.vouches.is_empty() {
-        let grandparent_prev = c
-            .rows
-            .last()
-            .filter(|r| r.header.height + 1 == b.header.height)
-            .map(|r| r.header.prev);
-        check_vouch_set(
-            b.header.height,
-            &b.body.vouches,
-            |a| c.state.pubkeys.get(a).cloned(),
-            |h| {
-                if h + 1 == b.header.height {
-                    Some(b.header.prev)
-                } else if h + 2 == b.header.height {
-                    grandparent_prev
-                } else {
-                    None
-                }
-            },
-        )?;
+        if batch_active {
+            vouch_face = batch_acceptance_face(c, b, poison_enforced)?;
+        } else {
+            let grandparent_prev = c
+                .rows
+                .last()
+                .filter(|r| r.header.height + 1 == b.header.height)
+                .map(|r| r.header.prev);
+            let faces = legacy_vouch_full_faces(&b.body.vouches)?;
+            check_vouch_set(
+                b.header.height,
+                &faces,
+                |a| c.state.pubkeys.get(a).cloned(),
+                |h| {
+                    if h + 1 == b.header.height {
+                        Some(b.header.prev)
+                    } else if h + 2 == b.header.height {
+                        grandparent_prev
+                    } else {
+                        None
+                    }
+                },
+            )?;
+            // the legacy era still owes its duty face: the pairs the state
+            // advance and the advisory participation observation consume —
+            // one pair per carried entry, anchor heights resolved off the
+            // same spine the walk just proved (acceptance guarantees every
+            // anchor resolves within the legacy window, so a dropped pair
+            // here would be dead weight, never a divergence)
+            vouch_face.duty_pairs = b
+                .body
+                .vouches
+                .iter()
+                .filter_map(|e| {
+                    resolve_claim_anchor(c, b.header.height, e.anchor_hash())
+                        .map(|ah| (*e.signer(), ah))
+                })
+                .collect();
+        }
     }
     // duplicate tx_id rejection (defense in depth; nonce sequencing would also
     // reject, but the block-level rule is explicit in assemble_block)
@@ -3516,7 +3880,178 @@ fn accept_phase1_with(
         escrow: &c.state.escrow,
         horizon: c.snapshot_at.unwrap_or(0),
     };
-    validate_body_seals(b, &view)
+    let (releases, offenders) = validate_body_seals(b, &view)?;
+    Ok((releases, offenders, vouch_face))
+}
+
+/// The legacy per-block vouch faces from a body's entries: FULL only at a
+/// non-batch height — a REF there is a typed reject with the segment
+/// encoder's own text (a 97-byte reference has no meaning outside the
+/// batch face; dropping or reinterpreting it would be silent corruption).
+fn legacy_vouch_full_faces(entries: &[VouchEntryV03]) -> Result<Vec<VouchV03>, String> {
+    entries
+        .iter()
+        .map(|e| match e {
+            VouchEntryV03::Full(v) => Ok(v.clone()),
+            VouchEntryV03::Ref(_) => Err(
+                "ref-form vouch entry is fail-closed before the batch activation height".into(),
+            ),
+        })
+        .collect()
+}
+
+/// Height whose chain hash is `anchor_hash`, searched within the carrying
+/// window of block `carrying_height` — the hash→height half of the K-step
+/// spine walk (the acceptance checker walks height→hash; this resolves the
+/// pairs' anchor heights for the template draft, the boot replay and the
+/// reorg apply). Held rows answer through `hash_to_height`; the pinned
+/// snapshot-anchor facts answer for the heights a checkpoint-booted chain
+/// holds no row for — the checkpoint height itself AND the K−1
+/// pre-checkpoint heights the envelope pins (the bindings are pinned
+/// against the ledger itself at install, so the answer equals a
+/// full-history node's). None = outside the window or unresolvable —
+/// fail-closed upstream, never a guess.
+fn resolve_claim_anchor(
+    c: &Chain,
+    carrying_height: u64,
+    anchor_hash: &[u8; 32],
+) -> Option<u64> {
+    let window = vouch_window_at(carrying_height);
+    if let Some(&hh) = c.hash_to_height.get(anchor_hash) {
+        if hh < carrying_height && carrying_height - hh <= window {
+            return Some(hh);
+        }
+        return None; // held, but outside the carrying window: expired/orphaned
+    }
+    let a = c.snapshot_anchor.as_ref()?;
+    for (ph, phash) in &a.pre_anchors {
+        if phash == anchor_hash
+            && *ph < carrying_height
+            && carrying_height - *ph <= window
+        {
+            return Some(*ph);
+        }
+    }
+    if a.hash == *anchor_hash
+        && a.height < carrying_height
+        && carrying_height - a.height <= window
+    {
+        return Some(a.height);
+    }
+    None
+}
+
+/// The cheap-layer BATCH acceptance face for one candidate block: the core
+/// batch checker — whose OWN semantics carry the forward cap and the
+/// committee-backed-or-nothing duty split (the outcome's `duty_pairs`
+/// cover only the forwarded subset; the overflow rides `deferred`) — then
+/// the one node-local face the core cannot see: the poison early-reject.
+///
+/// DEFERRAL CONTRACT (ruled committee-budget cap (b), deterministic): the
+/// verdict request carries at most
+/// [`VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST`] first-sighting forwards,
+/// chosen as the FIRST entries in BODY ORDER — pure consensus data, so
+/// every honest node derives the identical subset and the identical duty
+/// face. An overflow claim is not judged in this window: its FULL face
+/// still rides the body (an unverified claim cannot be carried as a
+/// trusted REF — the template face keeps emitting Full for it), it pays
+/// ZERO seed (no request slot, no committee cost) and earns NO duty credit
+/// (duty is committee-backed or nothing — a deferral is a budget fact,
+/// never a verdict). Its sighting simply lands at a later body of its
+/// window: the digest stays out of the claim table, so every later body
+/// carrying it re-presents it as a first sighting, and once it falls
+/// within the cap it is forwarded, its PASS commits it into the table, and
+/// it counts from that body on (REF form or tolerated duplicate full after
+/// that). The claim is neither poisoned nor evicted by a deferral.
+fn batch_acceptance_face(
+    c: &Chain,
+    b: &BlockV03,
+    poison_enforced: bool,
+) -> Result<VouchBatchFace, String> {
+    let h = b.header.height;
+    // K-deep ancestor resolution for the core checker's walk: d=1 answers
+    // from the candidate's own prev field (no row needed — the parent hash
+    // is IN the header), deeper ancestors from the held tail rows
+    // (contiguous heights ending at the tip), and the pinned
+    // snapshot-anchor facts for the heights a checkpoint-booted chain
+    // holds no row for — the checkpoint height itself AND the K−1
+    // pre-checkpoint heights the envelope pins (blocks C+1..C+K−1 legally
+    // carry claims anchored there; the pins ride the same envelope trust
+    // anchor as the checkpoint hash, so the answer is the same one a
+    // full-history node derives from its rows).
+    let hash_at = |target: u64| -> Option<[u8; 32]> {
+        if target + 1 == h {
+            return Some(b.header.prev);
+        }
+        if let Some(a) = c.snapshot_anchor.as_ref() {
+            if a.height == target {
+                return Some(a.hash);
+            }
+            for (ph, phash) in &a.pre_anchors {
+                if *ph == target {
+                    return Some(*phash);
+                }
+            }
+        }
+        let d = usize::try_from(h.checked_sub(target)?).ok()?;
+        let r = c.rows.get(c.rows.len().checked_sub(d)?)?;
+        if r.header.height == target {
+            Some(r.hash)
+        } else {
+            None
+        }
+    };
+    // The carrying window is K on this branch by definition: the caller
+    // only reaches here at a batch-active height, and at a batch-active
+    // height the production read of `vouch_window_at` IS VOUCH_BATCH_K.
+    // The shipped gate is None, so the injected seam cannot derive K from
+    // the height — it passes the ruled constant directly (the two
+    // derivations coincide at the fire-time flip, byte for byte). The
+    // forward cap is the checker's OWN semantics now: the outcome's
+    // `duty_pairs` cover only the forwarded subset, `first_sightings` is
+    // the capped committee-bound list and `deferred` the overflow tail —
+    // the SAME outcome shape every replay face derives.
+    let outcome = check_vouch_entry_batch_gated(
+        h,
+        &b.body.vouches,
+        |a| c.state.pubkeys.get(a).cloned(),
+        hash_at,
+        &c.claim_verified,
+        VOUCH_BATCH_K,
+        VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST,
+        true,
+    )?;
+    // Poison early-reject: a digest the committee already failed with a
+    // deterministic, attributable verdict cannot earn a second window —
+    // the same (anchor, signer, nonce) recomputes to the same failure.
+    // Strictly an OPTIMIZATION face: never relaxes anything (the committee
+    // would refuse the same claim again). It runs over the FRESH sightings
+    // (forwarded and deferred alike — a poisoned claim re-presenting after
+    // a deferral still dies here), and the reorg apply path passes
+    // `poison_enforced = false`: node-local poison must never abort an
+    // authority-mandated branch (see [`execute_reorg`]).
+    if poison_enforced {
+        for fs in outcome.first_sightings.iter().chain(outcome.deferred.iter())
+        {
+            if let Some(rh) = c.claim_poisoned.get(&fs.claim_digest) {
+                return Err(format!("claim previously rejected at h={rh}"));
+            }
+        }
+    }
+    if !outcome.deferred.is_empty() {
+        // operator face for the budget cap: the overflow claims stay
+        // unjudged this window (no seed, no duty credit) and re-present in
+        // later bodies — see the deferral contract above
+        println!(
+            "batch vouch: {} first sighting(s) deferred past the forward cap at h={} (ride later bodies)",
+            outcome.deferred.len(),
+            h
+        );
+    }
+    Ok(VouchBatchFace {
+        duty_pairs: outcome.duty_pairs,
+        forwards: outcome.first_sightings,
+    })
 }
 
 /// The PoW unit's three LOCAL derivations, extracted for
@@ -3764,12 +4299,18 @@ fn check_fee_schedule(c: &Chain, b: &BlockV03) -> Result<(), String> {
 
 /// State transition (no lock): tx signatures, then on the projection the §4.3
 /// double-seal slashes and the advance, then the state_root value check. Pure
-/// with respect to the chain — aborting here leaves no residue.
+/// with respect to the chain — aborting here leaves no residue. `vouch_pairs`
+/// is the ruled duty interface — the `(signer, anchor_height)` pairs the
+/// cheap layer's batch face produced (or the replay resolved from the
+/// ledger spine); the core re-checks the window arithmetic itself, and the
+/// whole face is ignored while the stake-gate constant is None (the duty
+/// branch is dead and replay stays bit-identical).
 fn state_transition(
     proj: &mut StateV03,
     b: &BlockV03,
     releases: &[SealRelease],
     offenders: &[[u8; 33]],
+    vouch_pairs: &[([u8; 33], u64)],
 ) -> Result<(), String> {
     // Same-block first-spend registration (2026-11-18) — the precheck
     // mirrors apply_tx's per-tx sequential registry (see first_spend.rs): a
@@ -3792,12 +4333,21 @@ fn state_transition(
             hexs(off)
         );
     }
-    proj.advance_block_v03(
+    // duty face: same rationale as the boot replay — ignored while the gate
+    // constant is None; the live acceptance settles the gate against exactly
+    // this face from the activation height on. The pairs are the batch
+    // duty interface (signer, anchor_height); the core's own window
+    // arithmetic is the defense-in-depth filter.
+    proj.advance_block_v03_duty(
         b.header.height,
         b.header.miner,
         &b.body.txs,
         b.header.base_fee,
         releases,
+        &tnet_core::state_v03::BlockDuty {
+            prev_hash: b.header.prev,
+            vouches: vouch_pairs,
+        },
     )?;
     // The header's fee_burned claim must equal the applied
     // base charges — scaffold while FEES_ACTIVE is false (0 == 0), bites at
@@ -3824,8 +4374,8 @@ fn state_transition(
 /// `replay_row` and does NOT observe (same live-commit-only philosophy as
 /// the vouch buffer: a caught-up follower's tables stay fresh-boot empty
 /// until its own accepts begin).
-fn observe_participation(c: &mut Chain, b: &BlockV03) {
-    observe_participation_with(c, b, vouches_active_at(b.header.height))
+fn observe_participation(c: &mut Chain, b: &BlockV03, vouch_pairs: &[([u8; 33], u64)]) {
+    observe_participation_with(c, b, vouches_active_at(b.header.height), vouch_pairs)
 }
 
 /// TEST SEAM: the observation body with an injected activation
@@ -3840,16 +4390,24 @@ fn observe_participation(c: &mut Chain, b: &BlockV03) {
 /// 1. draw `expected_committees[h]` = select_committee(pre-block locked,
 ///    parent hash, h, VOUCH_K_TESTNET, VOUCH_MIN_STAKE_TESTNET); every
 ///    member's `expected += 1`;
-/// 2. every vouch the accepted block carries resolves its target height
-///    through `hash_to_height` (acceptance already validated signature,
-///    registry and window — this face only counts); if the target's local
-///    committee contains the signer, `vouched += 1`;
-/// 3. prune the committee window to the last VOUCH_WINDOW+1 heights;
+/// 2. every vouch entry the accepted block carries — as the batch duty
+///    pairs `(signer, anchor_height)` the cheap layer resolved — checks its
+///    anchor height's locally drawn committee; if it contains the signer,
+///    `vouched += 1` (acceptance already validated the anchor walk; this
+///    face only counts);
+/// 3. prune the committee window to the last `vouch_window_at(h)+1`
+///    heights (the batch window at batch heights — the advisory face keeps
+///    its own horizon aligned with what a next block can actually carry);
 /// 4. evict least-recently-active rows past [`VOUCH_PARTICIPATION_CAP`].
 ///
 /// Purely advisory: nothing here gates a block, feeds consensus, or touches
 /// state_root; a reorg rebuild resets both tables (documented on the fields).
-fn observe_participation_with(c: &mut Chain, b: &BlockV03, vouch_active: bool) {
+fn observe_participation_with(
+    c: &mut Chain,
+    b: &BlockV03,
+    vouch_active: bool,
+    vouch_pairs: &[([u8; 33], u64)],
+) {
     if !vouch_active {
         return;
     }
@@ -3876,23 +4434,25 @@ fn observe_participation_with(c: &mut Chain, b: &BlockV03, vouch_active: bool) {
         p.last_height = h;
     }
     c.expected_committees.insert(h, committee);
-    // (2) actuals: what the accepted block really carried (one row per
-    // vouch; acceptance's duplicate-signer rule means signers are unique)
-    for v in &b.body.vouches {
+    // (2) actuals: what the accepted block really carried, as the batch
+    // duty pairs (signer, anchor_height) — one count per carried entry;
+    // acceptance's duplicate-signer rule means signers are unique per body
+    for (signer, anchor_height) in vouch_pairs {
         let in_expected = c
-            .height_of_hash(&v.block_hash)
-            .and_then(|t| c.expected_committees.get(&t))
-            .is_some_and(|m| m.contains(&v.signer));
+            .expected_committees
+            .get(anchor_height)
+            .is_some_and(|m| m.contains(signer));
         if in_expected {
-            let p = c.vouch_participation.entry(v.signer).or_default();
+            let p = c.vouch_participation.entry(*signer).or_default();
             p.vouched = p.vouched.saturating_add(1);
             p.last_height = h;
         }
     }
-    // (3) the window stays VOUCH_WINDOW+1 heights deep (the deepest target
-    // a next block can carry, plus itself)
+    // (3) the window tracks the CARRYING horizon (vouch_window_at(h)+1
+    // heights deep: the deepest anchor a next block can carry, plus itself)
+    let committee_window = vouch_window_at(h);
     c.expected_committees
-        .retain(|hh, _| *hh >= h.saturating_sub(VOUCH_WINDOW));
+        .retain(|hh, _| *hh >= h.saturating_sub(committee_window));
     // (4) the address cap: least-recently-active evicts; equal last_height
     // falls to BTreeMap address order — deterministic either way
     while c.vouch_participation.len() > VOUCH_PARTICIPATION_CAP {
@@ -3914,7 +4474,10 @@ fn observe_participation_with(c: &mut Chain, b: &BlockV03, vouch_active: bool) {
 /// BEFORE any memory mutation (a failed append must leave no ghost state),
 /// tombstone the consumed pool txs in the WAL (S2 convergence: mined-in txs
 /// must not resurrect on restart), then swap the state in and update the
-/// chain.
+/// chain. `vouch` is the batch face the cheap layer produced for this
+/// block: the duty pairs ride the participation observation, and the
+/// committee-PASSed first sightings install into the claim table at this
+/// single live choke point (empty at every pre-batch height).
 fn commit_row(
     c: &mut Chain,
     data: &Path,
@@ -3922,6 +4485,7 @@ fn commit_row(
     b: &BlockV03,
     proj: StateV03,
     gpu_flag: bool,
+    vouch: &VouchBatchFace,
 ) -> Result<[u8; 32], String> {
     if b.header.height != c.tip_height() + 1 || b.header.prev != c.tip_hash() {
         return Err("chain advanced during verification".into());
@@ -3971,7 +4535,7 @@ fn commit_row(
     // the ledger append has succeeded, so a failed append leaves no ghost
     // counts (the tables are advisory cache, but the house rule holds: a
     // failed commit leaves nothing behind). Dead while vouches are inactive.
-    observe_participation(c, b);
+    observe_participation(c, b, &vouch.duty_pairs);
     c.state = proj;
     c.mempool.retain(|m| {
         !b.body
@@ -4044,6 +4608,33 @@ fn commit_row(
     // input; cheap at the cap of 1024). Live commit only: the replay path
     // replays into a fresh, empty buffer.
     c.vouch_buffer.prune(c.tip_height());
+    // Window-batched claim-table advance (node-local cache, never
+    // consensus state — nothing here touches StateV03/state_root):
+    // 1. the committee-PASSed first sightings install at this single live
+    //    write point; the chain-advanced early-exit above already returned,
+    //    so an install here always corresponds to a committed block (an
+    //    uncommitted block's claim stays unverified and re-judges next
+    //    block — correct by construction);
+    // 2. the table trims to the carrying window (anchor + K > tip);
+    // 3. the poison set expires window-relative (a poisoned digest dies
+    //    once no body of its window can carry it any more).
+    for fs in &vouch.forwards {
+        c.claim_verified.insert(
+            fs.claim_digest,
+            VouchClaimRecordV03 {
+                signer: fs.signer,
+                anchor_hash: fs.anchor_hash,
+                anchor_height: fs.anchor_height,
+                first_seen_height: b.header.height,
+            },
+        );
+    }
+    if !vouch.forwards.is_empty() {
+        c.claim_verified.retain_in_window(c.tip_height());
+    }
+    c.claim_poisoned.retain(|_, reject_height| {
+        b.header.height.saturating_sub(*reject_height) <= VOUCH_BATCH_K
+    });
     println!(
         "ACCEPT h={} hash={} txs={} seals={} gpu={gpu_flag}",
         b.header.height,
@@ -4134,15 +4725,15 @@ fn accept_block(
     metrics: &Arc<Mutex<metrics::NodeMetrics>>,
 ) -> Result<[u8; 32], String> {
     let skip_gpu = skip_gpu_env();
-    let (mut proj, releases, offenders) = {
+    let (mut proj, releases, offenders, vouch_face) = {
         let c = lock_ok(chain);
-        let (releases, offenders) = accept_phase1(&c, b, !skip_gpu)?;
+        let (releases, offenders, vouch_face) = accept_phase1(&c, b, !skip_gpu)?;
         // The fee schedule rides the cheap gates (under the
         // lock, before any expensive step)
         check_fee_schedule(&c, b)?;
-        (c.state.clone(), releases, offenders)
+        (c.state.clone(), releases, offenders, vouch_face)
     };
-    state_transition(&mut proj, b, &releases, &offenders)?;
+    state_transition(&mut proj, b, &releases, &offenders, &vouch_face.duty_pairs)?;
     // Reserve the height across the expensive section (committee recompute +
     // commit). A second concurrent hit for the same height is refused here,
     // typed and free — it would otherwise burn a full committee window and be
@@ -4151,14 +4742,29 @@ fn accept_block(
     let _height_reservation = reserve_height(b.header.height)?;
     let gpu_flag = if !skip_gpu && mode.is_ordering_family() {
         let mut pack_obs: Vec<PackObservation> = Vec::new();
-        let gpu = gpu_recompute(
+        // Side channel (mirrors pack_obs): verify legs that fail a body
+        // vouch's work claim report the (anchor_hash, signer) face here; the
+        // faces are evicted from the chain's receive buffer under the lock
+        // below, BEFORE the verdict lands, so a poisoned claim cannot ride
+        // later templates.
+        let mut vouch_evictions: Vec<([u8; 32], [u8; 33])> = Vec::new();
+        // The deterministic-poison side channel: claim digests a leg
+        // FAILED with an attributable, deterministic semantic verdict
+        // (leg-signed ok=false, pow below target). Folded into the
+        // chain-local poison set below BEFORE the verdict propagates — the
+        // failure IS the evidence, so the poison survives the reject.
+        let mut vouch_poisoned: Vec<[u8; 32]> = Vec::new();
+        let gpu_res = gpu_recompute(
             b,
             miner_rpc,
             hit_verify_rpc,
             verify_pool,
             verify_map,
             verify_committee,
+            &vouch_face.forwards,
             &mut pack_obs,
+            &mut vouch_evictions,
+            &mut vouch_poisoned,
             metrics,
         );
         // Attributable pack claims fold under the lock BEFORE the
@@ -4169,7 +4775,36 @@ fn accept_block(
             let mut c = lock_ok(chain);
             fold_pack_reports(&mut c, pack_obs, b.header.height);
         }
-        gpu.map_err(|o| match o {
+        // Vouch faces a verify leg rejected at the work claim die in the
+        // receive buffer too (same under-the-lock, pre-verdict window). The
+        // buffer keys entries on (anchor_height, anchor_hash, signer); the
+        // eviction matches the face-identifying (anchor_hash, signer) pair —
+        // the claim's ANCHOR hash, which for a FULL face is its block_hash
+        // field.
+        if !vouch_evictions.is_empty() {
+            let mut c = lock_ok(chain);
+            let Chain { vouch_buffer, .. } = &mut *c;
+            for (bh, signer) in vouch_evictions.iter() {
+                let removed = vouch_buffer.evict_vouch(bh, signer);
+                println!(
+                    "verify vouch reject: evicted {removed} buffered face(s) for signer {} on block {}",
+                    hexs(signer),
+                    hexs(bh)
+                );
+            }
+        }
+        // Poison fold: ONLY the deterministic, attributable semantic
+        // failures reach this list (see [`check_extra_vouch_answers`]) — a
+        // logits divergence (the sm_89/86-class leg-side disagreement) and
+        // every transport Pending leave it empty, per the ruled narrowing.
+        // Same under-the-lock pre-verdict window as the eviction fold.
+        if !vouch_poisoned.is_empty() {
+            let mut c = lock_ok(chain);
+            for digest in vouch_poisoned.drain(..) {
+                c.claim_poisoned.insert(digest, b.header.height);
+            }
+        }
+        gpu_res.map_err(|o| match o {
             // FinalReject carries the pinned attributable text
             // verbatim; Pending is the honest stall — a DISTINCT operator
             // face, same fail-closed hit verdict (the block is not judged).
@@ -4184,7 +4819,7 @@ fn accept_block(
     };
     let hash = {
         let mut c = lock_ok(chain);
-        commit_row(&mut c, data, wal, b, proj, gpu_flag)?
+        commit_row(&mut c, data, wal, b, proj, gpu_flag, &vouch_face)?
     };
     Ok(hash)
 }
@@ -4257,6 +4892,31 @@ enum VerifyOutcome {
     Pending(String),
 }
 
+/// The activation-gated vouch-work seeds one verify delegation covers: one
+/// prompt seed per FORWARDED first sighting (the cheap layer's capped
+/// subset, body order preserved) plus the companion `extra_indexes` — the
+/// body index each seed's answer must be checked against, so the answer
+/// mapping is by seed VALUE to the exact body entry, never by position
+/// (the positional arr[i] ↔ vouches[i] mapping died with the subset
+/// request: a subset cannot be positional). One round-trip verifies the
+/// block unit plus every forwarded claim. EMPTY at every pre-batch height
+/// (the forwards list is empty there — the single source of truth for the
+/// gate, read by the request builder (attach `extra_seeds`/`extra_indexes`
+/// only when non-empty: the legacy request stays byte-identical) and by
+/// the attribution layer (a response from a request that carried the
+/// section must bind its vouch answers into the verdict signature).
+fn req_first_sighting_seeds(
+    forwards: &[VouchFirstSightingV03],
+) -> (Vec<[u8; 32]>, Vec<u32>) {
+    (
+        forwards.iter().map(|f| f.seed).collect(),
+        forwards
+            .iter()
+            .map(|f| u32::try_from(f.body_index).unwrap_or(u32::MAX))
+            .collect(),
+    )
+}
+
 // the committee face's full input surface; regrouping would churn the verify
 // call sites for no behavioral gain
 #[allow(clippy::too_many_arguments)]
@@ -4267,10 +4927,21 @@ fn gpu_recompute(
     verify_pool: &[String],
     verify_map: &std::collections::HashMap<[u8; 33], VerifyMapEntry>,
     verify_committee: usize,
+    first_sightings: &[VouchFirstSightingV03],
     pack_sink: &mut Vec<PackObservation>,
+    vouch_evictions: &mut Vec<([u8; 32], [u8; 33])>,
+    vouch_poisoned: &mut Vec<[u8; 32]>,
     metrics: &Arc<Mutex<metrics::NodeMetrics>>,
 ) -> Result<(), VerifyOutcome> {
-    let req = serde_json::json!({
+    // Activation-gated additive section: the request carries one prompt seed
+    // per FORWARDED first sighting ONLY (the cheap layer's capped subset —
+    // empty at every pre-batch height, so pre-batch requests are
+    // byte-identical to the legacy request: the keys are omitted). The
+    // seeds ride with their body indexes, so the answer mapping is by seed
+    // VALUE back to the exact body entry, never by position.
+    let (extra_seeds, extra_indexes) = req_first_sighting_seeds(first_sightings);
+    let request_had_extra = !extra_seeds.is_empty();
+    let mut req = serde_json::json!({
         "verify": {
             "seed": hexs(&b.header.unit.seed),
             "nonce": b.header.unit.nonce,
@@ -4278,6 +4949,20 @@ fn gpu_recompute(
             "miner": hexs(&b.header.miner),
         }
     });
+    if request_had_extra {
+        req["verify"]["extra_seeds"] = serde_json::Value::Array(
+            extra_seeds
+                .iter()
+                .map(|s| serde_json::Value::String(hexs(s)))
+                .collect(),
+        );
+        req["verify"]["extra_indexes"] = serde_json::Value::Array(
+            extra_indexes
+                .iter()
+                .map(|i| serde_json::Value::from(*i))
+                .collect(),
+        );
+    }
     let mut hit_miner = [0u8; 33];
     hit_miner.copy_from_slice(&b.header.miner);
     let endpoints = if verify_committee <= 1 {
@@ -4306,7 +4991,7 @@ fn gpu_recompute(
                 Ok(r) => {
                     // The legacy committee=1 winner must carry an
                     // attributable verdict — an unsigned ok is refused here.
-                    check_vr_signature(&r, b, expected_pk_for(ep, verify_map), true)
+                    check_vr_signature(&r, b, expected_pk_for(ep, verify_map), true, request_had_extra)
                         .map_err(VerifyOutcome::FinalReject)?;
                     record_receipt_metric(metrics, &r);
                     // Attribution passed — lift the pack claim if the
@@ -4339,7 +5024,23 @@ fn gpu_recompute(
                 )))
             }
         };
-        return compare_verdict_against_header(&resp, b).map_err(VerifyOutcome::FinalReject);
+        compare_verdict_against_header(&resp, b).map_err(VerifyOutcome::FinalReject)?;
+        // The unit verdict passed: when the request carried the
+        // activation-gated extra_seeds section, the same signed round-trip
+        // must have answered every vouch claim — fail-closed on the SAME
+        // FinalReject channel, naming the vouch index (a failing entry also
+        // lands in vouch_evictions for the caller to evict from the receive
+        // buffer).
+        check_extra_vouch_answers(
+            &resp,
+            b,
+            &extra_seeds,
+            &extra_indexes,
+            vouch_evictions,
+            vouch_poisoned,
+        )
+        .map_err(VerifyOutcome::FinalReject)?;
+        return Ok(());
     }
 
     // Committee path (N >= 2): signed PASS votes from DISTINCT SIGNING KEYS
@@ -4430,10 +5131,27 @@ fn gpu_recompute(
                         if configured.contains(&ep) && !configured_answered.contains(&ep) {
                             configured_answered.push(ep.clone());
                         }
-                        match classify_vote(&resp, b, expected_pk_for(&ep, verify_map))
+                        match classify_vote(&resp, b, expected_pk_for(&ep, verify_map), request_had_extra)
                             .map_err(VerifyOutcome::FinalReject)?
                         {
                             Vote::Pass(v) => {
+                                // The unit comparison ran inside
+                                // classify_vote; the activation-gated vouch
+                                // answers ride the same signed round-trip and
+                                // face the same fail-closed channel — checked
+                                // BEFORE the distinct-key dedupe, because a
+                                // wrong vouch answer is evidence about the
+                                // BLOCK even from an endpoint whose key was
+                                // already counted.
+                                check_extra_vouch_answers(
+                                    &resp,
+                                    b,
+                                    &extra_seeds,
+                                    &extra_indexes,
+                                    vouch_evictions,
+                                    vouch_poisoned,
+                                )
+                                .map_err(VerifyOutcome::FinalReject)?;
                                 // Count DISTINCT SIGNING KEYS. A second
                                 // endpoint answering with an already-counted key is
                                 // a duplicate voice — observed, but not a vote.
@@ -4532,16 +5250,35 @@ fn gpu_recompute(
     }
     // vote 0 was already compared against the header inside classify_vote's
     // caller below; here: cross-vote consistency (the divergence sentinel)
-    let reference = &votes[0];
+    cross_vote_consistency(&votes).map_err(VerifyOutcome::FinalReject)?;
+    Ok(())
+}
+
+/// Cross-vote consistency (the divergence sentinel): every quorum PASS
+/// vote must agree bit-for-bit on the recompute surface — the unit fields
+/// (toks / logits_digest / prompt_sha / pow_digest) AND the vouch-answer
+/// section (`extra`): the (seed, logits) pair arrays the legs signed into
+/// their verdict preimages must be byte-equal across votes. A leg that
+/// computed a different forward, answered a different seed set, or
+/// answered in a different order cannot hide behind unit-field agreement
+/// any more. Distinct-signing-key QUORUM COUNTING is unchanged — this
+/// compares the votes' CONTENT after the quorum is seated. At every
+/// pre-batch height the extra sections are absent from every vote
+/// (serde's missing-field lookup yields Null on both sides), so the
+/// comparison is judgment-for-judgment the legacy four-field face.
+fn cross_vote_consistency(votes: &[serde_json::Value]) -> Result<(), String> {
+    let Some(reference) = votes.first() else {
+        return Err("cross-vote consistency over an empty quorum".into());
+    };
     for (k, v) in votes.iter().enumerate().skip(1) {
-        for field in ["toks", "logits_digest", "prompt_sha", "pow_digest"] {
+        for field in ["toks", "logits_digest", "prompt_sha", "pow_digest", "extra"] {
             if v["vr"][field] != reference["vr"][field] {
                 println!(
                     "VERIFY COMMITTEE DIVERGENCE: vote {k} disagrees on {field} (bit-exact recompute makes this impossible — recomputation surface is compromised)"
                 );
-                return Err(VerifyOutcome::FinalReject(format!(
+                return Err(format!(
                     "verify committee divergence on {field} between votes 0 and {k}"
-                )));
+                ));
             }
         }
     }
@@ -4586,6 +5323,7 @@ fn check_vr_signature(
     b: &BlockV03,
     expected_pk: Option<&[u8]>,
     require_sig: bool,
+    request_had_extra: bool,
 ) -> Result<(), String> {
     let Some(sig_hex) = resp["vr"]["sig"].as_str() else {
         if require_sig {
@@ -4634,6 +5372,16 @@ fn check_vr_signature(
         .as_array()
         .map(|a| a.iter().filter_map(serde_json::Value::as_i64).collect())
         .unwrap_or_default();
+    // The vouch-work answers the leg attests: when the REQUEST carried the
+    // activation-gated extra_seeds section, the expected preimage binds every
+    // answered (seed, logits) pair from the response itself — a leg cannot
+    // sign the unit while leaving its vouch answers unattributed. When the
+    // request carried no section, the expected pairs stay EMPTY (the legacy
+    // preimage byte path). The gate is the caller's own request face (the
+    // forwarded first-sighting set the request was built from) — a body's
+    // full entry list is no longer derivable here, and must not be: the
+    // forward subset is the request's identity.
+    let extra_pairs = expected_extra_pairs(resp, request_had_extra)?;
     let fields = if ok {
         tnet_core::keys::VrSignFields {
             seed: &seed,
@@ -4645,6 +5393,7 @@ fn check_vr_signature(
             logits_digest_hex: resp["vr"]["logits_digest"].as_str().unwrap_or(""),
             pow_digest_hex: resp["vr"]["pow_digest"].as_str().unwrap_or(""),
             prompt_sha_hex: resp["vr"]["prompt_sha"].as_str().unwrap_or(""),
+            extra: &extra_pairs,
         }
     } else {
         tnet_core::keys::VrSignFields {
@@ -4657,6 +5406,7 @@ fn check_vr_signature(
             logits_digest_hex: "",
             pow_digest_hex: "",
             prompt_sha_hex: "",
+            extra: &extra_pairs,
         }
     };
     if !tnet_core::keys::vr_sig_verify(&pk, &fields, &sig) {
@@ -4667,6 +5417,223 @@ fn check_vr_signature(
     // A signed recompute receipt, if carried, must verify under the
     // SAME attributed key. Absent = a legacy endpoint (graceful, wire-compat).
     check_vr_receipt(resp, b, &pk)?;
+    Ok(())
+}
+
+/// The (seed, logits) pairs a response's own `vr.extra` answers contribute to
+/// the expected verdict preimage. `request_had_extra` is the caller's own
+/// request face — whether the request this response answers carried the
+/// activation-gated `extra_seeds` section (the forwarded first-sighting
+/// set built in [`gpu_recompute`]):
+/// - request carried NO section → expected pairs stay EMPTY unconditionally
+///   (the legacy byte path; a compliant leg never sends answers it was not
+///   asked for, and one that does is refused below — fail-closed, since its
+///   own signature cannot cover answers under a pair-free preimage either);
+/// - request carried the section → every answered entry is decoded
+///   (seed hex32, logits hex64) and bound into the preimage; an ABSENT
+///   section decodes to zero pairs, which lets a legacy leg's signature
+///   verify and leaves the refusal to the SEMANTIC layer (where the typed
+///   per-vouch-index reject lives), while a malformed entry (bad hex / wrong
+///   length) is an attribution failure — the claimed signature cannot cover
+///   undecodable bytes.
+fn expected_extra_pairs(
+    resp: &serde_json::Value,
+    request_had_extra: bool,
+) -> Result<Vec<([u8; 32], [u8; 32])>, String> {
+    let Some(arr) = resp["vr"]["extra"].as_array() else {
+        return Ok(Vec::new());
+    };
+    if !request_had_extra {
+        return Err(
+            "vr carries extra vouch answers the verify request never asked for".into(),
+        );
+    }
+    let mut pairs = Vec::with_capacity(arr.len());
+    for (i, e) in arr.iter().enumerate() {
+        let seed_hex = e["seed"]
+            .as_str()
+            .ok_or_else(|| format!("vr extra answer {i} carries no seed"))?;
+        let lg_hex = e["logits_digest"]
+            .as_str()
+            .ok_or_else(|| format!("vr extra answer {i} carries no logits_digest"))?;
+        let seed_b = tnet_core::tx::hex_to_bytes(seed_hex)
+            .map_err(|er| format!("vr extra answer {i} seed hex: {er}"))?;
+        let lg_b = tnet_core::tx::hex_to_bytes(lg_hex)
+            .map_err(|er| format!("vr extra answer {i} logits hex: {er}"))?;
+        let seed: [u8; 32] = seed_b
+            .try_into()
+            .map_err(|_| format!("vr extra answer {i} seed not 32B"))?;
+        let lg: [u8; 32] = lg_b
+            .try_into()
+            .map_err(|_| format!("vr extra answer {i} logits not 32B"))?;
+        pairs.push((seed, lg));
+    }
+    Ok(pairs)
+}
+
+/// The ZEROED-DIGEST forward-failure signature on an extra answer: the
+/// miner's verify leg answers a failed forward (transient GPU error) as a
+/// signed ok=false with BOTH the logits and pow digests all-zero 32B hex
+/// — the documented zeroed-slot branch (the entry is never omitted; the
+/// signed preimage carries one (seed, logits) pair per requested seed).
+/// Strict reading: BOTH faces must be present, hex-decodable at exactly
+/// 32B, and all-zero — anything else (missing, malformed, or any non-zero
+/// face) is NOT the signature and stays in the poisonable bucket (fail
+/// toward the ruled deterministic-semantic classification; an
+/// ambiguous answer shape is a real semantic no, never a free
+/// divergence-class pass).
+fn is_forward_failure_signature(e: &serde_json::Value) -> bool {
+    let zero32 = [0u8; 32];
+    let is_zero_hex = |key: &str| -> bool {
+        e[key]
+            .as_str()
+            .and_then(|s| tnet_core::tx::hex_to_bytes(s).ok())
+            .map(|b| b.len() == 32 && b.as_slice() == &zero32)
+            .unwrap_or(false)
+    };
+    is_zero_hex("logits_digest") && is_zero_hex("pow_digest")
+}
+
+/// Semantic layer for the activation-gated vouch-work answers the verify
+/// legs return alongside the unit verdict (one forward per FORWARDED first
+/// sighting, the same round-trip). Runs ONLY when the request carried the
+/// extra_seeds section — pre-batch requests never do, so the legacy accept
+/// path never reaches this face. Fail-closed: every violation is a typed
+/// final reject on the same channel as the unit semantic mismatches,
+/// naming the answer index and the reason. Answer j maps to the BODY
+/// ENTRY `extra_indexes[j]` — by seed VALUE against the request's own
+/// index list, never by position (the request is a SUBSET of the body's
+/// first sightings; a positional mapping would misattribute under any
+/// subset). A failing entry pushes that claim's (anchor_hash, signer)
+/// face into `evictions` (the receive-buffer face) and — for the
+/// DETERMINISTIC, attributable failures only (leg-signed ok=false with
+/// plausible non-zero digests, pow below target) — the claim digest into
+/// `poisoned` (the ruled narrowing: a logits divergence is the sm_89/86-
+/// class leg-side disagreement family and must NOT poison; the seed-echo
+/// mismatch is an answer-integrity failure, likewise divergence-class; an
+/// ok=false with the ZEROED-digest forward-failure signature is a transient
+/// GPU error, also divergence-class). Poisoned digests early-reject the
+/// claim's later carrying attempts for the rest of its window.
+fn check_extra_vouch_answers(
+    resp: &serde_json::Value,
+    b: &BlockV03,
+    extra_seeds: &[[u8; 32]],
+    extra_indexes: &[u32],
+    evictions: &mut Vec<([u8; 32], [u8; 33])>,
+    poisoned: &mut Vec<[u8; 32]>,
+) -> Result<(), String> {
+    if extra_seeds.is_empty() {
+        return Ok(()); // gate closed: nothing was asked, nothing is checked
+    }
+    if extra_indexes.len() != extra_seeds.len() {
+        return Err(format!(
+            "verify extra index list misshaped: {} indexes for {} seeds (caller bug, fail-closed)",
+            extra_indexes.len(),
+            extra_seeds.len()
+        ));
+    }
+    let vouches = &b.body.vouches;
+    let Some(arr) = resp["vr"]["extra"].as_array() else {
+        return Err(format!(
+            "verify extra vouch answers missing: requested {}, leg answered none",
+            extra_seeds.len()
+        ));
+    };
+    if arr.len() < extra_seeds.len() {
+        return Err(format!(
+            "verify extra vouch answers short: got {}, requested {}",
+            arr.len(),
+            extra_seeds.len()
+        ));
+    }
+    if arr.len() > extra_seeds.len() {
+        return Err(format!(
+            "verify extra vouch answers long: got {}, requested {}",
+            arr.len(),
+            extra_seeds.len()
+        ));
+    }
+    // the target for the answer-level pow re-check is the HEIGHT's ruling —
+    // the same derivation the miner ground against, the verify leg answered
+    // with, and the core's work check reads (single source; the pre-batch
+    // heights all read the shipped 8, so the pre-batch judgments are
+    // byte-identical)
+    let target_bits = vouch_target_bits_at(b.header.height);
+    for (j, e) in arr.iter().enumerate() {
+        let body_index = extra_indexes[j] as usize;
+        let entry = vouches.get(body_index).ok_or_else(|| {
+            format!(
+                "verify extra answer {j} names body index {body_index} beyond the vouch segment (fail-closed)"
+            )
+        })?;
+        // the forward was a FULL face by construction (a REF never enters
+        // the request — it has no work claim); anything else is a caller
+        // invariant break, refused typed
+        let VouchEntryV03::Full(v) = entry else {
+            return Err(format!(
+                "verify extra answer {j} names body index {body_index} which is not a FULL claim (fail-closed)"
+            ));
+        };
+        // answer j must answer entry j's seed (the request pinned the
+        // forwarded order; a shuffled answer is a mismatch, not a
+        // permutation to fix)
+        let seed_hex = e["seed"].as_str().unwrap_or("");
+        if seed_hex != hexs(&extra_seeds[j]) {
+            evictions.push((v.block_hash, v.signer));
+            return Err(format!(
+                "verify extra vouch answer {j} seed mismatch: requested {}, answered {}",
+                hexs(&extra_seeds[j]),
+                seed_hex
+            ));
+        }
+        if !e["ok"].as_bool().unwrap_or(false) {
+            evictions.push((v.block_hash, v.signer));
+            // ok=false splits by the ANSWER'S digest faces. The miner's
+            // verify leg answers a FAILED FORWARD (transient GPU error) as
+            // a signed ok=false with ZEROED logits+pow digests — and the
+            // ok test runs BEFORE the logits comparison, so zeroed digests
+            // are never compared (mine_8b_net's zeroed-slot branch). That
+            // shape is DIVERGENCE-CLASS: final reject + eviction, but
+            // NEVER poison — the same bucket as the sm_89/86-class logits
+            // divergence (ruled §2 #9: only deterministic semantic
+            // failures poison; one transient leg error must not kill an
+            // innocent claim for its whole window). ok=false with
+            // PLAUSIBLE non-zero digests (both faces present, decodable,
+            // and not the all-zero signature) is the leg's REAL semantic
+            // no — it recomputed and judged the work claim false: the
+            // ruled poisonable trigger.
+            if is_forward_failure_signature(e) {
+                return Err(format!(
+                    "verify extra vouch answer {j} reports ok=false with zeroed digests (leg forward failure — divergence-class, not poisoned)"
+                ));
+            }
+            poisoned.push(claim_digest_of_full(v));
+            return Err(format!(
+                "verify extra vouch answer {j} reports ok=false (work claim rejected by the verify leg)"
+            ));
+        }
+        let lg = e["logits_digest"].as_str().unwrap_or("");
+        if lg != hexs(&v.work_logits) {
+            // logits divergence: the sm_89/86-class leg-side disagreement
+            // family — final reject, eviction, but NEVER poison (ruled)
+            evictions.push((v.block_hash, v.signer));
+            return Err(format!(
+                "verify extra vouch answer {j} logits_digest divergence: face claims {}, forward produced {}",
+                hexs(&v.work_logits),
+                lg
+            ));
+        }
+        let pd = e["pow_digest"].as_str().unwrap_or("");
+        if !tnet_core::validate::check_target_v2(pd, target_bits) {
+            // pow below the height's target: deterministic, attributable,
+            // ruled-poisonable
+            evictions.push((v.block_hash, v.signer));
+            poisoned.push(claim_digest_of_full(v));
+            return Err(format!(
+                "verify extra vouch answer {j} pow digest below target ({pd} clears fewer than {target_bits} leading zero bits)"
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -4758,10 +5725,11 @@ fn classify_vote(
     resp: &serde_json::Value,
     b: &BlockV03,
     expected_pk: Option<&[u8]>,
+    request_had_extra: bool,
 ) -> Result<Vote, String> {
     let signed = resp["vr"]["sig"].as_str().is_some();
     if signed {
-        check_vr_signature(resp, b, expected_pk, false)?;
+        check_vr_signature(resp, b, expected_pk, false, request_had_extra)?;
     } else {
         return Ok(Vote::Unsigned);
     }
@@ -5103,6 +6071,48 @@ fn build_verify_allow_hosts(
 /// fail-closed transport error and walks the endpoint chain like any other.
 const VERIFY_LINE_CAP: u64 = 4 * 1024 * 1024;
 
+/// The shared token's acceptance shape: at least 32 hex chars (16 bytes).
+fn verify_token_acceptable(t: &str) -> bool {
+    t.len() >= 32 && t.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+static VERIFY_AUTH_TOKEN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// The shared verify-face token (env `TN_VERIFY_TOKEN`): hex, at least 32
+/// hex chars (16 bytes). Invalid or too-short values are fatal at first
+/// use - fail-closed, the node refuses to consult a face it cannot
+/// authenticate against. Unset = the historical open face (loopback legs).
+fn verify_auth_token() -> Option<String> {
+    VERIFY_AUTH_TOKEN
+        .get_or_init(|| match std::env::var("TN_VERIFY_TOKEN") {
+            Ok(t) if !t.trim().is_empty() => {
+                let t = t.trim();
+                if !verify_token_acceptable(t) {
+                    eprintln!(
+                        "vidid-genesis: TN_VERIFY_TOKEN must be at least 32 hex chars (16 bytes) - refusing to consult authenticated verify faces"
+                    );
+                    std::process::exit(2);
+                }
+                Some(t.to_string())
+            }
+            _ => None,
+        })
+        .clone()
+}
+
+#[cfg(test)]
+mod verify_auth_token_tests {
+    use super::verify_token_acceptable;
+    #[test]
+    fn token_shape_needs_32_hex_chars() {
+        assert!(verify_token_acceptable(&"a".repeat(32)));
+        assert!(verify_token_acceptable(&"ABCDEF0123456789abcdef0123456789".to_string()));
+        assert!(!verify_token_acceptable(&"a".repeat(31)));
+        assert!(!verify_token_acceptable(&"zz".repeat(16)));
+        assert!(!verify_token_acceptable(""));
+    }
+}
+
 fn rpc_call_verify(addr: &str, req: &serde_json::Value) -> Result<serde_json::Value, String> {
     let quiet: u64 = std::env::var("TN_VERIFY_QUIET_SECS")
         .ok()
@@ -5115,10 +6125,17 @@ fn rpc_call_verify(addr: &str, req: &serde_json::Value) -> Result<serde_json::Va
     // total budget: heartbeats re-arm the per-read quiet deadline forever, so
     // the loop needs its own wall clock (the slow-drip liveness hole)
     let started = std::time::Instant::now();
+    // A6 close: attach the shared token when one is configured - a face
+    // that refuses unauthenticated lines answers the typed auth error,
+    // which surfaces as a normal transport-class failure.
+    let mut auth_req = req.clone();
+    if let Some(tok) = verify_auth_token() {
+        auth_req["auth"] = serde_json::Value::String(tok);
+    }
     let s = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
     s.set_read_timeout(Some(Duration::from_secs(quiet)))
         .map_err(|e| format!("rpc {addr}: set read timeout: {e}"))?;
-    let line = serde_json::to_string(req).unwrap_or_else(|e| {
+    let line = serde_json::to_string(&auth_req).unwrap_or_else(|e| {
         eprintln!("vidid-genesis: verify rpc: serialize request: internal invariant ({e})");
         std::process::exit(2);
     });
@@ -5844,19 +6861,42 @@ fn push_to_accept_peers_except(ctx: &GossipCtx, f: &[u8], except: Option<SocketA
     });
 }
 
-/// Resolve a vouch target hash against the two carriable ancestors — the
+/// Resolve a vouch target hash against the carriable ancestors — the
 /// ONE resolution shared by the `{"vouch"}` RPC and the MSG_VOUCH gossip
-/// inbound, so the two faces cannot drift. `None` = not an
+/// inbound, so the two faces cannot drift. The carriable set is the
+/// CARRYING WINDOW of tip+1 (`vouch_window_at`-derived: the legacy two
+/// ancestors {tip, tip−1} at every shipped height, the K-deep set
+/// tip−K+1..=tip at batch-active heights). Held rows answer through
+/// `hash_to_height`; the pinned snapshot-anchor facts answer for the
+/// heights a boot node holds no row for — the checkpoint height itself AND
+/// the K−1 pre-checkpoint heights the envelope pins. `None` = not an
 /// ancestor this node can carry against.
 fn resolve_vouch_target(c: &Chain, block_hash: [u8; 32]) -> Option<u64> {
     let tip = c.tip_height();
     if c.tip_hash() == block_hash {
-        Some(tip)
-    } else if tip >= 1 && c.rows.last().map(|r| r.header.prev) == Some(block_hash) {
-        Some(tip - 1)
-    } else {
-        None
+        return Some(tip);
     }
+    if let Some(&hh) = c.hash_to_height.get(&block_hash) {
+        if hh < tip + 1 && tip + 1 - hh <= vouch_window_at(tip + 1) {
+            return Some(hh);
+        }
+    }
+    let a = c.snapshot_anchor.as_ref()?;
+    for (ph, phash) in &a.pre_anchors {
+        if *phash == block_hash
+            && *ph < tip + 1
+            && tip + 1 - *ph <= vouch_window_at(tip + 1)
+        {
+            return Some(*ph);
+        }
+    }
+    if a.hash == block_hash
+        && a.height < tip + 1
+        && tip + 1 - a.height <= vouch_window_at(tip + 1)
+    {
+        return Some(a.height);
+    }
+    None
 }
 
 /// The typed refusal for a target [`resolve_vouch_target`] could not place:
@@ -5879,21 +6919,64 @@ fn vouch_verify_and_buffer(
     v: &VouchV03,
 ) -> Result<(usize, bool), String> {
     let tip = c.tip_height();
+    let carrying = tip + 1;
+    // K-deep ancestor resolution for the buffer's verify leg — the same
+    // walk shape the block acceptance face uses. The WINDOW is
+    // [`vouch_window_at(carrying)`]-derived, so at the shipped heights only
+    // d ∈ {1, 2} is ever asked and the deeper arms stay untouched (the
+    // legacy judgments are byte-identical). The resolution inputs copy out
+    // of the chain BEFORE the mutable buffer borrow (house lock shape).
+    let window = vouch_window_at(carrying);
+    let tail: Vec<(u64, [u8; 32])> = c
+        .rows
+        .iter()
+        .rev()
+        .take(usize::try_from(window).unwrap_or(0))
+        .map(|r| (r.header.height, r.hash))
+        .collect();
     let tip_hash = c.tip_hash();
-    let prev_of_tip = c.rows.last().map(|r| r.header.prev);
-    let Chain { state, vouch_buffer, .. } = &mut *c;
-    let state = &*state;
-    let pk_of = |a: &[u8; 33]| state.pubkeys.get(a).cloned();
-    let hash_at = move |h: u64| {
+    let anchor_facts = c
+        .snapshot_anchor
+        .as_ref()
+        .map(|a| (a.height, a.hash));
+    // the envelope's pre-checkpoint pins: the same walk-horizon facts the
+    // acceptance face answers from (blocks C+1..C+K−1 legally carry claims
+    // anchored below the checkpoint, and the receive face must resolve
+    // them identically)
+    let pre_anchor_facts: Vec<(u64, [u8; 32])> = c
+        .snapshot_anchor
+        .as_ref()
+        .map(|a| a.pre_anchors.clone())
+        .unwrap_or_default();
+    let hash_at = move |h: u64| -> Option<[u8; 32]> {
         if h == tip {
-            Some(tip_hash)
-        } else if h + 1 == tip {
-            prev_of_tip
+            return Some(tip_hash);
+        }
+        if let Some((ah, ah_hash)) = anchor_facts {
+            if ah == h {
+                return Some(ah_hash);
+            }
+        }
+        for (ph, phash) in &pre_anchor_facts {
+            if *ph == h {
+                return Some(*phash);
+            }
+        }
+        let d = usize::try_from(carrying.checked_sub(h)?).ok()?;
+        let (height, hash) = tail.get(d.checked_sub(1)?)?;
+        if *height == h {
+            Some(*hash)
         } else {
             None
         }
     };
-    vouch_buffer.insert(tip, target_height, v, pk_of, hash_at)
+    let Chain { state, vouch_buffer, claim_poisoned, .. } = &mut *c;
+    let state = &*state;
+    let pk_of = |a: &[u8; 33]| state.pubkeys.get(a).cloned();
+    // the poison-aware receive face: a digest the committee already
+    // failed deterministically is refused here (typed), so a resubmitted
+    // poisoned claim never re-enters the templates through the buffer
+    vouch_buffer.insert(tip, target_height, v, pk_of, hash_at, claim_poisoned)
 }
 
 /// Outcome of one inbound vouch face (`{"vouch"}` RPC and MSG_VOUCH gossip
@@ -6164,7 +7247,7 @@ fn template_transition(
     miner: [u8; 33],
     txs: &[TxV03],
     seals: &[SealV03],
-    vouches: &[VouchV03],
+    vouches: &[VouchEntryV03],
 ) -> Result<(StateV03, u64, u64), String> {
     // The draft header's base_fee is the SCHEDULE's demand for
     // this height (FEES_ACTIVE-gated; 0 while fees are off), and fee_burned
@@ -6206,6 +7289,17 @@ fn template_transition(
             vouches: vouches.to_vec(),
         },
     )?;
+    // The duty face rides the same entries — the (signer, anchor_height)
+    // pairs resolved off the held spine (the same resolution the live
+    // acceptance proves). The face is ignored while the gate constant is
+    // None, so the pre-gate template preview stays bit-identical.
+    let vouch_pairs: Vec<([u8; 33], u64)> = vouches
+        .iter()
+        .filter_map(|e| {
+            resolve_claim_anchor(c, h, e.anchor_hash())
+                .map(|ah| (*e.signer(), ah))
+        })
+        .collect();
     // Byte truth: the body must actually ENCODE under
     // MAX_BLOCK_BYTES (encode_body enforces the cap; assemble alone does
     // not). Seals and vouches are pinned, txs yield — the existing prefix
@@ -6220,7 +7314,7 @@ fn template_transition(
     // a template the node cannot accept is never served
     check_fee_schedule(c, &draft)?;
     let mut proj = c.state.clone();
-    state_transition(&mut proj, &draft, &releases, &offenders)?;
+    state_transition(&mut proj, &draft, &releases, &offenders, &vouch_pairs)?;
     Ok((proj, draft_base_fee, draft_fee_burned))
 }
 
@@ -6306,14 +7400,20 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
         println!("template: seal rejected at h={h}: {e}");
         return serde_json::json!({ "err": e });
     }
-    // The carrying vouch set — buffered entries whose target is
-    // h-1 or h-2, signer-deduped (the h-1 endorsement wins), signer-sorted,
-    // capped at MAX_VOUCHES and the vouch byte budget. EMPTY while the
-    // height is not activated: the assemble gate would refuse any vouch
-    // face anyway, and the echo must stay byte-compatible with pre-vouch
-    // miners (missing field == empty field on the miner side).
-    let vouches = if vouches_active_at(h) {
-        c.vouch_buffer.select_for_carrying(h)
+    // The carrying vouch set — buffered entries whose anchor is within the
+    // carrying window (h-1 ..= h-window), signer-deduped (the freshest
+    // claim wins), signer-sorted, capped at MAX_VOUCHES and the vouch byte
+    // budget, in the DUAL-FORM entry face: a claim the node-local table has
+    // verified carries as the 97-byte REF (the window reference — zero
+    // committee cost downstream), anything else carries the FULL face (a
+    // first sighting). Signer byte-order preference stays the ruled
+    // selection rule. EMPTY while the height is not activated: the assemble
+    // gate would refuse any vouch face anyway, and the echo must stay
+    // byte-compatible with pre-vouch miners (missing field == empty field
+    // on the miner side).
+    let vouches: Vec<VouchEntryV03> = if vouches_active_at(h) {
+        c.vouch_buffer
+            .select_for_carrying_entries(h, Some(&c.claim_verified))
     } else {
         Vec::new()
     };
@@ -6483,12 +7583,13 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
             Err(_) => String::new(),
         })
         .collect();
-    // real echo: byte-exact wire faces of the vouches riding this draft —
-    // the same contract as seals_echo (miner asserts face-for-face); empty
-    // until vouches activate (the field stays PRESENT, always an array)
+    // real echo: byte-exact wire faces of the vouch ENTRIES riding this
+    // draft — the same contract as seals_echo (the miner carries them into
+    // its body face-for-face, FULL or REF by form). empty until vouches
+    // activate (the field stays PRESENT, always an array)
     let vouches_echo: Vec<String> = vouches
         .iter()
-        .map(|v| match encode_vouch_v03(v) {
+        .map(|e| match vouch_entry_face_bytes(e) {
             Ok(f) => hexs(&f),
             Err(_) => String::new(),
         })
@@ -7352,9 +8453,12 @@ fn catchup_apply(ctx: &GossipCtx, blocks: &[BlockV03]) {
                     hash: r.hash,
                     ts: r.header.ts,
                     bits: r.header.bits,
+                    // a rolling catch-up window anchor is NOT the pinned
+                    // checkpoint — no pre-checkpoint pins ride it
+                    pre_anchors: Vec::new(),
                 },
             ),
-            None => match (c.snapshot_at, c.snapshot_anchor) {
+            None => match (c.snapshot_at, c.snapshot_anchor.clone()) {
                 (Some(h), Some(a)) => (h + 1, a),
                 _ => {
                     eprintln!("gossip: catch-up without a pinned checkpoint anchor — refusing (fail-closed)");
@@ -7999,6 +9103,8 @@ fn execute_reorg(
         // The observation tables reset with the rebuild — the
         // rolled-back branch's draws drop out with it; the new branch
         // re-accumulates from its own commits (advisory signal, not state)
+        claim_verified: rebuilt.claim_verified,
+        claim_poisoned: rebuilt.claim_poisoned,
         expected_committees: BTreeMap::new(),
         vouch_participation: BTreeMap::new(),
         pack_reports: BTreeMap::new(),
@@ -8008,15 +9114,42 @@ fn execute_reorg(
         // cadence re-judges the new branch within one confirmation window
         catchup: Default::default(),
     };
+    // The reorg apply face runs the batch vouch checker with the
+    // node-local poison early-reject BYPASSED (`poison_enforced = false`).
+    // WHY this is safe, stated:
+    // 1. The poison set is node-local runtime state and the rebuild above
+    //    (`load_chain`) resets it — on today's path the set is empty here,
+    //    so the bypass changes no judgment; it makes the invariant
+    //    STRUCTURAL instead of accidental (a future that persists or
+    //    threads poison across the rebuild cannot abort a reorg either).
+    // 2. Even where a poison stamp exists (folded from a committee answer
+    //    this node itself paid for on the now-rolled-back branch), it is
+    //    ADVISORY: an optimization that saves a committee window, never an
+    //    acceptance rule — the committee still gates the block (the
+    //    forwards ride the branch's own verdict requests; `ok=false` /
+    //    pow-below-target fail the block exactly as on the live path).
+    //    Aborting an authority-mandated branch because of a LOCAL advisory
+    //    stamp would turn a budget optimization into a liveness fork — the
+    //    ordering's branch was committee-verified upstream, and ≤K blocks
+    //    of it must not be unappliable here because of what one leg said
+    //    earlier.
     for b in &plan.apply {
-        let (releases, offenders) = accept_phase1(c, b, target_check)
+        let (releases, offenders, vouch_face) =
+            accept_phase1_with_batch_poison(
+                c,
+                b,
+                target_check,
+                vouches_active_at(b.header.height),
+                vouch_batch_active_at(b.header.height),
+                false,
+            )
             .map_err(|e| format!("reorg branch h={} rejected: {e}", b.header.height))?;
         // The schedule rides the reorg's cheap gates too
         check_fee_schedule(c, b)?;
         let mut proj = c.state.clone();
-        state_transition(&mut proj, b, &releases, &offenders)
+        state_transition(&mut proj, b, &releases, &offenders, &vouch_face.duty_pairs)
             .map_err(|e| format!("reorg branch h={} transition failed: {e}", b.header.height))?;
-        commit_row(c, data, wal, b, proj, false)
+        commit_row(c, data, wal, b, proj, false, &vouch_face)
             .map_err(|e| format!("reorg branch h={} commit failed: {e}", b.header.height))?;
     }
     let applied = c.state.nonces.clone();
@@ -9700,10 +10833,10 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                             // pre-snapshot rows, so lower heights refuse honestly (the
                             // old branch would have mis-served the tip state at the
                             // snapshot height).
-                            let st = if h == tip
+                            let (st, serve_claims) = if h == tip
                                 || (c.snapshot_at == Some(h) && c.tip_height() <= h)
                             {
-                                c.state.clone()
+                                (c.state.clone(), c.claim_verified.clone())
                             } else if c.snapshot_at.is_some() || c.pruned {
                                 // A pruned node joins the fast-sync
                                 // replicas on this face (the same
@@ -9720,7 +10853,10 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                     serde_json::json!({"snapshot": {"ok": false, "err": e}})
                                 })?
                             };
-                            let envelope = snapshot::encode_snapshot(h, &st).map_err(|e| {
+                            let serve_pins = pre_checkpoint_anchor_pins(&c, h);
+                            let envelope =
+                                snapshot::encode_snapshot(h, &st, &serve_claims, &serve_pins)
+                                    .map_err(|e| {
                                 serde_json::json!({"snapshot": {"ok": false, "err": e}})
                             })?;
                             // D4: the checkpoint header facts bind the replica's tail
@@ -9938,12 +11074,26 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                             let h = dec.height;
                             let root_out = hexs(&dec.state_root);
                             c.state = dec.state;
+                            // the envelope's still-carriable claim records seed
+                            // the node-local table — the same contract as the
+                            // boot face ([`install_snapshot_marker`]): without
+                            // it a REF naming a pre-boot first sighting is
+                            // unresolvable for the first K blocks and the
+                            // replica stalls behind its first height
+                            c.claim_verified = VouchClaimTableV03::new();
+                            for (digest, rec) in &dec.claim_table {
+                                c.claim_verified.insert(*digest, rec.clone());
+                            }
                             c.snapshot_at = Some(h);
                             c.snapshot_anchor = Some(SnapshotAnchor {
                                 height: h,
                                 hash: a_hash,
                                 ts: a_ts,
                                 bits: a_bits,
+                                // the envelope's pre-checkpoint spine pins —
+                                // the K-walk answers below the checkpoint
+                                // exactly like a full-history node's
+                                pre_anchors: pre_anchor_pin_pairs(h, &dec.pre_anchor_hashes),
                             });
                             println!(
                                 "SNAPSHOT APPLY h={h} root={} — fast-sync state installed; \
@@ -10016,10 +11166,10 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                     "err": format!("height {h} is not servable (tip {tip}, \
                                         installed snapshot {:?})", c.snapshot_at)}}));
                             }
-                            let st = if h == tip
+                            let (st, serve_claims) = if h == tip
                                 || (c.snapshot_at == Some(h) && c.tip_height() <= h)
                             {
-                                c.state.clone()
+                                (c.state.clone(), c.claim_verified.clone())
                             } else if c.snapshot_at.is_some() || c.pruned {
                                 // A pruned node joins the fast-sync
                                 // replicas on this face (the same
@@ -10036,9 +11186,12 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                     serde_json::json!({"snapshot_chunk": {"ok": false, "err": e}})
                                 })?
                             };
-                            let envelope = snapshot::encode_snapshot(h, &st).map_err(|e| {
-                                serde_json::json!({"snapshot_chunk": {"ok": false, "err": e}})
-                            })?;
+                            let serve_pins = pre_checkpoint_anchor_pins(&c, h);
+                            let envelope =
+                                snapshot::encode_snapshot(h, &st, &serve_claims, &serve_pins)
+                                    .map_err(|e| {
+                                    serde_json::json!({"snapshot_chunk": {"ok": false, "err": e}})
+                                })?;
                             // anchor face: identical doctrine to the
                             // {"snapshot"} arm (the face is the authority; the
                             // installer derives hash/ts/bits from it). Null
@@ -10730,12 +11883,26 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                             let h = dec.height;
                             let root_out = hexs(&dec.state_root);
                             c.state = dec.state;
+                            // the envelope's still-carriable claim records seed
+                            // the node-local table — the same contract as the
+                            // boot face ([`install_snapshot_marker`]): without
+                            // it a REF naming a pre-boot first sighting is
+                            // unresolvable for the first K blocks and the
+                            // replica stalls behind its first height
+                            c.claim_verified = VouchClaimTableV03::new();
+                            for (digest, rec) in &dec.claim_table {
+                                c.claim_verified.insert(*digest, rec.clone());
+                            }
                             c.snapshot_at = Some(h);
                             c.snapshot_anchor = Some(SnapshotAnchor {
                                 height: h,
                                 hash: a_hash,
                                 ts: a_ts,
                                 bits: a_bits,
+                                // the envelope's pre-checkpoint spine pins —
+                                // the K-walk answers below the checkpoint
+                                // exactly like a full-history node's
+                                pre_anchors: pre_anchor_pin_pairs(h, &dec.pre_anchor_hashes),
                             });
                             println!(
                                 "SNAPSHOT APPLY h={h} root={} — fast-sync state installed; \
@@ -10850,10 +12017,10 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                             return Ok(hit);
                                         }
                                     }
-                                    let st = if h == tip
+                                    let (st, _serve_claims) = if h == tip
                                         || (c.snapshot_at == Some(h) && c.tip_height() <= h)
                                     {
-                                        c.state.clone()
+                                        (c.state.clone(), c.claim_verified.clone())
                                     } else if c.snapshot_at.is_some() {
                                         return Err(serde_json::json!({"cone": {"ok": false,
                                             "err": format!("height {h} predates the rows this \
@@ -12306,6 +13473,8 @@ mod e5_status_tests {
             prunable_body_bytes: 0,
             prunable_pending: None,
             vouch_buffer: Default::default(),
+            claim_verified: Default::default(),
+            claim_poisoned: Default::default(),
             fee_prev_base: 0,
             fee_prev_weight: 0,
             expected_committees: BTreeMap::new(),
@@ -12336,6 +13505,8 @@ mod e5_status_tests {
             prunable_body_bytes: 0,
             prunable_pending: None,
             vouch_buffer: Default::default(),
+            claim_verified: Default::default(),
+            claim_poisoned: Default::default(),
             fee_prev_base: 1000,
             fee_prev_weight: 0,
             expected_committees: BTreeMap::new(),
@@ -14695,6 +15866,8 @@ mod fee_schedule_tests {
             prunable_body_bytes: 0,
             prunable_pending: None,
             vouch_buffer: Default::default(),
+            claim_verified: Default::default(),
+            claim_poisoned: Default::default(),
             fee_prev_base: 1000,
             fee_prev_weight: 0,
             expected_committees: BTreeMap::new(),
@@ -14748,6 +15921,8 @@ mod mempool_fee_floor_tests {
             prunable_body_bytes: 0,
             prunable_pending: None,
             vouch_buffer: Default::default(),
+            claim_verified: Default::default(),
+            claim_poisoned: Default::default(),
             fee_prev_base: 0,
             fee_prev_weight: 0,
             expected_committees: BTreeMap::new(),
@@ -15300,6 +16475,8 @@ mod block_index_tests {
             prunable_body_bytes: 0,
             prunable_pending: None,
             vouch_buffer: Default::default(),
+            claim_verified: Default::default(),
+            claim_poisoned: Default::default(),
             fee_prev_base: 0,
             fee_prev_weight: 0,
             expected_committees: BTreeMap::new(),
@@ -15336,6 +16513,8 @@ mod vouch_gossip_tests {
         let mut v = VouchV03 {
             signer: tnet_core::v03::addr_bytes_of_pk(pk),
             block_hash: target,
+            work_nonce: [0u8; 32],
+            work_logits: [0u8; 32],
             sig: vec![],
         };
         tnet_core::v03::sign_vouch(sk, pk, &mut v).expect("vouch sign");
@@ -15366,6 +16545,8 @@ mod vouch_gossip_tests {
             prunable_body_bytes: 0,
             prunable_pending: None,
             vouch_buffer: Default::default(),
+            claim_verified: Default::default(),
+            claim_poisoned: Default::default(),
             fee_prev_base: 0,
             fee_prev_weight: 0,
             expected_committees: BTreeMap::new(),
@@ -15580,6 +16761,8 @@ mod vouch_acceptance_tests {
             prunable_body_bytes: 0,
             prunable_pending: None,
             vouch_buffer: Default::default(),
+            claim_verified: Default::default(),
+            claim_poisoned: Default::default(),
             fee_prev_base: 0,
             fee_prev_weight: 0,
             expected_committees: BTreeMap::new(),
@@ -15594,6 +16777,8 @@ mod vouch_acceptance_tests {
         let mut v = VouchV03 {
             signer: tnet_core::v03::addr_bytes_of_pk(pk),
             block_hash: target,
+            work_nonce: [0u8; 32],
+            work_logits: [0u8; 32],
             sig: vec![],
         };
         tnet_core::v03::sign_vouch(sk, pk, &mut v).expect("vouch sign");
@@ -15668,11 +16853,15 @@ mod vouch_acceptance_tests {
     /// The vouch-carrying block for the chain's next height, self-consistent
     /// seed included (the envelope binding precedes the vouch gate in
     /// accept_phase1, so the block must be well-formed to REACH the gate).
-    fn assemble_carrying(c: &Chain, vouches: Vec<VouchV03>, vouch_active: bool) -> BlockV03 {
+    fn assemble_carrying(
+        c: &Chain,
+        vouches: Vec<VouchV03>,
+        vouch_active: bool,
+    ) -> BlockV03 {
         let body = BodyV03 {
             txs: vec![],
             seals: vec![],
-            vouches,
+            vouches: vouches.into_iter().map(VouchEntryV03::Full).collect(),
         };
         let mut blk = assemble_block_with_vouch_verdict(
             &params_for_carrying(c),
@@ -15801,7 +16990,7 @@ mod vouch_acceptance_tests {
         let body = BodyV03 {
             txs: vec![],
             seals: vec![],
-            vouches: vec![v.clone()],
+            vouches: vec![VouchEntryV03::Full(v.clone())],
         };
         assert_eq!(
             assemble_block(&params_for_carrying(&c), &body).unwrap_err(),
@@ -15852,6 +17041,8 @@ mod vouch_participation_tests {
         let mut v = VouchV03 {
             signer: tnet_core::v03::addr_bytes_of_pk(pk),
             block_hash: target,
+            work_nonce: [0u8; 32],
+            work_logits: [0u8; 32],
             sig: vec![],
         };
         tnet_core::v03::sign_vouch(sk, pk, &mut v).expect("vouch sign");
@@ -15877,6 +17068,8 @@ mod vouch_participation_tests {
             prunable_body_bytes: 0,
             prunable_pending: None,
             vouch_buffer: Default::default(),
+            claim_verified: Default::default(),
+            claim_poisoned: Default::default(),
             fee_prev_base: 0,
             fee_prev_weight: 0,
             expected_committees: BTreeMap::new(),
@@ -15916,7 +17109,7 @@ mod vouch_participation_tests {
             &BodyV03 {
                 txs: vec![],
                 seals: vec![],
-                vouches,
+                vouches: vouches.into_iter().map(VouchEntryV03::Full).collect(),
             },
             true,
         )
@@ -15941,7 +17134,7 @@ mod vouch_participation_tests {
         // the boot lag is by design, and the block's own committee draws in
         assert_eq!(c.tip_hash(), h2h, "the draw uses the parent hash");
         let b3 = carrying_block(h2h, 3, vec![]);
-        observe_participation_with(&mut c, &b3, true);
+        observe_participation_with(&mut c, &b3, true, &[]);
         assert_eq!(
             c.expected_committees.get(&3),
             Some(&committee_ab),
@@ -15962,7 +17155,13 @@ mod vouch_participation_tests {
                 signed_vouch(&sk_b, &pk_b, h3h),
             ],
         );
-        observe_participation_with(&mut c, &b4, true);
+        // the batch duty pairs the cheap layer resolved for this body:
+        // both claims anchored at height 3 (target 3 = the carrying 4 - 1)
+        let pairs4 = vec![
+            (tnet_core::v03::addr_bytes_of_pk(&pk_a), 3u64),
+            (tnet_core::v03::addr_bytes_of_pk(&pk_b), 3u64),
+        ];
+        observe_participation_with(&mut c, &b4, true, &pairs4);
         assert_eq!(c.vouch_participation[&a].expected, 2, "heights 3 and 4");
         assert_eq!(c.vouch_participation[&a].vouched, 1, "target 3 observed");
         // both stakers drop below min_stake: h=5 draws an EMPTY committee,
@@ -15979,7 +17178,11 @@ mod vouch_participation_tests {
                 signed_vouch(&sk_b, &pk_b, h4h),
             ],
         );
-        observe_participation_with(&mut c, &b5, true);
+        let pairs5 = vec![
+            (tnet_core::v03::addr_bytes_of_pk(&pk_a), 4u64),
+            (tnet_core::v03::addr_bytes_of_pk(&pk_b), 4u64),
+        ];
+        observe_participation_with(&mut c, &b5, true, &pairs5);
         assert_eq!(
             c.vouch_participation[&a],
             Participation {
@@ -16014,7 +17217,7 @@ mod vouch_participation_tests {
         let (h1h, h2h, h3h, h4h) = ([0x55u8; 32], [0x66u8; 32], [0x77u8; 32], [0x88u8; 32]);
         let mut c = part_chain(&[(a, TWO_T), (b, TWO_T)], &[(1, h1h), (2, h2h)]);
         let b3 = carrying_block(h2h, 3, vec![]);
-        observe_participation_with(&mut c, &b3, true);
+        observe_participation_with(&mut c, &b3, true, &[]);
         // both drop below min_stake: heights 4+ draw empty, so the ONLY
         // expectations on the books are height 3's
         c.state.locked.insert(a, 0);
@@ -16025,7 +17228,8 @@ mod vouch_participation_tests {
         c.hash_to_height.insert(h4h, 4);
         // h=4 carries only `a`'s vouch for target 3 — `b` went silent
         let b4 = carrying_block(h4h, 4, vec![signed_vouch(&sk_a, &pk_a, h3h)]);
-        observe_participation_with(&mut c, &b4, true);
+        let pairs4 = vec![(tnet_core::v03::addr_bytes_of_pk(&pk_a), 3u64)];
+        observe_participation_with(&mut c, &b4, true, &pairs4);
         assert_eq!(
             c.vouch_participation[&a],
             Participation {
@@ -16071,17 +17275,19 @@ mod vouch_participation_tests {
         );
         // production entry: the shipped gate verdict (None -> false at every
         // height) — the dead path this node actually runs today
-        observe_participation(&mut c, &b2);
+        observe_participation(&mut c, &b2, &[]);
         assert!(c.expected_committees.is_empty(), "zero draws recorded");
         assert!(c.vouch_participation.is_empty(), "zero accounting");
         // seam entry with the verdict forced off: same dead shape
-        observe_participation_with(&mut c, &b2, false);
+        observe_participation_with(&mut c, &b2, false, &[]);
         assert!(c.expected_committees.is_empty());
         assert!(c.vouch_participation.is_empty());
     }
 
-    /// The committee window stays VOUCH_WINDOW+1 heights deep: each
-    /// observation prunes everything older than h−VOUCH_WINDOW.
+    /// The committee window stays carrying-window+1 heights deep: each
+    /// observation prunes everything older than h−vouch_window_at(h) — the
+    /// legacy two-height window at every shipped height, the batch window
+    /// at batch heights.
     #[test]
     fn expected_committees_are_pruned() {
         let staker = tag_addr(7);
@@ -16089,15 +17295,16 @@ mod vouch_participation_tests {
         for h in 2..=5u64 {
             let prev = *c.hashes.last().expect("held tip");
             let bh = carrying_block(prev, h, vec![]);
-            observe_participation_with(&mut c, &bh, true);
-            let min_kept = h - VOUCH_WINDOW;
+            observe_participation_with(&mut c, &bh, true, &[]);
+            let min_kept = h - vouch_window_at(h);
             assert!(
                 c.expected_committees.keys().all(|k| *k >= min_kept),
-                "height {h}: nothing older than h−{VOUCH_WINDOW} survives"
+                "height {h}: nothing older than h−{} survives",
+                vouch_window_at(h)
             );
         }
         let keys: Vec<u64> = c.expected_committees.keys().copied().collect();
-        assert_eq!(keys, vec![3, 4, 5], "exactly the last VOUCH_WINDOW+1 heights");
+        assert_eq!(keys, vec![3, 4, 5], "exactly the last window+1 heights");
         assert!(!c.expected_committees.contains_key(&2), "height 2 pruned");
     }
 
@@ -16115,7 +17322,7 @@ mod vouch_participation_tests {
             c.state.locked.insert(tag_addr(i * 2), TWO_T);
             c.state.locked.insert(tag_addr(i * 2 + 1), TWO_T);
             let bh = carrying_block([0xbbu8; 32], (i as u64) + 2, vec![]);
-            observe_participation_with(&mut c, &bh, true);
+            observe_participation_with(&mut c, &bh, true, &[]);
             assert!(
                 c.vouch_participation.len() <= cap,
                 "round {i}: the cap binds at every step"
@@ -16139,6 +17346,872 @@ mod vouch_participation_tests {
             "the oldest pair evicted"
         );
         assert!(!c.vouch_participation.contains_key(&tag_addr(1)));
+    }
+}
+
+/// The window-batched NODE-side faces (the batch vouch implementation
+/// batch): the dual-form acceptance branch, the committee-budget forward
+/// cap and its deferral semantics, the poison early-reject, the
+/// seed→index answer mapping, the cross-vote extra comparison, and the
+/// snapshot-boot claim-table seed. The batch gate ships `None`, so every
+/// positive-path pin here runs through the INJECTED seams
+/// (`accept_phase1_with_batch` / `cross_vote_consistency` /
+/// `check_extra_vouch_answers`) — the same test-seam doctrine the vouch
+/// activation pins use; the shipped-None production faces are pinned by
+/// the request-shape pin and the existing byte-identity suite.
+#[cfg(test)]
+mod batch_vouch_acceptance_tests {
+    use super::*;
+    // test-seam only: the production build must not carry this import
+    use tnet_core::v03::{assemble_block_with_vouch_verdict, VouchRefV03};
+    use tnet_core::{keys, START_BITS};
+
+    fn batch_chain_empty() -> Chain {
+        Chain {
+            rows: vec![],
+            hashes: vec![],
+            body_cache: Default::default(),
+            state: StateV03::default(),
+            mempool: vec![],
+            mempool_ids: HashSet::new(),
+            snapshot_at: None,
+            snapshot_anchor: None,
+            pruned: false,
+            pruned_before: 0,
+            prunable_body_bytes: 0,
+            prunable_pending: None,
+            vouch_buffer: Default::default(),
+            claim_verified: Default::default(),
+            claim_poisoned: Default::default(),
+            fee_prev_base: 0,
+            fee_prev_weight: 0,
+            expected_committees: BTreeMap::new(),
+            vouch_participation: BTreeMap::new(),
+            pack_reports: BTreeMap::new(),
+            hash_to_height: HashMap::new(),
+            catchup: Default::default(),
+        }
+    }
+
+    fn signed_claim(sk: &[u8], pk: &[u8], anchor: [u8; 32], nonce: [u8; 32]) -> VouchV03 {
+        let mut v = VouchV03 {
+            signer: tnet_core::v03::addr_bytes_of_pk(pk),
+            block_hash: anchor,
+            work_nonce: nonce,
+            work_logits: [0u8; 32],
+            sig: vec![],
+        };
+        tnet_core::v03::sign_vouch(sk, pk, &mut v).expect("vouch sign");
+        v
+    }
+
+    /// A synthetic digest/record pair for a claim the committee ALREADY
+    /// verified pre-boot (the seeded-table shape): the REF path never
+    /// re-verifies the work, so the face here is data, not a forward.
+    fn seeded_claim(
+        sk: &[u8],
+        pk: &[u8],
+        anchor: [u8; 32],
+        anchor_height: u64,
+        first_seen: u64,
+    ) -> ([u8; 32], VouchClaimRecordV03) {
+        let v = signed_claim(sk, pk, anchor, [7u8; 32]);
+        let digest = claim_digest_of_full(&v);
+        (
+            digest,
+            VouchClaimRecordV03 {
+                signer: v.signer,
+                anchor_hash: anchor,
+                anchor_height,
+                first_seen_height: first_seen,
+            },
+        )
+    }
+
+    fn ref_of(signer: [u8; 33], anchor: [u8; 32], digest: [u8; 32]) -> VouchEntryV03 {
+        VouchEntryV03::Ref(VouchRefV03 {
+            signer,
+            anchor_hash: anchor,
+            claim_digest: digest,
+        })
+    }
+
+    /// A batch-carrying block for the chain's next height through the
+    /// verdict seam (the batch gate does not read heights — assemble's own
+    /// vouch gate is the per-block activation, injected here).
+    fn batch_carrying(c: &Chain, entries: Vec<VouchEntryV03>) -> BlockV03 {
+        let h = c.tip_height() + 1;
+        let prev_base = c.rows.last().map(|r| r.header.base_fee).unwrap_or(0);
+        let prev_weight = c.rows.last().map(|r| r.body_weight).unwrap_or(0);
+        let params = AssembleParams {
+            height: h,
+            prev: c.tip_hash(),
+            ts: 1_700_000_000 + h,
+            bits: START_BITS as u8,
+            miner: [h as u8; 33],
+            state_root: None,
+            base_fee: expected_base_fee(h, prev_base, prev_weight),
+            fee_burned: 0,
+        };
+        let body = BodyV03 {
+            txs: vec![],
+            seals: vec![],
+            vouches: entries,
+        };
+        let mut blk = assemble_block_with_vouch_verdict(&params, &body, true)
+            .expect("assemble batch carrying block");
+        blk.header.unit.seed = pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
+        blk
+    }
+
+    /// §7.1 pin (the genesis-side half): the gate-None request face is the
+    /// legacy shape — the forwarded set is empty at every height the
+    /// shipped constants light, so the request builder attaches NEITHER
+    /// extra_seeds NOR extra_indexes (both keys omitted, byte-identical
+    /// legacy JSON), and the attribution gate stays closed.
+    #[test]
+    fn batch_gate_none_request_shape_is_legacy() {
+        let (seeds, indexes) = req_first_sighting_seeds(&[]);
+        assert!(seeds.is_empty() && indexes.is_empty());
+        // the builder's gate: attach only when non-empty — an empty
+        // forwarded set means a request WITHOUT the section
+        let request_had_extra = !seeds.is_empty();
+        assert!(!request_had_extra);
+        let mut req = serde_json::json!({
+            "verify": {"seed": "00", "nonce": 0, "height": 1, "miner": "00"}
+        });
+        if request_had_extra {
+            req["verify"]["extra_seeds"] = serde_json::Value::Array(vec![]);
+            req["verify"]["extra_indexes"] = serde_json::Value::Array(vec![]);
+        }
+        assert!(
+            req["verify"].get("extra_seeds").is_none(),
+            "gate None: no extra_seeds key rides the request"
+        );
+        assert!(
+            req["verify"].get("extra_indexes").is_none(),
+            "gate None: no extra_indexes key rides the request"
+        );
+    }
+
+    /// The batch acceptance happy path through the node face: a mixed
+    /// body (one fresh FULL first sighting + one REF to a seeded verified
+    /// claim) — the Full pays its forward, the Ref pays nothing (its
+    /// authority is the table hit), the duty pairs carry BOTH entries with
+    /// their resolved anchor heights, and the forward list holds exactly
+    /// the fresh claim.
+    #[test]
+    fn batch_acceptance_happy_path_mixed_forms() {
+        let (mut c, hashes) = chain_with_blocks_pub(12);
+        let (sk0, pk0) = keys::keypair_from_seed(&[0xD0u8; 32]);
+        let (sk1, pk1) = keys::keypair_from_seed(&[0xD1u8; 32]);
+        // verified claim: anchored at height 10 (in the K window of h=12),
+        // sighted pre-h=12
+        let (digest0, rec0) = seeded_claim(&sk0, &pk0, hashes[10], 10, 11);
+        c.claim_verified.insert(digest0, rec0.clone());
+        // fresh claim: anchored at the tip (height 12), first sighting NOW
+        let fresh = signed_claim(&sk1, &pk1, hashes[12], [3u8; 32]);
+        // register both signers (the FULL leg checks the registry)
+        c.state.pubkeys.insert(fresh.signer, pk1.clone());
+        let entries = vec![
+            ref_of(rec0.signer, hashes[10], digest0),
+            VouchEntryV03::Full(fresh.clone()),
+        ];
+        let blk = batch_carrying(&c, entries);
+        let (_, _, face) = accept_phase1_with_batch(&c, &blk, false, true, true)
+            .expect("batch carrying block accepted");
+        assert_eq!(face.forwards.len(), 1, "only the fresh claim forwards");
+        let fs = &face.forwards[0];
+        assert_eq!(fs.claim_digest, claim_digest_of_full(&fresh_body(&blk, 1)));
+        assert_eq!(fs.body_index, 1, "the fresh claim is body entry 1");
+        assert_eq!(fs.anchor_height, 12);
+        // duty pairs: BOTH entries, body order, anchor heights resolved
+        let signer0 = rec0.signer;
+        let signer1 = fresh.signer;
+        assert_eq!(
+            face.duty_pairs,
+            vec![(signer0, 10), (signer1, 12)],
+            "Ref and Full both count duty, each in its own window"
+        );
+    }
+
+    fn fresh_body(blk: &BlockV03, i: usize) -> VouchV03 {
+        match &blk.body.vouches[i] {
+            VouchEntryV03::Full(v) => v.clone(),
+            VouchEntryV03::Ref(_) => panic!("expected a FULL entry"),
+        }
+    }
+
+    /// The committee-budget cap (ruled (b)): five fresh first sightings in
+    /// one body forward exactly the FIRST four (body order — the
+    /// deterministic subset every honest node derives), and the overflow
+    /// claim DEFERS: zero seed, zero duty credit, zero poison. Its
+    /// sighting lands at a later body of its window.
+    #[test]
+    fn batch_overflow_defers_beyond_the_forward_cap() {
+        let (mut c, hashes) = chain_with_blocks_pub(12);
+        let mut entries = Vec::new();
+        for i in 0..5u8 {
+            let (sk, pk) = keys::keypair_from_seed(&[0xE0u8 + i; 32]);
+            let v = signed_claim(&sk, &pk, hashes[12], [i; 32]);
+            c.state.pubkeys.insert(v.signer, pk);
+            entries.push(VouchEntryV03::Full(v));
+        }
+        let blk = batch_carrying(&c, entries);
+        let (_, _, face) =
+            accept_phase1_with_batch(&c, &blk, false, true, true).expect("accepted");
+        assert_eq!(face.forwards.len(), VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST);
+        let (seeds, indexes) = req_first_sighting_seeds(&face.forwards);
+        assert_eq!(seeds.len(), 4);
+        assert_eq!(
+            indexes,
+            vec![0u32, 1, 2, 3],
+            "the first four body entries ride the request"
+        );
+        assert_eq!(
+            face.duty_pairs.len(),
+            4,
+            "the deferred fifth entry earns NO duty credit this window"
+        );
+        // the deferred entry is body index 4; its pair is absent
+        assert_eq!(face.duty_pairs[3].0, fresh_body(&blk, 3).signer);
+    }
+
+    /// The poison early-reject: a digest the committee already failed with
+    /// a deterministic verdict is typed-refused at the cheap layer for the
+    /// rest of its window — before any committee window is spent — with
+    /// the pinned text naming the rejecting height. And the face is an
+    /// optimization, never a relaxation: the same block without the
+    /// poison entry reaches the forward stage (the claim presents as a
+    /// fresh first sighting).
+    #[test]
+    fn batch_poisoned_early_reject_is_typed() {
+        let (mut c, hashes) = chain_with_blocks_pub(12);
+        let (sk, pk) = keys::keypair_from_seed(&[0xF1u8; 32]);
+        let v = signed_claim(&sk, &pk, hashes[12], [9u8; 32]);
+        c.state.pubkeys.insert(v.signer, pk.clone());
+        let digest = claim_digest_of_full(&v);
+        c.claim_poisoned.insert(digest, 9);
+        let blk = batch_carrying(&c, vec![VouchEntryV03::Full(v.clone())]);
+        let err = accept_phase1_with_batch(&c, &blk, false, true, true).unwrap_err();
+        assert!(
+            err.contains("claim previously rejected at h=9"),
+            "typed poison reject, got: {err}"
+        );
+        // control: the identical claim with a clean poison set presents as
+        // a normal first sighting
+        let (c2, _) = chain_with_blocks_pub(12);
+        let mut c2 = c2;
+        c2.state.pubkeys.insert(v.signer, pk);
+        let blk2 = batch_carrying(&c2, vec![VouchEntryV03::Full(v)]);
+        let (_, _, face) =
+            accept_phase1_with_batch(&c2, &blk2, false, true, true).expect("clean claim accepted");
+        assert_eq!(face.forwards.len(), 1);
+    }
+
+    /// A REF whose digest is not in the table is the typed fail-closed
+    /// reject — no first sighting, no forward, no duty.
+    #[test]
+    fn batch_ref_unknown_is_typed_rejected() {
+        let (c, hashes) = chain_with_blocks_pub(12);
+        let (sk, pk) = keys::keypair_from_seed(&[0xF2u8; 32]);
+        let v = signed_claim(&sk, &pk, hashes[12], [4u8; 32]);
+        let entries = vec![ref_of(v.signer, hashes[12], claim_digest_of_full(&v))];
+        let blk = batch_carrying(&c, entries);
+        let err = accept_phase1_with_batch(&c, &blk, false, true, true).unwrap_err();
+        assert!(
+            err.contains("claim reference unknown (no verified first sighting)"),
+            "got: {err}"
+        );
+    }
+
+    /// The K-window is anchor-relative and the walk is K-deep: an anchor
+    /// K+1 back is outside the walk horizon and refused typed BEFORE any
+    /// table access (an expired claim never reaches the index).
+    #[test]
+    fn batch_anchor_beyond_the_k_window_is_typed_rejected() {
+        let (mut c, hashes) = chain_with_blocks_pub(12);
+        let (sk, pk) = keys::keypair_from_seed(&[0xF3u8; 32]);
+        // claim anchored at height 3: h=13 - 3 = 10 > K — expired even
+        // though the record exists
+        let (digest, rec) = seeded_claim(&sk, &pk, hashes[3], 3, 4);
+        c.claim_verified.insert(digest, rec.clone());
+        let entries = vec![ref_of(rec.signer, hashes[3], digest)];
+        let blk = batch_carrying(&c, entries);
+        let err = accept_phase1_with_batch(&c, &blk, false, true, true).unwrap_err();
+        assert!(
+            err.contains("claim anchor not within the K window"),
+            "got: {err}"
+        );
+    }
+
+    /// The answer mapping is by seed VALUE to the exact body entry through
+    /// `extra_indexes` — never by position: a subset request over a
+    /// three-entry body checks answers against entries 1 and 2 while
+    /// entry 0 (deferred) is never consulted. The honest answer set
+    /// passes; a seed echo mismatch is typed. (The pow digests here are
+    /// ground to the shipped 8-bit target — the height-derived read is
+    /// byte-identical at every shipped height.)
+    #[test]
+    fn extra_answers_map_by_seed_value_through_indexes() {
+        let (c, hashes) = chain_with_blocks_pub(12);
+        let mut entries = Vec::new();
+        let mut claims = Vec::new();
+        for i in 0..3u8 {
+            let (sk, pk) = keys::keypair_from_seed(&[0xA0u8 + i; 32]);
+            let v = signed_claim(&sk, &pk, hashes[12], [i; 32]);
+            entries.push(VouchEntryV03::Full(v.clone()));
+            claims.push(v);
+        }
+        let blk = batch_carrying(&c, entries);
+        // subset request: the first sightings at body indexes 1 and 2
+        let forwards = vec![
+            VouchFirstSightingV03 {
+                claim_digest: claim_digest_of_full(&claims[1]),
+                signer: claims[1].signer,
+                anchor_hash: claims[1].block_hash,
+                anchor_height: 12,
+                body_index: 1,
+                seed: tnet_core::v03::vouch_work_prompt_seed(
+                    &claims[1].block_hash,
+                    &claims[1].signer,
+                    &claims[1].work_nonce,
+                ),
+            },
+            VouchFirstSightingV03 {
+                claim_digest: claim_digest_of_full(&claims[2]),
+                signer: claims[2].signer,
+                anchor_hash: claims[2].block_hash,
+                anchor_height: 12,
+                body_index: 2,
+                seed: tnet_core::v03::vouch_work_prompt_seed(
+                    &claims[2].block_hash,
+                    &claims[2].signer,
+                    &claims[2].work_nonce,
+                ),
+            },
+        ];
+        let (seeds, indexes) = req_first_sighting_seeds(&forwards);
+        assert_eq!(indexes, vec![1u32, 2]);
+        let honest: Vec<serde_json::Value> = forwards
+            .iter()
+            .map(|f| {
+                serde_json::json!({
+                    "seed": hexs(&f.seed),
+                    "ok": true,
+                    "logits_digest": hexs(&[0u8; 32]),
+                    "pow_digest": pow_above_target(),
+                })
+            })
+            .collect();
+        let resp = serde_json::json!({ "vr": { "extra": honest } });
+        let mut evictions = Vec::new();
+        let mut poisoned = Vec::new();
+        check_extra_vouch_answers(
+            &resp,
+            &blk,
+            &seeds,
+            &indexes,
+            &mut evictions,
+            &mut poisoned,
+        )
+        .expect("subset answers map by seed value");
+        assert!(evictions.is_empty() && poisoned.is_empty());
+        // a shuffled answer set (answer 0 carries entry 2's seed) is a
+        // mismatch — the request pinned the forwarded order
+        let shuffled = serde_json::json!({ "vr": { "extra": [
+            { "seed": hexs(&forwards[1].seed), "ok": true,
+              "logits_digest": hexs(&[0u8; 32]), "pow_digest": pow_above_target() },
+            { "seed": hexs(&forwards[0].seed), "ok": true,
+              "logits_digest": hexs(&[0u8; 32]), "pow_digest": pow_above_target() },
+        ]}});
+        let err = check_extra_vouch_answers(
+            &shuffled,
+            &blk,
+            &seeds,
+            &indexes,
+            &mut evictions,
+            &mut poisoned,
+        )
+        .unwrap_err();
+        assert!(err.contains("seed mismatch"), "got: {err}");
+    }
+
+    /// The poison trigger set is the RULED NARROWED one: a leg-signed
+    /// ok=false with plausible non-zero digests (a real semantic no — the
+    /// leg recomputed and judged the work claim false) and a pow-below-target
+    /// answer poison the claim digest; a logits divergence (the sm_89/86-
+    /// class leg-side disagreement), a seed-echo mismatch, and an ok=false
+    /// with the ZEROED-digest forward-failure signature (a transient GPU
+    /// error on the leg) stay divergence-class — final reject, eviction
+    /// face, but NEVER poison (Phase 4: one transient leg error must not
+    /// kill an innocent claim for its whole window).
+    #[test]
+    fn poison_only_on_deterministic_semantic_failures() {
+        let (c, hashes) = chain_with_blocks_pub(12);
+        let (sk, pk) = keys::keypair_from_seed(&[0xB7u8; 32]);
+        let v = signed_claim(&sk, &pk, hashes[12], [1u8; 32]);
+        let blk = batch_carrying(&c, vec![VouchEntryV03::Full(v.clone())]);
+        let seed = tnet_core::v03::vouch_work_prompt_seed(
+            &v.block_hash,
+            &v.signer,
+            &v.work_nonce,
+        );
+        let seeds = vec![seed];
+        let indexes = vec![0u32];
+        let base = |ok: bool, logits: &str, pow: &str| {
+            serde_json::json!({ "vr": { "extra": [ {
+                "seed": hexs(&seed), "ok": ok,
+                "logits_digest": logits, "pow_digest": pow } ] } })
+        };
+        // ok=false with plausible non-zero digests (a real semantic no): poisons
+        let mut ev = Vec::new();
+        let mut po = Vec::new();
+        check_extra_vouch_answers(&base(false, &hexs(&v.work_logits), &pow_above_target()), &blk, &seeds, &indexes, &mut ev, &mut po)
+            .unwrap_err();
+        assert_eq!(po, vec![claim_digest_of_full(&v)], "ok=false (real digests) poisons");
+        assert_eq!(ev.len(), 1);
+        // ok=false with the ZEROED-digest forward-failure signature (a
+        // transient GPU error on the leg): divergence-class — the block
+        // still rejects and the face still evicts, but NEVER poisons
+        let zero32 = hexs(&[0u8; 32]);
+        let mut ev = Vec::new();
+        let mut po = Vec::new();
+        check_extra_vouch_answers(&base(false, &zero32, &zero32), &blk, &seeds, &indexes, &mut ev, &mut po)
+            .unwrap_err();
+        assert!(
+            po.is_empty(),
+            "the zeroed-digest forward failure must NOT poison"
+        );
+        assert_eq!(ev.len(), 1, "the face still evicts the claim");
+        // a HALF-zeroed ok=false (one face zeroed, one real) is NOT the
+        // documented forward-failure signature: poisonable (fail toward the
+        // deterministic-semantic classification)
+        let mut ev = Vec::new();
+        let mut po = Vec::new();
+        check_extra_vouch_answers(&base(false, &zero32, &pow_above_target()), &blk, &seeds, &indexes, &mut ev, &mut po)
+            .unwrap_err();
+        assert_eq!(
+            po,
+            vec![claim_digest_of_full(&v)],
+            "an ambiguous ok=false shape stays in the poisonable bucket"
+        );
+        // logits divergence: evicts but never poisons
+        let mut ev = Vec::new();
+        let mut po = Vec::new();
+        check_extra_vouch_answers(&base(true, "ff64", &pow_above_target()), &blk, &seeds, &indexes, &mut ev, &mut po)
+            .unwrap_err();
+        assert!(po.is_empty(), "logits divergence must NOT poison");
+        assert_eq!(ev.len(), 1);
+        // pow below target: poisons
+        let mut ev = Vec::new();
+        let mut po = Vec::new();
+        check_extra_vouch_answers(&base(true, &hexs(&v.work_logits), "ff64"), &blk, &seeds, &indexes, &mut ev, &mut po)
+            .unwrap_err();
+        assert_eq!(po, vec![claim_digest_of_full(&v)], "pow below target poisons");
+        // seed echo mismatch: divergence-class, never poisons
+        let seed_mismatch = serde_json::json!({ "vr": { "extra": [ {
+            "seed": hexs(&[9u8; 32]), "ok": true,
+            "logits_digest": hexs(&v.work_logits), "pow_digest": pow_above_target() } ] } });
+        let mut ev = Vec::new();
+        let mut po = Vec::new();
+        check_extra_vouch_answers(&seed_mismatch, &blk, &seeds, &indexes, &mut ev, &mut po)
+            .unwrap_err();
+        assert!(po.is_empty(), "seed echo mismatch must NOT poison");
+    }
+
+    /// Cross-vote consistency covers the extra section: two quorum votes
+    /// whose vr.extra arrays differ are the divergence sentinel even when
+    /// every unit field agrees; identical extras pass; and two votes with
+    /// NO extra section at all (the pre-batch face — Null on both sides)
+    /// pass judgment-for-judgment like the legacy four-field comparison.
+    #[test]
+    fn cross_vote_extra_divergence_is_the_sentinel() {
+        let extra_a = serde_json::json!([{ "seed": "aa", "logits_digest": "bb" }]);
+        let extra_b = serde_json::json!([{ "seed": "aa", "logits_digest": "cc" }]);
+        let vote = |extra: Option<serde_json::Value>| {
+            let mut v = serde_json::json!({ "vr": {
+                "toks": [1, 2, 3, 4],
+                "logits_digest": "x",
+                "prompt_sha": "y",
+                "pow_digest": "z",
+            }});
+            if let Some(e) = extra {
+                v["vr"]["extra"] = e;
+            }
+            v
+        };
+        // unit agreement + extra divergence: the sentinel fires
+        let err = cross_vote_consistency(&[vote(Some(extra_a.clone())), vote(Some(extra_b))]).unwrap_err();
+        assert!(err.contains("divergence on extra"), "got: {err}");
+        // identical extras: clean
+        cross_vote_consistency(&[vote(Some(extra_a.clone())), vote(Some(extra_a))])
+            .expect("identical extras agree");
+        // both absent (legacy shape): the Null == Null comparison passes
+        cross_vote_consistency(&[vote(None), vote(None)]).expect("legacy shape unchanged");
+    }
+
+    /// SNAPSHOT BOOT (the activation-blocking seam): a replica whose held
+    /// rows start at the checkpoint+1 carries the envelope's claim records
+    /// and resolves a REF naming a PRE-BOOT first sighting — the K-walk
+    /// answers through the pinned snapshot-anchor facts for the one height
+    /// it holds no row for, and the seeded table answers the digest hit.
+    /// The control proves the seed is load-bearing: the identical block on
+    /// an unseeded replica is the typed `claim reference unknown`.
+    #[test]
+    fn snapshot_boot_seeded_table_resolves_pre_boot_refs() {
+        let (full, hashes) = chain_with_blocks_pub(14);
+        let h10_header = full.rows[9].header.clone();
+        assert_eq!(h10_header.height, 10);
+        let h10_hash = hashes[10];
+        // the replica shape: rows/hashes/index from the checkpoint+1 up,
+        // the pinned anchor facts, the caught-up promotion
+        let mut boot = batch_chain_empty();
+        boot.rows = full.rows[10..].to_vec();
+        boot.hashes = hashes[11..].to_vec();
+        boot.hash_to_height = full.hash_to_height.clone();
+        boot.hash_to_height.retain(|_, h| *h >= 11);
+        boot.snapshot_at = Some(10);
+        boot.snapshot_anchor = Some(SnapshotAnchor {
+            height: 10,
+            hash: h10_hash,
+            ts: h10_header.ts,
+            bits: h10_header.bits,
+            pre_anchors: Vec::new(),
+        });
+        boot.catchup.caught_up = true;
+        // the pre-boot verified claim: anchored AT the checkpoint height
+        // (10), first sighting rode pre-boot block 11 — no held body of
+        // the replica can rebuild it; only the envelope seed can
+        let (sk, pk) = keys::keypair_from_seed(&[0xC5u8; 32]);
+        let (digest, rec) = seeded_claim(&sk, &pk, h10_hash, 10, 11);
+        // the seeded replica accepts the ref-carrying block
+        let mut seeded = batch_chain_empty();
+        seeded.rows = boot.rows.clone();
+        seeded.hashes = boot.hashes.clone();
+        seeded.hash_to_height = boot.hash_to_height.clone();
+        seeded.snapshot_at = boot.snapshot_at;
+        seeded.snapshot_anchor = boot.snapshot_anchor.clone();
+        seeded.catchup.caught_up = true;
+        for r in &full.rows {
+            if let Some(pk_full) = full.state.pubkeys.get(&r.header.miner) {
+                seeded.state.pubkeys.insert(r.header.miner, pk_full.clone());
+            }
+        }
+        seeded.claim_verified.insert(digest, rec.clone());
+        let entries = vec![ref_of(rec.signer, h10_hash, digest)];
+        let blk = batch_carrying(&boot, entries);
+        let (_, _, face) =
+            accept_phase1_with_batch(&seeded, &blk, false, true, true)
+                .expect("seeded replica resolves the pre-boot ref");
+        assert!(face.forwards.is_empty(), "a REF pays no forward");
+        assert_eq!(face.duty_pairs, vec![(rec.signer, 10)]);
+        // the control: the identical block on the UNSEEDED replica is the
+        // typed unknown-reference reject (fail-closed stall without the
+        // envelope seed — exactly the liveness dent the increment removes)
+        let mut unseeded = batch_chain_empty();
+        unseeded.rows = boot.rows;
+        unseeded.hashes = boot.hashes;
+        unseeded.hash_to_height = boot.hash_to_height;
+        unseeded.snapshot_at = boot.snapshot_at;
+        unseeded.snapshot_anchor = boot.snapshot_anchor;
+        unseeded.catchup.caught_up = true;
+        unseeded.state = seeded.state.clone();
+        let err = accept_phase1_with_batch(&unseeded, &blk, false, true, true).unwrap_err();
+        assert!(
+            err.contains("claim reference unknown"),
+            "the unseeded control must refuse typed, got: {err}"
+        );
+    }
+
+    /// SNAPSHOT BOOT, PRE-CHECKPOINT ANCHORS (the Phase 2 seam): a
+    /// marker-joined replica holds NO rows below its checkpoint, yet blocks
+    /// C+1..C+K−1 legally carry claims anchored at C−1..C−(K−1) — the
+    /// envelope's pre-anchor pins let the K-walk resolve them exactly like
+    /// a full-history node (the acceptance face's hash_at AND the
+    /// hash→height face the boot replay and template draft use). The
+    /// unseeded control proves the pins are load-bearing: the identical
+    /// claim on a pin-less replica dies at the walk, typed.
+    #[test]
+    fn snapshot_boot_pre_anchor_pins_resolve_below_checkpoint_claims() {
+        let (full, hashes) = chain_with_blocks_pub(14);
+        let h10_header = full.rows[9].header.clone();
+        let h10_hash = hashes[10];
+        // the replica shape: rows/hashes/index from the checkpoint+1 up —
+        // NOTHING below h=10 is held, the checkpoint hash itself is pinned
+        let mut pinned = batch_chain_empty();
+        pinned.rows = full.rows[10..].to_vec();
+        pinned.hashes = hashes[11..].to_vec();
+        pinned.hash_to_height = full.hash_to_height.clone();
+        pinned.hash_to_height.retain(|_, h| *h >= 11);
+        pinned.snapshot_at = Some(10);
+        pinned.snapshot_anchor = Some(SnapshotAnchor {
+            height: 10,
+            hash: h10_hash,
+            ts: h10_header.ts,
+            bits: h10_header.bits,
+            // the envelope's pre-checkpoint spine pins: heights 9..3
+            // (C−1..C−(K−1)), ascending
+            pre_anchors: (1..VOUCH_BATCH_K)
+                .rev()
+                .map(|i| (10 - i, hashes[(10 - i) as usize]))
+                .collect(),
+        });
+        pinned.catchup.caught_up = true;
+        for r in &full.rows {
+            if let Some(pk_full) = full.state.pubkeys.get(&r.header.miner) {
+                pinned.state.pubkeys.insert(r.header.miner, pk_full.clone());
+            }
+        }
+        // a FULL claim anchored at height 9 = C−1 (d=6 from the carrying
+        // h=15): the walk needs hash_at(9), which no held row answers —
+        // only the pin does. (The hash→height twin
+        // [`resolve_claim_anchor`] answers the same pins at the fire-time
+        // window — `vouch_window_at` reads K there; at the shipped gates
+        // its 2-deep window keeps every below-checkpoint answer None, the
+        // same fail-closed posture as today, so the pin's proof rides the
+        // acceptance face whose window the injected seam drives.)
+        let (sk, pk) = keys::keypair_from_seed(&[0xC6u8; 32]);
+        let v = signed_claim(&sk, &pk, hashes[9], [3u8; 32]);
+        pinned.state.pubkeys.insert(v.signer, pk);
+        let entries = vec![VouchEntryV03::Full(v.clone())];
+        let blk = batch_carrying(&pinned, entries);
+        let (_, _, face) =
+            accept_phase1_with_batch(&pinned, &blk, false, true, true)
+                .expect("the pinned replica resolves the below-checkpoint claim");
+        assert_eq!(face.forwards.len(), 1, "the claim pays its forward");
+        assert_eq!(face.forwards[0].anchor_height, 9);
+        assert_eq!(face.duty_pairs, vec![(v.signer, 9)]);
+        // the control: the identical claim on a PIN-LESS replica (today's
+        // pre-pin shape) dies at the walk, typed — the liveness dent the
+        // pins remove
+        let mut unpinned = batch_chain_empty();
+        unpinned.rows = pinned.rows.clone();
+        unpinned.hashes = pinned.hashes.clone();
+        unpinned.hash_to_height = pinned.hash_to_height.clone();
+        unpinned.snapshot_at = Some(10);
+        unpinned.snapshot_anchor = Some(SnapshotAnchor {
+            height: 10,
+            hash: h10_hash,
+            ts: h10_header.ts,
+            bits: h10_header.bits,
+            pre_anchors: Vec::new(),
+        });
+        unpinned.catchup.caught_up = true;
+        unpinned.state = pinned.state.clone();
+        let blk2 = batch_carrying(&unpinned, vec![VouchEntryV03::Full(v)]);
+        let err = accept_phase1_with_batch(&unpinned, &blk2, false, true, true).unwrap_err();
+        assert!(
+            err.contains("claim anchor not within the K window"),
+            "the pin-less control must refuse typed, got: {err}"
+        );
+    }
+
+    /// LIVE == BOOT REPLAY parity at activation-fill size (the Phase 4
+    /// pin, node-side): the live acceptance face and the boot replay's
+    /// duty face produce the IDENTICAL capped outcome on a 17-fresh-
+    /// sighting body — the same 4 forwards (body order), the same 4 duty
+    /// pairs (committee-backed or nothing), and the replay installs
+    /// exactly the forwarded subset into its claim table. Before the cap
+    /// moved into the shared checker, a restart replayed every sighting
+    /// into the table and every pair into the duty face — a checkpoint
+    /// mismatch on the first >4-sighting block; this pin forbids that
+    /// divergence.
+    #[test]
+    fn live_face_and_boot_replay_agree_on_the_capped_outcome() {
+        let (mut c, hashes) = chain_with_blocks_pub(12);
+        let mut entries = Vec::new();
+        let mut addrs = Vec::new();
+        for i in 0..MAX_VOUCHES {
+            let (sk, pk) = keys::keypair_from_seed(&[0xE0u8 + i as u8; 32]);
+            let v = signed_claim(&sk, &pk, hashes[12], [i as u8; 32]);
+            addrs.push(v.signer);
+            // the FULL leg checks the registry — register every signer
+            c.state.pubkeys.insert(v.signer, pk);
+            entries.push(VouchEntryV03::Full(v));
+        }
+        let blk = batch_carrying(&c, entries);
+        // the LIVE face
+        let (_, _, live) =
+            accept_phase1_with_batch(&c, &blk, false, true, true).expect("live face accepts");
+        assert_eq!(live.forwards.len(), VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST);
+        assert_eq!(live.duty_pairs.len(), VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST);
+        assert_eq!(live.duty_pairs[0].0, addrs[0], "body order");
+        assert_eq!(live.duty_pairs[3].0, addrs[3], "the fourth is the last forwarded");
+        // the BOOT REPLAY face (the same trusted-ledger posture; the batch
+        // gate injected — the shipped gate stays dead). A fresh
+        // deterministic build of the SAME chain (the fixture is
+        // seed-deterministic): the replay's claim table starts empty, the
+        // live face never mutated c — the comparison is pure.
+        let (mut replay, _) = chain_with_blocks_pub(12);
+        let pairs_replay =
+            boot_replay_duty_face_gated(&mut replay, &blk, true).expect("replay face accepts");
+        assert_eq!(
+            pairs_replay, live.duty_pairs,
+            "the replay's duty face is the live face's, byte for byte"
+        );
+        assert_eq!(
+            replay.claim_verified.len(),
+            VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST,
+            "the replay installed exactly the forwarded subset"
+        );
+        for fs in &live.forwards {
+            assert!(
+                replay.claim_verified.contains(&fs.claim_digest),
+                "every forwarded sighting installed"
+            );
+        }
+        // the deferred tail stayed OUT of the replay table (its digest
+        // re-presents at a later body — zero seeds, zero duty this window)
+        assert_eq!(
+            live.forwards.iter().map(|f| f.body_index).collect::<Vec<_>>(),
+            vec![0usize, 1, 2, 3],
+            "the forwarded subset is the body-order prefix"
+        );
+    }
+
+    /// The reorg apply's poison BYPASS (Phase 4 hardening): the batch face
+    /// with `poison_enforced = false` accepts a body whose claim sits in
+    /// the node-local poison set — the poison stamp is advisory (the
+    /// committee still gates the block) and must never abort an
+    /// authority-mandated branch. The enforced face still refuses the same
+    /// body (the bypass changes exactly this one judgment and nothing
+    /// else).
+    #[test]
+    fn reorg_apply_poison_bypass_is_exact() {
+        let (mut c, hashes) = chain_with_blocks_pub(12);
+        let (sk, pk) = keys::keypair_from_seed(&[0xF4u8; 32]);
+        let v = signed_claim(&sk, &pk, hashes[12], [9u8; 32]);
+        c.state.pubkeys.insert(v.signer, pk.clone());
+        c.claim_poisoned.insert(claim_digest_of_full(&v), 9);
+        let blk = batch_carrying(&c, vec![VouchEntryV03::Full(v)]);
+        // enforced (the live entry): typed poison reject
+        let err = accept_phase1_with_batch(&c, &blk, false, true, true).unwrap_err();
+        assert!(err.contains("claim previously rejected at h=9"), "got: {err}");
+        // bypassed (the reorg entry): accepted, forward + duty face intact
+        let (_, _, face) = accept_phase1_with_batch_poison(&c, &blk, false, true, true, false)
+            .expect("the reorg bypass accepts the poisoned claim");
+        assert_eq!(face.forwards.len(), 1, "the committee still gets the claim");
+        assert_eq!(face.duty_pairs.len(), 1);
+    }
+
+    /// The commit-face wire shape of the capped outcome: the request
+    /// builder rides the checker's forwarded subset (unchanged
+    /// request-shape pin at cap+1 fresh sightings) — the deferred tail
+    /// never enters extra_seeds/extra_indexes.
+    #[test]
+    fn request_shape_rides_the_capped_subset() {
+        let (mut c, hashes) = chain_with_blocks_pub(12);
+        let mut entries = Vec::new();
+        for i in 0..6u8 {
+            let (sk, pk) = keys::keypair_from_seed(&[0xD5u8 + i; 32]);
+            let v = signed_claim(&sk, &pk, hashes[12], [i; 32]);
+            c.state.pubkeys.insert(v.signer, pk);
+            entries.push(VouchEntryV03::Full(v));
+        }
+        let blk = batch_carrying(&c, entries);
+        let (_, _, face) =
+            accept_phase1_with_batch(&c, &blk, false, true, true).expect("accepted");
+        assert_eq!(face.forwards.len(), VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST);
+        let (seeds, indexes) = req_first_sighting_seeds(&face.forwards);
+        assert_eq!(seeds.len(), VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST);
+        assert_eq!(indexes, vec![0u32, 1, 2, 3]);
+    }
+
+    /// The claim-table lifecycle at the single live commit choke point:
+    /// a committee-PASSed forward installs at commit, and the poison set
+    /// expires window-relative (a digest rejected at h=2 is dead by the
+    /// commit at h=13: h - reject > K). Both maps are node-local — the
+    /// committed STATE face is untouched (the gate-None state_root
+    /// identity is the suite's existing pin).
+    #[test]
+    fn commit_row_installs_forwards_and_expires_poison() {
+        let (mut c, hashes) = chain_with_blocks_pub(12);
+        let dir = std::env::temp_dir().join(format!(
+            "bv-commit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wal = MempoolWal::new(dir.join("mempool.wal"));
+        // a stale poison entry whose window is long gone (rejected at h=2,
+        // tip now 12: 12-2 = 10 > K) — the next commit expires it
+        c.claim_poisoned.insert([0xAA; 32], 2);
+        let (sk, pk) = keys::keypair_from_seed(&[0xF9u8; 32]);
+        let v = signed_claim(&sk, &pk, hashes[12], [2u8; 32]);
+        c.state.pubkeys.insert(v.signer, pk);
+        let blk = batch_carrying(&c, vec![VouchEntryV03::Full(v.clone())]);
+        let (_, _, face) =
+            accept_phase1_with_batch(&c, &blk, false, true, true).expect("accept");
+        assert_eq!(face.forwards.len(), 1);
+        let mut proj = c.state.clone();
+        state_transition(&mut proj, &blk, &[], &[], &face.duty_pairs).expect("transition");
+        commit_row(&mut c, &dir, &wal, &blk, proj, true, &face).expect("commit");
+        // the first sighting installed (single live write point)
+        assert!(c.claim_verified.contains(&claim_digest_of_full(&v)));
+        assert_eq!(c.claim_verified.len(), 1);
+        // the stale poison expired window-relative
+        assert!(c.claim_poisoned.is_empty(), "poison dies with its window");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn pow_above_target() -> String {
+        // grind a 32B payload to the shipped 8-bit target (the pre-batch
+        // read of vouch_target_bits_at): ~256 tries on average, sha256 only
+        let target = vouch_target_bits_at(0);
+        for n in 0u64.. {
+            let mut buf = Vec::with_capacity(8);
+            buf.extend_from_slice(b"pinpow");
+            buf.extend_from_slice(&n.to_le_bytes());
+            let hex = hexs(&sha2::Sha256::digest(&buf));
+            if tnet_core::validate::check_target_v2(&hex, target) {
+                return hex;
+            }
+        }
+        unreachable!("8-bit target grind")
+    }
+
+    // chain_with_blocks lives in the vouch_acceptance_tests module (private
+    // to it); re-export the shape here through a thin pub-in-crate wrapper
+    // is overkill — rebuild it verbatim with the same contract.
+    fn chain_with_blocks_pub(n: u64) -> (Chain, Vec<[u8; 32]>) {
+        let anchor = genesis_anchor().expect("anchor");
+        let mut c = batch_chain_empty();
+        let mut hashes = vec![anchor];
+        let mut prev_base = 0u64;
+        for h in 1..=n {
+            let base = expected_base_fee(h, prev_base, 0);
+            let params = AssembleParams {
+                height: h,
+                prev: hashes[h as usize - 1],
+                ts: 1_700_000_000 + h,
+                bits: START_BITS as u8,
+                miner: [h as u8; 33],
+                state_root: None,
+                base_fee: base,
+                fee_burned: 0,
+            };
+            let mut blk = assemble_block(
+                &params,
+                &BodyV03 {
+                    txs: vec![],
+                    seals: vec![],
+                    vouches: vec![],
+                },
+            )
+            .expect("assemble replay block");
+            blk.header.unit.seed =
+                pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
+            let hash = block_hash_v03(&blk).expect("hash");
+            let face = encode_block_v03(&blk).expect("face");
+            replay_row(&mut c, blk, hash, false, 0, &face).expect("replay");
+            hashes.push(hash);
+            prev_base = base;
+        }
+        (c, hashes)
     }
 }
 
@@ -16167,6 +18240,8 @@ mod gov_tx_tests {
             prunable_body_bytes: 0,
             prunable_pending: None,
             vouch_buffer: Default::default(),
+            claim_verified: Default::default(),
+            claim_poisoned: Default::default(),
             fee_prev_base: 0,
             fee_prev_weight: 0,
             expected_committees: BTreeMap::new(),
@@ -16301,7 +18376,7 @@ mod gov_tx_tests {
             .expect("phase 1 itself is clean: the tx dies at the state gate");
         let mut proj = c.state.clone();
         assert_eq!(
-            state_transition(&mut proj, &blk, &[], &[]).unwrap_err(),
+            state_transition(&mut proj, &blk, &[], &[], &[]).unwrap_err(),
             "gov txs are fail-closed to zero until governance activates"
         );
         // VOTE: same refusal on the second kind
@@ -16316,7 +18391,7 @@ mod gov_tx_tests {
         let blk2 = assemble_with_txs(&c2, vec![vote]);
         let mut proj2 = c2.state.clone();
         assert_eq!(
-            state_transition(&mut proj2, &blk2, &[], &[]).unwrap_err(),
+            state_transition(&mut proj2, &blk2, &[], &[], &[]).unwrap_err(),
             "gov txs are fail-closed to zero until governance activates"
         );
     }
@@ -16384,6 +18459,11 @@ mod gov_tx_tests {
     /// activation height — ahead of the fee gate and the pool (the same
     /// junk-in-pool argument as the gov twin above); the mempool
     /// stays empty.
+    /// HTLC_ACTIVATION_HEIGHT shipped Some(1), so the inactive face is
+    /// unreachable on this chain — at next height 1 the HTLC gate is open
+    /// and the FEE FLOOR (checked first in admission) owns the refusal for
+    /// a zero-fee htlc create. This test pins that ordering: an htlc tx
+    /// below the fee floor never pools, regardless of which gate fires.
     #[test]
     fn htlc_tx_admission_refused_while_inactive() {
         let mut c = chain_empty();
@@ -16395,7 +18475,8 @@ mod gov_tx_tests {
         let err = admit_tx_locked(&mut c, &wal, &face).unwrap_err();
         assert_eq!(
             err,
-            "htlc txs are fail-closed to zero until the activation height"
+            "below the fee floor: fee 0 < required 106000 at next height 1 (next base 1000 x weight 106 at the submitted fee; minimum 108000)",
+            "the fee floor precedes every kind gate in admission"
         );
         assert!(c.mempool.is_empty(), "the refused htlc tx must not pool");
         let _ = std::fs::remove_dir_all(&dir);
@@ -16447,12 +18528,16 @@ mod gov_tx_tests {
         let mut va = VouchV03 {
             signer,
             block_hash: tnet_core::v03::header_hash_v03(&ha).expect("hash a"),
+            work_nonce: [0u8; 32],
+            work_logits: [0u8; 32],
             sig: Vec::new(),
         };
         tnet_core::v03::sign_vouch(&sk, &pk, &mut va).expect("sign a");
         let mut vb = VouchV03 {
             signer,
             block_hash: tnet_core::v03::header_hash_v03(&hb).expect("hash b"),
+            work_nonce: [0u8; 32],
+            work_logits: [0u8; 32],
             sig: Vec::new(),
         };
         tnet_core::v03::sign_vouch(&sk, &pk, &mut vb).expect("sign b");
@@ -16471,7 +18556,7 @@ mod gov_tx_tests {
             .expect("phase 1 itself is clean: the tx dies at the state gate");
         let mut proj = c.state.clone();
         assert_eq!(
-            state_transition(&mut proj, &blk, &[], &[]).unwrap_err(),
+            state_transition(&mut proj, &blk, &[], &[], &[]).unwrap_err(),
             "gov txs are fail-closed to zero until governance activates"
         );
         // and at the admission door, same text
@@ -16487,6 +18572,8 @@ mod gov_tx_tests {
                         signer,
                         block_hash: tnet_core::v03::header_hash_v03(&mk_header(1))
                             .expect("hash"),
+                        work_nonce: [0u8; 32],
+                        work_logits: [0u8; 32],
                         sig: Vec::new(),
                     };
                     tnet_core::v03::sign_vouch(&sk, &pk, &mut v).expect("sign");
@@ -16498,6 +18585,8 @@ mod gov_tx_tests {
                         signer,
                         block_hash: tnet_core::v03::header_hash_v03(&mk_header(2))
                             .expect("hash"),
+                        work_nonce: [0u8; 32],
+                        work_logits: [0u8; 32],
                         sig: Vec::new(),
                     };
                     tnet_core::v03::sign_vouch(&sk, &pk, &mut v).expect("sign");
@@ -16884,7 +18973,7 @@ mod vldg_tail_window_tests {
         let (c, _fixtures) = boot_chain(&dir, 5);
         let st = replay_rows_upto(&dir, &c.rows, 5).expect("serve replay");
         assert_eq!(
-            tnet_core::state_v03::state_root_v03(&st),
+            tnet_core::state_v03::state_root_v03(&st.0),
             tnet_core::state_v03::state_root_v03(&c.state),
             "served state == boot state"
         );
@@ -17381,8 +19470,8 @@ mod pruned_node_tests {
             let mut b = blocks[(200 + k) as usize].clone();
             b.header.prev = prev;
             let mut proj = c.state.clone();
-            state_transition(&mut proj, &b, &[], &[]).expect("transition");
-            commit_row(&mut c, &dir, &wal, &b, proj, true).expect("commit");
+            state_transition(&mut proj, &b, &[], &[], &[]).expect("transition");
+            commit_row(&mut c, &dir, &wal, &b, proj, true, &VouchBatchFace::default()).expect("commit");
             prev = block_hash_v03(&b).expect("hash");
         }
         // constructive equality — now true path-independently: the counter
@@ -17437,8 +19526,8 @@ mod pruned_node_tests {
             let mut b = blk.clone();
             b.header.prev = prev;
             let mut proj = c.state.clone();
-            state_transition(&mut proj, &b, &[], &[]).expect("transition");
-            commit_row(&mut c, &dir, &wal, &b, proj, true).expect("commit");
+            state_transition(&mut proj, &b, &[], &[], &[]).expect("transition");
+            commit_row(&mut c, &dir, &wal, &b, proj, true, &VouchBatchFace::default()).expect("commit");
             prev = block_hash_v03(&b).expect("hash");
         }
         assert_eq!(c.tip_height(), 140);
@@ -17582,6 +19671,7 @@ mod pruned_node_tests {
             hash: block_hash_v03(anchor_block).expect("anchor hash"),
             ts: anchor_block.header.ts,
             bits: anchor_block.header.bits,
+            pre_anchors: Vec::new(),
         });
         replica.rows = archive.rows[197..203].to_vec(); // heights 198..=203
         replica.hashes = archive.hashes[197..203].to_vec();
@@ -17728,6 +19818,7 @@ mod pruned_node_tests {
                 hash: block_hash_v03(b).expect("hash"),
                 ts: b.header.ts,
                 bits: b.header.bits,
+                pre_anchors: Vec::new(),
             });
             dst.snapshot_at = Some(h);
         };
@@ -17827,8 +19918,8 @@ mod pruned_node_tests {
         let mut b = blocks[200].clone();
         b.header.prev = *c.hashes.last().expect("booted hash chain");
         let mut proj = c.state.clone();
-        state_transition(&mut proj, &b, &[], &[]).expect("transition");
-        commit_row(&mut c, &dir, &wal, &b, proj, true).expect("commit");
+        state_transition(&mut proj, &b, &[], &[], &[]).expect("transition");
+        commit_row(&mut c, &dir, &wal, &b, proj, true, &VouchBatchFace::default()).expect("commit");
         assert_eq!(
             c.prunable_pending,
             Some((73, saving_of(&faces[72]))),
@@ -18185,8 +20276,8 @@ mod pruned_node_tests {
             let (releases, offenders) =
                 validate_body_seals(&blk, &view).expect("body seals");
             let mut proj = c.state.clone();
-            state_transition(&mut proj, &blk, &releases, &offenders).expect("transition");
-            commit_row(&mut c, &dir, &wal, &blk, proj, true).expect("commit");
+            state_transition(&mut proj, &blk, &releases, &offenders, &[]).expect("transition");
+            commit_row(&mut c, &dir, &wal, &blk, proj, true, &VouchBatchFace::default()).expect("commit");
             blocks.push(blk);
             hashes.push(hash);
             faces.push(face);
@@ -18301,6 +20392,8 @@ mod pack_report_tests {
             prunable_body_bytes: 0,
             prunable_pending: None,
             vouch_buffer: Default::default(),
+            claim_verified: Default::default(),
+            claim_poisoned: Default::default(),
             fee_prev_base: 0,
             fee_prev_weight: 0,
             expected_committees: BTreeMap::new(),
@@ -18673,6 +20766,7 @@ mod verify_committee_sig_tests {
                 logits_digest_hex: &lg,
                 pow_digest_hex: &pd,
                 prompt_sha_hex: &ps,
+                extra: &[],
             }
         } else {
             keys::VrSignFields {
@@ -18685,6 +20779,7 @@ mod verify_committee_sig_tests {
                 logits_digest_hex: "",
                 pow_digest_hex: "",
                 prompt_sha_hex: "",
+                extra: &[],
             }
         };
         let sig = keys::vr_sig_sign(sk, &fields).expect("sign");
@@ -18710,7 +20805,7 @@ mod verify_committee_sig_tests {
         let addr = addr_bytes_of_pk(&pk);
         let blk = miner_block(addr);
         let resp = signed_response(&sk, &pk, &blk, true, None);
-        assert!(matches!(classify_vote(&resp, &blk, None).expect("classify"), Vote::Pass(_)));
+        assert!(matches!(classify_vote(&resp, &blk, None, false).expect("classify"), Vote::Pass(_)));
     }
 
     /// The verdict fields are inside the preimage: a tampered toks array with
@@ -18721,7 +20816,7 @@ mod verify_committee_sig_tests {
         let addr = addr_bytes_of_pk(&pk);
         let blk = miner_block(addr);
         let resp = signed_response(&sk, &pk, &blk, true, Some(vec![1, 2, 3, 4]));
-        let err = classify_vote(&resp, &blk, None).expect_err("tampered signature must fail");
+        let err = classify_vote(&resp, &blk, None, false).expect_err("tampered signature must fail");
         assert!(
             err.contains("vr signature invalid"),
             "typed attribution reject, got: {err}"
@@ -18739,7 +20834,7 @@ mod verify_committee_sig_tests {
         let blk = miner_block(addr_b);
         // signed by A but the response carries A's pk against B's miner block
         let resp = signed_response(&sk_a, &pk_a, &blk, true, None);
-        let err = classify_vote(&resp, &blk, None).expect_err("binding must fail");
+        let err = classify_vote(&resp, &blk, None, false).expect_err("binding must fail");
         assert!(
             err.contains("does not match the hit miner"),
             "typed binding reject, got: {err}"
@@ -18747,7 +20842,7 @@ mod verify_committee_sig_tests {
         // and the honest signer verifies
         let resp_b = signed_response(&sk_b, &pk_b, &blk, true, None);
         assert!(matches!(
-            classify_vote(&resp_b, &blk, None).expect("classify"),
+            classify_vote(&resp_b, &blk, None, false).expect("classify"),
             Vote::Pass(_)
         ));
     }
@@ -18768,7 +20863,7 @@ mod verify_committee_sig_tests {
                    "toks": null, "logits_digest": null, "pow_digest": null, "prompt_sha": null}
         });
         assert!(matches!(
-            classify_vote(&unsigned_reject, &blk, None).expect("classify"),
+            classify_vote(&unsigned_reject, &blk, None, false).expect("classify"),
             Vote::Unsigned
         ));
     }
@@ -18787,7 +20882,7 @@ mod verify_committee_sig_tests {
                    "prompt_sha": hexs(&blk.header.unit.prompt_sha)}
         });
         assert!(matches!(
-            classify_vote(&unsigned_pass, &blk, None).expect("classify"),
+            classify_vote(&unsigned_pass, &blk, None, false).expect("classify"),
             Vote::Unsigned
         ));
     }
@@ -18807,7 +20902,7 @@ mod verify_committee_sig_tests {
                    "pow_digest": hexs(&blk.header.unit.pow_digest),
                    "prompt_sha": hexs(&blk.header.unit.prompt_sha)}
         });
-        let err = check_vr_signature(&unsigned, &blk, None, true)
+        let err = check_vr_signature(&unsigned, &blk, None, true, false)
             .expect_err("committee=1 must refuse an unsigned verdict");
         assert!(
             err.contains("no signature")
@@ -18817,10 +20912,10 @@ mod verify_committee_sig_tests {
         );
         // the same verdict, signed by the hit miner, still passes
         let signed = signed_response(&sk, &pk, &blk, true, None);
-        check_vr_signature(&signed, &blk, None, true).expect("signed verdict passes");
+        check_vr_signature(&signed, &blk, None, true, false).expect("signed verdict passes");
         // committee mode unchanged: unsigned = no vote, never a hard failure
         assert!(matches!(
-            classify_vote(&unsigned, &blk, None).expect("classify"),
+            classify_vote(&unsigned, &blk, None, false).expect("classify"),
             Vote::Unsigned
         ));
     }
@@ -18834,7 +20929,7 @@ mod verify_committee_sig_tests {
         let addr = addr_bytes_of_pk(&pk);
         let blk = miner_block(addr);
         let resp = signed_response(&sk, &pk, &blk, false, None);
-        match classify_vote(&resp, &blk, None).expect("classify") {
+        match classify_vote(&resp, &blk, None, false).expect("classify") {
             Vote::Reject(err) => {
                 assert!(err.contains("GPU verify rejected"));
                 assert!(err.contains("signed, attributable"));
@@ -19002,7 +21097,7 @@ mod verify_committee_sig_tests {
         let blk = miner_block(addr_a);
         let resp = signed_response(&sk_b, &pk_b, &blk, true, None);
         assert!(matches!(
-            classify_vote(&resp, &blk, Some(pk_b.as_slice())).expect("classify"),
+            classify_vote(&resp, &blk, Some(pk_b.as_slice()), false).expect("classify"),
             Vote::Pass(_)
         ));
     }
@@ -19019,7 +21114,7 @@ mod verify_committee_sig_tests {
         let addr_a = addr_bytes_of_pk(&pk_a);
         let blk = miner_block(addr_a);
         let resp = signed_response(&sk_c, &pk_c, &blk, true, None);
-        let err = classify_vote(&resp, &blk, Some(pk_b.as_slice()))
+        let err = classify_vote(&resp, &blk, Some(pk_b.as_slice()), false)
             .expect_err("registered-key mismatch must fail");
         assert!(
             err.contains("does not match the registered key"),
@@ -19027,7 +21122,7 @@ mod verify_committee_sig_tests {
         );
         let resp_b = signed_response(&sk_b, &pk_b, &blk, true, None);
         assert!(matches!(
-            classify_vote(&resp_b, &blk, Some(pk_b.as_slice())).expect("classify"),
+            classify_vote(&resp_b, &blk, Some(pk_b.as_slice()), false).expect("classify"),
             Vote::Pass(_)
         ));
     }
@@ -19042,11 +21137,11 @@ mod verify_committee_sig_tests {
         let blk = miner_block(addr_a);
         let resp = signed_response(&sk_a, &pk_a, &blk, true, None);
         assert!(matches!(
-            classify_vote(&resp, &blk, Some(pk_a.as_slice())).expect("classify"),
+            classify_vote(&resp, &blk, Some(pk_a.as_slice()), false).expect("classify"),
             Vote::Pass(_)
         ));
         assert!(matches!(
-            classify_vote(&resp, &blk, None).expect("classify"),
+            classify_vote(&resp, &blk, None, false).expect("classify"),
             Vote::Pass(_)
         ));
     }

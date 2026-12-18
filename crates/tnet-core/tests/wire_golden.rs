@@ -159,8 +159,9 @@ fn synthesize_wire_golden_rows() {
     use tnet_core::keys::{keypair_from_seed, sign_checked, SIG_LEN};
     use tnet_core::v03::{
         addr_bytes_of_pk, assemble_block, assemble_block_with_vouch_verdict, block_hash_v03,
-        tx_sign_msg, AssembleParams, BodyV03, GovOp, TxV03, VouchV03, TX_KIND_GOV_CHALLENGE,
-        TX_KIND_GOV_PROPOSE, TX_KIND_GOV_VOTE, TX_KIND_LOCK, TX_KIND_UNLOCK,
+        tx_sign_msg, AssembleParams, BodyV03, GovOp, TxV03, VouchEntryV03, VouchV03,
+        TX_KIND_GOV_CHALLENGE, TX_KIND_GOV_PROPOSE, TX_KIND_GOV_VOTE, TX_KIND_LOCK,
+        TX_KIND_UNLOCK,
     };
 
     let ledger =
@@ -281,7 +282,7 @@ fn synthesize_wire_golden_rows() {
     let h1 = decode_block_v03(&eh1).expect("decode").header;
     let eh2 = assemble(tip_height + 101, block_hash_v03(&decode_block_v03(&eh1).expect("decode")).expect("hash"), &BodyV03 { txs: vec![], seals: vec![], vouches: vec![] }, false);
     let h2 = decode_block_v03(&eh2).expect("decode").header;
-    let vouch = |bh: [u8; 32]| VouchV03 { signer: miner, block_hash: bh, sig: vec![7u8; SIG_LEN] };
+    let vouch = |bh: [u8; 32]| VouchV03 { signer: miner, block_hash: bh, work_nonce: [0u8; 32], work_logits: [0u8; 32], sig: vec![7u8; SIG_LEN] };
     let mut challenge = base(TX_KIND_GOV_CHALLENGE, 0, 15);
     challenge.gov = Some(GovOp::Challenge {
         header_a: h1.clone(),
@@ -300,9 +301,292 @@ fn synthesize_wire_golden_rows() {
     // h+5 vouch-bearing block (empty txs + one vouch; vouch-verdict seam verdict=true)
     height += 1;
     let v = vouch(block_hash_v03(&decode_block_v03(&eh2).expect("decode")).expect("hash"));
-    let face = assemble(height, prev, &BodyV03 { txs: vec![], seals: vec![], vouches: vec![v] }, true);
+    let face = assemble(height, prev, &BodyV03 { txs: vec![], seals: vec![], vouches: vec![VouchEntryV03::Full(v)] }, true);
     rows.push_str(&format!("synth-vouch-{height}\t{height}\t0\t0\tvouch-synth\t{}\t{}\n", digest(&face), hexs(&face)));
 
     std::fs::write(&out, &rows).unwrap_or_else(|e| panic!("write {out}: {e}"));
     println!("wrote {} synthesized rows -> {out}", rows.lines().count());
+}
+
+// ---------------- window-batched row kinds (IN-MEMORY) ----------------
+//
+// The batch face's row kinds — Full, Ref, mixed, expired-Ref, unknown-Ref —
+// are exercised HERE, in memory, against the public codec and acceptance
+// faces. They are deliberately NOT baked into the frozen TSV: the 14-row
+// matrix above is the historical ledger's pin and stays untouched; the batch
+// rows enter the TSV only at the fire-time commit (synthesized through
+// G8_SYNTH_OUT per the standing no-hand-built-faces discipline).
+
+#[cfg(test)]
+mod batch_rows {
+    use sha2::{Digest, Sha256};
+    use tnet_core::keys::{keypair_from_seed, SIG_LEN};
+    use tnet_core::v03::{
+        addr_bytes_of_pk, check_vouch_entry_batch_gated, claim_digest_of_full,
+        decode_vouch_segment_bytes, encode_vouch_segment_bytes, sign_vouch, vouch_entry_leaf_id,
+        vouch_id_v03, vouches_root_of_entries, VouchClaimRecordV03, VouchClaimTableV03,
+        VouchEntryV03, VouchRefV03, VouchV03, MAX_VOUCHES, VOUCH_BATCH_K,
+        VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST, VOUCH_REF_WIRE_BYTES, VOUCH_WIRE_BYTES,
+    };
+
+    fn hexs(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    /// A fake spine tall enough for the K window: height h's hash is
+    /// spine_hash(h) for h <= 20, unresolvable above (tail edge). A fn
+    /// pointer (Copy) so tests pass it around freely.
+    fn spine() -> fn(u64) -> Option<[u8; 32]> {
+        |h: u64| {
+            if h <= 20 {
+                let mut pre = vec![0xB5u8];
+                pre.extend_from_slice(&h.to_le_bytes());
+                let mut h = Sha256::new();
+                h.update(&pre);
+                Some(h.finalize().into())
+            } else {
+                None
+            }
+        }
+    }
+
+    fn spine_hash(h: u64) -> [u8; 32] {
+        spine()(h).expect("in-range spine height")
+    }
+
+    fn signed_claim(tag: u8, anchor: [u8; 32]) -> VouchV03 {
+        let (sk, pk) = keypair_from_seed(&[tag; 32]);
+        let mut v = VouchV03 {
+            signer: addr_bytes_of_pk(&pk),
+            block_hash: anchor,
+            work_nonce: [1u8; 32],
+            work_logits: [2u8; 32],
+            sig: vec![],
+        };
+        sign_vouch(&sk, &pk, &mut v).expect("claim sign");
+        v
+    }
+
+    fn ref_of(v: &VouchV03) -> VouchRefV03 {
+        VouchRefV03 {
+            signer: v.signer,
+            anchor_hash: v.block_hash,
+            claim_digest: claim_digest_of_full(v),
+        }
+    }
+
+    fn pk_of_for(pk: &[u8]) -> impl Fn(&[u8; 33]) -> Option<Vec<u8>> {
+        let pk = pk.to_vec();
+        move |a: &[u8; 33]| -> Option<Vec<u8>> {
+            if a == &addr_bytes_of_pk(&pk) {
+                Some(pk.clone())
+            } else {
+                None
+            }
+        }
+    }
+
+    fn table_with(claims: &[VouchV03]) -> VouchClaimTableV03 {
+        let mut t = VouchClaimTableV03::new();
+        for v in claims {
+            t.insert(
+                claim_digest_of_full(v),
+                VouchClaimRecordV03 {
+                    signer: v.signer,
+                    anchor_hash: v.block_hash,
+                    anchor_height: 10,
+                    first_seen_height: 11,
+                },
+            );
+        }
+        t
+    }
+
+    /// Full / Ref / mixed rows: the segment bytes, the per-form prefix
+    /// lengths, the body-order roundtrip, and the leaf domain split.
+    #[test]
+    fn batch_rows_full_ref_mixed_in_memory() {
+        let a = signed_claim(0xB1, spine_hash(10));
+        let b = signed_claim(0xB2, spine_hash(9));
+        let mut verified = table_with(std::slice::from_ref(&a));
+        assert_eq!(verified.len(), 1);
+
+        // mixed row: [Ref(a) verified, Full(b) first sighting]
+        let entries = vec![VouchEntryV03::Ref(ref_of(&a)), VouchEntryV03::Full(b.clone())];
+        let seg = encode_vouch_segment_bytes(&entries, true).expect("mixed encode");
+        assert_eq!(seg[0], 2, "count byte counts both forms");
+        assert_eq!(
+            seg.len(),
+            1 + (2 + VOUCH_WIRE_BYTES) + (1 + VOUCH_REF_WIRE_BYTES)
+        );
+        let back = decode_vouch_segment_bytes(&seg, 2, true).expect("mixed decode");
+        assert_eq!(back, entries, "body order preserved through the roundtrip");
+
+        // the wire cost pins: Full pays varint(4756)=2, Ref pays 97's 1
+        assert_eq!(back[0].wire_cost(), VOUCH_REF_WIRE_BYTES + 1);
+        assert_eq!(back[1].wire_cost(), VOUCH_WIRE_BYTES + 2);
+
+        // acceptance over the mixed row at carrying 12 (anchors 10, 9):
+        // exactly ONE first sighting (b), the duty pairs in body order
+        let registry_b = pk_of_for(&keypair_from_seed(&[0xB2; 32]).1);
+        let registry_a = pk_of_for(&keypair_from_seed(&[0xB1; 32]).1);
+        let pk_of = |x: &[u8; 33]| registry_a(x).or_else(|| registry_b(x));
+        let out = check_vouch_entry_batch_gated(
+            12,
+            &back,
+            pk_of,
+            spine(),
+            &verified,
+            VOUCH_BATCH_K,
+            VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST,
+            true,
+        )
+        .expect("mixed row accepted");
+        assert_eq!(out.first_sightings.len(), 1, "only the Full is new");
+        assert_eq!(out.first_sightings[0].body_index, 1);
+        assert_eq!(out.first_sightings[0].claim_digest, claim_digest_of_full(&b));
+        assert_eq!(out.duty_pairs, vec![(a.signer, 10), (b.signer, 9)]);
+
+        // the root's leaves are domain-split: the ref leaf is sha256(0x02 ||
+        // ref_face) and can never equal the full claim's vouch_id
+        let ref_leaf = vouch_entry_leaf_id(&back[0]).expect("ref leaf");
+        let full_leaf = vouch_entry_leaf_id(&back[1]).expect("full leaf");
+        assert_eq!(full_leaf, vouch_id_v03(&b).unwrap(), "Full leaf = vouch_id");
+        let mut pre = vec![0x02u8];
+        pre.extend_from_slice(&tnet_core::v03::vouch_ref_face_bytes(&ref_of(&a)));
+        let mut h = Sha256::new();
+        h.update(&pre);
+        let want_ref_leaf: [u8; 32] = h.finalize().into();
+        assert_eq!(ref_leaf, want_ref_leaf);
+        assert_ne!(ref_leaf, full_leaf);
+        let root = vouches_root_of_entries(&back).expect("root");
+        assert_ne!(root, [0u8; 32]);
+
+        // all-Ref row: the steady state — 17 refs would cost 17×98 B
+        let only_ref = vec![VouchEntryV03::Ref(ref_of(&a))];
+        let seg = encode_vouch_segment_bytes(&only_ref, true).expect("ref encode");
+        assert_eq!(seg.len(), 1 + 1 + VOUCH_REF_WIRE_BYTES);
+        assert_eq!(
+            decode_vouch_segment_bytes(&seg, 1, true).unwrap(),
+            only_ref
+        );
+
+        // the cap is form-agnostic: MAX_VOUCHES + 1 entries refuse
+        let mut flood: Vec<VouchEntryV03> = (0..=MAX_VOUCHES)
+            .map(|_| VouchEntryV03::Ref(ref_of(&a)))
+            .collect();
+        flood[0] = VouchEntryV03::Full(a.clone());
+        assert_eq!(flood.len(), MAX_VOUCHES + 1);
+        let err = encode_vouch_segment_bytes(&flood, true).unwrap_err();
+        assert!(err.contains(&format!("MAX_VOUCHES={MAX_VOUCHES}")), "{err}");
+
+        verified.retain_in_window(u64::MAX);
+        assert!(verified.is_empty(), "trim empties beyond the window");
+    }
+
+    /// Expired and unknown Ref rows REJECT (the negative row kinds the
+    /// fire-time TSV will pin): an expired ref dies at the WALK (before any
+    /// table access), an unknown ref dies at the table, a gate-closed face
+    /// dies typed.
+    #[test]
+    fn batch_rows_expired_and_unknown_ref_rejected_in_memory() {
+        let a = signed_claim(0xB1, spine_hash(10));
+        let registry_a = pk_of_for(&keypair_from_seed(&[0xB1; 32]).1);
+        let verified = table_with(std::slice::from_ref(&a));
+
+        // UNKNOWN ref: the digest was never committed (empty table)
+        let unknown = VouchEntryV03::Ref(ref_of(&a));
+        let err = check_vouch_entry_batch_gated(
+            12,
+            std::slice::from_ref(&unknown),
+            &registry_a,
+            spine(),
+            &VouchClaimTableV03::new(),
+            VOUCH_BATCH_K,
+            VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err, "claim reference unknown (no verified first sighting)");
+
+        // EXPIRED ref: anchor 10 carried at 19 is d=9 > K — the walk dies
+        // before the table is touched
+        let err = check_vouch_entry_batch_gated(
+            19,
+            &[unknown],
+            &registry_a,
+            spine(),
+            &verified,
+            VOUCH_BATCH_K,
+            VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err, "claim anchor not within the K window");
+
+        // the same ref at the LAST legal carrying height (d=8) is fine
+        let ok = check_vouch_entry_batch_gated(
+            18,
+            &[VouchEntryV03::Ref(ref_of(&a))],
+            &registry_a,
+            spine(),
+            &verified,
+            VOUCH_BATCH_K,
+            VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST,
+            true,
+        )
+        .expect("d=8 is the window's last block");
+        assert_eq!(ok.duty_pairs, vec![(a.signer, 10)]);
+
+        // gate closed: the whole face is typed-dead (the shipped world)
+        let err = check_vouch_entry_batch_gated(
+            12,
+            &[VouchEntryV03::Full(a)],
+            &registry_a,
+            spine(),
+            &verified,
+            VOUCH_BATCH_K,
+            VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "batch vouch face is fail-closed before the batch activation height"
+        );
+    }
+
+    /// Gate-None byte identity, in memory: the legacy segment is the count
+    /// byte + fixed faces with NO varint, a REF cannot be written there,
+    /// and a Full row still decodes to the same face — the golden TSV's
+    /// 14 historical rows keep walking this exact path.
+    #[test]
+    fn batch_rows_gate_none_keeps_legacy_bytes_in_memory() {
+        let a = signed_claim(0xB1, spine_hash(10));
+        let face = {
+            // the canonical full face, SIG_LEN-sized
+            let mut v = a.clone();
+            if v.sig.len() != SIG_LEN {
+                v.sig = vec![7u8; SIG_LEN];
+            }
+            v
+        };
+        let entries = vec![VouchEntryV03::Full(face.clone())];
+        let legacy = encode_vouch_segment_bytes(&entries, false).expect("legacy encode");
+        assert_eq!(legacy.len(), 1 + VOUCH_WIRE_BYTES, "no varint prefix");
+        assert_eq!(legacy[0], 1);
+        assert_eq!(&legacy[1..], &tnet_core::v03::vouch_face_bytes(&face).unwrap()[..]);
+        let back = decode_vouch_segment_bytes(&legacy, 1, false).expect("legacy decode");
+        assert_eq!(back, entries);
+
+        // a REF cannot ride the legacy seam
+        let err =
+            encode_vouch_segment_bytes(&[VouchEntryV03::Ref(ref_of(&face))], false).unwrap_err();
+        assert!(err.contains("ref-form vouch entry is fail-closed"), "{err}");
+
+        // sha stability of the full row shape (what the TSV pins per row)
+        let mut h = Sha256::new();
+        h.update(&legacy);
+        assert_eq!(hexs(&h.finalize()).len(), 64);
+    }
 }

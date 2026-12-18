@@ -44,21 +44,24 @@ const SELF_PATH: &str = "vidi-node/crates/tnet-node/tests/network_identity_censu
 /// Per-file line counts for every tracked `*.rs` file carrying the needle
 /// (classification lives in the ops runbook's divergence inventory; this table is its face).
 const RS_EXPECTED: &[(&str, usize)] = &[
+    ("vidi-index/crates/vidi-index/tests/common/mod.rs", 1),
     ("vidi-kernels/crates/pow2-pcg64/src/prims.rs", 3),
     ("vidi-kernels/crates/vidi-kernels-ref/src/digest.rs", 2),
-    ("vidi-mine/crates/vidi-mine/src/bin/mine_8b_net.rs", 13),
+    ("vidi-mine/crates/vidi-mine/src/bin/mine_8b_net.rs", 15),
+    ("vidi-mine/crates/vidi-mine/src/bin/verify_envelope.rs", 1),
     ("vidi-mine/tools/mine_8b_net_tail.rs", 13),
     ("vidi-models/crates/vidi-models/src/main.rs", 1),
     ("vidi-node/crates/tnet-core/src/committee.rs", 1),
     ("vidi-node/crates/tnet-core/src/gov.rs", 1),
     ("vidi-node/crates/tnet-core/src/keys.rs", 6),
     ("vidi-node/crates/tnet-core/src/lib.rs", 5),
-    ("vidi-node/crates/tnet-core/src/v03.rs", 9),
+    ("vidi-node/crates/tnet-core/src/v03.rs", 11),
     ("vidi-node/crates/tnet-node/src/dns_seed.rs", 1),
     ("vidi-node/crates/tnet-node/src/transport_tls.rs", 2),
     ("vidi-node/crates/tnet-node/tests/fuzz_live.rs", 1),
     ("vidi-node/crates/tnet-node/tests/gossip_tls_tests.rs", 1),
     ("vidi-pool/crates/vidi-pool/src/bin/vidi_pool.rs", 2),
+    ("vidi-verify/crates/vidi-verify/tests/common/mod.rs", 1),
 ];
 
 /// Pinned totals: (rs line, rs occurrence, rs file, all-tracked line,
@@ -78,11 +81,17 @@ const RS_EXPECTED: &[(&str, usize)] = &[
 /// Re-pinned at the mainnet flip (2026-12-14): the needle is the mainnet
 /// identity. (rs line, rs occurrence, rs file, all-tracked line, occurrence,
 /// file) — the non-rs face is tools/gen_mine_8b_net.py (the generator probe).
-const TOTALS_MONOREPO: (usize, usize, usize, usize, usize, usize) = (61, 62, 15, 62, 65, 16);
+/// Reclassified 2026-12-18 (the B5 batch-vouch era + fire commit): the
+/// producer-lane and batch-face domain strings admitted mine_8b_net.rs +2
+/// and v03.rs +2, and the e2e TLS helpers admitted index-common +1,
+/// verify_envelope.rs +1 (draws domain) and vidi-verify common +1 (boot
+/// doc line). Fired-world pins below.
+const TOTALS_MONOREPO: (usize, usize, usize, usize, usize, usize) = (68, 69, 18, 90, 93, 40);
 
 /// Standalone checkout (the published node repository): the sibling faces
-/// are absent, paths are node-rooted. Measured 2026-12-13 on the export.
-const TOTALS_STANDALONE: (usize, usize, usize, usize, usize, usize) = (27, 28, 9, 27, 28, 9);
+/// are absent, paths are node-rooted. Measured 2026-12-13 on the export;
+/// the 2026-12-18 reclassification adds v03.rs +2 (batch-face domains).
+const TOTALS_STANDALONE: (usize, usize, usize, usize, usize, usize) = (29, 30, 9, 29, 30, 9);
 
 /// The census runs in two checkouts: the development monorepo (repo root
 /// holds every sibling repo, tracked paths carry the `vidi-node/` prefix)

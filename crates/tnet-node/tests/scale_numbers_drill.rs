@@ -540,7 +540,7 @@ fn snapshot_100k_leaf_install() {
 
     // ---- real encode (checkpoint height 50) ----
     let t0 = Instant::now();
-    let env = snapshot::encode_snapshot(50, &st).expect("encode");
+    let env = snapshot::encode_snapshot(50, &st, &Default::default(), &[]).expect("encode");
     let t_encode = t0.elapsed();
     let ws_after_encode = ws_or_na();
     let payload_bytes = env.len() as u64 - 86; // 54B header + 32B checksum
@@ -691,7 +691,7 @@ fn snapshot_100k_leaf_install() {
             s.nonces.insert(synthetic_addr(1_000_000 + i), i % 7);
         }
         let r = state_root_v03(&s);
-        let e = snapshot::encode_snapshot(50, &s).expect("probe encode");
+        let e = snapshot::encode_snapshot(50, &s, &Default::default(), &[]).expect("probe encode");
         (e, r)
     };
     let dir_bis = base.join("bisect");

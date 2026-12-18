@@ -60,8 +60,19 @@ pub const BLOCK_VERSION_V03: u8 = 3;
 pub const MAX_TXS: usize = 44;
 pub const MAX_BATCH_OPS: usize = 256;
 pub const MAX_SEALS: usize = 4;
-/// Per-vouch body bytes: signer 33 + block_hash 32 + ML-DSA-87 signature 4627.
-pub const VOUCH_WIRE_BYTES: usize = 33 + 32 + keys::SIG_LEN;
+/// Per-vouch body bytes: signer 33 + block_hash 32 + work claim (nonce 32 +
+/// logits digest 32) + ML-DSA-87 signature 4627. The work claim is a
+/// PRE-ACTIVATION face extension (`VOUCH_ACTIVATION_HEIGHT=None`: every
+/// on-chain block so far carries zero vouches, so replay is unaffected — the
+/// precedent is the 64→17 MAX_VOUCHES retune); once vouches activate the
+/// face is frozen.
+pub const VOUCH_WIRE_BYTES: usize = 33 + 32 + 32 + 32 + keys::SIG_LEN;
+/// Per-REF body bytes (window-batched face, [`VouchEntryV03::Ref`]):
+/// signer 33 + anchor_hash 32 + claim_digest 32 = 97. The ref carries NO
+/// signature — it is not a new attestation, it re-counts an already
+/// committee-verified claim inside its validity window (the authority is the
+/// claim table hit, not a re-verified signature).
+pub const VOUCH_REF_WIRE_BYTES: usize = 33 + 32 + 32;
 /// Standalone vouch face cap (RPC `{"vouch"}` transport boundary) — the face is FIXED-SIZE, so the cap is the exact length; a face
 /// over it is refused before any parsing, and `r.done()` closes the
 /// under-length/trailing side at decode.
@@ -75,6 +86,14 @@ pub const VOUCH_BUDGET_BYTES: usize = MAX_BLOCK_BYTES / 4;
 /// body bytes. 64→17 is a PRE-ACTIVATION change (`VOUCH_ACTIVATION_HEIGHT=None`:
 /// every on-chain block so far carries zero vouches, so replay is unaffected);
 /// once vouches activate this constant is frozen.
+///
+/// Batch-face budget math (window-batched entries count FULL and REF forms
+/// together against this one cap): the worst-case body is all-Full with a
+/// 2-byte varint length prefix per entry — 17 × (2 + 4756) = 80,886 ≤
+/// [`VOUCH_BUDGET_BYTES`] 81,920 — so 17 stays the cap after the batch face
+/// activates. The steady-state body is all-Ref: 17 × (1 + 97) = 1,666 B, a
+/// ~48x shrink of the vouch segment. (Verifier-corrected numbers: 80,886, not
+/// the spec draft's 80,892.)
 pub const MAX_VOUCHES: usize = {
     let n = VOUCH_BUDGET_BYTES / VOUCH_WIRE_BYTES;
     if n > 255 {
@@ -83,7 +102,14 @@ pub const MAX_VOUCHES: usize = {
         n
     }
 };
+/// Legacy (pre-batch) worst case: 17 fixed 4756 B faces, no per-entry prefix.
 const _: () = assert!(MAX_VOUCHES * VOUCH_WIRE_BYTES <= VOUCH_BUDGET_BYTES);
+/// Batch worst case: the varint length prefix of 4756 is exactly 2 bytes, so
+/// the largest possible entry costs VOUCH_WIRE_BYTES + 2. This implies the
+/// legacy bound above (strictly larger entry cost).
+const _: () = assert!(MAX_VOUCHES * (VOUCH_WIRE_BYTES + 2) <= VOUCH_BUDGET_BYTES);
+/// Batch steady state: all-Ref body, 1-byte varint prefix of 97.
+const _: () = assert!(MAX_VOUCHES * (VOUCH_REF_WIRE_BYTES + 1) <= VOUCH_BUDGET_BYTES);
 const _: () = assert!(VOUCH_BUDGET_BYTES <= MAX_BLOCK_BYTES / 2);
 /// B: per-seal covered-block cap, testnet (mainnet value lives in the params file).
 pub const SEAL_RUN_MAX: u64 = 32;
@@ -181,8 +207,16 @@ pub const FEES_ACTIVE: bool = true;
 /// height); `Some(a)` = blocks at height >= a may carry vouches, and the
 /// node acceptance layer verifies them through [`check_vouch_set`].
 /// Pre-launch this is a genesis parameter; after launch, changing it is a
-/// hard fork.
-pub const VOUCH_ACTIVATION_HEIGHT: Option<u64> = None;
+/// hard fork. Shipped `Some(250)` on 2dfb3fd4, pulled back to `None` on
+/// 2026-12-18 before first fire (owner ruling: per-block producer economics
+/// are infeasible, so firing at 250 would burn the 30% share block by
+/// block; activation moves to the window-batched redesign and is re-pinned
+/// there). No vouch ever existed on chain while the gate shipped, so the
+/// pullback cannot split replay. Fired at `Some(300)` on 2026-12-18 with
+/// the batch gate (owner sign-off: K=8, target bits 4, all three gates one
+/// height) — from 300 on the batch face owns the vouch semantics and the
+/// legacy per-block checker is unreachable at every live height.
+pub const VOUCH_ACTIVATION_HEIGHT: Option<u64> = Some(300);
 /// Height-gated vouch activation: `false` at every height while
 /// [`VOUCH_ACTIVATION_HEIGHT`] is `None`; from `Some(a)` on, `height >= a`.
 pub fn vouches_active_at(height: u64) -> bool {
@@ -204,6 +238,145 @@ pub fn vouches_active_from(activation: Option<u64>, height: u64) -> bool {
 /// complete by h+2"). Pre-activation
 /// parameter; frozen once vouches activate.
 pub const VOUCH_WINDOW: u64 = 2;
+
+/// Window-batched vouch claim activation height (the B5 redesign). From
+/// `Some(a)` on, a block body may carry the dual-form vouch face
+/// ([`VouchEntryV03`]): a FULL claim (grind + ML-DSA-87 signature, committee
+/// forward-verified ONCE at first sighting) and/or a 97-byte REF to an
+/// already-verified claim whose validity window
+/// `1 <= carrying_height - anchor_height <= [`VOUCH_BATCH_K`]` is still open.
+/// Shipped `None` through 2026-12-18 (while dormant, every
+/// encode/decode/accept path stayed byte-identical to the pre-batch bytes
+/// and the varint dispatch in the body codec was unreachable code); fired
+/// at `Some(300)` the same day (owner sign-off: K=8, target bits 4, all
+/// three gates one height). After launch, changing it is a hard fork.
+pub const VOUCH_BATCH_ACTIVATION_HEIGHT: Option<u64> = Some(300);
+/// Height-gated batch activation: `false` at every height while
+/// [`VOUCH_BATCH_ACTIVATION_HEIGHT`] is `None`; from `Some(a)` on,
+/// `height >= a`.
+pub fn vouch_batch_active_at(height: u64) -> bool {
+    vouch_batch_active_from(VOUCH_BATCH_ACTIVATION_HEIGHT, height)
+}
+/// The two-branch core of [`vouch_batch_active_at`], separately addressable
+/// so the `Some(a)` semantics are unit-testable without touching the shipped
+/// (None) constant — same convention as [`vouches_active_from`].
+pub fn vouch_batch_active_from(activation: Option<u64>, height: u64) -> bool {
+    match activation {
+        Some(a) => height >= a,
+        None => false,
+    }
+}
+/// Window-batched claim validity window: one grind + one committee forward
+/// covers K consecutive carrying blocks (`d = h - anchor in 1..=K`). A SINGLE
+/// CANONICAL constant — the buffer TTL, the template carrying window and the
+/// replay claim-table trim all derive from it. PROPOSED value 8,
+/// SIGNED at 8 by the 2026-12-18 owner sign-off that fired the batch gate;
+/// dormant before the gate, live from [`VOUCH_BATCH_ACTIVATION_HEIGHT`] on.
+pub const VOUCH_BATCH_K: u64 = 8;
+/// Committee-budget forward cap (ruled option (b) of the B5 activation
+/// preconditions): at most this many first-sighting forwards ride ONE
+/// verdict request. The cap lives HERE, inside the shared batch checker, so
+/// the live acceptance face and EVERY replay rebuild derive the identical
+/// capped outcome from the same code — a body carrying more fresh claims
+/// than the cap stays acceptable: the overflow DEFERS (zero seed, zero duty
+/// credit, the digest stays out of the claim table) and its sighting lands
+/// at a later body of its window, once it falls within the cap. Duty is
+/// committee-backed or nothing: a deferral is a budget fact, never a
+/// verdict. Deterministic on every node — the subset is the FIRST entries
+/// in body order, pure consensus data.
+pub const VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST: usize = 4;
+/// The carrying window at `height`: [`VOUCH_BATCH_K`] from the batch
+/// activation height on, legacy [`VOUCH_WINDOW`] below it. Shipped gate
+/// `None` ⇒ 2 at every height — the legacy per-block semantics, byte for
+/// byte. The `*_from` variant is the injectable test seam.
+pub fn vouch_window_at(height: u64) -> u64 {
+    vouch_window_from(VOUCH_BATCH_ACTIVATION_HEIGHT, height)
+}
+/// Two-branch core of [`vouch_window_at`].
+pub fn vouch_window_from(activation: Option<u64>, height: u64) -> u64 {
+    if vouch_batch_active_from(activation, height) {
+        VOUCH_BATCH_K
+    } else {
+        VOUCH_WINDOW
+    }
+}
+
+/// Whether a checkpoint envelope at `checkpoint_height` must carry the
+/// K−1 pre-checkpoint spine anchors (the snapshot-boot walk horizon: a
+/// marker-joined node holds no rows for C−1..C−(K−1), yet post-boot blocks
+/// legally carry claims anchored there). The pins are needed exactly when a
+/// batch-active carrying height exists within K−1 blocks after the
+/// checkpoint — `activation <= checkpoint + K − 1` — because a block at the
+/// first batch-active height can anchor as deep as `activation − K`, and
+/// that reaches below the checkpoint iff `activation − K < checkpoint`.
+/// With the shipped `None` activation this is `false` at every height: the
+/// pin list is empty and every snapshot payload stays byte-identical to the
+/// pre-pin format.
+pub fn vouch_batch_snapshot_pins_needed_from(
+    activation: Option<u64>,
+    checkpoint_height: u64,
+) -> bool {
+    match activation {
+        Some(a) => {
+            a <= checkpoint_height.saturating_add(VOUCH_BATCH_K.saturating_sub(1))
+        }
+        None => false,
+    }
+}
+
+/// Stake-gate activation height (2026-12-17 owner ruling: staking work
+/// requirement, committee and stakers merged). From `Some(a)` on, the 30%
+/// stake share pays ONLY duty-eligible stakers: an address is eligible when
+/// `locked >= STAKE_GATE_MIN_STAKE`, the per-block duty roster is drawn by
+/// [`crate::committee::select_committee`] (deterministic, stake-weighted,
+/// integer — the same pure function the client confidence face already
+/// used), and compliance is counted over the trailing window: at least
+/// 3 vouches for every 4 drawn duties. Ineligible and non-compliant shares
+/// are BURNED, never carried into the pool accumulator. `None` (the shipped
+/// default) = pre-activation: every height pays the unconditional pro-rata
+/// split and replay stays bit-identical to the pre-gate chain. Pre-launch
+/// parameter; after launch, changing it is a hard fork. Shipped `Some(250)`
+/// on 2dfb3fd4, pulled back to `None` alongside the vouch gate on
+/// 2026-12-18 before first fire (with no possible vouch producer the gate
+/// would burn the whole 30% share every block from 250 on, and 250 is a
+/// `state_root` checkpoint height, so a mixed-vintage fleet there would
+/// hard-fork); fired at `Some(300)` the same day with the batch gate
+/// (owner sign-off: all three gates one height). No gated block ever
+/// existed before the fire, replay is unaffected.
+pub const STAKE_GATE_ACTIVATION_HEIGHT: Option<u64> = Some(300);
+/// Height-gated stake-gate activation: `false` at every height while
+/// [`STAKE_GATE_ACTIVATION_HEIGHT`] is `None`; from `Some(a)` on,
+/// `height >= a`.
+pub fn stake_gate_active_at(height: u64) -> bool {
+    stake_gate_active_from(STAKE_GATE_ACTIVATION_HEIGHT, height)
+}
+/// The two-branch core of [`stake_gate_active_at`], separately addressable
+/// so the `Some(a)` semantics are unit-testable without touching the
+/// shipped (None) constant — same convention as [`vouches_active_from`].
+pub fn stake_gate_active_from(activation: Option<u64>, height: u64) -> bool {
+    match activation {
+        Some(a) => height >= a,
+        None => false,
+    }
+}
+/// Minimum locked amount that makes an address duty-eligible
+/// (1 tVIDI = 1e9 atoms). A POLICY dial alongside the gate: below it an
+/// address is never drawn, earns nothing, and its pro-rata slice burns.
+pub const STAKE_GATE_MIN_STAKE: u64 = 1_000_000_000;
+/// Trailing-window length (in blocks) for the compliance count at a
+/// block's settlement. Window counting is chain-data-deterministic
+/// (rosters live in [`crate::state_v03::StateV03::duty_log`]).
+pub const STAKE_GATE_WINDOW_W: u64 = 20;
+/// Compliance numerator/denominator: vouched * 4 >= drawn * 3 — "at least
+/// 3 of every 4 drawn duties met", evaluated in pure integer arithmetic
+/// (consensus-path discipline: no division-only-of-rounding faces).
+pub const STAKE_GATE_NUM: u64 = 4;
+pub const STAKE_GATE_DEN_QUAL: u64 = 3;
+/// Per-block duty roster size: min(MAX_VOUCHES, eligible count) — derived,
+/// never hand-picked; the header's vouch face is the physical ceiling.
+pub fn stake_gate_roster_size(eligible: usize) -> usize {
+    usize::min(MAX_VOUCHES, eligible)
+}
 
 /// Standalone tx wire cap (RPC submit / gossip MSG_TXS transport boundary) —
 /// computed from the worst-case canonical encoding, not guessed. Worst tx is a
@@ -228,6 +401,61 @@ pub const DOMAIN_SEAL: &str = "vidi/mainnet/v0.3/seal/v1";
 pub const DOMAIN_SEAL_LEAF: &str = "vidi/mainnet/v0.3/seal/leaf/v1";
 pub const DOMAIN_TX: &str = "vidi/mainnet/v0.3/tx/v1";
 pub const DOMAIN_VOUCH: &str = "vidi/mainnet/v0.3/vouch/v1";
+/// Work-bound vouch domain: the vouch proof-of-work prompt seed is derived
+/// as sha256(DOMAIN_VOUCH_WORK || block_hash || signer || work_nonce), so a
+/// vouch's forward cannot be precomputed before its target block exists and
+/// cannot be reused across signers or heights. Distinct from DOMAIN_VOUCH so
+/// a mining unit seed can never stand in for a vouch seed (and vice versa).
+pub const DOMAIN_VOUCH_WORK: &str = "vidi/mainnet/v0.3/vouchwork/v1";
+/// Claim-digest domain (window-batched face): a REF entry's
+/// `claim_digest = sha256(DOMAIN_VOUCH_CLAIM || signer || anchor_hash ||
+/// work_nonce || work_logits)` — exactly the signature-covered field set of
+/// the FULL face, WITHOUT the signature, so the digest can be rendered for
+/// audit independent of any key material. Distinct from every other domain:
+/// the digest is the claim table key, the ref hit key and the poisoned-claim
+/// key, and it must never collide with a full-face `vouch_id` (which hashes
+/// the whole face including the sig) or a mining/vouch seed. Dormant while
+/// the batch gate ships `None`.
+pub const DOMAIN_VOUCH_CLAIM: &str = "vidi/mainnet/v0.3/vouchclaim/v1";
+/// Work-bound vouch target: the claimed unit must clear this many leading
+/// zero BITS on its pow digest (same bit-granularity v2 rule as the mining
+/// target). 8 bits = ~256 forwards expected per vouch — seconds on a GPU,
+/// hours on CPU, so a stake-only address with no compute cannot keep the
+/// per-block cadence. PRE-ACTIVATION dial (`VOUCH_ACTIVATION_HEIGHT=None`);
+/// frozen once vouches activate.
+pub const VOUCH_TARGET_BITS: usize = 8;
+/// Post-batch grind target (PROPOSED 4, OWNER-PENDING — a pure economic
+/// knob: one grind is 2^bits expected forwards, so 4 bits = 16 expected
+/// forwards makes a window-batched producer viable; security stays with the
+/// real-work claim + seed-block binding + committee recompute triad).
+/// Dormant while the batch gate ships `None`. From the batch activation
+/// height on the target is DERIVED per height — never a second shipped
+/// spelling of [`VOUCH_TARGET_BITS`]. A 4-bit target honestly accepts an
+/// 8-bit claim (`check_target_v2` is a leading-zeros-at-least rule, so the
+/// direction is fail-safe).
+pub const VOUCH_BATCH_TARGET_BITS: usize = 4;
+/// The SINGLE SOURCE of the grind target: the height-derived bits every
+/// enforcement point reads (miner grind, verify answer leg, core
+/// [`vouch_work_check_at_height`], and the node's answer re-check when it is
+/// rewired). Pre-batch heights return the shipped [`VOUCH_TARGET_BITS`]
+/// (8); from the batch activation height on, [`VOUCH_BATCH_TARGET_BITS`]
+/// (PROPOSED 4). Shipped gate `None` ⇒ 8 at every height — today's constant,
+/// byte for byte. The `*_from` variant is the injectable test seam.
+pub fn vouch_target_bits_at(height: u64) -> usize {
+    vouch_target_bits_from(VOUCH_BATCH_ACTIVATION_HEIGHT, height)
+}
+/// Two-branch core of [`vouch_target_bits_at`].
+pub fn vouch_target_bits_from(activation: Option<u64>, height: u64) -> usize {
+    if vouch_batch_active_from(activation, height) {
+        VOUCH_BATCH_TARGET_BITS
+    } else {
+        VOUCH_TARGET_BITS
+    }
+}
+/// The vouch work unit shares the mining unit's frozen shape: a 384-token
+/// prompt over the 151936 vocabulary (the same constants as the block unit).
+pub const VOUCH_WORK_VOCAB: u64 = 151_936;
+pub const VOUCH_WORK_SEQ: usize = 384;
 pub const DOMAIN_STATE_LEAF: &str = "vidi/mainnet/v0.3/state/leaf/v1";
 pub const DOMAIN_STATE_ROOT: &str = "vidi/mainnet/v0.3/state/root/v1";
 /// Shared Merkle leaf/node domains for the four header roots (DECISION, spec §11.10:
@@ -425,7 +653,89 @@ pub struct SealV03 {
 pub struct VouchV03 {
     pub signer: [u8; 33],
     pub block_hash: [u8; 32], // header hash of the vouched block
-    pub sig: Vec<u8>,         // 4627B
+    /// Work-claim grind input: the vouch unit's prompt seed derives as
+    /// sha256(DOMAIN_VOUCH_WORK || block_hash || signer || work_nonce).
+    pub work_nonce: [u8; 32],
+    /// Work claim: the sha256 digest of the unit's logits rows — forward-
+    /// bound, because the only way to produce it is to run the int8 forward
+    /// over the derived prompt. The verifier re-runs the forward and refuses
+    /// any mismatch; the pow digest is recomputed from the verifier's own
+    /// tokens and must clear VOUCH_TARGET_BITS.
+    pub work_logits: [u8; 32],
+    pub sig: Vec<u8>, // 4627B
+}
+
+/// A window-batched REF entry (97 B, [`VOUCH_REF_WIRE_BYTES`]): a pointer to
+/// an ALREADY committee-verified claim, carried so the claim keeps counting
+/// toward duty inside its validity window without a second forward. The
+/// authority is the claim-table hit (the table only ever gains entries a
+/// committed first sighting installed), never a re-verified signature — the
+/// entry carries no signature at all.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VouchRefV03 {
+    pub signer: [u8; 33],
+    /// The claim's anchor block hash (what the FULL face's `block_hash`
+    /// names); MUST equal the table record's anchor — the bound-signer /
+    /// bound-anchor check refuses a mutated copy with the same digest but a
+    /// different signer or anchor (typed reject, not a silent re-credit).
+    pub anchor_hash: [u8; 32],
+    /// `claim_digest_v03` over the referenced FULL claim — the table key.
+    pub claim_digest: [u8; 32],
+}
+
+/// One vouch entry in a window-batched body: the FULL claim (first sighting,
+/// 4756 B, byte-identical to the pre-batch face) or the 97-byte REF to an
+/// already-verified claim. Batch-active heights dispatch per entry on a
+/// varint length prefix in the body; pre-batch heights only ever see the
+/// legacy fixed-4756 [`VouchV03`] layout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VouchEntryV03 {
+    /// First sighting: the full grind + signature face, bytes unchanged.
+    Full(VouchV03),
+    /// Window reference: 97 B, no signature, claim-table-verified.
+    Ref(VouchRefV03),
+}
+
+impl VouchEntryV03 {
+    /// The credited signer — identical accessor across both forms (every
+    /// duty face walks this, one shape, no per-form drift).
+    pub fn signer(&self) -> &[u8; 33] {
+        match self {
+            VouchEntryV03::Full(v) => &v.signer,
+            VouchEntryV03::Ref(r) => &r.signer,
+        }
+    }
+
+    /// The claim's anchor block hash (the FULL face's `block_hash` field).
+    pub fn anchor_hash(&self) -> &[u8; 32] {
+        match self {
+            VouchEntryV03::Full(v) => &v.block_hash,
+            VouchEntryV03::Ref(r) => &r.anchor_hash,
+        }
+    }
+
+    /// Wire length of the entry's face: 4756 (Full) or 97 (Ref). The body
+    /// varint prefix adds 2 or 1 byte respectively on the wire.
+    pub fn wire_len(&self) -> usize {
+        match self {
+            VouchEntryV03::Full(_) => VOUCH_WIRE_BYTES,
+            VouchEntryV03::Ref(_) => VOUCH_REF_WIRE_BYTES,
+        }
+    }
+
+    /// Total on-wire cost of the entry at a batch-active height: the face
+    /// plus its varint length prefix (varint(4756) = 2 B, varint(97) = 1 B).
+    pub fn wire_cost(&self) -> usize {
+        let face = self.wire_len();
+        let prefix = if face < 128 { 1 } else { 2 };
+        face + prefix
+    }
+}
+
+impl From<VouchV03> for VouchEntryV03 {
+    fn from(v: VouchV03) -> Self {
+        VouchEntryV03::Full(v)
+    }
 }
 
 /// Header (§2.1) — the ONLY hash preimage.
@@ -448,12 +758,16 @@ pub struct HeaderV03 {
     pub fee_burned: u64, // genesis: 0
 }
 
-/// Body (§2.2) — authenticated by the three roots in the header.
+/// Body (§2.2) — authenticated by the three roots in the header. The vouch
+/// segment holds the DUAL-FORM entries ([`VouchEntryV03`]): at every height
+/// under the shipped batch gate the codec only ever produces [`VouchEntryV03::Full`]
+/// faces (the legacy fixed-4756 layout, byte-identical); the 97-byte
+/// [`VouchEntryV03::Ref`] form exists only at batch-active heights.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BodyV03 {
     pub txs: Vec<TxV03>,
     pub seals: Vec<SealV03>,
-    pub vouches: Vec<VouchV03>,
+    pub vouches: Vec<VouchEntryV03>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1283,6 +1597,8 @@ pub fn vouch_face_bytes(v: &VouchV03) -> Result<Vec<u8>, String> {
     let mut w = Writer::new();
     w.bytes(&v.signer);
     w.bytes(&v.block_hash);
+    w.bytes(&v.work_nonce);
+    w.bytes(&v.work_logits);
     if v.sig.len() != keys::SIG_LEN {
         return Err(format!(
             "vouch sig length {} != SIG_LEN {}",
@@ -1329,6 +1645,8 @@ pub fn decode_vouch_v03(buf: &[u8]) -> Result<VouchV03, String> {
         return Err("vouch signer ver byte != 0x01 (fail-closed)".into());
     }
     let block_hash = take32(&mut r, "vouch block_hash")?;
+    let work_nonce = take32(&mut r, "vouch work_nonce")?;
+    let work_logits = take32(&mut r, "vouch work_logits")?;
     let sig = r
         .take(keys::SIG_LEN, "vouch sig")
         .map_err(b2s)?
@@ -1337,8 +1655,281 @@ pub fn decode_vouch_v03(buf: &[u8]) -> Result<VouchV03, String> {
     Ok(VouchV03 {
         signer,
         block_hash,
+        work_nonce,
+        work_logits,
         sig,
     })
+}
+
+/// The claim digest a REF entry carries: sha256(DOMAIN_VOUCH_CLAIM || signer
+/// || anchor_hash || work_nonce || work_logits) — the FULL face's
+/// signature-covered field set, without the sig. The ref's authority is the
+/// claim-table hit; omitting the sig keeps the digest renderable for audit
+/// without key material, and binding the signer makes a copied digest
+/// useless for cross-signer duty forgery (the digest IS a function of the
+/// signer).
+pub fn claim_digest_v03(
+    signer: &[u8; 33],
+    anchor_hash: &[u8; 32],
+    work_nonce: &[u8; 32],
+    work_logits: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(DOMAIN_VOUCH_CLAIM.as_bytes());
+    h.update(signer);
+    h.update(anchor_hash);
+    h.update(work_nonce);
+    h.update(work_logits);
+    h.finalize().into()
+}
+
+/// [`claim_digest_v03`] over a FULL claim's fields — the claim-table key a
+/// committed first sighting installs.
+pub fn claim_digest_of_full(v: &VouchV03) -> [u8; 32] {
+    claim_digest_v03(&v.signer, &v.block_hash, &v.work_nonce, &v.work_logits)
+}
+
+/// Canonical REF face bytes: signer(33) || anchor_hash(32) ||
+/// claim_digest(32) — exactly 97 B, infallible (fixed-size fields only).
+pub fn vouch_ref_face_bytes(r: &VouchRefV03) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.bytes(&r.signer);
+    w.bytes(&r.anchor_hash);
+    w.bytes(&r.claim_digest);
+    debug_assert_eq!(w.out.len(), VOUCH_REF_WIRE_BYTES);
+    w.out
+}
+
+/// REF leaf id in the vouches root: sha256(0x02 || ref_face). The 0x02 form
+/// byte domain-separates the ref leaf from a FULL face's `vouch_id`
+/// (sha256(face), whose first face byte is the signer ver byte 0x01): no
+/// REF leaf can ever equal a full claim's `vouch_id`, and the root commits
+/// the ref's ENTIRE face — signer bytes included — so a mutated ref signer
+/// changes the root and cannot ride a header unchanged.
+pub fn vouch_ref_id(r: &VouchRefV03) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update([0x02]);
+    h.update(vouch_ref_face_bytes(r));
+    h.finalize().into()
+}
+
+/// Canonical face bytes of either entry form (FULL = [`vouch_face_bytes`],
+/// REF = [`vouch_ref_face_bytes`]).
+pub fn vouch_entry_face_bytes(e: &VouchEntryV03) -> Result<Vec<u8>, String> {
+    match e {
+        VouchEntryV03::Full(v) => vouch_face_bytes(v),
+        VouchEntryV03::Ref(r) => Ok(vouch_ref_face_bytes(r)),
+    }
+}
+
+/// Decode ONE bare entry face — no count byte, no varint prefix (the
+/// per-entry form a template's `vouches_echo` carries): length dispatch
+/// 97 → REF, 4756 → FULL, any other length is a typed error. The decode
+/// counterpart of [`vouch_entry_face_bytes`], with the SAME per-entry
+/// dispatch [`decode_vouch_segment_on`] performs inside a batch-active
+/// body (same field order, same error texts) — kept adjacent so the two
+/// cannot drift; the miner's template-echo parser consumes this to read
+/// the dual-form echo without re-implementing the dispatch. Height
+/// gating lives with the CALLER: a bare face carries no height, and the
+/// miner refuses a REF echo before the batch activation height the same
+/// way [`encode_vouch_segment_on`] refuses to write one.
+pub fn decode_vouch_entry_face(buf: &[u8]) -> Result<VouchEntryV03, String> {
+    match buf.len() {
+        VOUCH_REF_WIRE_BYTES => {
+            let mut r = Reader::new(buf);
+            let signer = take33(&mut r, "vouch signer")?;
+            if signer[0] != 0x01 {
+                return Err("vouch signer ver byte != 0x01 (fail-closed)".into());
+            }
+            let anchor_hash = take32(&mut r, "ref anchor_hash")?;
+            let claim_digest = take32(&mut r, "ref claim_digest")?;
+            r.done().map_err(b2s)?;
+            Ok(VouchEntryV03::Ref(VouchRefV03 {
+                signer,
+                anchor_hash,
+                claim_digest,
+            }))
+        }
+        VOUCH_WIRE_BYTES => Ok(VouchEntryV03::Full(decode_vouch_v03(buf)?)),
+        other => Err(format!(
+            "vouch entry length {other} not in {{{VOUCH_REF_WIRE_BYTES},{VOUCH_WIRE_BYTES}}}"
+        )),
+    }
+}
+
+/// The vouches-root leaf id of either entry form: FULL keeps the existing
+/// `vouch_id = sha256(face)` (byte-identical to every pre-batch root), REF
+/// uses the 0x02-domain `sha256(0x02 || ref_face)`. ONE helper — assemble
+/// and acceptance hash the same leaves, no drift.
+pub fn vouch_entry_leaf_id(e: &VouchEntryV03) -> Result<[u8; 32], String> {
+    match e {
+        VouchEntryV03::Full(v) => vouch_id_v03(v),
+        VouchEntryV03::Ref(r) => Ok(vouch_ref_id(r)),
+    }
+}
+
+/// varint length of a face length as the batch body prefix writes it (u64
+/// LEB128, same Writer varint as every other field): <128 → 1 byte, <16384 →
+/// 2 bytes. Both legal entry lengths (97, 4756) are fixed under this rule.
+fn vouch_entry_prefix_len(face_len: usize) -> usize {
+    if face_len < 128 {
+        1
+    } else {
+        2
+    }
+}
+
+/// Total on-wire cost of one entry at a batch-active height (prefix + face).
+pub fn vouch_entry_wire_cost(e: &VouchEntryV03) -> usize {
+    vouch_entry_prefix_len(e.wire_len()) + e.wire_len()
+}
+
+/// The vouch segment of a body, height-gated. `batch_active == false`
+/// (every height under the shipped gate): count byte + fixed-4756 faces —
+/// BYTE-IDENTICAL to the pre-batch layout; a REF entry is refused here
+/// (fail-closed: a 97 B face inside a fixed-4756 segment would be silent
+/// corruption, never written). `batch_active == true`: count byte + per
+/// entry a varint face length prefix, decoded by length dispatch.
+pub(crate) fn encode_vouch_segment_on(
+    w: &mut Writer,
+    entries: &[VouchEntryV03],
+    batch_active: bool,
+) -> Result<(), String> {
+    if entries.len() > MAX_VOUCHES {
+        return Err(format!(
+            "vouches count {} exceeds MAX_VOUCHES={}",
+            entries.len(),
+            MAX_VOUCHES
+        ));
+    }
+    if !batch_active {
+        for e in entries {
+            if let VouchEntryV03::Ref(_) = e {
+                return Err(
+                    "ref-form vouch entry is fail-closed before the batch activation height"
+                        .into(),
+                );
+            }
+        }
+    }
+    w.bytes(&[entries.len() as u8]);
+    for e in entries {
+        let face = vouch_entry_face_bytes(e)?;
+        if batch_active {
+            w.varint(face.len() as u64);
+        }
+        w.bytes(&face);
+    }
+    Ok(())
+}
+
+/// Decode counterpart of [`encode_vouch_segment_on`]. `batch_active == false`:
+/// the legacy fixed-4756 per-entry read — byte path identical to the
+/// pre-batch inline loop (same field order, same error texts). `batch_active
+/// == true`: per entry a varint length prefix dispatching 97 → REF, 4756 →
+/// FULL; any other length is a typed error.
+pub(crate) fn decode_vouch_segment_on(
+    r: &mut Reader,
+    vouches_count: u32,
+    batch_active: bool,
+) -> Result<Vec<VouchEntryV03>, String> {
+    let vc = r.u8("body vouches_count").map_err(b2s)? as u32;
+    if vc != vouches_count {
+        return Err(format!(
+            "vouches count mismatch header={vouches_count} body={vc}"
+        ));
+    }
+    let mut entries = Vec::with_capacity(vc as usize);
+    for _ in 0..vc {
+        if batch_active {
+            let face_len = r.varint("vouch entry length").map_err(b2s)? as usize;
+            match face_len {
+                VOUCH_REF_WIRE_BYTES => {
+                    let signer = take33(r, "vouch signer")?;
+                    if signer[0] != 0x01 {
+                        return Err("vouch signer ver byte != 0x01 (fail-closed)".into());
+                    }
+                    let anchor_hash = take32(r, "ref anchor_hash")?;
+                    let claim_digest = take32(r, "ref claim_digest")?;
+                    entries.push(VouchEntryV03::Ref(VouchRefV03 {
+                        signer,
+                        anchor_hash,
+                        claim_digest,
+                    }));
+                }
+                VOUCH_WIRE_BYTES => {
+                    entries.push(VouchEntryV03::Full(decode_vouch_body_entry(r)?));
+                }
+                other => {
+                    return Err(format!(
+                        "vouch entry length {other} not in {{{VOUCH_REF_WIRE_BYTES},{VOUCH_WIRE_BYTES}}}"
+                    ));
+                }
+            }
+        } else {
+            entries.push(VouchEntryV03::Full(decode_vouch_body_entry(r)?));
+        }
+    }
+    Ok(entries)
+}
+
+/// One legacy-shaped FULL entry read (signer ver-gate + 3 x 32 B + sig) —
+/// the exact field order and error texts of the pre-batch inline loop, so
+/// the legacy decode path stays byte-identical.
+fn decode_vouch_body_entry(r: &mut Reader) -> Result<VouchV03, String> {
+    let signer = take33(r, "vouch signer")?;
+    if signer[0] != 0x01 {
+        return Err("vouch signer ver byte != 0x01 (fail-closed)".into());
+    }
+    let block_hash = take32(r, "vouch block_hash")?;
+    let work_nonce = take32(r, "vouch work_nonce")?;
+    let work_logits = take32(r, "vouch work_logits")?;
+    let sig = r.take(keys::SIG_LEN, "vouch sig").map_err(b2s)?.to_vec();
+    Ok(VouchV03 {
+        signer,
+        block_hash,
+        work_nonce,
+        work_logits,
+        sig,
+    })
+}
+
+/// Byte-slice form of the segment encoder (public: integration tests and the
+/// node's template face build segments without owning the crate-internal
+/// Writer).
+pub fn encode_vouch_segment_bytes(
+    entries: &[VouchEntryV03],
+    batch_active: bool,
+) -> Result<Vec<u8>, String> {
+    let mut w = Writer::new();
+    encode_vouch_segment_on(&mut w, entries, batch_active)?;
+    Ok(w.out)
+}
+
+/// Byte-slice form of the segment decoder; `done()` closes the
+/// truncated/trailing-byte sides.
+pub fn decode_vouch_segment_bytes(
+    buf: &[u8],
+    vouches_count: u32,
+    batch_active: bool,
+) -> Result<Vec<VouchEntryV03>, String> {
+    let mut r = Reader::new(buf);
+    let entries = decode_vouch_segment_on(&mut r, vouches_count, batch_active)?;
+    r.done().map_err(b2s)?;
+    Ok(entries)
+}
+
+/// The vouches root over mixed-form entries: sorted by signer 33-byte order
+/// (stable — the order assemble has always used), leaf ids from
+/// [`vouch_entry_leaf_id`] (FULL = `vouch_id`, REF = the 0x02-domain leaf).
+/// ONE implementation for assemble and acceptance.
+pub fn vouches_root_of_entries(entries: &[VouchEntryV03]) -> Result<[u8; 32], String> {
+    let mut leaves: Vec<(Vec<u8>, [u8; 32])> = entries
+        .iter()
+        .map(|e| Ok((e.signer().to_vec(), vouch_entry_leaf_id(e)?)))
+        .collect::<Result<_, String>>()?;
+    leaves.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(merkle_root(&leaves.iter().map(|e| e.1).collect::<Vec<_>>()))
 }
 
 /// Vouch signature message: varint(chain_id) || DOMAIN_VOUCH || signer(33B) ||
@@ -1357,6 +1948,11 @@ pub fn vouch_msg_bytes(v: &VouchV03) -> Result<Vec<u8>, String> {
     m.extend_from_slice(DOMAIN_VOUCH.as_bytes());
     m.extend_from_slice(&v.signer);
     m.extend_from_slice(&v.block_hash);
+    // the work claim rides inside the signature: a signer cannot sign a
+    // face and later swap its work_nonce or claimed logits digest without
+    // invalidating the signature (the work is attested, not asserted)
+    m.extend_from_slice(&v.work_nonce);
+    m.extend_from_slice(&v.work_logits);
     Ok(m)
 }
 
@@ -1369,6 +1965,89 @@ pub fn sign_vouch(sk: &[u8], pk: &[u8], v: &mut VouchV03) -> Result<(), String> 
 
 pub fn verify_vouch(v: &VouchV03, pk: &[u8]) -> Result<bool, String> {
     Ok(keys::verify(pk, &vouch_msg_bytes(v)?, &v.sig))
+}
+
+/// The vouch work unit's prompt seed — deterministic over (target block,
+/// signer, grind nonce), so the work cannot be precomputed before its target
+/// block exists and cannot be shared across signers or heights. Callers run
+/// the mining-shape unit from this seed (prompt_from_seed with
+/// [`VOUCH_WORK_VOCAB`]/[`VOUCH_WORK_SEQ`], draws derived the same way the
+/// block unit derives them), grind [`work_nonce`] until the forward's
+/// logits digest clears [`VOUCH_TARGET_BITS`] on its pow digest, and sign
+/// the claim into the face.
+pub fn vouch_work_prompt_seed(
+    block_hash: &[u8; 32],
+    signer: &[u8; 33],
+    nonce: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(DOMAIN_VOUCH_WORK.as_bytes());
+    h.update(block_hash);
+    h.update(signer);
+    h.update(nonce);
+    h.finalize().into()
+}
+
+/// Pure check of one vouch's work claim against a forward output the
+/// verifier itself produced. `toks`/`logits_digest_hex` are the verifier's
+/// OWN forward results over the unit derived from (block_hash, signer,
+/// work_nonce) — the face's digests are never trusted beyond this
+/// comparison, and the pow digest is recomputed from the verifier's own
+/// tokens, so a claim that was never backed by a real forward fails here
+/// unless the claimed logits digest collides with sha256 (not feasible).
+///
+/// This is the exact rule the verify legs run per body vouch at acceptance
+/// time (one forward per vouch) — the node's `check_vouch_set` stays at the
+/// signature/registry/window layer because a CPU node cannot afford the
+/// forward, and enforcement delegates to the same legs that recompute the
+/// block unit.
+pub fn vouch_work_check(
+    v: &VouchV03,
+    toks: &[i64],
+    logits_digest_hex: &str,
+) -> Result<(), String> {
+    // legacy wrapper: the shipped constant, exactly the pre-batch target —
+    // every existing caller stays byte-identical until rewired to the
+    // height-derived path.
+    vouch_work_check_with_target(v, toks, logits_digest_hex, VOUCH_TARGET_BITS)
+}
+
+/// Height-derived entry point of the work check: the target comes from
+/// [`vouch_target_bits_at`] — the SINGLE derivation path all four
+/// enforcement points (miner grind, verify answer leg, this core check, the
+/// node's answer re-check) share, so the grind difficulty can only ever be
+/// the height's ruling.
+pub fn vouch_work_check_at_height(
+    v: &VouchV03,
+    toks: &[i64],
+    logits_digest_hex: &str,
+    height: u64,
+) -> Result<(), String> {
+    vouch_work_check_with_target(v, toks, logits_digest_hex, vouch_target_bits_at(height))
+}
+
+/// The work check with the target EXPLICIT — the pure core the two wrappers
+/// above delegate to. The error text interpolates the actual target, so at
+/// the shipped 8 bits it is byte-identical to the pre-batch text.
+pub fn vouch_work_check_with_target(
+    v: &VouchV03,
+    toks: &[i64],
+    logits_digest_hex: &str,
+    target_bits: usize,
+) -> Result<(), String> {
+    let claimed_hex = hexs(&v.work_logits);
+    if claimed_hex != logits_digest_hex {
+        return Err(format!(
+            "vouch work claim mismatch: face claims {claimed_hex}, forward produced {logits_digest_hex}"
+        ));
+    }
+    let pow_hex = crate::validate::pow_digest_of(toks, logits_digest_hex);
+    if !crate::validate::check_target_v2(&pow_hex, target_bits) {
+        return Err(format!(
+            "vouch work below target: pow {pow_hex} clears fewer than {target_bits} leading zero bits"
+        ));
+    }
+    Ok(())
 }
 
 /// Production vouch verification: the fail-closed checks the
@@ -1423,6 +2102,22 @@ pub fn check_vouch_one(
     pk_of: impl Fn(&[u8; 33]) -> Option<Vec<u8>>,
     hash_at: impl Fn(u64) -> Option<[u8; 32]>,
 ) -> Result<(), String> {
+    // legacy wrapper: the shipped per-block window, byte-identical semantics
+    // for every existing caller until rewired.
+    check_vouch_one_in_window(carrying_height, v, pk_of, hash_at, VOUCH_WINDOW)
+}
+
+/// Window-explicit core of [`check_vouch_one`]: the anchor-walk depth is a
+/// parameter (the caller reads [`vouch_window_at`] at batch-active heights,
+/// tests inject any window — the two-branch convention). Same rules, same
+/// refusal texts at either window.
+pub fn check_vouch_one_in_window(
+    carrying_height: u64,
+    v: &VouchV03,
+    pk_of: impl Fn(&[u8; 33]) -> Option<Vec<u8>>,
+    hash_at: impl Fn(u64) -> Option<[u8; 32]>,
+    window: u64,
+) -> Result<(), String> {
     let pk = match pk_of(&v.signer) {
         Some(pk) => pk,
         None => return Err("unregistered vouch signer".into()),
@@ -1432,7 +2127,7 @@ pub fn check_vouch_one(
         Ok(false) => return Err("vouch signature invalid".into()),
         Err(e) => return Err(format!("vouch signature invalid: {e}")),
     }
-    for d in 1..=VOUCH_WINDOW {
+    for d in 1..=window {
         if carrying_height < d {
             break; // height - d underflows: that ancestor does not exist
         }
@@ -1441,6 +2136,307 @@ pub fn check_vouch_one(
         }
     }
     Err("vouch target not within the window".into())
+}
+
+// ---------------- window-batched claim table + batch acceptance ----------------
+
+/// One committed first sighting in the claim table. The table is a
+/// DERIVED CACHE of the committed block stream — a pure, deterministic
+/// function of the bodies — never consensus state: it does not enter
+/// state_root or any snapshot wire, and every replay consumer (node live
+/// path, node boot replay, index, verify, scan) rebuilds it identically by
+/// walking the same blocks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VouchClaimRecordV03 {
+    pub signer: [u8; 33],
+    /// The claim's anchor block hash — the bound-anchor check compares every
+    /// REF against it, so a ref cannot re-point a verified claim at a
+    /// different anchor.
+    pub anchor_hash: [u8; 32],
+    pub anchor_height: u64,
+    /// Height of the block whose commit installed the claim (first sighting).
+    pub first_seen_height: u64,
+}
+
+/// The verified-claim table: claim_digest → record. Key = [`claim_digest_v03`]
+/// — the same digest a REF entry carries, so a ref hit is one lookup and the
+/// poison set (node-local, a later face) keys identically. Insertion happens
+/// ONLY at commit of a first-sighting block (single write point on the live
+/// path, block-order replay on boot/reorg paths); eviction trims claims whose
+/// anchor has fallen out of the window.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VouchClaimTableV03 {
+    table: std::collections::HashMap<[u8; 32], VouchClaimRecordV03>,
+}
+
+impl VouchClaimTableV03 {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Table lookup by claim digest (the REF hit key).
+    pub fn get(&self, claim_digest: &[u8; 32]) -> Option<&VouchClaimRecordV03> {
+        self.table.get(claim_digest)
+    }
+
+    /// Is this claim verified (first sighting committed)?
+    pub fn contains(&self, claim_digest: &[u8; 32]) -> bool {
+        self.table.contains_key(claim_digest)
+    }
+
+    /// Install a first sighting. The caller commits AFTER the block is
+    /// accepted; a claim already present is a duplicate sighting and must
+    /// NOT be re-inserted (first-seen record wins, insertion is idempotent
+    /// on the same digest).
+    pub fn insert(&mut self, claim_digest: [u8; 32], record: VouchClaimRecordV03) {
+        self.table.entry(claim_digest).or_insert(record);
+    }
+
+    /// Bounded memory: drop records whose anchor can no longer be carried —
+    /// an anchor survives only while some future template could still name
+    /// it: `anchor > tip - K` (template h = tip + 1 carries anchors
+    /// h-K..h-1). Same derivation as the buffer TTL, from [`VOUCH_BATCH_K`].
+    /// Saturating add: a preposterous anchor height must prune, not panic —
+    /// the arithmetic never traps on attacker-shaped chain data.
+    pub fn retain_in_window(&mut self, tip: u64) {
+        self.table
+            .retain(|_, rec| rec.anchor_height.saturating_add(VOUCH_BATCH_K) > tip);
+    }
+
+    pub fn len(&self) -> usize {
+        self.table.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.table.is_empty()
+    }
+
+    /// Digest-keyed records in ascending digest byte order — the canonical
+    /// rendering the snapshot wire and the boot seed consume (the internal
+    /// map order never leaks into any output).
+    pub fn records_sorted(&self) -> Vec<([u8; 32], &VouchClaimRecordV03)> {
+        let mut v: Vec<([u8; 32], &VouchClaimRecordV03)> =
+            self.table.iter().map(|(k, r)| (*k, r)).collect();
+        v.sort_by_key(|(k, _)| *k);
+        v
+    }
+}
+
+/// One committee-forward obligation the batch checker found: a FULL claim
+/// whose digest was NOT in the claim table (body order preserved — the
+/// verify request's extra_seeds/extra_indexes ride this exact order).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VouchFirstSightingV03 {
+    pub claim_digest: [u8; 32],
+    pub signer: [u8; 33],
+    pub anchor_hash: [u8; 32],
+    pub anchor_height: u64,
+    /// The entry's index in the body's vouch segment.
+    pub body_index: usize,
+    /// The prompt seed the verify legs must forward over — derived here so
+    /// every consumer derives it once, identically.
+    pub seed: [u8; 32],
+}
+
+/// What the batch checker hands back per body: the duty face pairs, the
+/// first-sighting list, and the deferred tail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VouchBatchOutcomeV03 {
+    /// `(signer, anchor_height)` per FORWARDED carried entry, body order —
+    /// the duty interface the state core consumes (the resolver output
+    /// shape). Committee-backed or nothing: a deferred sighting earns NO
+    /// pair, so every consumer of this field shares the identical capped
+    /// duty face.
+    pub duty_pairs: Vec<([u8; 33], u64)>,
+    /// FULL claims needing ONE committee forward each (digest not in the
+    /// table, within the forward cap), body order — the ONLY entries that
+    /// get seeds and duty.
+    pub first_sightings: Vec<VouchFirstSightingV03>,
+    /// The deterministic overflow tail: fresh sightings beyond the forward
+    /// cap, same body order. They ride the body unjudged (zero seed, zero
+    /// duty, NOT installed into the claim table) and re-present as fresh
+    /// sightings in later bodies of their window. A live face commits only
+    /// committee-PASSed forwards; the replay faces install exactly
+    /// [`VouchBatchOutcomeV03::first_sightings`] and carry nothing for the
+    /// tail — identical semantics on every face, by construction.
+    pub deferred: Vec<VouchFirstSightingV03>,
+}
+
+/// Window-batched acceptance for one body's vouch segment. Rules, each
+/// fail-closed, in check order:
+/// 1. the face is dead before the batch activation height (injected
+///    `batch_active` — the shipped gate keeps this whole path closed);
+/// 2. at most [`MAX_VOUCHES`] entries, no signer twice;
+/// 3. per entry the anchor resolves by walking prev-hash links up to
+///    `window_k` deep through `hash_at` — `1 <= carrying_height -
+///    anchor_height <= window_k` is enforced by the walk itself; no hit is
+///    the typed `claim anchor not within the K window` (BEFORE any table
+///    access — an expired or orphaned claim never touches the index);
+/// 4. FULL: registered signer + ML-DSA-87 signature (the exact
+///    [`check_vouch_one`] legs); digest in the table → tolerated duplicate
+///    sighting (Ref semantics: zero seeds, zero forwards — template races
+///    may re-carry a full face once); digest absent → first sighting.
+/// 5. REF: digest must be in the table (`claim reference unknown`), and the
+///    entry's signer AND anchor must equal the record's (bound-signer
+///    enforcement — a copied digest under a different signer is a typed
+///    reject, never a re-credit).
+///
+/// Pure: no state mutation — the table is READ here; the caller installs
+/// `first_sightings` into it at commit (and replay consumers at their
+/// commit-equivalent), so check and commit stay separated exactly like the
+/// block acceptance path.
+pub fn check_vouch_entry_batch(
+    carrying_height: u64,
+    entries: &[VouchEntryV03],
+    pk_of: impl Fn(&[u8; 33]) -> Option<Vec<u8>>,
+    hash_at: impl Fn(u64) -> Option<[u8; 32]>,
+    table: &VouchClaimTableV03,
+    window_k: u64,
+) -> Result<VouchBatchOutcomeV03, String> {
+    check_vouch_entry_batch_gated(
+        carrying_height,
+        entries,
+        pk_of,
+        hash_at,
+        table,
+        window_k,
+        VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST,
+        vouch_batch_active_at(carrying_height),
+    )
+}
+
+/// Gated seam of [`check_vouch_entry_batch`] (the
+/// `assemble_block_with_vouch_verdict` convention): `batch_active` is
+/// injected so the batch-active rules are testable while the shipped gate is
+/// `None`. `batch_active == false` refuses every entry with the typed
+/// fail-closed text — the batch face does not exist at those heights.
+///
+/// `forward_cap` is the ruled committee-budget seam
+/// ([`VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST`]) made explicit so tests
+/// can drive the split with a tiny cap. The split it produces is the
+/// checker's OWN semantics, not a caller-side filter: `duty_pairs` cover
+/// ONLY the forwarded subset, `first_sightings` holds the capped
+/// committee-bound entries, and `deferred` holds the overflow tail — so the
+/// live acceptance face AND every replay rebuild inherit the identical
+/// capped duty/claim-table semantics from this one function.
+pub fn check_vouch_entry_batch_gated(
+    carrying_height: u64,
+    entries: &[VouchEntryV03],
+    pk_of: impl Fn(&[u8; 33]) -> Option<Vec<u8>>,
+    hash_at: impl Fn(u64) -> Option<[u8; 32]>,
+    table: &VouchClaimTableV03,
+    window_k: u64,
+    forward_cap: usize,
+    batch_active: bool,
+) -> Result<VouchBatchOutcomeV03, String> {
+    if !batch_active {
+        return Err(
+            "batch vouch face is fail-closed before the batch activation height".into(),
+        );
+    }
+    if entries.len() > MAX_VOUCHES {
+        return Err(format!(
+            "vouches {} exceed MAX_VOUCHES={}",
+            entries.len(),
+            MAX_VOUCHES
+        ));
+    }
+    let mut seen: std::collections::HashSet<[u8; 33]> = std::collections::HashSet::new();
+    // one pair per body entry, body order — filtered to the forwarded
+    // subset after the loop (the deferred entries' pairs drop)
+    let mut all_pairs: Vec<([u8; 33], u64)> = Vec::with_capacity(entries.len());
+    let mut fresh: Vec<VouchFirstSightingV03> = Vec::new();
+    for (body_index, e) in entries.iter().enumerate() {
+        if !seen.insert(*e.signer()) {
+            return Err("duplicate vouch signer".into());
+        }
+        // window FIRST, index NEVER before it: the anchor must resolve
+        // within window_k steps of prev-hash links, else typed reject
+        let mut anchor_height: Option<u64> = None;
+        for d in 1..=window_k {
+            if carrying_height < d {
+                break; // height - d underflows: that ancestor does not exist
+            }
+            if hash_at(carrying_height - d) == Some(*e.anchor_hash()) {
+                anchor_height = Some(carrying_height - d);
+                break;
+            }
+        }
+        let anchor_height = anchor_height
+            .ok_or_else(|| "claim anchor not within the K window".to_string())?;
+        match e {
+            VouchEntryV03::Full(v) => {
+                let pk = match pk_of(&v.signer) {
+                    Some(pk) => pk,
+                    None => return Err("unregistered vouch signer".into()),
+                };
+                match verify_vouch(v, &pk) {
+                    Ok(true) => {}
+                    Ok(false) => return Err("vouch signature invalid".into()),
+                    Err(err) => return Err(format!("vouch signature invalid: {err}")),
+                }
+                let digest = claim_digest_of_full(v);
+                if table.contains(&digest) {
+                    // tolerated duplicate full sighting: Ref semantics, zero
+                    // seeds, zero forwards (template-race tolerance)
+                } else {
+                    fresh.push(VouchFirstSightingV03 {
+                        claim_digest: digest,
+                        signer: v.signer,
+                        anchor_hash: v.block_hash,
+                        anchor_height,
+                        body_index,
+                        seed: vouch_work_prompt_seed(&v.block_hash, &v.signer, &v.work_nonce),
+                    });
+                }
+                all_pairs.push((v.signer, anchor_height));
+            }
+            VouchEntryV03::Ref(r) => {
+                let record = table
+                    .get(&r.claim_digest)
+                    .ok_or_else(|| {
+                        "claim reference unknown (no verified first sighting)".to_string()
+                    })?;
+                if record.signer != r.signer {
+                    return Err(
+                        "claim reference signer mismatch (bound-signer violation)".into(),
+                    );
+                }
+                if record.anchor_hash != r.anchor_hash || record.anchor_height != anchor_height
+                {
+                    return Err(
+                        "claim reference anchor mismatch (bound-anchor violation)".into(),
+                    );
+                }
+                all_pairs.push((r.signer, anchor_height));
+            }
+        }
+    }
+    // The forward cap split — the first `forward_cap` fresh sightings in
+    // body order are the committee-bound subset; the rest defer. Pure
+    // consensus data, so every honest node (and every replay face) derives
+    // the identical split.
+    let mut first_sightings = fresh;
+    let deferred =
+        first_sightings.split_off(forward_cap.min(first_sightings.len()));
+    let deferred_indexes: std::collections::HashSet<usize> =
+        deferred.iter().map(|f| f.body_index).collect();
+    let duty_pairs: Vec<([u8; 33], u64)> = all_pairs
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, pair)| {
+            if deferred_indexes.contains(&i) {
+                None // committee-backed or nothing: the deferral earns no pair
+            } else {
+                Some(pair)
+            }
+        })
+        .collect();
+    Ok(VouchBatchOutcomeV03 {
+        duty_pairs,
+        first_sightings,
+        deferred,
+    })
 }
 
 // ---------------- codec: header / body / block ----------------
@@ -1599,7 +2595,7 @@ fn decode_header(r: &mut Reader) -> Result<HeaderV03, String> {
     })
 }
 
-fn encode_body(w: &mut Writer, b: &BodyV03) -> Result<(), String> {
+fn encode_body(w: &mut Writer, b: &BodyV03, height: u64) -> Result<(), String> {
     if b.txs.len() > MAX_TXS {
         return Err(format!(
             "tx_count {} exceeds MAX_TXS={}",
@@ -1622,21 +2618,17 @@ fn encode_body(w: &mut Writer, b: &BodyV03) -> Result<(), String> {
     for s in &b.seals {
         w.bytes(&seal_face_bytes(s)?);
     }
-    if b.vouches.len() > MAX_VOUCHES {
-        return Err(format!(
-            "vouches count {} exceeds MAX_VOUCHES={}",
-            b.vouches.len(),
-            MAX_VOUCHES
-        ));
-    }
-    w.bytes(&[b.vouches.len() as u8]);
-    for v in &b.vouches {
-        w.bytes(&vouch_face_bytes(v)?);
-    }
-    Ok(())
+    // Height-gated vouch segment: at every height under the shipped batch
+    // gate this is the legacy count byte + fixed-4756 faces (byte-identical);
+    // the varint-per-entry dispatch only exists at batch-active heights.
+    // The body carries the dual-form entries directly — the segment encoder
+    // refuses a REF face at a non-batch height (fail-closed), so a
+    // pre-batch encode is judgment-for-judgment the legacy path.
+    let batch_active = vouch_batch_active_at(height);
+    encode_vouch_segment_on(w, &b.vouches, batch_active)
 }
 
-fn decode_body(r: &mut Reader, hdr_counts: (u32, u32, u32)) -> Result<BodyV03, String> {
+fn decode_body(r: &mut Reader, hdr_counts: (u32, u32, u32), height: u64) -> Result<BodyV03, String> {
     let (tx_count, seals_count, vouches_count) = hdr_counts;
     // the body segment carries its own count; it must match the header's
     let body_tx_count = u32::try_from(r.varint("body tx_count").map_err(b2s)?)
@@ -1660,26 +2652,16 @@ fn decode_body(r: &mut Reader, hdr_counts: (u32, u32, u32)) -> Result<BodyV03, S
     for _ in 0..sc {
         seals.push(decode_seal(r)?);
     }
-    let vc = r.u8("body vouches_count").map_err(b2s)? as u32;
-    if vc != vouches_count {
-        return Err(format!(
-            "vouches count mismatch header={vouches_count} body={vc}"
-        ));
-    }
-    let mut vouches = Vec::with_capacity(vc as usize);
-    for _ in 0..vc {
-        let signer = take33(r, "vouch signer")?;
-        if signer[0] != 0x01 {
-            return Err("vouch signer ver byte != 0x01 (fail-closed)".into());
-        }
-        let block_hash = take32(r, "vouch block_hash")?;
-        let sig = r.take(keys::SIG_LEN, "vouch sig").map_err(b2s)?.to_vec();
-        vouches.push(VouchV03 {
-            signer,
-            block_hash,
-            sig,
-        });
-    }
+    // Height-gated vouch segment decode (mirror of encode_body): the
+    // segment decoder owns the count byte (header-vs-body mismatch check,
+    // same text) and the per-entry reads. At every shipped height the
+    // decoder only produces FULL faces (the legacy fixed-4756 read); at a
+    // batch-active height the varint dispatch yields the dual-form entries
+    // into the body directly — a REF entry is a first-class body member
+    // there, and its acceptance is the claim-table hit (never re-decoded
+    // into a signature face).
+    let batch_active = vouch_batch_active_at(height);
+    let vouches = decode_vouch_segment_on(r, vouches_count, batch_active)?;
     Ok(BodyV03 {
         txs,
         seals,
@@ -1698,7 +2680,7 @@ pub fn encode_block_v03(b: &BlockV03) -> Result<Vec<u8>, String> {
         ));
     }
     let mut bw = Writer::new();
-    encode_body(&mut bw, &b.body)?;
+    encode_body(&mut bw, &b.body, b.header.height)?;
     if bw.out.len() > MAX_BLOCK_BYTES {
         return Err(format!(
             "body {}B exceeds MAX_BLOCK_BYTES={}",
@@ -1746,6 +2728,7 @@ pub fn decode_block_v03(buf: &[u8]) -> Result<BlockV03, String> {
     let body = decode_body(
         &mut br,
         (header.tx_count, header.seals_count, header.vouches_count),
+        header.height,
     )?;
     br.done().map_err(b2s)?;
     Ok(BlockV03 { header, body })
@@ -1790,7 +2773,7 @@ pub fn header_hash_v03(h: &HeaderV03) -> Result<[u8; 32], String> {
 
 pub fn body_id_v03(b: &BlockV03) -> Result<[u8; 32], String> {
     let mut bw = Writer::new();
-    encode_body(&mut bw, &b.body)?;
+    encode_body(&mut bw, &b.body, b.header.height)?;
     Ok(sha(&bw.out))
 }
 
@@ -1921,13 +2904,11 @@ pub fn assemble_block_with_vouch_verdict(
         .collect::<Result<_, String>>()?;
     seal_entries.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
     let seals_root = merkle_root(&seal_entries.iter().map(|e| e.2).collect::<Vec<_>>());
-    let mut vouch_entries: Vec<(Vec<u8>, [u8; 32])> = body
-        .vouches
-        .iter()
-        .map(|v| Ok((v.signer.to_vec(), vouch_id_v03(v)?)))
-        .collect::<Result<_, String>>()?;
-    vouch_entries.sort_by(|a, b| a.0.cmp(&b.0));
-    let vouches_root = merkle_root(&vouch_entries.iter().map(|e| e.1).collect::<Vec<_>>());
+    // ONE leaf-id helper for assemble and acceptance: FULL faces keep
+    // vouch_id = sha256(face) (the pre-batch root, byte-identical), REF
+    // faces hash the 0x02-domain leaf — the body carries the dual-form
+    // entries directly, so the root math is the same one call everywhere.
+    let vouches_root = vouches_root_of_entries(&body.vouches)?;
     let header = HeaderV03 {
         height: p.height,
         prev: p.prev,
@@ -4051,11 +5032,13 @@ mod tests {
             "fees active: nonzero-fee txs assemble (charge gating lives in apply_tx)"
         );
         let mut body2 = sample_body();
-        body2.vouches.push(VouchV03 {
+        body2.vouches.push(VouchEntryV03::Full(VouchV03 {
             signer: fixed_addr(0x10),
             block_hash: fake_hash(1),
+            work_nonce: [0u8; 32],
+            work_logits: [0u8; 32],
             sig: vec![3u8; keys::SIG_LEN],
-        });
+        }));
         assert!(
             assemble_block(
                 &AssembleParams {
@@ -4362,6 +5345,8 @@ mod tests {
         let mut v = VouchV03 {
             signer: addr_bytes_of_pk(&pk),
             block_hash: fake_hash(1),
+            work_nonce: [0u8; 32],
+            work_logits: [0u8; 32],
             sig: Vec::new(),
         };
         sign_vouch(&sk, &pk, &mut v).unwrap();
@@ -4379,8 +5364,8 @@ mod tests {
     /// this chain's face, through BOTH the pure face (`verify_vouch`) and the
     /// acceptance rule (`check_vouch_one`, the node's verbatim text); the
     /// same-chain roundtrip still passes; the preimage is byte-pinned as
-    /// varint(chain_id) || DOMAIN_VOUCH || signer || block_hash — structurally
-    /// identical to the tx face.
+    /// varint(chain_id) || DOMAIN_VOUCH || signer || block_hash || work_nonce
+    /// || work_logits — structurally identical to the tx face.
     #[test]
     fn vouch_preimage_binds_chain_id_cross_replay_proof() {
         let (sk, pk) = keys::keypair_from_seed(&[0x34u8; 32]);
@@ -4391,6 +5376,8 @@ mod tests {
         let mut v = VouchV03 {
             signer,
             block_hash: target,
+            work_nonce: [0u8; 32],
+            work_logits: [0u8; 32],
             sig: Vec::new(),
         };
         let msg = vouch_msg_bytes(&v).unwrap();
@@ -4402,8 +5389,8 @@ mod tests {
         assert_eq!(&msg[prefix.len()..prefix.len() + DOMAIN_VOUCH.len()], DOMAIN_VOUCH.as_bytes());
         assert_eq!(
             &msg[prefix.len() + DOMAIN_VOUCH.len()..],
-            &[&signer[..], &target[..]].concat()[..],
-            "preimage tail = signer(33B) || block_hash(32B)"
+            &[&signer[..], &target[..], &[0u8; 32][..], &[0u8; 32][..]].concat()[..],
+            "preimage tail = signer(33B) || block_hash(32B) || work_nonce(32B) || work_logits(32B)"
         );
 
         // same-chain roundtrip under the new preimage
@@ -4418,10 +5405,14 @@ mod tests {
         alt.extend_from_slice(DOMAIN_VOUCH.as_bytes());
         alt.extend_from_slice(&signer);
         alt.extend_from_slice(&target);
+        alt.extend_from_slice(&[0u8; 32]); // work_nonce
+        alt.extend_from_slice(&[0u8; 32]); // work_logits
         let foreign_sig = keys::sign_checked(&sk, &pk, &alt).expect("sign under foreign preimage");
         let foreign = VouchV03 {
             signer,
             block_hash: target,
+            work_nonce: [0u8; 32],
+            work_logits: [0u8; 32],
             sig: foreign_sig,
         };
         // pure face: the signature does not match THIS chain's preimage
@@ -4459,13 +5450,13 @@ mod tests {
     #[allow(clippy::assertions_on_constants)] // keep: documented constant pin; shape-preserving allow (the lint fires at function level inside macro expansion)
     fn max_vouches_is_budget_derived() {
         assert_eq!(
-            VOUCH_WIRE_BYTES, 4_692,
-            "signer 33 + block_hash 32 + ML-DSA-87 sig 4627"
+            VOUCH_WIRE_BYTES, 4_756,
+            "signer 33 + block_hash 32 + work_nonce 32 + work_logits 32 + ML-DSA-87 sig 4627"
         );
         assert_eq!(VOUCH_BUDGET_BYTES, 81_920, "1/4 of the 320 KiB body");
         assert_eq!(
             MAX_VOUCHES, 17,
-            "81,920 / 4,692 = 17; 18 vouches would burst the budget"
+            "81,920 / 4,756 = 17; 18 vouches would burst the budget"
         );
         // keep: documented constant pin, shape-preserving allow
         assert!(
@@ -4520,13 +5511,15 @@ mod tests {
         // body encode path
         let mut body = sample_body();
         for i in 0..one_over {
-            body.vouches.push(VouchV03 {
+            body.vouches.push(VouchEntryV03::Full(VouchV03 {
                 signer: fixed_addr(0x33),
                 block_hash: fake_hash(i as u64),
+                work_nonce: [0u8; 32],
+                work_logits: [0u8; 32],
                 sig: vec![7u8; keys::SIG_LEN],
-            });
+            }));
         }
-        let err = encode_body(&mut Writer::new(), &body).unwrap_err();
+        let err = encode_body(&mut Writer::new(), &body, 77).unwrap_err();
         assert!(
             err.contains(&format!("MAX_VOUCHES={MAX_VOUCHES}")),
             "encode_body cap refusal: {err}"
@@ -4553,17 +5546,17 @@ mod tests {
         );
     }
 
-    /// Activation is a HEIGHT GATE, not a boolean. The shipped
-    /// constant is None, so every height is shut; `Some(a)` opens exactly at
-    /// a and everything after — verified through the pure two-branch helper
-    /// the shipped gate delegates to (the constant itself is not mutable, so
-    /// no test ever flips the global switch).
+    /// Activation is a HEIGHT GATE, not a boolean. The shipped constant is
+    /// `Some(300)` (fired 2026-12-18 with the batch gate): heights below 300
+    /// are shut, 300 and above open, and the pure two-branch helper stays
+    /// independently assertable for any future re-pinning.
     #[test]
     fn vouch_activation_is_height_gated() {
-        assert_eq!(VOUCH_ACTIVATION_HEIGHT, None);
+        assert_eq!(VOUCH_ACTIVATION_HEIGHT, Some(300));
         assert!(!vouches_active_at(0));
-        assert!(!vouches_active_at(1));
-        assert!(!vouches_active_at(u64::MAX));
+        assert!(!vouches_active_at(299));
+        assert!(vouches_active_at(300));
+        assert!(vouches_active_at(u64::MAX));
         assert!(!vouches_active_from(None, 0));
         assert!(!vouches_active_from(None, u64::MAX));
         assert!(!vouches_active_from(Some(100), 99));
@@ -4608,6 +5601,8 @@ mod tests {
             let mut v = VouchV03 {
                 signer: addr_bytes_of_pk(pk),
                 block_hash: target,
+                work_nonce: [0u8; 32],
+                work_logits: [0u8; 32],
                 sig: vec![],
             };
             sign_vouch(sk, pk, &mut v).expect("vouch sign");
@@ -4677,6 +5672,8 @@ mod tests {
         let mut v = VouchV03 {
             signer: addr_bytes_of_pk(&pk),
             block_hash: fake_hash(7),
+            work_nonce: [0u8; 32],
+            work_logits: [0u8; 32],
             sig: vec![],
         };
         sign_vouch(&sk, &pk, &mut v).expect("vouch sign");
@@ -4702,10 +5699,12 @@ mod tests {
         assert!(encode_vouch_v03(&short_sig).is_err(), "short sig must refuse");
 
         // trailing bytes INSIDE the cap: a hand-built face with a short sig
-        // parses 33+32+(SIG_LEN-1), then done() sees the buffer ended mid-sig
+        // parses 33+32+32+32+(SIG_LEN-1), then done() sees the buffer ended mid-sig
         let mut hand = Vec::new();
         hand.extend_from_slice(&v.signer);
         hand.extend_from_slice(&v.block_hash);
+        hand.extend_from_slice(&v.work_nonce);
+        hand.extend_from_slice(&v.work_logits);
         hand.extend_from_slice(&vec![0u8; keys::SIG_LEN - 1]);
         assert!(
             decode_vouch_v03(&hand).is_err(),
@@ -4740,7 +5739,7 @@ mod tests {
     }
 
     /// Byte truth re-pinned at the MAX_TXS 32→44 raise: the full
-    /// vouch face (17 × 4,692 = 79,764 B, the whole 1/4 budget) leaves room
+    /// vouch face (17 × 4,756 = 80,852 B, the whole 1/4 budget) leaves room
     /// for 33 first-spend txs at the typical size (~7.3 KB: 33B addr +
     /// 2,592B pk + 4,627B sig + fields); the 34th overflows the body. With
     /// MAX_TXS=44 a full vouch face therefore CANNOT coexist with a full tx
@@ -4755,18 +5754,18 @@ mod tests {
         // first-spend send tx wire, typical (the real face is measured; this
         // test only needs the arithmetic to hold at the typical size)
         const FIRST_SPEND_TX_BYTES: usize = 7_300;
-        assert_eq!(MAX_VOUCHES * VOUCH_WIRE_BYTES, 79_764);
+        assert_eq!(MAX_VOUCHES * VOUCH_WIRE_BYTES, 80_852);
         // keep: documented constant pin, shape-preserving allow
         assert!(
             MAX_VOUCHES * VOUCH_WIRE_BYTES + 33 * FIRST_SPEND_TX_BYTES
                 <= MAX_BLOCK_BYTES,
-            "79,764 + 33×7,300 = 320,664 ≤ 327,680: a full vouch face still fits 33 first-spend txs"
+            "80,852 + 33×7,300 = 321,752 ≤ 327,680: a full vouch face still fits 33 first-spend txs"
         );
         // keep: documented constant pin, shape-preserving allow
         assert!(
             MAX_VOUCHES * VOUCH_WIRE_BYTES + 34 * FIRST_SPEND_TX_BYTES
                 > MAX_BLOCK_BYTES,
-            "79,764 + 34×7,300 = 327,964 > 327,680: the 34th first-spend tx overflows the body"
+            "80,852 + 34×7,300 = 329,052 > 327,680: the 34th first-spend tx overflows the body"
         );
     }
 
@@ -4812,13 +5811,15 @@ mod tests {
         let mut vv = VouchV03 {
             signer: addr_bytes_of_pk(&pk),
             block_hash: [2u8; 32],
+            work_nonce: [0u8; 32],
+            work_logits: [0u8; 32],
             sig: vec![],
         };
         sign_vouch(&sk, &pk, &mut vv).expect("vouch sign");
         let carrying = BodyV03 {
             txs: vec![],
             seals: vec![],
-            vouches: vec![vv],
+            vouches: vec![VouchEntryV03::Full(vv)],
         };
         let prod_err = assemble_block(&params, &carrying).unwrap_err();
         assert_eq!(
@@ -4839,6 +5840,1178 @@ mod tests {
             [0u8; 32],
             "the vouch face is rooted, not silently dropped"
         );
+    }
+
+    /// The vouch work seed is a pure function of (target block, signer,
+    /// nonce): every input change moves the seed, so a unit ground for one
+    /// block cannot be replayed onto another, and two signers cannot share
+    /// grind work.
+    #[test]
+    fn vouch_work_seed_binds_block_signer_and_nonce() {
+        let bh = fake_hash(7);
+        let signer = addr_bytes_of_pk(&keys::keypair_from_seed(&[0x11; 32]).1);
+        let a = vouch_work_prompt_seed(&bh, &signer, &[0u8; 32]);
+        let b = vouch_work_prompt_seed(&bh, &signer, &[1u8; 32]);
+        let c = vouch_work_prompt_seed(&fake_hash(8), &signer, &[0u8; 32]);
+        let d = vouch_work_prompt_seed(
+            &bh,
+            &addr_bytes_of_pk(&keys::keypair_from_seed(&[0x22; 32]).1),
+            &[0u8; 32],
+        );
+        assert_ne!(a, b, "nonce must move the seed");
+        assert_ne!(a, c, "block hash must move the seed");
+        assert_ne!(a, d, "signer must move the seed");
+        assert_eq!(
+            a,
+            vouch_work_prompt_seed(&bh, &signer, &[0u8; 32]),
+            "deterministic"
+        );
+    }
+
+    /// The pure claim check: an honest claim (face digests equal the
+    /// verifier's own forward output, pow digest at target) passes; a
+    /// swapped claim or a below-target pow fails. The grind here is plain
+    /// sha over the frozen fx face — the check owns no forward, so a CPU
+    /// test can walk onto a valid target quickly.
+    #[test]
+    fn vouch_work_check_accepts_honest_and_refuses_swap_or_lazy() {
+        let ld = format!("{:064x}", 0xAB_u128);
+        // grind 4 token ids until the pow digest clears 8 leading zero bits
+        let mut honest = None;
+        for a in 0..4000i64 {
+            let toks = vec![a, 1, 2, 3];
+            let pow = crate::validate::pow_digest_of(&toks, &ld);
+            if crate::validate::check_target_v2(&pow, VOUCH_TARGET_BITS) {
+                honest = Some((toks, pow));
+                break;
+            }
+        }
+        let (toks, _pow) = honest.expect("8-bit target reachable within 4000 sha evaluations");
+        let ld_bytes: [u8; 32] = {
+            let raw = crate::tx::hex_to_bytes(&ld).unwrap();
+            let mut a = [0u8; 32];
+            a.copy_from_slice(&raw);
+            a
+        };
+        let v = VouchV03 {
+            signer: [1; 33],
+            block_hash: fake_hash(9),
+            work_nonce: [5; 32],
+            work_logits: ld_bytes,
+            sig: Vec::new(),
+        };
+        assert!(
+            vouch_work_check(&v, &toks, &ld).is_ok(),
+            "an honest at-target claim passes"
+        );
+        // swapped claim: face names a different logits digest than the
+        // verifier's own forward produced
+        assert!(vouch_work_check(&v, &toks, &format!("{:064x}", 0xCD_u128)).is_err());
+        // lazy claim: honest face digests but a pow below the target
+        let mut below = None;
+        for a in 0..4000i64 {
+            let toks2 = vec![a, 9, 9, 9];
+            let pow2 = crate::validate::pow_digest_of(&toks2, &ld);
+            if !crate::validate::check_target_v2(&pow2, VOUCH_TARGET_BITS) {
+                below = Some(toks2);
+                break;
+            }
+        }
+        let below_toks = below.expect("a below-target pair exists within a few tries");
+        assert!(vouch_work_check(&v, &below_toks, &ld).is_err());
+    }
+
+    /// The signature covers the work claim: flipping one work_nonce or
+    /// work_logits byte invalidates the signature, so a face cannot be
+    /// re-targeted after signing.
+    #[test]
+    fn vouch_signature_covers_the_work_claim() {
+        let (sk, pk) = keys::keypair_from_seed(&[0x3Bu8; 32]);
+        let signer = addr_bytes_of_pk(&pk);
+        let mut v = VouchV03 {
+            signer,
+            block_hash: fake_hash(11),
+            work_nonce: [7; 32],
+            work_logits: [9; 32],
+            sig: Vec::new(),
+        };
+        sign_vouch(&sk, &pk, &mut v).unwrap();
+        assert!(verify_vouch(&v, &pk).unwrap());
+        let before = v.work_nonce;
+        v.work_nonce[0] ^= 1;
+        assert!(!verify_vouch(&v, &pk).unwrap(), "nonce flip breaks the sig");
+        v.work_nonce = before;
+        v.work_logits[31] ^= 1;
+        assert!(!verify_vouch(&v, &pk).unwrap(), "logits flip breaks the sig");
+    }
+}
+
+/// Window-batched vouch face (B5): gate/bits height derivations, the dual
+/// entry codec, and the batch acceptance rules — all against injected
+/// batch-active seams, because the shipped gate is `None` and every shipped
+/// path must stay byte-identical to the pre-batch bytes.
+#[cfg(test)]
+mod vouch_batch_tests {
+    use super::*;
+
+    fn batch_hash(h: u64) -> [u8; 32] {
+        sha(&[0xB5, 0, 0, 0, 0, 0, 0, 0].iter().copied().chain(h.to_le_bytes()).collect::<Vec<u8>>())
+    }
+
+    /// A fake spine tall enough for the K=8 window: height h's hash is
+    /// [`batch_hash`]`(h)` for h <= 20, unresolvable above (tail edge).
+    /// A fn pointer: Copy, so tests can pass it by value repeatedly.
+    fn spine() -> fn(u64) -> Option<[u8; 32]> {
+        |h: u64| if h <= 20 { Some(batch_hash(h)) } else { None }
+    }
+
+    fn batch_vouch(sk: &[u8], pk: &[u8], anchor: [u8; 32]) -> VouchV03 {
+        let mut v = VouchV03 {
+            signer: addr_bytes_of_pk(pk),
+            block_hash: anchor,
+            work_nonce: [1u8; 32],
+            work_logits: [2u8; 32],
+            sig: vec![],
+        };
+        sign_vouch(sk, pk, &mut v).expect("vouch sign");
+        v
+    }
+
+    /// one-signer registry closure (the check_vouch_set test's shape)
+    fn pk_of_one(pk: &[u8]) -> impl Fn(&[u8; 33]) -> Option<Vec<u8>> {
+        let pk = pk.to_vec();
+        move |a: &[u8; 33]| -> Option<Vec<u8>> {
+            if a == &addr_bytes_of_pk(&pk) {
+                Some(pk.clone())
+            } else {
+                None
+            }
+        }
+    }
+
+    /// The batch gate is a HEIGHT GATE with the same two-branch convention
+    /// as the vouch gate; the shipped constants pin the fired state.
+    #[test]
+    fn batch_activation_is_height_gated() {
+        assert_eq!(VOUCH_BATCH_ACTIVATION_HEIGHT, Some(300));
+        assert_eq!(VOUCH_BATCH_K, 8);
+        assert_eq!(VOUCH_BATCH_TARGET_BITS, 4);
+        // fired at 300: dead below, live from 300 on
+        assert!(!vouch_batch_active_at(0));
+        assert!(!vouch_batch_active_at(299));
+        assert!(vouch_batch_active_at(300));
+        assert!(vouch_batch_active_at(u64::MAX));
+        // injectable core
+        assert!(!vouch_batch_active_from(None, u64::MAX));
+        assert!(!vouch_batch_active_from(Some(2500), 2499));
+        assert!(vouch_batch_active_from(Some(2500), 2500));
+        assert!(vouch_batch_active_from(Some(2500), 2501));
+        assert!(vouch_batch_active_from(Some(2500), u64::MAX));
+    }
+
+    /// The carrying window and the grind target are HEIGHT DERIVATIONS off
+    /// the batch gate — shipped `Some(300)` keeps window=2 and bits=8 below
+    /// the gate and flips to window=K and bits=4 exactly at 300; the
+    /// injected Some(2500) seam proves the same derivation at its own gate.
+    #[test]
+    fn vouch_window_and_bits_derive_from_the_batch_gate() {
+        for h in [0u64, 1, 249, 250, 299] {
+            assert_eq!(vouch_window_at(h), VOUCH_WINDOW, "below-gate window at {h}");
+            assert_eq!(
+                vouch_target_bits_at(h),
+                VOUCH_TARGET_BITS,
+                "below-gate bits at {h}"
+            );
+        }
+        for h in [300u64, 2500, u64::MAX] {
+            assert_eq!(vouch_window_at(h), VOUCH_BATCH_K, "fired window at {h}");
+            assert_eq!(
+                vouch_target_bits_at(h),
+                VOUCH_BATCH_TARGET_BITS,
+                "fired bits at {h}"
+            );
+        }
+        for h in [0u64, 1, 2499] {
+            assert_eq!(vouch_window_from(Some(2500), h), VOUCH_WINDOW, "window at {h}");
+            assert_eq!(
+                vouch_target_bits_from(Some(2500), h),
+                VOUCH_TARGET_BITS,
+                "bits at {h}"
+            );
+        }
+        for h in [2500u64, 2501, u64::MAX] {
+            assert_eq!(vouch_window_from(Some(2500), h), VOUCH_BATCH_K, "window at {h}");
+            assert_eq!(
+                vouch_target_bits_from(Some(2500), h),
+                VOUCH_BATCH_TARGET_BITS,
+                "bits at {h}"
+            );
+        }
+    }
+
+    /// The batch-face budget math, verifier-corrected numbers: the
+    /// worst-case body is all-Full with a 2-byte varint prefix per entry —
+    /// 17 × 4758 = 80,886 ≤ 81,920, so MAX_VOUCHES stays 17 — and the
+    /// steady-state body is all-Ref at 17 × 98 = 1,666 B. (Not the spec
+    /// draft's 80,892.)
+    #[test]
+    #[allow(clippy::assertions_on_constants)] // documented constant pin, same posture as max_txs_is_first_spend_fill
+    fn batch_face_budget_math() {
+        assert_eq!(VOUCH_WIRE_BYTES, 4756);
+        assert_eq!(VOUCH_REF_WIRE_BYTES, 97);
+        assert_eq!(17 * (VOUCH_WIRE_BYTES + 2), 80_886);
+        assert_eq!(MAX_VOUCHES, 17);
+        assert!(MAX_VOUCHES * (VOUCH_WIRE_BYTES + 2) <= VOUCH_BUDGET_BYTES);
+        assert_eq!(MAX_VOUCHES * (VOUCH_REF_WIRE_BYTES + 1), 1_666);
+        assert_eq!(varint_bytes(VOUCH_WIRE_BYTES as u64), vec![0x94, 0x25]);
+        assert_eq!(varint_bytes(VOUCH_REF_WIRE_BYTES as u64), vec![97]);
+    }
+
+    /// The claim digest binds the signature-covered field set (no sig) and
+    /// the REF leaf is domain-separated from the FULL leaf: a ref leaf can
+    /// never equal a full claim's vouch_id, so the two forms cannot trade
+    /// identities inside the root.
+    #[test]
+    fn claim_digest_and_ref_leaf_domain_split() {
+        let (sk1, pk1) = keys::keypair_from_seed(&[0xB1u8; 32]);
+        let v = batch_vouch(&sk1, &pk1, batch_hash(10));
+        let digest = claim_digest_of_full(&v);
+        assert_eq!(
+            digest,
+            claim_digest_v03(&v.signer, &v.block_hash, &v.work_nonce, &v.work_logits)
+        );
+        assert_ne!(
+            digest,
+            vouch_id_v03(&v).unwrap(),
+            "digest (no sig) must differ from the full-face id"
+        );
+        // every bound field moves the digest
+        assert_ne!(
+            digest,
+            claim_digest_v03(&[0x99u8; 33], &v.block_hash, &v.work_nonce, &v.work_logits)
+        );
+        assert_ne!(
+            digest,
+            claim_digest_v03(&v.signer, &batch_hash(11), &v.work_nonce, &v.work_logits)
+        );
+        assert_ne!(
+            digest,
+            claim_digest_v03(&v.signer, &v.block_hash, &[9u8; 32], &v.work_logits)
+        );
+        assert_ne!(
+            digest,
+            claim_digest_v03(&v.signer, &v.block_hash, &v.work_nonce, &[9u8; 32])
+        );
+        // the ref face is exactly 97 B and its leaf carries the 0x02 domain
+        let r = VouchRefV03 {
+            signer: v.signer,
+            anchor_hash: v.block_hash,
+            claim_digest: digest,
+        };
+        assert_eq!(vouch_ref_face_bytes(&r).len(), VOUCH_REF_WIRE_BYTES);
+        let mut ref_preimage = vec![0x02u8];
+        ref_preimage.extend_from_slice(&vouch_ref_face_bytes(&r));
+        assert_eq!(vouch_ref_id(&r), sha(&ref_preimage));
+        assert_ne!(vouch_ref_id(&r), vouch_id_v03(&v).unwrap());
+        // entry accessors agree across forms
+        let e = VouchEntryV03::Full(v.clone());
+        let er = VouchEntryV03::Ref(r);
+        assert_eq!(e.signer(), er.signer());
+        assert_eq!(e.anchor_hash(), er.anchor_hash());
+        assert_eq!(e.wire_len(), VOUCH_WIRE_BYTES);
+        assert_eq!(er.wire_len(), VOUCH_REF_WIRE_BYTES);
+        assert_eq!(e.wire_cost(), VOUCH_WIRE_BYTES + 2);
+        assert_eq!(er.wire_cost(), VOUCH_REF_WIRE_BYTES + 1);
+    }
+
+    /// The mixed segment codec: per-entry varint prefix dispatch, exact byte
+    /// layout (count byte ‖ varint(4756) ‖ face ‖ 97 ‖ ref face), body-order
+    /// roundtrip, typed refusal for a length outside {97, 4756}, and the
+    /// done() tail closure. The legacy seam writes count + fixed faces with
+    /// NO prefix — byte-identical to the pre-batch layout — and refuses a
+    /// REF there fail-closed.
+    #[test]
+    fn batch_segment_codec_roundtrip_and_dispatch() {
+        let (sk1, pk1) = keys::keypair_from_seed(&[0xB1u8; 32]);
+        let v = batch_vouch(&sk1, &pk1, batch_hash(10));
+        let r = VouchRefV03 {
+            signer: v.signer,
+            anchor_hash: v.block_hash,
+            claim_digest: claim_digest_of_full(&v),
+        };
+        let full = VouchEntryV03::Full(v.clone());
+        let ref_entry = VouchEntryV03::Ref(r.clone());
+
+        // batch-active seam: mixed forms interleave in body order
+        let seg = encode_vouch_segment_bytes(&[full.clone(), ref_entry.clone()], true).unwrap();
+        assert_eq!(seg[0], 2, "count byte counts BOTH forms");
+        assert_eq!(&seg[1..3], &varint_bytes(VOUCH_WIRE_BYTES as u64)[..]);
+        assert_eq!(&seg[3..3 + VOUCH_WIRE_BYTES], &vouch_face_bytes(&v).unwrap()[..]);
+        let roff = 3 + VOUCH_WIRE_BYTES;
+        assert_eq!(seg[roff], VOUCH_REF_WIRE_BYTES as u8);
+        assert_eq!(
+            &seg[roff + 1..roff + 1 + VOUCH_REF_WIRE_BYTES],
+            &vouch_ref_face_bytes(&r)[..]
+        );
+        assert_eq!(seg.len(), 1 + 2 + VOUCH_WIRE_BYTES + 1 + VOUCH_REF_WIRE_BYTES);
+        let back = decode_vouch_segment_bytes(&seg, 2, true).unwrap();
+        assert_eq!(back, vec![full.clone(), ref_entry.clone()]);
+
+        // trailing byte: the tail closure refuses
+        let mut tail = seg.clone();
+        tail.push(0x00);
+        assert!(decode_vouch_segment_bytes(&tail, 2, true)
+            .unwrap_err()
+            .contains("trailing bytes"));
+
+        // length dispatch: a prefix naming 96 is a typed error, not a guess
+        let mut bad = seg.clone();
+        bad[1] = 96; // 96 < 128: single-byte canonical varint for 96
+        let err = decode_vouch_segment_bytes(&bad, 2, true).unwrap_err();
+        assert!(
+            err.contains("vouch entry length 96 not in {97,4756}"),
+            "typed dispatch refusal: {err}"
+        );
+
+        // truncated ref: the reader fails closed
+        assert!(decode_vouch_segment_bytes(&seg[..seg.len() - 1], 2, true).is_err());
+
+        // legacy seam: NO varint, count byte + fixed faces, byte-identical
+        let legacy = encode_vouch_segment_bytes(std::slice::from_ref(&full), false).unwrap();
+        let mut want = Vec::new();
+        want.push(1u8);
+        want.extend_from_slice(&vouch_face_bytes(&v).unwrap());
+        assert_eq!(legacy, want);
+        assert_eq!(
+            decode_vouch_segment_bytes(&legacy, 1, false).unwrap(),
+            vec![VouchEntryV03::Full(v.clone())]
+        );
+        // a REF at the legacy seam is fail-closed, never written
+        let err = encode_vouch_segment_bytes(&[ref_entry], false).unwrap_err();
+        assert!(
+            err.contains("ref-form vouch entry is fail-closed"),
+            "legacy-seam ref refusal: {err}"
+        );
+    }
+
+    /// The bare-face entry decoder (the template-echo form): length dispatch
+    /// 97 → REF / 4756 → FULL with exact field equality on both forms,
+    /// roundtrip agreement with [`vouch_entry_face_bytes`], the typed
+    /// wrong-length refusal (segment walker's text), and the fail-closed
+    /// ver-byte / trailing-byte sides.
+    #[test]
+    fn decode_vouch_entry_face_dispatches_by_length() {
+        let (sk1, pk1) = keys::keypair_from_seed(&[0xB2u8; 32]);
+        let v = batch_vouch(&sk1, &pk1, batch_hash(3));
+        let r = VouchRefV03 {
+            signer: v.signer,
+            anchor_hash: v.block_hash,
+            claim_digest: claim_digest_of_full(&v),
+        };
+
+        // both forms roundtrip face-for-face
+        for e in [
+            VouchEntryV03::Full(v.clone()),
+            VouchEntryV03::Ref(r.clone()),
+        ] {
+            let face = vouch_entry_face_bytes(&e).unwrap();
+            let back = decode_vouch_entry_face(&face).unwrap();
+            assert_eq!(back, e, "face roundtrip must be exact for both forms");
+        }
+
+        // wrong length: the typed dispatch refusal, same text as the walker
+        let err = decode_vouch_entry_face(&[0xAAu8; 96]).unwrap_err();
+        assert!(
+            err.contains("vouch entry length 96 not in {97,4756}"),
+            "typed dispatch refusal: {err}"
+        );
+        let err = decode_vouch_entry_face(&[0xAAu8; 4757]).unwrap_err();
+        assert!(
+            err.contains("vouch entry length 4757 not in {97,4756}"),
+            "typed dispatch refusal above the full face: {err}"
+        );
+
+        // ref face with a bad signer ver byte: fail-closed
+        let mut bad_ref = vouch_ref_face_bytes(&r);
+        bad_ref[0] = 0x02;
+        let err = decode_vouch_entry_face(&bad_ref).unwrap_err();
+        assert!(
+            err.contains("vouch signer ver byte != 0x01"),
+            "ref ver-byte gate: {err}"
+        );
+
+        // full face with a bad signer ver byte: fail-closed (the fixed-size
+        // dispatch means truncation/trailing sides are unreachable here —
+        // any length off {97, 4756} is the typed refusal above — so the
+        // reachable fail-closed sides are the ver gates and the length)
+        let mut bad_full = vouch_face_bytes(&v).unwrap();
+        bad_full[0] = 0x02;
+        let err = decode_vouch_entry_face(&bad_full).unwrap_err();
+        assert!(
+            err.contains("vouch signer ver byte != 0x01"),
+            "full ver-byte gate: {err}"
+        );
+    }
+
+    /// The anchor-walk depth is a parameter on check_vouch_one: window 8
+    /// admits d=1..=8, refuses d=9 with the legacy text; window 2 is
+    /// judgment-for-judgment identical to today (the shipped path).
+    #[test]
+    fn check_vouch_one_window_is_parameterized() {
+        let (sk1, pk1) = keys::keypair_from_seed(&[0xB1u8; 32]);
+        let pk_of = pk_of_one(&pk1);
+        let hash_at = spine();
+        let carry = 12u64;
+        for d in 1..=8u64 {
+            let v = batch_vouch(&sk1, &pk1, batch_hash(carry - d));
+            assert!(
+                check_vouch_one_in_window(carry, &v, &pk_of, hash_at, 8).is_ok(),
+                "d={d} must carry inside the K window"
+            );
+        }
+        let v9 = batch_vouch(&sk1, &pk1, batch_hash(carry - 9));
+        assert_eq!(
+            check_vouch_one_in_window(carry, &v9, &pk_of, hash_at, 8).unwrap_err(),
+            "vouch target not within the window"
+        );
+        // window=2: d=1,2 pass, d=3 refuses — exactly today's semantics
+        let v1 = batch_vouch(&sk1, &pk1, batch_hash(carry - 1));
+        let v3 = batch_vouch(&sk1, &pk1, batch_hash(carry - 3));
+        assert!(check_vouch_one_in_window(carry, &v1, &pk_of, hash_at, 2).is_ok());
+        assert_eq!(
+            check_vouch_one_in_window(carry, &v3, &pk_of, hash_at, 2).unwrap_err(),
+            "vouch target not within the window"
+        );
+    }
+
+    /// The grind target is a parameter on the work check: a 4-bit target
+    /// honestly admits an 8-bit claim (leading-zeros-at-least), a 4..7-bit
+    /// pow passes 4 and fails 8 with the target named in the text, and the
+    /// height entry point reads the shipped derivation (the legacy 8 below
+    /// the fired gate, the signed 4 from 300 on).
+    #[test]
+    fn vouch_work_check_target_parameterized() {
+        let ld = format!("{:064x}", 0xAB_u128);
+        let bits_of = |toks: &[i64]| -> u32 {
+            let pow = crate::validate::pow_digest_of(toks, &ld);
+            let mut n = 0u32;
+            for c in pow.chars() {
+                let v = u32::from_str_radix(&c.to_string(), 16).unwrap();
+                if v == 0 {
+                    n += 4;
+                } else {
+                    n += v.leading_zeros() - 28;
+                    break;
+                }
+            }
+            n
+        };
+        let mut at8 = None;
+        let mut mid = None;
+        for a in 0..8000i64 {
+            let toks = vec![a, 1, 2, 3];
+            let b = bits_of(&toks);
+            if b >= 8 && at8.is_none() {
+                at8 = Some(toks);
+            } else if (4..8).contains(&b) && mid.is_none() {
+                mid = Some(toks);
+            }
+            if at8.is_some() && mid.is_some() {
+                break;
+            }
+        }
+        let toks8 = at8.expect("8-bit pow reachable");
+        let toks_mid = mid.expect("a 4..7-bit pow reachable");
+        let ld_bytes: [u8; 32] = {
+            let raw = crate::tx::hex_to_bytes(&ld).unwrap();
+            let mut a = [0u8; 32];
+            a.copy_from_slice(&raw);
+            a
+        };
+        let v = VouchV03 {
+            signer: [1; 33],
+            block_hash: batch_hash(9),
+            work_nonce: [5; 32],
+            work_logits: ld_bytes,
+            sig: Vec::new(),
+        };
+        // the 8-bit claim passes 8, 4, and the shipped height derivation
+        assert!(vouch_work_check_with_target(&v, &toks8, &ld, 8).is_ok());
+        assert!(
+            vouch_work_check_with_target(&v, &toks8, &ld, 4).is_ok(),
+            "a 4-bit target admits stronger work (fail-safe direction)"
+        );
+        assert!(vouch_work_check_at_height(&v, &toks8, &ld, u64::MAX).is_ok());
+        // the mid claim: 4 passes, 8 refuses and NAMES the target
+        assert!(vouch_work_check_with_target(&v, &toks_mid, &ld, 4).is_ok());
+        let err = vouch_work_check_with_target(&v, &toks_mid, &ld, 8).unwrap_err();
+        assert!(
+            err.contains("clears fewer than 8 leading zero bits"),
+            "target named in the text: {err}"
+        );
+        // the shipped derivation: the legacy 8 below the fired gate refuses
+        // the mid claim; from 300 on the signed 4 admits it (fail-safe)
+        assert!(vouch_work_check_at_height(&v, &toks_mid, &ld, 299).is_err());
+        assert!(vouch_work_check_at_height(&v, &toks_mid, &ld, 300).is_ok());
+        assert!(vouch_work_check_at_height(&v, &toks_mid, &ld, 2500).is_ok());
+    }
+
+    /// The whole batch face is dead while the gate is closed: any entry (or
+    /// none) refused with the typed fail-closed text — the acceptance layer
+    /// can never see batch rules before the gate flips.
+    #[test]
+    fn batch_face_refused_while_gate_closed() {
+        let (sk1, pk1) = keys::keypair_from_seed(&[0xB1u8; 32]);
+        let pk_of = pk_of_one(&pk1);
+        let hash_at = spine();
+        let table = VouchClaimTableV03::new();
+        let v = batch_vouch(&sk1, &pk1, batch_hash(10));
+        let err = check_vouch_entry_batch(12, &[VouchEntryV03::Full(v)], pk_of, hash_at, &table, VOUCH_BATCH_K).unwrap_err();
+        assert_eq!(
+            err,
+            "batch vouch face is fail-closed before the batch activation height"
+        );
+        // the gated seam agrees at batch_active=false
+        let (sk2, pk2) = keys::keypair_from_seed(&[0xB2u8; 32]);
+        let v2 = batch_vouch(&sk2, &pk2, batch_hash(10));
+        let err = check_vouch_entry_batch_gated(
+            12,
+            &[VouchEntryV03::Full(v2)],
+            pk_of_one(&pk2),
+            hash_at,
+            &table,
+            VOUCH_BATCH_K,
+            VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "batch vouch face is fail-closed before the batch activation height"
+        );
+    }
+
+    /// The acceptance spine, rule by rule: first sighting (one seed, body
+    /// order), commit, ref hit, tolerated duplicate full (zero seeds), ref
+    /// miss, and the window arithmetic anchored on the CARRIED anchor hash.
+    #[test]
+    fn batch_first_sighting_ref_and_duplicate_full_semantics() {
+        let (sk1, pk1) = keys::keypair_from_seed(&[0xB1u8; 32]);
+        let a1 = addr_bytes_of_pk(&pk1);
+        let pk_of = pk_of_one(&pk1);
+        let hash_at = spine();
+        let empty = VouchClaimTableV03::new();
+        let v = batch_vouch(&sk1, &pk1, batch_hash(10));
+        let digest = claim_digest_of_full(&v);
+        let full = VouchEntryV03::Full(v.clone());
+
+        // FIRST SIGHTING at carrying 12 (anchor 10, d=2): one seed, one pair
+        let out = check_vouch_entry_batch_gated(
+            12,
+            std::slice::from_ref(&full),
+            &pk_of,
+            hash_at,
+            &empty,
+            VOUCH_BATCH_K,
+            VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST,
+            true,
+        )
+        .unwrap();
+        assert_eq!(out.duty_pairs, vec![(a1, 10)]);
+        assert_eq!(out.first_sightings.len(), 1);
+        let fs = &out.first_sightings[0];
+        assert_eq!(fs.claim_digest, digest);
+        assert_eq!(fs.signer, a1);
+        assert_eq!(fs.anchor_hash, batch_hash(10));
+        assert_eq!(fs.anchor_height, 10);
+        assert_eq!(fs.body_index, 0);
+        assert_eq!(fs.seed, vouch_work_prompt_seed(&batch_hash(10), &a1, &[1u8; 32]));
+
+        // COMMIT (the caller's job): the table gains the record
+        let mut committed = VouchClaimTableV03::new();
+        committed.insert(
+            digest,
+            VouchClaimRecordV03 {
+                signer: a1,
+                anchor_hash: batch_hash(10),
+                anchor_height: 10,
+                first_seen_height: 12,
+            },
+        );
+
+        // TOLERATED DUPLICATE FULL at 13: Ref semantics — zero seeds, duty kept
+        let out = check_vouch_entry_batch_gated(
+            13,
+            &[full],
+            &pk_of,
+            hash_at,
+            &committed,
+            VOUCH_BATCH_K,
+            VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST,
+            true,
+        )
+        .unwrap();
+        assert!(out.first_sightings.is_empty(), "no second forward");
+        assert_eq!(out.duty_pairs, vec![(a1, 10)]);
+
+        // REF HIT at 13: zero seeds, the pair rides
+        let ref_hit = VouchEntryV03::Ref(VouchRefV03 {
+            signer: a1,
+            anchor_hash: batch_hash(10),
+            claim_digest: digest,
+        });
+        let out = check_vouch_entry_batch_gated(
+            13,
+            &[ref_hit],
+            &pk_of,
+            hash_at,
+            &committed,
+            VOUCH_BATCH_K,
+            VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST,
+            true,
+        )
+        .unwrap();
+        assert!(out.first_sightings.is_empty());
+        assert_eq!(out.duty_pairs, vec![(a1, 10)]);
+
+        // REF MISS (nothing committed): typed reject
+        let ghost = VouchEntryV03::Ref(VouchRefV03 {
+            signer: a1,
+            anchor_hash: batch_hash(10),
+            claim_digest: claim_digest_v03(&a1, &batch_hash(10), &[3u8; 32], &[2u8; 32]),
+        });
+        assert_eq!(
+            check_vouch_entry_batch_gated(
+                13,
+                &[ghost],
+                &pk_of,
+                hash_at,
+                &committed,
+                VOUCH_BATCH_K,
+                VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST,
+                true,
+            )
+            .unwrap_err(),
+            "claim reference unknown (no verified first sighting)"
+        );
+    }
+
+    /// The window arithmetic is anchor-relative and walk-derived: d=1 and
+    /// d=K carry, d=K+1 refuses BEFORE any table access (expired claims
+    /// never touch the index), and an anchor outside the spine's ancestry
+    /// (orphan) refuses with the same typed error.
+    #[test]
+    fn batch_window_edges_are_anchor_relative() {
+        let (sk1, pk1) = keys::keypair_from_seed(&[0xB1u8; 32]);
+        let a1 = addr_bytes_of_pk(&pk1);
+        let pk_of = pk_of_one(&pk1);
+        let hash_at = spine();
+        let empty = VouchClaimTableV03::new();
+        let v = batch_vouch(&sk1, &pk1, batch_hash(10));
+        let full = VouchEntryV03::Full(v);
+
+        // d=1 (carrying 11) and d=8 (carrying 18) carry
+        for carry in [11u64, 18u64] {
+            let out = check_vouch_entry_batch_gated(
+                carry,
+                std::slice::from_ref(&full),
+                &pk_of,
+                hash_at,
+                &empty,
+                VOUCH_BATCH_K,
+                VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST,
+                true,
+            )
+            .unwrap();
+            assert_eq!(out.duty_pairs, vec![(a1, 10)], "d={} pair", carry - 10);
+            assert_eq!(out.first_sightings.len(), 1);
+        }
+        // d=9 (carrying 19): walk misses, typed reject, empty table read
+        assert_eq!(
+            check_vouch_entry_batch_gated(
+                19,
+                std::slice::from_ref(&full),
+                &pk_of,
+                hash_at,
+                &empty,
+                VOUCH_BATCH_K,
+                VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST,
+                true,
+            )
+            .unwrap_err(),
+            "claim anchor not within the K window"
+        );
+        // orphan anchor (never on the spine): same typed error
+        let orphan = VouchEntryV03::Full(batch_vouch(&sk1, &pk1, batch_hash(99)));
+        assert_eq!(
+            check_vouch_entry_batch_gated(
+                12,
+                &[orphan],
+                &pk_of,
+                hash_at,
+                &empty,
+                VOUCH_BATCH_K,
+                VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST,
+                true,
+            )
+            .unwrap_err(),
+            "claim anchor not within the K window"
+        );
+    }
+
+    /// Bound-signer enforcement (ruled seam): a REF must resolve against a
+    /// record whose signer AND anchor equal the entry's — a copied digest
+    /// under another signer, or a re-pointed anchor, is a typed reject,
+    /// never a re-credit.
+    #[test]
+    fn batch_ref_bound_signer_and_anchor_enforced() {
+        let (sk1, pk1) = keys::keypair_from_seed(&[0xB1u8; 32]);
+        let (_sk2, pk2) = keys::keypair_from_seed(&[0xB2u8; 32]);
+        let a1 = addr_bytes_of_pk(&pk1);
+        let a2 = addr_bytes_of_pk(&pk2);
+        let pk_of = {
+            let (p1, p2) = (pk1.clone(), pk2.clone());
+            move |a: &[u8; 33]| -> Option<Vec<u8>> {
+                if a == &a1 {
+                    Some(p1.clone())
+                } else if a == &a2 {
+                    Some(p2.clone())
+                } else {
+                    None
+                }
+            }
+        };
+        let hash_at = spine();
+        let mut committed = VouchClaimTableV03::new();
+        let v = batch_vouch(&sk1, &pk1, batch_hash(10));
+        let digest = claim_digest_of_full(&v);
+        committed.insert(
+            digest,
+            VouchClaimRecordV03 {
+                signer: a1,
+                anchor_hash: batch_hash(10),
+                anchor_height: 10,
+                first_seen_height: 12,
+            },
+        );
+
+        // copied digest under sk2's signer: bound-signer violation
+        let stolen = VouchEntryV03::Ref(VouchRefV03 {
+            signer: a2,
+            anchor_hash: batch_hash(10),
+            claim_digest: digest,
+        });
+        assert_eq!(
+            check_vouch_entry_batch_gated(
+                12,
+                &[stolen],
+                &pk_of,
+                hash_at,
+                &committed,
+                VOUCH_BATCH_K,
+                VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST,
+                true,
+            )
+            .unwrap_err(),
+            "claim reference signer mismatch (bound-signer violation)"
+        );
+
+        // right signer, re-pointed anchor (one that still WALKS at d=1):
+        // bound-anchor violation — the walk resolves 11, the record says 10
+        let repointed = VouchEntryV03::Ref(VouchRefV03 {
+            signer: a1,
+            anchor_hash: batch_hash(11),
+            claim_digest: digest,
+        });
+        assert_eq!(
+            check_vouch_entry_batch_gated(
+                12,
+                &[repointed],
+                &pk_of,
+                hash_at,
+                &committed,
+                VOUCH_BATCH_K,
+                VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST,
+                true,
+            )
+            .unwrap_err(),
+            "claim reference anchor mismatch (bound-anchor violation)"
+        );
+    }
+
+    /// The set-level rules survive the batch face unchanged: duplicate
+    /// signer, unregistered signer, tampered signature, the MAX_VOUCHES cap
+    /// (both forms count against ONE cap).
+    #[test]
+    fn batch_set_level_rules_preserved() {
+        let (sk1, pk1) = keys::keypair_from_seed(&[0xB1u8; 32]);
+        let (sk2, pk2) = keys::keypair_from_seed(&[0xB2u8; 32]);
+        let (sk3, pk3) = keys::keypair_from_seed(&[0xB3u8; 32]); // never registered
+        let a1 = addr_bytes_of_pk(&pk1);
+        let a2 = addr_bytes_of_pk(&pk2);
+        let pk_of = {
+            let (p1, p2) = (pk1.clone(), pk2.clone());
+            move |a: &[u8; 33]| -> Option<Vec<u8>> {
+                if a == &a1 {
+                    Some(p1.clone())
+                } else if a == &a2 {
+                    Some(p2.clone())
+                } else {
+                    None
+                }
+            }
+        };
+        let hash_at = spine();
+        let table = VouchClaimTableV03::new();
+
+        // duplicate signer across FORMS (full + its own ref)
+        let v = batch_vouch(&sk1, &pk1, batch_hash(10));
+        let both = vec![
+            VouchEntryV03::Full(v.clone()),
+            VouchEntryV03::Ref(VouchRefV03 {
+                signer: v.signer,
+                anchor_hash: v.block_hash,
+                claim_digest: claim_digest_of_full(&v),
+            }),
+        ];
+        assert_eq!(
+            check_vouch_entry_batch_gated(
+                12,
+                &both,
+                &pk_of,
+                hash_at,
+                &table,
+                VOUCH_BATCH_K,
+                VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST,
+                true,
+            )
+            .unwrap_err(),
+            "duplicate vouch signer"
+        );
+
+        // unregistered signer
+        let stranger = VouchEntryV03::Full(batch_vouch(&sk3, &pk3, batch_hash(10)));
+        assert_eq!(
+            check_vouch_entry_batch_gated(
+                12,
+                &[stranger],
+                &pk_of,
+                hash_at,
+                &table,
+                VOUCH_BATCH_K,
+                VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST,
+                true,
+            )
+            .unwrap_err(),
+            "unregistered vouch signer"
+        );
+
+        // tampered signature
+        let mut bad = batch_vouch(&sk2, &pk2, batch_hash(10));
+        bad.sig[0] ^= 0x01;
+        assert_eq!(
+            check_vouch_entry_batch_gated(
+                12,
+                &[VouchEntryV03::Full(bad)],
+                &pk_of,
+                hash_at,
+                &table,
+                VOUCH_BATCH_K,
+                VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST,
+                true,
+            )
+            .unwrap_err(),
+            "vouch signature invalid"
+        );
+
+        // the cap: MAX_VOUCHES + 1 entries refuse (all-Full worst case)
+        let mut flooded = Vec::new();
+        let mut pks = Vec::new();
+        for i in 0..=MAX_VOUCHES {
+            let (sk, pk) = keys::keypair_from_seed(&[i as u8; 32]);
+            flooded.push(VouchEntryV03::Full(batch_vouch(
+                &sk,
+                &pk,
+                batch_hash(10),
+            )));
+            pks.push(pk);
+        }
+        let pk_of_all = move |a: &[u8; 33]| -> Option<Vec<u8>> {
+            pks.iter().find(|p| addr_bytes_of_pk(p) == *a).cloned()
+        };
+        let err = check_vouch_entry_batch_gated(
+            12,
+            &flooded,
+            pk_of_all,
+            hash_at,
+            &table,
+            VOUCH_BATCH_K,
+            VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains(&format!("exceed MAX_VOUCHES={MAX_VOUCHES}")),
+            "cap refusal: {err}"
+        );
+    }
+
+    /// The duty face preserves BODY order (not signer order) with each
+    /// entry's own resolved anchor — the resolver output shape downstream
+    /// duty consumes.
+    #[test]
+    fn batch_duty_pairs_body_order() {
+        let (sk1, pk1) = keys::keypair_from_seed(&[0xB1u8; 32]);
+        let (sk2, pk2) = keys::keypair_from_seed(&[0xB2u8; 32]);
+        let a1 = addr_bytes_of_pk(&pk1);
+        let a2 = addr_bytes_of_pk(&pk2);
+        let pk_of = {
+            let (p1, p2) = (pk1.clone(), pk2.clone());
+            move |a: &[u8; 33]| -> Option<Vec<u8>> {
+                if a == &a1 {
+                    Some(p1.clone())
+                } else if a == &a2 {
+                    Some(p2.clone())
+                } else {
+                    None
+                }
+            }
+        };
+        let hash_at = spine();
+        let mut committed = VouchClaimTableV03::new();
+        let v1 = batch_vouch(&sk1, &pk1, batch_hash(10));
+        let d1 = claim_digest_of_full(&v1);
+        committed.insert(
+            d1,
+            VouchClaimRecordV03 {
+                signer: a1,
+                anchor_hash: batch_hash(10),
+                anchor_height: 10,
+                first_seen_height: 12,
+            },
+        );
+        let v2 = batch_vouch(&sk2, &pk2, batch_hash(9)); // d=3 from carrying 12
+        // body order: [Ref(a1), Full(a2)] — a2's signer sorts LATER, the
+        // body order must win over any sorting
+        let entries = vec![
+            VouchEntryV03::Ref(VouchRefV03 {
+                signer: a1,
+                anchor_hash: batch_hash(10),
+                claim_digest: d1,
+            }),
+            VouchEntryV03::Full(v2),
+        ];
+        let out = check_vouch_entry_batch_gated(
+            12,
+            &entries,
+            &pk_of,
+            hash_at,
+            &committed,
+            VOUCH_BATCH_K,
+            VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST,
+            true,
+        )
+        .unwrap();
+        assert_eq!(out.duty_pairs, vec![(a1, 10), (a2, 9)]);
+        assert_eq!(out.first_sightings.len(), 1);
+        assert_eq!(out.first_sightings[0].body_index, 1);
+        assert_eq!(out.first_sightings[0].anchor_height, 9);
+    }
+
+    /// The forward-cap split at activation-fill size: a body of
+    /// MAX_VOUCHES (17) fresh first sightings forwards exactly the FIRST
+    /// [`VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST`] (4) in body order, and
+    /// the remaining 13 ride the DEFERRED tail — same body order, zero
+    /// seeds, zero duty pairs, NOT in the committee-bound subset. The
+    /// deferred entries keep their body indexes, so every consumer can
+    /// verify the split is the prefix property (first_sightings ∪ deferred
+    /// == all fresh sightings, disjoint, body order preserved on both
+    /// sides). This is the outcome every replay face must reproduce — the
+    /// cross-face parity tests pin scan/index/verify/boot against exactly
+    /// this shape.
+    #[test]
+    fn batch_forward_cap_splits_the_first_sightings_prefix() {
+        let mut entries = Vec::new();
+        let mut pks = Vec::new();
+        for i in 0..MAX_VOUCHES {
+            let (sk, pk) = keys::keypair_from_seed(&[0x30u8 + i as u8; 32]);
+            entries.push(VouchEntryV03::Full(batch_vouch(
+                &sk,
+                &pk,
+                batch_hash(10),
+            )));
+            pks.push(pk);
+        }
+        assert_eq!(entries.len(), 17, "the activation-fill body size");
+        let pk_of_all = move |a: &[u8; 33]| -> Option<Vec<u8>> {
+            pks.iter().find(|p| addr_bytes_of_pk(p) == *a).cloned()
+        };
+        let out = check_vouch_entry_batch_gated(
+            12,
+            &entries,
+            &pk_of_all,
+            spine(),
+            &VouchClaimTableV03::new(),
+            VOUCH_BATCH_K,
+            VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST,
+            true,
+        )
+        .expect("activation-fill body accepted");
+        // the split sizes
+        assert_eq!(out.first_sightings.len(), VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST);
+        assert_eq!(
+            out.deferred.len(),
+            17 - VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST
+        );
+        // duty covers ONLY the forwarded subset — committee-backed or nothing
+        assert_eq!(
+            out.duty_pairs.len(),
+            VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST
+        );
+        // body order preserved on BOTH sides, prefix + tail, indexes disjoint
+        for (i, fs) in out.first_sightings.iter().enumerate() {
+            assert_eq!(fs.body_index, i, "the forwarded prefix is body order");
+            assert_eq!(fs.anchor_height, 10);
+        }
+        for (j, fs) in out.deferred.iter().enumerate() {
+            assert_eq!(
+                fs.body_index,
+                VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST + j,
+                "the deferred tail keeps its body order"
+            );
+            assert_eq!(fs.anchor_height, 10);
+        }
+        for (fs, pair) in out.first_sightings.iter().zip(&out.duty_pairs) {
+            assert_eq!(&fs.signer, &pair.0, "pairs follow the forwarded subset");
+        }
+        // an injected cap of 0 defers everything (the seam is real)
+        let out0 = check_vouch_entry_batch_gated(
+            12,
+            &entries,
+            &pk_of_all,
+            spine(),
+            &VouchClaimTableV03::new(),
+            VOUCH_BATCH_K,
+            0,
+            true,
+        )
+        .expect("zero-cap body still accepted");
+        assert!(out0.first_sightings.is_empty());
+        assert_eq!(out0.deferred.len(), 17);
+        assert!(out0.duty_pairs.is_empty(), "no committee backing, no duty");
+    }
+
+    /// The table trim keeps memory bounded by the window: an anchor
+    /// survives while `anchor + K > tip` — at tip 12, anchor 4 dies (its
+    /// last carriable template was tip 11's), anchor 5 survives.
+    #[test]
+    fn claim_table_trim_is_window_bounded() {
+        let mut t = VouchClaimTableV03::new();
+        for a in 3u64..=12 {
+            t.insert(
+                claim_digest_v03(&[a as u8; 33], &batch_hash(a), &[0u8; 32], &[0u8; 32]),
+                VouchClaimRecordV03 {
+                    signer: [a as u8; 33],
+                    anchor_hash: batch_hash(a),
+                    anchor_height: a,
+                    first_seen_height: a + 1,
+                },
+            );
+        }
+        assert_eq!(t.len(), 10);
+        t.retain_in_window(12);
+        assert!(!t.contains(&claim_digest_v03(&[4u8; 33], &batch_hash(4), &[0u8; 32], &[0u8; 32])));
+        assert!(!t.contains(&claim_digest_v03(&[3u8; 33], &batch_hash(3), &[0u8; 32], &[0u8; 32])));
+        assert!(t.contains(&claim_digest_v03(&[5u8; 33], &batch_hash(5), &[0u8; 32], &[0u8; 32])));
+        assert!(t.contains(&claim_digest_v03(&[12u8; 33], &batch_hash(12), &[0u8; 32], &[0u8; 32])));
+        assert_eq!(t.len(), 8);
+        // idempotent first-seen insert: re-installing a digest keeps the record
+        t.insert(
+            claim_digest_v03(&[5u8; 33], &batch_hash(5), &[0u8; 32], &[0u8; 32]),
+            VouchClaimRecordV03 {
+                signer: [0xEE; 33],
+                anchor_hash: batch_hash(5),
+                anchor_height: 5,
+                first_seen_height: 99,
+            },
+        );
+        assert_eq!(t.get(&claim_digest_v03(&[5u8; 33], &batch_hash(5), &[0u8; 32], &[0u8; 32])).unwrap().first_seen_height, 6);
+    }
+
+    /// Assemble's vouches root and the entries helper are ONE implementation:
+    /// the root over a FULL body is the pre-batch leaf math
+    /// (merkle_root([vouch_id])) byte-identically.
+    #[test]
+    fn assemble_root_and_entries_helper_agree() {
+        let (sk1, pk1) = keys::keypair_from_seed(&[0xB1u8; 32]);
+        let (sk2, pk2) = keys::keypair_from_seed(&[0xB2u8; 32]);
+        let v1 = batch_vouch(&sk1, &pk1, batch_hash(10));
+        let v2 = batch_vouch(&sk2, &pk2, batch_hash(10));
+        let params = AssembleParams {
+            height: 12,
+            prev: batch_hash(11),
+            ts: 1_794_000_012,
+            bits: 6,
+            miner: [1u8; 33],
+            state_root: None,
+            base_fee: 0,
+            fee_burned: 0,
+        };
+        let body = BodyV03 {
+            txs: vec![],
+            seals: vec![],
+            vouches: vec![VouchEntryV03::Full(v1.clone()), VouchEntryV03::Full(v2.clone())],
+        };
+        let blk = assemble_block_with_vouch_verdict(&params, &body, true).unwrap();
+        assert_eq!(
+            blk.header.vouches_root,
+            vouches_root_of_entries(&body.vouches).unwrap()
+        );
+        // and the leaves are still the pre-batch vouch_ids (order-free at
+        // two leaves: root over the pair equals the root over either order)
+        let a = vouch_id_v03(&v1).unwrap();
+        let b = vouch_id_v03(&v2).unwrap();
+        assert_eq!(
+            blk.header.vouches_root,
+            merkle_root(&[a, b]),
+            "FULL leaves stay sha256(face), byte-identical to the pre-batch root"
+        );
+        assert_ne!(merkle_root(&[a]), merkle_root(&[b]));
+    }
+
+    /// The shipped-gate byte identity, end to end: a block body carrying a
+    /// FULL vouch encodes, decodes and re-encodes BYTE-IDENTICALLY at any
+    /// height — the varint dispatch is dead code while the batch gate ships
+    /// `None`.
+    #[test]
+    fn body_vouch_codec_is_byte_identical_while_gate_none() {
+        let (sk1, pk1) = keys::keypair_from_seed(&[0xB1u8; 32]);
+        let v = batch_vouch(&sk1, &pk1, batch_hash(10));
+        let params = AssembleParams {
+            height: 9000, // a height the PROPOSED gate would have lit
+            prev: batch_hash(8999),
+            ts: 1_794_009_000,
+            bits: 6,
+            miner: [1u8; 33],
+            state_root: None,
+            base_fee: 0,
+            fee_burned: 0,
+        };
+        let body = BodyV03 {
+            txs: vec![],
+            seals: vec![],
+            vouches: vec![VouchEntryV03::Full(v)],
+        };
+        let blk = assemble_block_with_vouch_verdict(&params, &body, true).unwrap();
+        let face = encode_block_v03(&blk).unwrap();
+        let back = decode_block_v03(&face).unwrap();
+        assert_eq!(back.header.vouches_count, 1);
+        assert_eq!(back.body.vouches.len(), 1);
+        assert_eq!(encode_block_v03(&back).unwrap(), face, "roundtrip");
+        // the vouch segment is the legacy layout: count byte + fixed face
+        let seg =
+            encode_vouch_segment_bytes(&[back.body.vouches[0].clone()], false).unwrap();
+        assert_eq!(seg.len(), 1 + VOUCH_WIRE_BYTES, "no varint prefix");
     }
 }
 
@@ -5334,12 +7507,16 @@ mod gov_tx_codec_tests {
         let mut va = VouchV03 {
             signer,
             block_hash: header_hash_v03(&ha).expect("hash a"),
+            work_nonce: [0u8; 32],
+            work_logits: [0u8; 32],
             sig: Vec::new(),
         };
         sign_vouch(&sk, &pk, &mut va).expect("sign a");
         let mut vb = VouchV03 {
             signer,
             block_hash: header_hash_v03(&hb).expect("hash b"),
+            work_nonce: [0u8; 32],
+            work_logits: [0u8; 32],
             sig: Vec::new(),
         };
         sign_vouch(&sk, &pk, &mut vb).expect("sign b");
@@ -5385,7 +7562,7 @@ mod gov_tx_codec_tests {
         let vface_a = encode_vouch_v03(&va).expect("vouch face a");
         let vface_b = encode_vouch_v03(&vb).expect("vouch face b");
         assert_eq!(hface_a.len(), hface_b.len(), "same-shape headers");
-        assert_eq!(vface_a.len(), 4692, "vouch faces at VOUCH_MAX_BYTES");
+        assert_eq!(vface_a.len(), 4756, "vouch faces at VOUCH_MAX_BYTES");
         let varint = |n: usize| -> usize {
             let mut n = n;
             let mut k = 1;

@@ -26,7 +26,10 @@ use crate::keys::{ADDR_LEN, PK_LEN, SIG_LEN};
 use crate::tx::Tx;
 use crate::Block;
 
-pub const PROTOCOL_VERSION: u8 = 1;
+/// Fired to 2 with the batch-vouch activation (height 300, 2026-12-18):
+/// pre-fire peers handshaked at 1, so a vintage mismatch now fails loud at
+/// hello instead of silently diverging past the semantic fork.
+pub const PROTOCOL_VERSION: u8 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BinError(pub String);
@@ -404,7 +407,7 @@ pub const MSG_NAK: u8 = 6;
 pub const MSG_GET: u8 = 7;
 pub const MSG_BLKS: u8 = 8;
 /// One standalone vouch face: the exact bytes of
-/// [`crate::v03::encode_vouch_v03`] (fixed 4,692 B). Relayed node-to-node
+/// [`crate::v03::encode_vouch_v03`] (fixed 4,756 B). Relayed node-to-node
 /// after a `{"vouch"}` RPC verifies and buffers it; receivers re-verify
 /// through the same criteria set before their own buffer takes it.
 pub const MSG_VOUCH: u8 = 9;

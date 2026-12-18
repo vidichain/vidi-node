@@ -597,33 +597,34 @@ fn wire_hostile_shapes_are_typed() {
     pin_err(
         "unframe version byte 0 fail-closed",
         wf(&[2, 0, 0, 0, 0x00, 5]),
-        "protocol version 0 != 1",
+        "protocol version 0 != 2",
     );
     pin_err(
         "unframe version byte 0xFF fail-closed",
         wf(&[2, 0, 0, 0, 0xFF, 5]),
-        "protocol version 255 != 1",
+        "protocol version 255 != 2",
     );
 
-    // honest pins: the parser accepts exactly what it should
-    let (ver, mtype, payload) = wf(&[2, 0, 0, 0, 1, 5]).expect("minimal frame");
+    // honest pins: the parser accepts exactly what it should (the frame
+    // protocol version stepped to 2 with the batch-vouch fire)
+    let (ver, mtype, payload) = wf(&[2, 0, 0, 0, 2, 5]).expect("minimal frame");
     assert_eq!(
         (ver, mtype, payload),
-        (1, 5, &[][..]),
+        (2, 5, &[][..]),
         "unframe minimal valid frame empty payload"
     );
     let f42 = frame(42, &[0xAA]);
     let (ver, mtype, payload) = wf(&f42).expect("unknown mtype frame");
     assert_eq!(
         (ver, mtype, payload),
-        (1, 42, &[0xAA][..]),
+        (2, 42, &[0xAA][..]),
         "unframe unknown mtype passes wire layer (session drops it, R-SESSION-IGNORE)"
     );
     let f8 = frame(8, &[1, 2, 3]);
     let (ver, mtype, payload) = wf(&f8).expect("BLKS frame");
     assert_eq!(
         (ver, mtype, payload),
-        (1, 8, &[1, 2, 3][..]),
+        (2, 8, &[1, 2, 3][..]),
         "unframe honest BLKS frame"
     );
 

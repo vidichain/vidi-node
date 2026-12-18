@@ -47,7 +47,8 @@ use tnet_core::v03::{
     addr_bytes_of_pk, assemble_block, bits_for_height_v03, block_hash_v03, decode_block_v03,
     encode_block_v03, genesis_anchor, merkle_root, pow_seed_v03, seal_leaf, seal_id_v03,
     sign_seal, tx_id_v03, tx_root_of_body, tx_sign_msg, validate_seal, validate_state_root_rule,
-    validate_ts_v03, vouch_id_v03, AssembleParams, BodyV03, BlockV03, SealCtx, SealRelease,
+    validate_ts_v03, vouch_entry_leaf_id, AssembleParams, BodyV03, BlockV03, SealCtx,
+    SealRelease,
     SealedRange, SealV03, SealVerdict, TxV03, STATE_ROOT_EVERY, TX_KIND_SEND,
 };
 
@@ -426,8 +427,8 @@ fn bv_verify(fx: &BvFixture) -> Result<[u8; 32], String> {
         return Err("seals_root mismatch".into());
     }
     let mut vouch_ids: Vec<(Vec<u8>, [u8; 32])> = Vec::new();
-    for v in &b.body.vouches {
-        vouch_ids.push((v.signer.to_vec(), vouch_id_v03(v)?));
+    for e in &b.body.vouches {
+        vouch_ids.push((e.signer().to_vec(), vouch_entry_leaf_id(e)?));
     }
     vouch_ids.sort_by(|a, z| a.0.cmp(&z.0));
     let vouches_root = merkle_root(&vouch_ids.iter().map(|e| e.1).collect::<Vec<_>>());

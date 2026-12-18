@@ -643,12 +643,16 @@ mod tests {
         let mut va = VouchV03 {
             signer,
             block_hash: header_hash_v03(&ha).expect("hash a"),
+            work_nonce: [0u8; 32],
+            work_logits: [0u8; 32],
             sig: Vec::new(),
         };
         crate::v03::sign_vouch(&sk, &pk, &mut va).expect("sign a");
         let mut vb = VouchV03 {
             signer,
             block_hash: header_hash_v03(&hb).expect("hash hash b"),
+            work_nonce: [0u8; 32],
+            work_logits: [0u8; 32],
             sig: Vec::new(),
         };
         crate::v03::sign_vouch(&sk, &pk, &mut vb).expect("sign b");
@@ -674,6 +678,8 @@ mod tests {
         vb2 = VouchV03 {
             signer: crate::v03::addr_bytes_of_pk(&pk_b),
             block_hash: vb2.block_hash,
+            work_nonce: [0u8; 32],
+            work_logits: [0u8; 32],
             sig: vb2.sig,
         };
         let _ = (ha2, hb2, pk2, signer2);
@@ -708,6 +714,8 @@ mod tests {
         let mut vb_h = VouchV03 {
             signer: vb.signer,
             block_hash: header_hash_v03(&hb_h).expect("hash at height 200"),
+            work_nonce: [0u8; 32],
+            work_logits: [0u8; 32],
             sig: Vec::new(),
         };
         crate::v03::sign_vouch(&sk_again, &pk, &mut vb_h).expect("sign at height 200");
@@ -720,6 +728,8 @@ mod tests {
         let vb_same = VouchV03 {
             signer: vb.signer,
             block_hash: va.block_hash,
+            work_nonce: [0u8; 32],
+            work_logits: [0u8; 32],
             sig: vb.sig.clone(),
         };
         assert_eq!(
