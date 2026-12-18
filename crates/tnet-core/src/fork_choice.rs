@@ -269,7 +269,7 @@ mod tests {
                 base_fee: 0,
                 fee_burned: 0,
             },
-            &BodyV03 {
+            &BodyV03 { service_vouches: vec![],
                 txs: vec![],
                 seals: vec![],
                 vouches: vec![],

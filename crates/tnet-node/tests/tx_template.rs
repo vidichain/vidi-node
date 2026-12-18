@@ -284,7 +284,7 @@ fn assemble_from_template(tpl: &Value, seals: Vec<SealV03>, ts: u64) -> String {
     };
     let mut block = assemble_block(
         &params,
-        &BodyV03 {
+        &BodyV03 { service_vouches: vec![],
             txs: vec![],
             seals,
             vouches: vec![],
@@ -364,7 +364,7 @@ fn genesis_anchor_hex() -> String {
     use tnet_core::v03::{block_hash_v03, genesis_header};
     let block = tnet_core::v03::BlockV03 {
         header: genesis_header(),
-        body: BodyV03 {
+        body: BodyV03 { service_vouches: vec![],
             txs: vec![],
             seals: vec![],
             vouches: vec![],

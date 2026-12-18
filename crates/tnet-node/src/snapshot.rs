@@ -478,7 +478,7 @@ fn wire_to_state(w: StateWire) -> Result<StateV03, String> {
             }
             vouched.insert(a);
         }
-        st.duty_log.insert(h, DutyBlock { drawn, vouched });
+        st.duty_log.insert(h, DutyBlock { served: Default::default(), drawn, vouched });
     }
     Ok(st)
 }

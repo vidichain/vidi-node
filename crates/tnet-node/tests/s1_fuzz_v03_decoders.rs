@@ -506,7 +506,7 @@ fn seal_corpus() -> Vec<Vec<u8>> {
 }
 
 fn valid_block_1tx() -> v03::BlockV03 {
-    let body = v03::BodyV03 {
+    let body = v03::BodyV03 { service_vouches: vec![],
         txs: vec![lock_tx(false)],
         seals: vec![],
         vouches: vec![],
@@ -539,7 +539,7 @@ fn valid_block_empty() -> v03::BlockV03 {
             base_fee: 0,
             fee_burned: 0,
         },
-        &v03::BodyV03 {
+        &v03::BodyV03 { service_vouches: vec![],
             txs: vec![],
             seals: vec![],
             vouches: vec![],

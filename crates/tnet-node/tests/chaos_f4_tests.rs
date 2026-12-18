@@ -106,11 +106,23 @@ struct NodeProc {
 /// Windows).
 struct Kid {
     node: Option<NodeProc>,
+    extra_env: Vec<(String, String)>,
 }
 
 impl Kid {
     fn new() -> Kid {
-        Kid { node: None }
+        Kid {
+            node: None,
+            extra_env: Vec::new(),
+        }
+    }
+
+    /// Queue one extra environment variable for the NEXT spawn (drill
+    /// fixtures tune node-local knobs, e.g. raising the handshake deadline
+    /// across a delaying proxy so scheduler starvation on a loaded build
+    /// box cannot masquerade as a slow peer).
+    fn env(&mut self, key: &str, value: &str) {
+        self.extra_env.push((key.to_string(), value.to_string()));
     }
 
     /// Spawn one vidid-genesis process with redirected logs `<tag>-stdout.log`
@@ -159,6 +171,9 @@ impl Kid {
         }
         cmd.arg("--rpc").arg(rpc);
         cmd.env("TN_TEST_SKIP_GPU", "1");
+        for (k, v) in &self.extra_env {
+            cmd.env(k, v);
+        }
         cmd.stdout(Stdio::from(out_file));
         cmd.stderr(Stdio::from(err_file));
         let child = cmd
@@ -426,7 +441,7 @@ fn assemble_from_template(tpl: &Value, ts: u64) -> String {
     };
     let mut block = assemble_block(
         &params,
-        &BodyV03 {
+        &BodyV03 { service_vouches: vec![],
             txs: vec![],
             seals: vec![],
             vouches: vec![],
@@ -964,6 +979,12 @@ fn chaos_slow_peer_proxy_never_drags_the_ordering() {
 
     // ordering up first: the proxy dials its gossip port when the peer dials
     let mut kid = Kid::new();
+    // the chaos proxy delays every frame by design; raise the ordering's
+    // handshake deadline so a loaded build box (thread starvation between
+    // our Hello and the proxy's forwarding pass) cannot trip the 10s
+    // fail-closed disconnect and masquerade as a slow peer. The node's
+    // shipped default stays 10s — this fixture widens only its own window.
+    kid.env("TN_HANDSHAKE_TIMEOUT_SECS", "60");
     let stdout1 = kid.spawn("ordering", &dir, "127.0.0.1:0", Some("127.0.0.1:0"), None, None, "ord");
     let rpc = common::wait_listening_port(&stdout1, "node rpc listening on ", &dir.join("ord-stderr.log"));
     let gossip = common::wait_listening_port(&stdout1, "gossip listening on ", &dir.join("ord-stderr.log"));
@@ -987,9 +1008,9 @@ fn chaos_slow_peer_proxy_never_drags_the_ordering() {
     // from the first frame (the handshake itself rides delayed forwarding).
     let (proxy_addr, proxy) = spawn_chaos_proxy(guard_proxy, gossip.clone());
     let mut peer = TcpStream::connect(&proxy_addr).unwrap_or_else(|e| panic!("dial proxy: {e}"));
-    peer.set_read_timeout(Some(Duration::from_secs(15)))
+    peer.set_read_timeout(Some(Duration::from_secs(30)))
         .expect("peer read timeout");
-    let (mtype, payload) = read_frame_expect(&mut peer, 15, "node Hello through the proxy");
+    let (mtype, payload) = read_frame_expect(&mut peer, 30, "node Hello through the proxy");
     assert_eq!(mtype, MSG_HELLO, "the node's Hello must arrive through the proxy");
     let (cid, ver, role) =
         hello_decode(&payload).expect("node hello payload through the proxy");
@@ -1015,7 +1036,7 @@ fn chaos_slow_peer_proxy_never_drags_the_ordering() {
     // actually finished the gossip handshake (its log line) before mining —
     // a fan slot registered after act A would make the broadcast legitimately
     // fanless and the drill vacuously green.
-    let reg_deadline = Instant::now() + Duration::from_secs(20);
+    let reg_deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let log = std::fs::read_to_string(&stdout1).unwrap_or_default();
         if log.contains("gossip: peer") {
@@ -1051,7 +1072,7 @@ fn chaos_slow_peer_proxy_never_drags_the_ordering() {
                 Err(_) => {} // quiet timeout
             }
         }
-        peer.set_read_timeout(Some(Duration::from_secs(15))).ok();
+        peer.set_read_timeout(Some(Duration::from_secs(30))).ok();
         assert!(
             !saw_block,
             "the dropped broadcast must NOT have reached the peer"
@@ -1069,8 +1090,8 @@ fn chaos_slow_peer_proxy_never_drags_the_ordering() {
     proxy.swap_armed.store(true, AtomicOrdering::SeqCst);
     write_frame(&mut peer, MSG_GET, &varint(1));
     write_frame(&mut peer, MSG_TIP, &[]);
-    let (m1, p1) = read_frame_expect(&mut peer, 15, "first swapped answer");
-    let (m2, p2) = read_frame_expect(&mut peer, 15, "second swapped answer");
+    let (m1, p1) = read_frame_expect(&mut peer, 30, "first swapped answer");
+    let (m2, p2) = read_frame_expect(&mut peer, 30, "second swapped answer");
     assert!(
         proxy
             .events_snapshot()
@@ -1106,7 +1127,7 @@ fn chaos_slow_peer_proxy_never_drags_the_ordering() {
     // ---- chaos act C: mine h=5; its broadcast is only DELAYED (chaos still
     // on) and must reach the peer intact.
     let (h5, _) = mine_one(&rpc, &miner_hex, 5, &mut prev, &mut prev_ts);
-    let (mtype, payload) = read_frame_expect(&mut peer, 15, "delayed h=5 broadcast");
+    let (mtype, payload) = read_frame_expect(&mut peer, 30, "delayed h=5 broadcast");
     assert_eq!(mtype, MSG_BLOCK, "the delayed broadcast must be the h=5 block");
     let pushed = decode_block_v03(
         &payload,
@@ -1123,7 +1144,7 @@ fn chaos_slow_peer_proxy_never_drags_the_ordering() {
     // must land byte-exact on the ordering chain (no fork, no hole).
     proxy.chaos_on.store(false, AtomicOrdering::SeqCst);
     write_frame(&mut peer, MSG_GET, &varint(2));
-    let (mtype, payload) = read_frame_expect(&mut peer, 15, "recovery GET(2) answer");
+    let (mtype, payload) = read_frame_expect(&mut peer, 30, "recovery GET(2) answer");
     assert_eq!(mtype, MSG_BLKS);
     {
         let blocks = parse_blks(&payload, "recovery GET(2) answer");

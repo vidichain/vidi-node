@@ -111,6 +111,46 @@ const _: () = assert!(MAX_VOUCHES * (VOUCH_WIRE_BYTES + 2) <= VOUCH_BUDGET_BYTES
 /// Batch steady state: all-Ref body, 1-byte varint prefix of 97.
 const _: () = assert!(MAX_VOUCHES * (VOUCH_REF_WIRE_BYTES + 1) <= VOUCH_BUDGET_BYTES);
 const _: () = assert!(VOUCH_BUDGET_BYTES <= MAX_BLOCK_BYTES / 2);
+/// Per-SERVICE-vouch base body bytes (stake-gate credit face, doc 39 §6.2):
+/// pk 2592 + answer_digest 32 + ML-DSA-87 signature 4627, plus a 1-byte
+/// extras count and 64 B per carried extra pair (the verdict's additive
+/// vouch-work section, AS SIGNED).
+pub const SERVICE_VOUCH_WIRE_BYTES: usize = keys::PK_LEN + 32 + keys::SIG_LEN;
+/// Max extra (seed, logits) pairs a service entry may carry — the verdict
+/// signature covers its additive section, so the entry must reproduce it
+/// byte-exactly to verify; the section itself is capped by the shipped
+/// forward cap.
+pub const SERVICE_VOUCH_MAX_EXTRAS: usize = VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST;
+/// Worst-case on-wire entry payload: base face + 1 count + max extras.
+pub const SERVICE_VOUCH_MAX_ENTRY_BYTES: usize =
+    SERVICE_VOUCH_WIRE_BYTES + 1 + SERVICE_VOUCH_MAX_EXTRAS * 64;
+/// The service face's byte budget inside a block body: 1/5 of
+/// [`MAX_BLOCK_BYTES`] (64 KiB) — the same fractional-budget style as
+/// [`VOUCH_BUDGET_BYTES`] (1/4). The two vouch faces together can never eat
+/// more than half the body, so txs and seals always keep the rest. Frozen
+/// with the credit gate.
+pub const SERVICE_VOUCH_BUDGET_BYTES: usize = MAX_BLOCK_BYTES / 5;
+/// Per-block SERVICE-vouch count cap — DERIVED, not hand-picked: the ruled
+/// cap is the signed batch committee size ([`VOUCH_BATCH_K`]), clamped by
+/// the byte budget (worst entry costs the max payload + 2-byte varint
+/// prefix). Today min(8, 65536/7510) = 8 — the ruled cap fits, nothing cut
+/// (doc 39 §6.2 wire-budget ruling condition, re-proved with extras).
+pub const MAX_SERVICE_VOUCHES: usize = {
+    let by_budget = SERVICE_VOUCH_BUDGET_BYTES / (SERVICE_VOUCH_MAX_ENTRY_BYTES + 2);
+    let k = VOUCH_BATCH_K as usize;
+    if k < by_budget {
+        k
+    } else {
+        by_budget
+    }
+};
+/// Single-face worst case: 8 × (7,508 + 2) = 60,080 ≤ 65,536.
+const _: () = assert!(
+    MAX_SERVICE_VOUCHES * (SERVICE_VOUCH_MAX_ENTRY_BYTES + 2) <= SERVICE_VOUCH_BUDGET_BYTES
+);
+/// Joint worst case: both vouch faces together stay inside half the body
+/// (81,920 + 65,536 = 147,456 ≤ 163,840) — the txs/seals envelope holds.
+const _: () = assert!(VOUCH_BUDGET_BYTES + SERVICE_VOUCH_BUDGET_BYTES <= MAX_BLOCK_BYTES / 2);
 /// B: per-seal covered-block cap, testnet (mainnet value lives in the params file).
 pub const SEAL_RUN_MAX: u64 = 32;
 /// W = 2B: escrow burn window in blocks.
@@ -354,6 +394,66 @@ pub fn stake_gate_active_at(height: u64) -> bool {
 /// so the `Some(a)` semantics are unit-testable without touching the
 /// shipped (None) constant — same convention as [`vouches_active_from`].
 pub fn stake_gate_active_from(activation: Option<u64>, height: u64) -> bool {
+    match activation {
+        Some(a) => height >= a,
+        None => false,
+    }
+}
+/// Stake-gate CREDIT gate (doc 39 §6.5): below the pinned height every
+/// credit-face path (the service segment in the body codec, the served duty
+/// set, the served bit in the duty leaves, the folded vouches root) is dead
+/// code and every encoding stays byte-identical. The pin lands only after
+/// the fleet fully rolls the release that carries it, with the owner
+/// sign-off and a sha256 fingerprint of the constants section recorded in
+/// the pin commit. Pinned at `Some(501)` on 2026-12-19 alongside
+/// [`STAKE_GATE_PARTICIPANT_ONLY_HEIGHT`] (owner sign-off; fingerprint in
+/// the pin commit).
+pub const STAKE_GATE_CREDIT_ACTIVATION_HEIGHT: Option<u64> = Some(501);
+/// Height-gated credit activation (mirror of [`stake_gate_active_at`]).
+pub fn stake_gate_credit_active_at(height: u64) -> bool {
+    stake_gate_credit_active_from(STAKE_GATE_CREDIT_ACTIVATION_HEIGHT, height)
+}
+/// The two-branch core of [`stake_gate_credit_active_at`], separately
+/// addressable so the `Some(a)` semantics are unit-testable without
+/// touching the shipped (None) constant.
+pub fn stake_gate_credit_active_from(activation: Option<u64>, height: u64) -> bool {
+    match activation {
+        Some(a) => height >= a,
+        None => false,
+    }
+}
+/// Stake-gate PARTICIPANT-ONLY gate (doc 34z): below the pinned height the
+/// compliance face keeps its exact pre-gate bytes and the `d == 0` grace
+/// branch keeps earning at every height. At/after the pinned height the
+/// compliant set holds REAL ATTENDEES ONLY: a member must have been drawn
+/// in the trailing window (`d > 0`) AND pass the same quality formula
+/// (`(v+s)*NUM >= d*DEN`) — the grace branch retires. The share arithmetic
+/// itself is untouched (base = sum of compliant locked, share floor-divided
+/// per member, burn = budget - paid), so a removed grace slice REDISTRIBUTES
+/// to the attendees; `burned` grows only from floor dust or an empty
+/// compliant set. Window-crossing semantics (Variant A, adjudicated): the
+/// predicate variant is chosen by the rule effective AT the settled height
+/// and applied to the whole trailing window of duty facts — below the
+/// height every window reads the grace-inclusive rule, from the height
+/// every window reads attendee-only — so replay stays deterministic with
+/// `duty_log` remaining pure facts. The pin lands only after the fleet
+/// fully rolls the release that carries it, with the owner sign-off and a
+/// sha256 fingerprint of the constants section recorded in the pin commit
+/// (same convention as [`STAKE_GATE_CREDIT_ACTIVATION_HEIGHT`]). Pinned at
+/// `Some(501)` on 2026-12-19 alongside the credit gate — one block past the
+/// 500 `state_root` checkpoint (`STATE_ROOT_EVERY` = 50) so checkpoint 500
+/// completes byte-identical under mixed vintage and the first checkpoint
+/// that binds the new rule is 550.
+pub const STAKE_GATE_PARTICIPANT_ONLY_HEIGHT: Option<u64> = Some(501);
+/// Height-gated participant-only activation (mirror of
+/// [`stake_gate_credit_active_at`]).
+pub fn stake_gate_participant_only_active_at(height: u64) -> bool {
+    stake_gate_participant_only_active_from(STAKE_GATE_PARTICIPANT_ONLY_HEIGHT, height)
+}
+/// The two-branch core of [`stake_gate_participant_only_active_at`],
+/// separately addressable so the `Some(a)` semantics are unit-testable
+/// without touching the shipped (None) constant.
+pub fn stake_gate_participant_only_active_from(activation: Option<u64>, height: u64) -> bool {
     match activation {
         Some(a) => height >= a,
         None => false,
@@ -683,6 +783,33 @@ pub struct VouchRefV03 {
     pub claim_digest: [u8; 32],
 }
 
+/// Service vouch (stake-gate credit face, doc 39 §6; fail-closed to 0
+/// entries until the credit gate): the assembler-witnessed attendance
+/// evidence riding the SERVED block's own body — the assembling node of
+/// block S records the committee members whose SIGNED verdicts it actually
+/// consumed while accepting the hit that became S. The signature is THE
+/// CONSUMED VERDICT'S OWN (the frozen `DOM_VR_SIG_V1` preimage over the
+/// block's own unit fields — see [`check_service_vouches`]), so the entry
+/// is fully self-verifying at replay from chain data alone; attribution is
+/// the pure [`addr_bytes_of_pk`] rule. The signature proves KEY KNOWLEDGE,
+/// not real-time service — honesty rests on assembler accountability (doc
+/// 39 §6.1, ruled 2026-12-18).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceVouchV03 {
+    /// ML-DSA-87 verify key of the serving committee member (2592 B).
+    pub pk: Vec<u8>,
+    /// Must equal the block's own unit logits digest (sig-covered too —
+    /// a wrong value is a loud reject, never a trust point).
+    pub answer_digest: [u8; 32],
+    /// The verdict's additive vouch-work section, AS SIGNED: (seed,
+    /// logits_digest) pairs in preimage order; an empty section appends
+    /// nothing. Capped at [`SERVICE_VOUCH_MAX_EXTRAS`].
+    pub extras: Vec<([u8; 32], [u8; 32])>,
+    /// The consumed verdict's own ML-DSA-87 signature (4627 B, ok=true —
+    /// a carried rejection signature fails verification by construction).
+    pub sig: Vec<u8>,
+}
+
 /// One vouch entry in a window-batched body: the FULL claim (first sighting,
 /// 4756 B, byte-identical to the pre-batch face) or the 97-byte REF to an
 /// already-verified claim. Batch-active heights dispatch per entry on a
@@ -768,6 +895,10 @@ pub struct BodyV03 {
     pub txs: Vec<TxV03>,
     pub seals: Vec<SealV03>,
     pub vouches: Vec<VouchEntryV03>,
+    /// Stake-gate credit face (doc 39 §6): assembler-witnessed service
+    /// vouches riding the served block. Empty at every height below the
+    /// credit gate — the segment is absent on the wire there.
+    pub service_vouches: Vec<ServiceVouchV03>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1713,6 +1844,52 @@ pub fn vouch_ref_id(r: &VouchRefV03) -> [u8; 32] {
     h.finalize().into()
 }
 
+/// Canonical face bytes of a service vouch: pk || answer_digest ||
+/// extras_count || extras pairs || sig. Variable length (the extras
+/// section rides AS SIGNED), pinned by arithmetic at encode and decode.
+pub fn service_vouch_face_bytes(e: &ServiceVouchV03) -> Result<Vec<u8>, String> {
+    if e.pk.len() != keys::PK_LEN {
+        return Err(format!(
+            "service vouch pk {} bytes, != {}",
+            e.pk.len(),
+            keys::PK_LEN
+        ));
+    }
+    if e.sig.len() != keys::SIG_LEN {
+        return Err(format!(
+            "service vouch sig {} bytes, != {}",
+            e.sig.len(),
+            keys::SIG_LEN
+        ));
+    }
+    if e.extras.len() > SERVICE_VOUCH_MAX_EXTRAS {
+        return Err(format!(
+            "service vouch carries {} extra answers, cap {SERVICE_VOUCH_MAX_EXTRAS}",
+            e.extras.len()
+        ));
+    }
+    let mut f = Vec::with_capacity(SERVICE_VOUCH_WIRE_BYTES + 1 + e.extras.len() * 64);
+    f.extend_from_slice(&e.pk);
+    f.extend_from_slice(&e.answer_digest);
+    f.push(e.extras.len() as u8);
+    for (seed, logits) in &e.extras {
+        f.extend_from_slice(seed);
+        f.extend_from_slice(logits);
+    }
+    f.extend_from_slice(&e.sig);
+    Ok(f)
+}
+
+/// Leaf id of a service entry in the folded vouches root: the 0x03-domain
+/// hash of the face (FULL vouch faces hash the plain face, REF entries the
+/// 0x02-domain leaf — 0x03 is the next sibling, no collision).
+pub fn service_vouch_leaf_id(e: &ServiceVouchV03) -> Result<[u8; 32], String> {
+    let mut h = Sha256::new();
+    h.update([0x03]);
+    h.update(service_vouch_face_bytes(e)?);
+    Ok(h.finalize().into())
+}
+
 /// Canonical face bytes of either entry form (FULL = [`vouch_face_bytes`],
 /// REF = [`vouch_ref_face_bytes`]).
 pub fn vouch_entry_face_bytes(e: &VouchEntryV03) -> Result<Vec<u8>, String> {
@@ -1897,6 +2074,102 @@ fn decode_vouch_body_entry(r: &mut Reader) -> Result<VouchV03, String> {
 /// Byte-slice form of the segment encoder (public: integration tests and the
 /// node's template face build segments without owning the crate-internal
 /// Writer).
+/// Height-gated SERVICE segment encoder (mirror of the vouch segment, doc
+/// 39 §6.2): below the credit gate the segment is ABSENT — zero bytes,
+/// every encoding byte-identical — and a caller handing entries there is a
+/// loud bug; at-gate it is a 1-byte count + varint-prefixed faces. No
+/// header count: the segment owns its count byte, the header layout is
+/// untouched.
+pub(crate) fn encode_service_segment_on(
+    w: &mut Writer,
+    entries: &[ServiceVouchV03],
+    credit_active: bool,
+) -> Result<(), String> {
+    if entries.len() > MAX_SERVICE_VOUCHES {
+        return Err(format!(
+            "service vouches count {} exceeds MAX_SERVICE_VOUCHES={}",
+            entries.len(),
+            MAX_SERVICE_VOUCHES
+        ));
+    }
+    if !credit_active {
+        if !entries.is_empty() {
+            return Err("service vouches are fail-closed until the credit gate activates".into());
+        }
+        return Ok(());
+    }
+    w.bytes(&[entries.len() as u8]);
+    for e in entries {
+        let face = service_vouch_face_bytes(e)?;
+        w.varint(face.len() as u64);
+        w.bytes(&face);
+    }
+    Ok(())
+}
+
+/// Segment decoder (mirror): below-gate reads NOTHING (an at-gate block's
+/// trailing segment then fails the block-level `done()` — the semantic
+/// fork is fail-closed); at-gate reads count + entries. The face length is
+/// arithmetic-pinned from the decoded extras count before anything is
+/// accepted.
+pub(crate) fn decode_service_segment_on(
+    r: &mut Reader,
+    credit_active: bool,
+) -> Result<Vec<ServiceVouchV03>, String> {
+    if !credit_active {
+        return Ok(Vec::new());
+    }
+    let n = r.u8("body service_vouches_count").map_err(b2s)? as usize;
+    if n > MAX_SERVICE_VOUCHES {
+        return Err(format!(
+            "service vouches count {n} exceeds MAX_SERVICE_VOUCHES={MAX_SERVICE_VOUCHES}"
+        ));
+    }
+    let mut entries = Vec::with_capacity(n);
+    for _ in 0..n {
+        let face_len = r.varint("service vouch length").map_err(b2s)? as usize;
+        if face_len < SERVICE_VOUCH_WIRE_BYTES + 1 || face_len > SERVICE_VOUCH_MAX_ENTRY_BYTES {
+            return Err(format!(
+                "service vouch face {face_len} bytes outside the legal arithmetic range (fail-closed)"
+            ));
+        }
+        let pk = r
+            .take(keys::PK_LEN, "service vouch pk")
+            .map_err(b2s)?
+            .to_vec();
+        let answer_digest = take32(r, "service vouch answer_digest")?;
+        let extras_n = r.u8("service vouch extras count").map_err(b2s)? as usize;
+        if extras_n > SERVICE_VOUCH_MAX_EXTRAS {
+            return Err(format!(
+                "service vouch carries {extras_n} extra answers, cap {SERVICE_VOUCH_MAX_EXTRAS}"
+            ));
+        }
+        let expected = SERVICE_VOUCH_WIRE_BYTES + 1 + extras_n * 64;
+        if face_len != expected {
+            return Err(format!(
+                "service vouch face {face_len} bytes != arithmetic expectation {expected} (fail-closed)"
+            ));
+        }
+        let mut extras = Vec::with_capacity(extras_n);
+        for _ in 0..extras_n {
+            let seed = take32(r, "service extra seed")?;
+            let logits = take32(r, "service extra logits")?;
+            extras.push((seed, logits));
+        }
+        let sig = r
+            .take(keys::SIG_LEN, "service vouch sig")
+            .map_err(b2s)?
+            .to_vec();
+        entries.push(ServiceVouchV03 {
+            pk,
+            answer_digest,
+            extras,
+            sig,
+        });
+    }
+    Ok(entries)
+}
+
 pub fn encode_vouch_segment_bytes(
     entries: &[VouchEntryV03],
     batch_active: bool,
@@ -1930,6 +2203,120 @@ pub fn vouches_root_of_entries(entries: &[VouchEntryV03]) -> Result<[u8; 32], St
         .collect::<Result<_, String>>()?;
     leaves.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(merkle_root(&leaves.iter().map(|e| e.1).collect::<Vec<_>>()))
+}
+
+/// The vouches root over the whole body: the mixed-form vouch entries PLUS,
+/// at a credit-active height, the service entries (0x03-domain leaf ids,
+/// keys in the SAME 33-byte sort space — signer for vouches,
+/// `addr_bytes_of_pk(pk)` for service). Below the credit gate an empty
+/// service list folds zero extra leaves, so the root is bit-identical to
+/// [`vouches_root_of_entries`]. ONE implementation for assemble and
+/// acceptance.
+pub fn vouches_root_of_body(b: &BodyV03, height: u64) -> Result<[u8; 32], String> {
+    let mut leaves: Vec<(Vec<u8>, [u8; 32])> = b
+        .vouches
+        .iter()
+        .map(|e| Ok((e.signer().to_vec(), vouch_entry_leaf_id(e)?)))
+        .collect::<Result<_, String>>()?;
+    if stake_gate_credit_active_at(height) {
+        for e in &b.service_vouches {
+            leaves.push((addr_bytes_of_pk(&e.pk).to_vec(), service_vouch_leaf_id(e)?));
+        }
+    }
+    leaves.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(merkle_root(&leaves.iter().map(|e| e.1).collect::<Vec<_>>()))
+}
+
+/// Structural + cryptographic checks of the credit face (doc 39 §6.2, ONE
+/// implementation for assemble and acceptance; cheap — signature work only,
+/// no forwards). The sig is the CONSUMED VERDICT'S OWN: verified under the
+/// riding pk over the FROZEN `DOM_VR_SIG_V1` preimage rebuilt from THIS
+/// block's own header (endpoint_addr = `addr_bytes_of_pk(pk)`,
+/// height/seed/nonce/miner/toks/logits/pow/prompt_sha from the unit,
+/// ok=true, extras as carried) — fully self-contained chain data, zero
+/// node-local state; a verdict cannot be transplanted onto another block.
+pub fn check_service_vouches(
+    header: &HeaderV03,
+    service: &[ServiceVouchV03],
+    credit_active: bool,
+) -> Result<(), String> {
+    if !credit_active && !service.is_empty() {
+        return Err("service vouches are fail-closed until the credit gate activates".into());
+    }
+    if service.len() > MAX_SERVICE_VOUCHES {
+        return Err(format!(
+            "service vouches {} exceed MAX_SERVICE_VOUCHES={}",
+            service.len(),
+            MAX_SERVICE_VOUCHES
+        ));
+    }
+    if header.unit.toks.len() != 4 {
+        return Err(format!(
+            "block unit carries {} toks; the verdict preimage binds exactly 4",
+            header.unit.toks.len()
+        ));
+    }
+    let logits_hex = hexs(&header.unit.logits_digest);
+    let pow_hex = hexs(&header.unit.pow_digest);
+    let prompt_hex = hexs(&header.unit.prompt_sha);
+    let mut seen_keys = std::collections::HashSet::new();
+    let mut seen_addrs = std::collections::HashSet::new();
+    for e in service {
+        if e.pk.len() != keys::PK_LEN {
+            return Err(format!(
+                "service vouch pk {} bytes, != {}",
+                e.pk.len(),
+                keys::PK_LEN
+            ));
+        }
+        if e.sig.len() != keys::SIG_LEN {
+            return Err(format!(
+                "service vouch sig {} bytes, != {}",
+                e.sig.len(),
+                keys::SIG_LEN
+            ));
+        }
+        if e.extras.len() > SERVICE_VOUCH_MAX_EXTRAS {
+            return Err(format!(
+                "service vouch carries {} extra answers, cap {SERVICE_VOUCH_MAX_EXTRAS}",
+                e.extras.len()
+            ));
+        }
+        if !seen_keys.insert(e.pk.clone()) {
+            return Err("duplicate service vouch key (fail-closed)".into());
+        }
+        let addr = addr_bytes_of_pk(&e.pk);
+        if addr[0] != 0x01 {
+            return Err("service vouch address ver byte != 0x01 (fail-closed)".into());
+        }
+        if !seen_addrs.insert(addr) {
+            return Err("duplicate service vouch address (dedup by address)".into());
+        }
+        if e.answer_digest != header.unit.logits_digest {
+            return Err(
+                "service vouch answer_digest != the block's own unit logits digest".into(),
+            );
+        }
+        let f = keys::VrSignFields {
+            seed: &header.unit.seed,
+            nonce: header.unit.nonce,
+            height: header.height,
+            miner: &header.miner,
+            ok: true,
+            toks: &header.unit.toks,
+            logits_digest_hex: &logits_hex,
+            pow_digest_hex: &pow_hex,
+            prompt_sha_hex: &prompt_hex,
+            extra: &e.extras,
+        };
+        if !keys::vr_sig_verify(&e.pk, &f, &e.sig) {
+            return Err(
+                "service vouch signature does not verify under the riding pk against this block's own unit (ok=true)"
+                    .into(),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Vouch signature message: varint(chain_id) || DOMAIN_VOUCH || signer(33B) ||
@@ -2625,7 +3012,13 @@ fn encode_body(w: &mut Writer, b: &BodyV03, height: u64) -> Result<(), String> {
     // refuses a REF face at a non-batch height (fail-closed), so a
     // pre-batch encode is judgment-for-judgment the legacy path.
     let batch_active = vouch_batch_active_at(height);
-    encode_vouch_segment_on(w, &b.vouches, batch_active)
+    encode_vouch_segment_on(w, &b.vouches, batch_active)?;
+    // Height-gated SERVICE segment (doc 39 §6): absent below the credit
+    // gate (zero bytes — byte-identical), count + entries at-gate. No
+    // header count — the segment owns its 1-byte count; the header layout
+    // is untouched.
+    let credit_active = stake_gate_credit_active_at(height);
+    encode_service_segment_on(w, &b.service_vouches, credit_active)
 }
 
 fn decode_body(r: &mut Reader, hdr_counts: (u32, u32, u32), height: u64) -> Result<BodyV03, String> {
@@ -2662,10 +3055,13 @@ fn decode_body(r: &mut Reader, hdr_counts: (u32, u32, u32), height: u64) -> Resu
     // into a signature face).
     let batch_active = vouch_batch_active_at(height);
     let vouches = decode_vouch_segment_on(r, vouches_count, batch_active)?;
+    let credit_active = stake_gate_credit_active_at(height);
+    let service_vouches = decode_service_segment_on(r, credit_active)?;
     Ok(BodyV03 {
         txs,
         seals,
         vouches,
+        service_vouches,
     })
 }
 
@@ -2873,6 +3269,13 @@ pub fn assemble_block_with_vouch_verdict(
             MAX_VOUCHES
         ));
     }
+    if body.service_vouches.len() > MAX_SERVICE_VOUCHES {
+        return Err(format!(
+            "service vouches {} exceed MAX_SERVICE_VOUCHES={}",
+            body.service_vouches.len(),
+            MAX_SERVICE_VOUCHES
+        ));
+    }
     // duplicate tx_id rejection (debt ⑩, SPEC-14)
     let mut seen_ids = std::collections::HashSet::new();
     for t in &body.txs {
@@ -2889,6 +3292,9 @@ pub fn assemble_block_with_vouch_verdict(
     }
     if !vouch_active && !body.vouches.is_empty() {
         return Err("vouches are fail-closed to zero until the Forks table activates them".into());
+    }
+    if !stake_gate_credit_active_at(p.height) && !body.service_vouches.is_empty() {
+        return Err("service vouches are fail-closed until the credit gate activates".into());
     }
     let tx_ids: Vec<[u8; 32]> = body
         .txs
@@ -2908,7 +3314,7 @@ pub fn assemble_block_with_vouch_verdict(
     // vouch_id = sha256(face) (the pre-batch root, byte-identical), REF
     // faces hash the 0x02-domain leaf — the body carries the dual-form
     // entries directly, so the root math is the same one call everywhere.
-    let vouches_root = vouches_root_of_entries(&body.vouches)?;
+    let vouches_root = vouches_root_of_body(body, p.height)?;
     let header = HeaderV03 {
         height: p.height,
         prev: p.prev,
@@ -2933,10 +3339,20 @@ pub fn assemble_block_with_vouch_verdict(
         base_fee: p.base_fee,
         fee_burned: p.fee_burned,
     };
-    Ok(BlockV03 {
+    let block = BlockV03 {
         header,
         body: body.clone(),
-    })
+    };
+    // The credit face is checked HERE, on the assembled block: the verdict
+    // preimage rebuilds from the header's own unit fields, so the check is
+    // meaningful only once the header exists (ONE implementation with
+    // acceptance — see check_service_vouches).
+    check_service_vouches(
+        &block.header,
+        &block.body.service_vouches,
+        stake_gate_credit_active_at(p.height),
+    )?;
+    Ok(block)
 }
 
 // ---------------- ts rule + state-root flag rule (KAT-backed) ----------------
@@ -3418,7 +3834,7 @@ mod tests {
     }
 
     fn sample_body() -> BodyV03 {
-        BodyV03 {
+        BodyV03 { service_vouches: vec![],
             txs: vec![],
             seals: vec![],
             vouches: vec![],
@@ -5787,7 +6203,7 @@ mod tests {
             base_fee: 0,
             fee_burned: 0,
         };
-        let empty = BodyV03 {
+        let empty = BodyV03 { service_vouches: vec![],
             txs: vec![],
             seals: vec![],
             vouches: vec![],
@@ -5816,7 +6232,7 @@ mod tests {
             sig: vec![],
         };
         sign_vouch(&sk, &pk, &mut vv).expect("vouch sign");
-        let carrying = BodyV03 {
+        let carrying = BodyV03 { service_vouches: vec![],
             txs: vec![],
             seals: vec![],
             vouches: vec![VouchEntryV03::Full(vv)],
@@ -6957,7 +7373,7 @@ mod vouch_batch_tests {
             base_fee: 0,
             fee_burned: 0,
         };
-        let body = BodyV03 {
+        let body = BodyV03 { service_vouches: vec![],
             txs: vec![],
             seals: vec![],
             vouches: vec![VouchEntryV03::Full(v1.clone()), VouchEntryV03::Full(v2.clone())],
@@ -6997,7 +7413,7 @@ mod vouch_batch_tests {
             base_fee: 0,
             fee_burned: 0,
         };
-        let body = BodyV03 {
+        let body = BodyV03 { service_vouches: vec![],
             txs: vec![],
             seals: vec![],
             vouches: vec![VouchEntryV03::Full(v)],
@@ -7892,5 +8308,115 @@ mod htlc_wire_tests {
         let mut b = tx_body_bytes(&refund_tx()).unwrap();
         b[0] = 10;
         assert!(decode_tx_v03(&wire_of(&b)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod service_vouch_wire_tests {
+    //! Fired-world wire pins for the credit face (doc 39 §6): the segment
+    //! codec takes the gate as a parameter (the shipped `None` keeps the
+    //! at-gate dispatch unreachable until the pin — same seam the batch
+    //! face shipped), so these run the at-gate path today.
+    use super::*;
+    use crate::keys;
+
+    fn h32(tag: u8) -> [u8; 32] {
+        [tag; 32]
+    }
+
+    /// A length-legal entry with a real signature (verification is the
+    /// external suite's job; the codec only pins arithmetic).
+    fn entry_with(extras: Vec<([u8; 32], [u8; 32])>) -> ServiceVouchV03 {
+        let (_sk, pk) = keys::keypair_from_seed(&h32(11));
+        let miner = [9u8; 33];
+        let seed = h32(2);
+        let toks = [0i64; 4];
+        // the frozen preimage decodes these as 64-hex — real digests, not
+        // placeholders
+        let ld = hexs(&h32(2));
+        let pd = hexs(&h32(3));
+        let ps = hexs(&h32(4));
+        let f = keys::VrSignFields {
+            seed: &seed,
+            nonce: 0,
+            height: 1,
+            miner: &miner,
+            ok: true,
+            toks: &toks,
+            logits_digest_hex: &ld,
+            pow_digest_hex: &pd,
+            prompt_sha_hex: &ps,
+            extra: &extras,
+        };
+        let sig = keys::vr_sig_sign(&_sk, &f).expect("signs");
+        ServiceVouchV03 {
+            pk: pk,
+            answer_digest: h32(4),
+            extras,
+            sig,
+        }
+    }
+
+    #[test]
+    fn service_segment_round_trips_and_fail_closes_below_gate() {
+        let e = entry_with(vec![(h32(1), h32(2))]);
+        let mut w = Writer::new();
+        encode_service_segment_on(&mut w, &[e.clone()], true).expect("at-gate encode");
+        let mut r = Reader::new(&w.out);
+        let out = decode_service_segment_on(&mut r, true).expect("at-gate decode");
+        r.done().expect("no trailing bytes");
+        assert_eq!(out, vec![e.clone()]);
+        // below-gate: empty encodes to ZERO bytes; entries are a loud bug
+        let mut w2 = Writer::new();
+        encode_service_segment_on(&mut w2, &[], false).expect("empty below-gate");
+        assert!(w2.out.is_empty());
+        let mut w3 = Writer::new();
+        assert!(encode_service_segment_on(&mut w3, &[e], false).is_err());
+    }
+
+    #[test]
+    fn service_segment_refuses_over_cap_and_arithmetic_drift() {
+        // count cap at encode: MAX+1 entries refuse
+        let entries: Vec<ServiceVouchV03> = (0..=MAX_SERVICE_VOUCHES)
+            .map(|_| entry_with(vec![]))
+            .collect();
+        let mut w = Writer::new();
+        assert!(encode_service_segment_on(&mut w, &entries, true).is_err());
+        // count cap at decode: a count byte over the cap refuses upfront
+        let mut r = Reader::new(&[MAX_SERVICE_VOUCHES as u8 + 1]);
+        assert!(decode_service_segment_on(&mut r, true).is_err());
+        // arithmetic drift: a one-bit face-length flip inside the legal
+        // range breaks the exact face arithmetic and refuses
+        let e = entry_with(vec![(h32(1), h32(2))]);
+        let mut w2 = Writer::new();
+        encode_service_segment_on(&mut w2, &[e], true).expect("encode");
+        w2.out[2] ^= 0x01; // [0]=count, [1..3]=varint face length (7316)
+        let mut r2 = Reader::new(&w2.out);
+        assert!(decode_service_segment_on(&mut r2, true).is_err());
+    }
+
+    #[test]
+    fn vouches_root_below_gate_is_entries_only_and_the_leaf_composes() {
+        let e = entry_with(vec![]);
+        let body = BodyV03 {
+            txs: vec![],
+            seals: vec![],
+            vouches: vec![],
+            service_vouches: vec![e.clone()],
+        };
+        // below-gate (the shipped gate): the fold is entries-only, so a
+        // service-bearing body roots exactly like an empty one
+        assert_eq!(
+            vouches_root_of_body(&body, 100).expect("root"),
+            vouches_root_of_entries(&[]).expect("entries root")
+        );
+        // at-gate composition: the 0x03 leaf is a plain merkle member —
+        // the branch itself runs at the pin (the shipped gate is None)
+        let leaf = service_vouch_leaf_id(&e).expect("leaf");
+        assert_ne!(merkle_root(&[leaf]), leaf, "leaf ids are pre-domain");
+        assert_eq!(
+            service_vouch_leaf_id(&e).expect("deterministic"),
+            leaf
+        );
     }
 }

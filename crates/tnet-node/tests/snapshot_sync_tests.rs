@@ -175,7 +175,7 @@ fn assemble_from_template(tpl: &Value, ts: u64) -> String {
     };
     let mut block = assemble_block(
         &params,
-        &BodyV03 {
+        &BodyV03 { service_vouches: vec![],
             txs: vec![],
             seals: vec![],
             vouches: vec![],
@@ -218,7 +218,7 @@ fn genesis_anchor_hex() -> String {
     // same way the node does instead of pinning a literal
     let block = tnet_core::v03::BlockV03 {
         header: genesis_header(),
-        body: BodyV03 {
+        body: BodyV03 { service_vouches: vec![],
             txs: vec![],
             seals: vec![],
             vouches: vec![],
@@ -947,7 +947,7 @@ fn synthetic_anchor(height: u64, root: [u8; 32]) -> Value {
     };
     let mut block = assemble_block(
         &params,
-        &BodyV03 {
+        &BodyV03 { service_vouches: vec![],
             txs: vec![],
             seals: vec![],
             vouches: vec![],

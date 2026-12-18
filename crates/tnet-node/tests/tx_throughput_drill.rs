@@ -411,7 +411,7 @@ fn mine_pooled_block(
     };
     let mut block = assemble_block(
         &params,
-        &BodyV03 {
+        &BodyV03 { service_vouches: vec![],
             txs: body_txs,
             seals,
             vouches: vec![],
@@ -836,7 +836,7 @@ fn cost_only_counts() {
                 base_fee: 0,
                 fee_burned: 0,
             },
-            &BodyV03 {
+            &BodyV03 { service_vouches: vec![],
                 txs: txs.clone(),
                 seals: vec![],
                 vouches: vec![],

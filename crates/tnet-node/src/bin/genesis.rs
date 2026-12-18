@@ -301,7 +301,7 @@ use tnet_core::v03::{
     encode_tx_v03, genesis_anchor, merkle_root, pow_seed_v03, seal_id_v03, tx_id_v03,
     tx_root_of_body, tx_weight, validate_seal, validate_state_root_rule, validate_ts_v03,
     vouch_entry_face_bytes, vouch_target_bits_at, vouch_window_at,
-    vouches_root_of_entries,
+    check_service_vouches, stake_gate_credit_active_at, vouches_root_of_body,
     decode_vouch_v03, expected_base_fee, AssembleParams, BlockV03, HeaderV03, BodyV03,
     SealCtx, SealRelease, VouchClaimRecordV03, VouchClaimTableV03, VouchEntryV03,
     VouchFirstSightingV03,
@@ -374,7 +374,26 @@ const GOSSIP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// timeout turns a stalled fan into a failed write, which the broadcast
 /// retain-loop prunes, instead of an indefinite weld.
 const FAN_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Handshake read deadline: how long a node waits for the peer's Hello
+/// after sending its own. Intentionally short — a peer that cannot finish
+/// a Hello inside this window is exactly the slow peer the chaos contract
+/// refuses to let drag the authority (fail-closed disconnect, never a
+/// stuck accept slot). Drill fixtures that cross a delaying proxy may
+/// raise it via TN_HANDSHAKE_TIMEOUT_SECS; anything unparsable or
+/// non-positive falls back to the 10s default.
+fn handshake_timeout() -> Duration {
+    const DEFAULT_SECS: u64 = 10;
+    match std::env::var("TN_HANDSHAKE_TIMEOUT_SECS") {
+        Ok(raw) => raw
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&s| s > 0)
+            .map(Duration::from_secs)
+            .unwrap_or_else(|| Duration::from_secs(DEFAULT_SECS)),
+        Err(_) => Duration::from_secs(DEFAULT_SECS),
+    }
+}
 const MAX_CONNECTIONS: usize = 16;
 /// Max blocks carried in one BLKS answer.
 const SYNC_WINDOW: u64 = 64;
@@ -3340,7 +3359,7 @@ fn replay_row(
         &block.body.txs,
         block.header.base_fee,
         &releases,
-        &tnet_core::state_v03::BlockDuty {
+        &tnet_core::state_v03::BlockDuty { served: &[],
             prev_hash: block.header.prev,
             vouches: &duty_pairs,
         },
@@ -3738,11 +3757,22 @@ fn accept_phase1_with_batch_poison(
     // ONE leaf-id helper for assemble and acceptance: FULL faces keep
     // vouch_id = sha256(face) (the pre-batch root, byte-identical), REF
     // faces hash the 0x02-domain leaf — the body carries the dual-form
-    // entries directly, so this is the same one call assemble makes.
-    let vouches_root = vouches_root_of_entries(&b.body.vouches)?;
+    // entries directly, so this is the same one call assemble makes. The
+    // SERVICE entries fold into the same root at a credit-active height
+    // (0x03-domain leaves, addr-key sort space); below the credit gate an
+    // empty service list folds nothing and the root is bit-identical.
+    let vouches_root = vouches_root_of_body(&b.body, b.header.height)?;
     if vouches_root != b.header.vouches_root {
         return Err("vouches_root mismatch (body vs header)".into());
     }
+    // The credit face's structural + verdict-signature checks (ONE
+    // implementation with assemble; fully self-contained chain data — the
+    // verdict preimage rebuilds from THIS block's own header, ok=true).
+    check_service_vouches(
+        &b.header,
+        &b.body.service_vouches,
+        stake_gate_credit_active_at(b.header.height),
+    )?;
     if b.body.seals.len() as u32 != b.header.seals_count
         || b.body.vouches.len() as u32 != b.header.vouches_count
     {
@@ -4344,7 +4374,7 @@ fn state_transition(
         &b.body.txs,
         b.header.base_fee,
         releases,
-        &tnet_core::state_v03::BlockDuty {
+        &tnet_core::state_v03::BlockDuty { served: &[],
             prev_hash: b.header.prev,
             vouches: vouch_pairs,
         },
@@ -6783,7 +6813,7 @@ fn gossip_handshake(
         MSG_HELLO,
         &hello_encode(CHAIN_ID_TESTNET, PROTOCOL_VERSION, my_role),
     )?;
-    let _ = io.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+    let _ = io.set_read_timeout(Some(handshake_timeout()));
     let mut r = BufReader::new(io);
     let (mtype, payload) =
         recv_frame(&mut r)?.ok_or_else(|| "hello handshake timed out".to_string())?;
@@ -7283,7 +7313,7 @@ fn template_transition(
     };
     let draft = assemble_block(
         &params,
-        &BodyV03 {
+        &BodyV03 { service_vouches: vec![],
             txs: txs.to_vec(),
             seals: seals.to_vec(),
             vouches: vouches.to_vec(),
@@ -10884,7 +10914,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                         let hdr = &r.header;
                                         let carrier = tnet_core::v03::BlockV03 {
                                             header: hdr.clone(),
-                                            body: tnet_core::v03::BodyV03 {
+                                            body: tnet_core::v03::BodyV03 { service_vouches: vec![],
                                                 txs: vec![],
                                                 seals: vec![],
                                                 vouches: vec![],
@@ -11209,7 +11239,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                         let hdr = &r.header;
                                         let carrier = tnet_core::v03::BlockV03 {
                                             header: hdr.clone(),
-                                            body: tnet_core::v03::BodyV03 {
+                                            body: tnet_core::v03::BodyV03 { service_vouches: vec![],
                                                 txs: vec![],
                                                 seals: vec![],
                                                 vouches: vec![],
@@ -13164,7 +13194,7 @@ mod s2_wal_tests {
         };
         let mut blk = assemble_block(
             &params,
-            &BodyV03 {
+            &BodyV03 { service_vouches: vec![],
                 txs,
                 seals,
                 vouches: vec![],
@@ -14149,7 +14179,7 @@ mod n1_unit_binding_tests {
                 base_fee: 0,
                 fee_burned: 0,
             },
-            &BodyV03 {
+            &BodyV03 { service_vouches: vec![],
                 txs: vec![],
                 seals: vec![],
                 vouches: vec![],
@@ -14346,7 +14376,7 @@ mod n1_unit_binding_tests {
                 base_fee: 0,
                 fee_burned: 0,
             },
-            &BodyV03 {
+            &BodyV03 { service_vouches: vec![],
                 txs: vec![],
                 seals: vec![],
                 vouches: vec![],
@@ -14540,7 +14570,7 @@ mod binding_fleet_tests {
                 base_fee: fleet::drill_block_base_fee(1),
                 fee_burned: 0,
             },
-            &BodyV03 {
+            &BodyV03 { service_vouches: vec![],
                 txs: vec![],
                 seals: vec![],
                 vouches: vec![],
@@ -15798,7 +15828,7 @@ mod fee_schedule_tests {
         };
         let mut blk = assemble_block(
             &params,
-            &BodyV03 {
+            &BodyV03 { service_vouches: vec![],
                 txs: txs.to_vec(),
                 seals: vec![],
                 vouches: vec![],
@@ -15952,7 +15982,7 @@ mod mempool_fee_floor_tests {
         };
         let mut blk = assemble_block(
             &params,
-            &BodyV03 {
+            &BodyV03 { service_vouches: vec![],
                 txs: vec![],
                 seals: vec![],
                 vouches: vec![],
@@ -16450,7 +16480,7 @@ mod block_index_tests {
             };
             let mut blk = assemble_block(
                 &params,
-                &BodyV03 {
+                &BodyV03 { service_vouches: vec![],
                     txs: vec![],
                     seals: vec![],
                     vouches: vec![],
@@ -16809,7 +16839,7 @@ mod vouch_acceptance_tests {
             };
             let mut blk = assemble_block(
                 &params,
-                &BodyV03 {
+                &BodyV03 { service_vouches: vec![],
                     txs: vec![],
                     seals: vec![],
                     vouches: vec![],
@@ -16858,7 +16888,7 @@ mod vouch_acceptance_tests {
         vouches: Vec<VouchV03>,
         vouch_active: bool,
     ) -> BlockV03 {
-        let body = BodyV03 {
+        let body = BodyV03 { service_vouches: vec![],
             txs: vec![],
             seals: vec![],
             vouches: vouches.into_iter().map(VouchEntryV03::Full).collect(),
@@ -16987,7 +17017,7 @@ mod vouch_acceptance_tests {
         let v = signed_vouch(&sk, &pk, hashes[1]);
         c.state.pubkeys.insert(v.signer, pk);
         // production assemble: tnet-core's gate text
-        let body = BodyV03 {
+        let body = BodyV03 { service_vouches: vec![],
             txs: vec![],
             seals: vec![],
             vouches: vec![VouchEntryV03::Full(v.clone())],
@@ -17106,7 +17136,7 @@ mod vouch_participation_tests {
         };
         assemble_block_with_vouch_verdict(
             &params,
-            &BodyV03 {
+            &BodyV03 { service_vouches: vec![],
                 txs: vec![],
                 seals: vec![],
                 vouches: vouches.into_iter().map(VouchEntryV03::Full).collect(),
@@ -17453,7 +17483,7 @@ mod batch_vouch_acceptance_tests {
             base_fee: expected_base_fee(h, prev_base, prev_weight),
             fee_burned: 0,
         };
-        let body = BodyV03 {
+        let body = BodyV03 { service_vouches: vec![],
             txs: vec![],
             seals: vec![],
             vouches: entries,
@@ -18196,7 +18226,7 @@ mod batch_vouch_acceptance_tests {
             };
             let mut blk = assemble_block(
                 &params,
-                &BodyV03 {
+                &BodyV03 { service_vouches: vec![],
                     txs: vec![],
                     seals: vec![],
                     vouches: vec![],
@@ -18273,7 +18303,7 @@ mod gov_tx_tests {
             };
             let mut blk = assemble_block(
                 &params,
-                &BodyV03 {
+                &BodyV03 { service_vouches: vec![],
                     txs: vec![],
                     seals: vec![],
                     vouches: vec![],
@@ -18316,7 +18346,7 @@ mod gov_tx_tests {
     fn assemble_with_txs(c: &Chain, txs: Vec<TxV03>) -> BlockV03 {
         let mut blk = assemble_block(
             &params_for_carrying(c),
-            &BodyV03 {
+            &BodyV03 { service_vouches: vec![],
                 txs,
                 seals: vec![],
                 vouches: vec![],
@@ -18668,7 +18698,7 @@ mod vldg_ledger_tests {
         };
         let mut block = assemble_block(
             &params,
-            &BodyV03 {
+            &BodyV03 { service_vouches: vec![],
                 txs: vec![],
                 seals: vec![],
                 vouches: vec![],
@@ -18879,7 +18909,7 @@ mod vldg_tail_window_tests {
         };
         let mut blk = assemble_block(
             &params,
-            &BodyV03 {
+            &BodyV03 { service_vouches: vec![],
                 txs: vec![],
                 seals: vec![],
                 vouches: vec![],
@@ -19052,7 +19082,7 @@ mod pruned_node_tests {
                         base_fee: base,
                         fee_burned: 0,
                     },
-                    &BodyV03 {
+                    &BodyV03 { service_vouches: vec![],
                         txs: vec![],
                         seals: vec![],
                         vouches: vec![],
@@ -19779,7 +19809,7 @@ mod pruned_node_tests {
                         base_fee: base,
                         fee_burned: 0,
                     },
-                    &BodyV03 {
+                    &BodyV03 { service_vouches: vec![],
                         txs: vec![],
                         seals: vec![],
                         vouches: vec![],
@@ -20026,7 +20056,7 @@ mod pruned_node_tests {
                             base_fee: base,
                             fee_burned: 0,
                         },
-                        &BodyV03 {
+                        &BodyV03 { service_vouches: vec![],
                             txs: vec![],
                             seals,
                             vouches: vec![],
@@ -20233,7 +20263,7 @@ mod pruned_node_tests {
                         base_fee: base,
                         fee_burned: burned,
                     },
-                    &BodyV03 {
+                    &BodyV03 { service_vouches: vec![],
                         txs,
                         seals,
                         vouches: vec![],
@@ -20419,7 +20449,7 @@ mod pack_report_tests {
                 base_fee: 0,
                 fee_burned: 0,
             },
-            &BodyV03 { txs: vec![], seals: vec![], vouches: vec![] },
+            &BodyV03 { service_vouches: vec![], txs: vec![], seals: vec![], vouches: vec![] },
         )
         .expect("assemble block");
         blk.header.miner = miner_addr;
@@ -20722,7 +20752,7 @@ mod verify_committee_sig_tests {
                 base_fee: 0,
                 fee_burned: 0,
             },
-            &BodyV03 { txs: vec![], seals: vec![], vouches: vec![] },
+            &BodyV03 { service_vouches: vec![], txs: vec![], seals: vec![], vouches: vec![] },
         )
         .expect("assemble block");
         blk.header.miner = miner_addr;

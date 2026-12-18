@@ -283,7 +283,7 @@ fn build_block(
         base_fee: common::drill_block_base_fee(height),
         fee_burned: common::drill_fee_burned(height, &txs),
     };
-    let body = BodyV03 {
+    let body = BodyV03 { service_vouches: vec![],
         txs,
         seals,
         vouches: Vec::new(),

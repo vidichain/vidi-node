@@ -224,7 +224,7 @@ fn build_empty_face(height: u64, prev_hex: &str, ts: u64, miner: [u8; 33]) -> (S
         base_fee: common::drill_block_base_fee(height),
         fee_burned: 0,
     };
-    let body = BodyV03 {
+    let body = BodyV03 { service_vouches: vec![],
         txs: Vec::new(),
         seals: Vec::new(),
         vouches: Vec::new(),

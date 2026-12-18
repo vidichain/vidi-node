@@ -179,7 +179,7 @@ fn mine_with_seals(
     };
     let mut block = assemble_block(
         &params,
-        &BodyV03 {
+        &BodyV03 { service_vouches: vec![],
             txs: vec![],
             seals,
             vouches: vec![],
@@ -320,7 +320,7 @@ fn cross_block_double_seal_is_logged_counted_and_restart_consistent() {
         };
         let mut block = assemble_block(
             &params,
-            &BodyV03 {
+            &BodyV03 { service_vouches: vec![],
                 txs: vec![],
                 seals: vec![conflicting],
                 vouches: vec![],

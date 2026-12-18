@@ -314,7 +314,7 @@ fn hex32_miner(s: &str) -> [u8; 33] {
 fn genesis_anchor_hex() -> String {
     let block = tnet_core::v03::BlockV03 {
         header: genesis_header(),
-        body: BodyV03 {
+        body: BodyV03 { service_vouches: vec![],
             txs: vec![],
             seals: vec![],
             vouches: vec![],
@@ -344,7 +344,7 @@ fn build_block(height: u64, prev: [u8; 32], ts: u64) -> ([u8; 32], Vec<u8>) {
         base_fee: common::drill_block_base_fee(height),
         fee_burned: 0,
     };
-    let mut block = assemble_block(&params, &BodyV03 {
+    let mut block = assemble_block(&params, &BodyV03 { service_vouches: vec![],
         txs: vec![],
         seals: vec![],
         vouches: vec![],
@@ -493,7 +493,7 @@ fn assemble_from_template(tpl: &Value, ts: u64) -> String {
     };
     let mut block = assemble_block(
         &params,
-        &BodyV03 {
+        &BodyV03 { service_vouches: vec![],
             txs: vec![],
             seals: vec![],
             vouches: vec![],

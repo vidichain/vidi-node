@@ -230,7 +230,7 @@ fn assemble_from_template(tpl: &Value, ts: u64) -> String {
     };
     let mut block = assemble_block(
         &params,
-        &BodyV03 {
+        &BodyV03 { service_vouches: vec![],
             txs: vec![],
             seals: vec![],
             vouches: vec![],
@@ -262,7 +262,7 @@ fn submit_hit_ok(addr: &str, face: &str, height: u64) -> [u8; 32] {
 fn genesis_anchor_hex() -> String {
     let block = tnet_core::v03::BlockV03 {
         header: genesis_header(),
-        body: BodyV03 {
+        body: BodyV03 { service_vouches: vec![],
             txs: vec![],
             seals: vec![],
             vouches: vec![],

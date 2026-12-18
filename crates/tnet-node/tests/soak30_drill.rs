@@ -268,7 +268,7 @@ fn mine_one(
     };
     let mut block = assemble_block(
         &params,
-        &BodyV03 {
+        &BodyV03 { service_vouches: vec![],
             txs: body_txs,
             seals,
             vouches: vec![],
@@ -478,7 +478,7 @@ fn soak(role_rotation: u32) {
         };
         let mut block = assemble_block(
             &params,
-            &BodyV03 {
+            &BodyV03 { service_vouches: vec![],
                 txs: vec![],
                 seals: vec![],
                 vouches: vec![],
@@ -532,7 +532,7 @@ fn soak(role_rotation: u32) {
     };
     let mut block = assemble_block(
         &params,
-        &BodyV03 {
+        &BodyV03 { service_vouches: vec![],
             txs: vec![],
             seals: vec![],
             vouches: vec![],

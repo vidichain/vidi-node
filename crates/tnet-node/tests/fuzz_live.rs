@@ -437,7 +437,7 @@ fn build_hit_block(
         base_fee: common::drill_block_base_fee(height),
         fee_burned: 0,
     };
-    let body = BodyV03 { txs: Vec::new(), seals: Vec::new(), vouches: Vec::new() };
+    let body = BodyV03 { service_vouches: vec![], txs: Vec::new(), seals: Vec::new(), vouches: Vec::new() };
     let mut block =
         assemble_block(&params, &body).unwrap_or_else(|e| panic!("assemble h{height}: {e}"));
     block.header.unit.seed = pow_seed_v03(&block.header, block.header.unit.nonce)
@@ -874,7 +874,7 @@ fn assemble_from_template(tpl: &Value, ts: u64) -> String {
     };
     let mut block = assemble_block(
         &params,
-        &BodyV03 { txs: vec![], seals: vec![], vouches: vec![] },
+        &BodyV03 { service_vouches: vec![], txs: vec![], seals: vec![], vouches: vec![] },
     )
     .unwrap_or_else(|e| panic!("assemble template block h{height}: {e}"));
     block.header.unit.seed =

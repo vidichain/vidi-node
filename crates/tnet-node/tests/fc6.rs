@@ -532,7 +532,7 @@ fn fc6_replica_consistency_and_restart() {
             base_fee: common::drill_block_base_fee(height),
             fee_burned: 0,
         };
-        let body = BodyV03 {
+        let body = BodyV03 { service_vouches: vec![],
             txs: Vec::new(),
             seals: Vec::new(),
             vouches: Vec::new(),

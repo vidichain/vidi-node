@@ -221,7 +221,7 @@ fn build_bv_fixture() -> BvFixture {
     let mut prev = hashes[0];
     for h in 1..=149u64 {
         st.advance_block_v03(h, miner, &[], 0, &[]).expect("fixture advance");
-        let body = BodyV03 {
+        let body = BodyV03 { service_vouches: vec![],
             txs: vec![],
             seals: vec![],
             vouches: vec![],
@@ -330,7 +330,7 @@ fn build_bv_fixture() -> BvFixture {
         .expect("fixture block-150 advance");
     let sroot = state_root_v03(&proj);
 
-    let body = BodyV03 {
+    let body = BodyV03 { service_vouches: vec![],
         txs,
         seals: vec![seal],
         vouches: vec![],
@@ -550,7 +550,7 @@ fn build_sync_fixture(n: u64) -> SyncFixture {
         } else {
             None
         };
-        let body = BodyV03 {
+        let body = BodyV03 { service_vouches: vec![],
             txs,
             seals: vec![],
             vouches: vec![],

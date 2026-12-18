@@ -206,6 +206,11 @@ pub struct DutyBlock {
     pub drawn: std::collections::BTreeSet<[u8; 33]>,
     /// drawn addresses whose vouch was carried in this block's header
     pub vouched: std::collections::BTreeSet<[u8; 33]>,
+    /// drawn addresses whose service evidence this block carries (doc 39
+    /// §6.3 — service outside the roster neither helps nor hurts, same
+    /// convention as vouches). Empty at every height below the credit
+    /// gate, so below-gate leaves stay byte-identical.
+    pub served: std::collections::BTreeSet<[u8; 33]>,
 }
 
 /// The duty face a caller hands the per-block transition: the previous
@@ -222,6 +227,12 @@ pub struct DutyBlock {
 pub struct BlockDuty<'a> {
     pub prev_hash: [u8; 32],
     pub vouches: &'a [([u8; 33], u64)],
+    /// Raw service addresses this block carries (the caller maps the
+    /// body's service entries through the pure `addr_bytes_of_pk` rule;
+    /// the core intersects with the drawn roster). Ignored below the
+    /// credit gate — the pre-gate face (`NONE`) leaves them unused and
+    /// replay stays bit-identical.
+    pub served: &'a [[u8; 33]],
 }
 
 impl<'a> BlockDuty<'a> {
@@ -229,6 +240,7 @@ impl<'a> BlockDuty<'a> {
         BlockDuty {
             prev_hash: [0u8; 32],
             vouches: &[],
+            served: &[],
         }
     }
 }
@@ -432,6 +444,7 @@ fn collect_state_leaves(st: &StateV03, legacy: bool) -> Vec<[u8; 32]> {
         let key = height.to_le_bytes().to_vec();
         let mut members: std::collections::BTreeSet<[u8; 33]> = duty.drawn.clone();
         members.extend(duty.vouched.iter().copied());
+        members.extend(duty.served.iter().copied());
         for addr in members {
             let mut k = key.clone();
             k.extend_from_slice(&addr);
@@ -441,6 +454,13 @@ fn collect_state_leaves(st: &StateV03, legacy: bool) -> Vec<[u8; 32]> {
             }
             if duty.vouched.contains(&addr) {
                 flags |= 2;
+            }
+            // bit2 = served (doc 39 §6.3). Membership-gated by construction:
+            // the duty writer only fills `served` at-gate, so below-gate
+            // leaves keep their exact pre-gate bytes (empty set mints
+            // nothing new and never sets the bit).
+            if duty.served.contains(&addr) {
+                flags |= 4;
             }
             leaves.push(state_leaf(StateLeafComp::DutyLog, &k, flags));
         }
@@ -848,7 +868,10 @@ impl StateV03 {
                 coinbase_stake,
                 duty.prev_hash,
                 duty.vouches,
+                duty.served,
                 crate::v03::STAKE_GATE_ACTIVATION_HEIGHT,
+                crate::v03::STAKE_GATE_CREDIT_ACTIVATION_HEIGHT,
+                crate::v03::STAKE_GATE_PARTICIPANT_ONLY_HEIGHT,
             )?;
         } else {
             let total_locked: u64 = self.locked.values().sum();
@@ -899,10 +922,17 @@ impl StateV03 {
     /// 3. compliance: over the trailing window (the last W entries
     ///    including h): an address with drawn D > 0 must hold
     ///    vouched * NUM >= D * DEN; D == 0 passes (grace — never sampled).
+    ///    At/after the participant-only activation the grace branch
+    ///    retires: the compliant set holds real attendees only (`d > 0`
+    ///    AND the formula), the variant chosen by the rule effective at h
+    ///    and applied to the whole trailing window (Variant A). Below the
+    ///    activation the twins stay byte-identical (grace still earns).
     /// 4. split: pro-rata over the eligible AND compliant locked table;
     ///    floor leftovers and every ineligible/non-compliant slice BURN
     ///    (`paid + burned == budget`, exact conservation — the pool
-    ///    accumulator is untouched by the gate).
+    ///    accumulator is untouched by the gate). A participant-only
+    ///    removal therefore REDISTRIBUTES a grace slice to the attendees;
+    ///    the burn grows only from floor dust or an empty compliant set.
     /// 5. trim: duty_log entries below h - W + 1 leave the window and the
     ///    map (bounded state).
     fn settle_stake_share(
@@ -911,7 +941,10 @@ impl StateV03 {
         budget: u64,
         prev_hash: [u8; 32],
         carried: &[([u8; 33], u64)],
+        served: &[[u8; 33]],
         activation: Option<u64>,
+        credit_activation: Option<u64>,
+        participant_activation: Option<u64>,
     ) -> Result<(), String> {
         let min_stake = crate::v03::STAKE_GATE_MIN_STAKE;
         let window = crate::v03::STAKE_GATE_WINDOW_W;
@@ -942,11 +975,23 @@ impl StateV03 {
             &drawn,
             carried,
         );
+        // Service evidence (doc 39 §6.3): only at-gate, intersected with
+        // the drawn roster — service outside the roster neither helps nor
+        // hurts, the same convention as vouches. Below the credit gate the
+        // set stays empty, so the duty leaves keep their exact pre-gate
+        // bytes.
+        let credit_on = crate::v03::stake_gate_credit_active_from(credit_activation, h);
+        let served: std::collections::BTreeSet<[u8; 33]> = if credit_on {
+            served.iter().copied().filter(|a| drawn.contains(a)).collect()
+        } else {
+            std::collections::BTreeSet::new()
+        };
         self.duty_log.insert(
             h,
             DutyBlock {
                 drawn: drawn.clone(),
                 vouched,
+                served,
             },
         );
         // 3+4) compliance over the trailing window INCLUDING h, then the
@@ -955,12 +1000,17 @@ impl StateV03 {
         // the caller's own gate.
         let gate_on = crate::v03::stake_gate_active_from(activation, h);
         debug_assert!(gate_on);
+        // Participant-only variant (doc 34z): the rule effective AT h
+        // selects the predicate shape for the WHOLE trailing window
+        // (Variant A — duty_log stays pure facts, replay deterministic).
+        let participant_only =
+            crate::v03::stake_gate_participant_only_active_from(participant_activation, h);
         let mut paid = 0u64;
         {
             let compliant: std::collections::BTreeSet<[u8; 33]> = eligible
                 .iter()
                 .filter(|(addr, _)| {
-                    let (mut d, mut v) = (0u64, 0u64);
+                    let (mut d, mut v, mut s) = (0u64, 0u64, 0u64);
                     for (_, duty) in self
                         .duty_log
                         .range(h.saturating_sub(window - 1)..=h)
@@ -970,11 +1020,37 @@ impl StateV03 {
                             if duty.vouched.contains(addr) {
                                 v += 1;
                             }
+                            // Membership-gated by construction: the duty
+                            // writer only fills `served` at-gate, so
+                            // counting it here is unconditionally
+                            // deterministic on every replay.
+                            if duty.served.contains(addr) {
+                                s += 1;
+                            }
                         }
                     }
-                    // D == 0: never sampled in the window — grace, earns.
-                    // D > 0: at least DEN of every NUM drawn duties met.
-                    d == 0 || v * crate::v03::STAKE_GATE_NUM >= d * crate::v03::STAKE_GATE_DEN_QUAL
+                    // D == 0: never sampled in the window — grace, earns
+                    // below the participant-only gate. D > 0: at least DEN
+                    // of every NUM drawn duties met — the numerator gains
+                    // served alongside vouched (doc 39 §6.3); the integer
+                    // shape is otherwise untouched.
+                    //
+                    // Two-branch shape, NOT a composite: `(!p && d == 0) ||
+                    // formula` would be vacuously true at d == 0 through the
+                    // formula clause and the grace branch would silently
+                    // survive its own retirement. Two branches make the
+                    // participant-only face total: no `d == 0` member can
+                    // pass it.
+                    let pass = if participant_only {
+                        d > 0
+                            && (v + s) * crate::v03::STAKE_GATE_NUM
+                                >= d * crate::v03::STAKE_GATE_DEN_QUAL
+                    } else {
+                        d == 0
+                            || (v + s) * crate::v03::STAKE_GATE_NUM
+                                >= d * crate::v03::STAKE_GATE_DEN_QUAL
+                    };
+                    pass
                 })
                 .map(|(addr, _)| *addr)
                 .collect();
@@ -4642,7 +4718,7 @@ mod gov_lifecycle_tests {
             txs,
             base_fee,
             &[],
-            &BlockDuty { prev_hash: prev, vouches: &pairs },
+            &BlockDuty { served: &[], prev_hash: prev, vouches: &pairs },
         )
     }
 
@@ -5404,7 +5480,7 @@ mod stake_gate_tests {
 
     fn settle(st: &mut StateV03, h: u64, signers: &[[u8; 33]]) {
         let pairs: Vec<([u8; 33], u64)> = signers.iter().map(|a| (*a, h - 1)).collect();
-        st.settle_stake_share(h, BUDGET, h32(1), &pairs, Some(A))
+        st.settle_stake_share(h, BUDGET, h32(1), &pairs, &[], Some(A), None, None)
             .unwrap();
     }
 
@@ -5484,11 +5560,12 @@ mod stake_gate_tests {
         assert!(duty_vouched_set(h, k, &drawn, &[(addr(9), h - 1)]).is_empty());
     }
 
-    /// The shipped-None replay bit-identity under the pairs interface: with
-    /// the activation gate at its shipped `None`, a duty face carrying
-    /// (signer, anchor) pairs must leave the state bit-identical to the
-    /// legacy wrapper that never saw it — the duty branch is dead at every
-    /// height, the pairs are never consumed, and no duty_log leaf exists.
+    /// The below-pin replay bit-identity under the pairs interface: at a
+    /// height far below the pinned activation (7 vs 501), a duty face
+    /// carrying (signer, anchor) pairs must leave the state bit-identical
+    /// to the legacy wrapper that never saw it — the duty branch is dead
+    /// below the pin, the pairs are never consumed, and no duty_log leaf
+    /// exists.
     /// This pins the struct-shape change itself (the old pin proved the
     /// branch dead; this one proves the new interface did not wake it).
     #[test]
@@ -5502,7 +5579,7 @@ mod stake_gate_tests {
             &[],
             0,
             &[],
-            &BlockDuty {
+            &BlockDuty { served: &[],
                 prev_hash: h32(7),
                 vouches: &pairs,
             },
@@ -5600,7 +5677,7 @@ mod stake_gate_tests {
             &[],
             0,
             &[],
-            &BlockDuty {
+            &BlockDuty { served: &[],
                 prev_hash: h32(1),
                 vouches: &[(addr(1), 0)],
             },
@@ -5633,5 +5710,1362 @@ mod stake_gate_tests {
         assert_eq!(st.balances.get(&b), None);
         assert_eq!(st.balances.get(&c), None);
         assert_eq!(st.burned + total_paid, BUDGET * 10);
+    }
+
+    /// Fired-world served credit (doc 39 §6.3, credit gate injected):
+    /// service rides the compliance numerator like vouches, roster-
+    /// intersected; service outside the roster neither helps nor hurts.
+    #[test]
+    fn served_credit_is_recorded_roster_intersected() {
+        let mut st = gate_state(&[(1, STAKE_GATE_MIN_STAKE), (2, STAKE_GATE_MIN_STAKE)]);
+        let pairs: Vec<([u8; 33], u64)> = vec![];
+        st.settle_stake_share(A, BUDGET, h32(1), &pairs, &[addr(1)], Some(A), Some(A), None)
+            .unwrap();
+        let duty = &st.duty_log[&A];
+        assert!(duty.drawn.contains(&addr(1)) && duty.drawn.contains(&addr(2)));
+        assert!(duty.served.contains(&addr(1)));
+        assert!(!duty.served.contains(&addr(2)));
+        // service outside the roster filters out entirely
+        let mut st2 = gate_state(&[(1, STAKE_GATE_MIN_STAKE)]);
+        st2.settle_stake_share(A, BUDGET, h32(1), &pairs, &[addr(9)], Some(A), Some(A), None)
+            .unwrap();
+        assert!(st2.duty_log[&A].served.is_empty());
+    }
+
+    /// Economics pin (doc 39 §6.6): over a full window, a serving-only
+    /// address (no vouches at all) earns its pro-rata slice; a silent
+    /// address (no serve, no vouch) keeps burning; conservation holds.
+    #[test]
+    fn served_alone_earns_and_silence_burns() {
+        let mut st = gate_state(&[(1, STAKE_GATE_MIN_STAKE * 3), (2, STAKE_GATE_MIN_STAKE)]);
+        for h in A..A + STAKE_GATE_WINDOW_W {
+            st.settle_stake_share(h, BUDGET, h32(1), &[], &[addr(1)], Some(A), Some(A), None)
+                .unwrap();
+        }
+        let e1 = st.balances.get(&addr(1)).copied().unwrap_or(0);
+        let e2 = st.balances.get(&addr(2)).copied().unwrap_or(0);
+        assert_eq!(e1, BUDGET * STAKE_GATE_WINDOW_W, "a serving address takes its full pro-rata slice");
+        assert_eq!(e2, 0, "a silent address keeps burning");
+        assert_eq!(e1 + e2 + st.burned, BUDGET * STAKE_GATE_WINDOW_W as u64);
+    }
+
+    /// Below-gate byte-identity (the ⑤ control): with the credit gate at
+    /// its shipped `None`, the same call carrying service produces the
+    /// exact duty face, duty leaves and state root of a state that never
+    /// heard of service.
+    #[test]
+    fn below_credit_gate_served_faces_are_byte_identical() {
+        let mut a = gate_state(&[(1, STAKE_GATE_MIN_STAKE), (2, STAKE_GATE_MIN_STAKE)]);
+        let mut b = gate_state(&[(1, STAKE_GATE_MIN_STAKE), (2, STAKE_GATE_MIN_STAKE)]);
+        a.settle_stake_share(A, BUDGET, h32(1), &[], &[addr(1)], Some(A), None, None)
+            .unwrap();
+        b.settle_stake_share(A, BUDGET, h32(1), &[], &[], Some(A), None, None)
+            .unwrap();
+        assert_eq!(a.duty_log[&A].served, b.duty_log[&A].served);
+        assert!(a.duty_log[&A].served.is_empty());
+        assert_eq!(state_root_v03(&a), state_root_v03(&b));
+    }
+
+    /// The served bit (leaf flags bit2) flips only at-gate: a drawn-and-
+    /// served address moves the state root against its silent twin.
+    #[test]
+    fn served_flips_the_leaf_bit_and_the_root_at_gate() {
+        let mut with = gate_state(&[(1, STAKE_GATE_MIN_STAKE)]);
+        let mut without = gate_state(&[(1, STAKE_GATE_MIN_STAKE)]);
+        with.settle_stake_share(A, BUDGET, h32(1), &[], &[addr(1)], Some(A), Some(A), None)
+            .unwrap();
+        without
+            .settle_stake_share(A, BUDGET, h32(1), &[], &[], Some(A), Some(A), None)
+            .unwrap();
+        assert_eq!(
+            with.duty_log[&A].served,
+            [addr(1)].into_iter().collect::<std::collections::BTreeSet<_>>()
+        );
+        assert_ne!(state_root_v03(&with), state_root_v03(&without));
+    }
+
+    // -------------------------------------------------------------------
+    // Credit-gate fire parity matrix (doc 39 §6.5). The shipped constant
+    // is None, so the matrix runs the parameterized settlement core with
+    // the gate INJECTED: the None twin is the shipped face, the Some(H)
+    // twin is the pinned future fire. Below H the twins must be
+    // byte-identical in full state — the gate may not move replay before
+    // it fires; from H the served credit must actually count (the gate
+    // does something). Every row also replays its identical script twice
+    // from an identical fixture and demands byte-identical states:
+    // attribution determinism at the settlement core, the function every
+    // advance path funnels into.
+    // -------------------------------------------------------------------
+
+    /// The injected credit-gate fire height for the matrix: ten gated
+    /// heights of vouch history before it, so below-gate served events and
+    /// a vouch backlog both exist when the gate flips.
+    const H: u64 = A + 10;
+
+    /// One matrix step: a gated settle with a fully scripted duty face.
+    /// `edge` anchors member 1's carried pair at h-2 (the d=K window edge
+    /// at pre-batch heights) instead of h-1. Captures the per-height state
+    /// root and a full state snapshot, and asserts the per-height budget
+    /// split: paid + burned == BUDGET exactly.
+    fn matrix_step(
+        st: &mut StateV03,
+        h: u64,
+        vouched: &[u8],
+        served: &[u8],
+        edge: bool,
+        credit_activation: Option<u64>,
+        roots: &mut Vec<[u8; 32]>,
+        snaps: &mut Vec<StateV03>,
+    ) {
+        let before_burn = st.burned;
+        let before_bal: u64 = st.balances.values().sum();
+        let pairs: Vec<([u8; 33], u64)> = vouched
+            .iter()
+            .map(|t| {
+                let anchor = if edge && *t == 1 { h - 2 } else { h - 1 };
+                (addr(*t), anchor)
+            })
+            .collect();
+        let served_list: Vec<[u8; 33]> = served.iter().map(|t| addr(*t)).collect();
+        st.settle_stake_share(h, BUDGET, h32(1), &pairs, &served_list, Some(A), credit_activation, None)
+            .unwrap_or_else(|e| panic!("h={h} settle: {e}"));
+        let paid = st.balances.values().sum::<u64>() - before_bal;
+        assert_eq!(
+            paid + (st.burned - before_burn),
+            BUDGET,
+            "h={h}: the per-height budget must split exactly into paid + burn"
+        );
+        roots.push(state_root_v03(st));
+        snaps.push(st.clone());
+    }
+
+    /// The matrix script: heights A..=A+17 around the injected fire
+    /// H=A+10. Member 1 vouches throughout; member 2 vouches below H with
+    /// served events riding (strictly below H, at H-1) and switches to
+    /// served-only from H on; member 3 stays silent forever; a foreign
+    /// address rides the served column from H on. Returns the per-height
+    /// state roots and full snapshots.
+    fn run_credit_matrix(credit_activation: Option<u64>) -> (Vec<[u8; 32]>, Vec<StateV03>) {
+        let mut st = gate_state(&[
+            (1, 10 * STAKE_GATE_MIN_STAKE),
+            (2, 10 * STAKE_GATE_MIN_STAKE),
+            (3, 10 * STAKE_GATE_MIN_STAKE),
+        ]);
+        let mut roots = Vec::new();
+        let mut snaps = Vec::new();
+        // below H: vouch cadence, served events strictly below the gate, a
+        // foreign service address, and the d=K window edge
+        let below: [(u64, &[u8], &[u8], bool); 10] = [
+            (A, &[1, 2], &[], false),
+            (A + 1, &[1, 2], &[], false),
+            (A + 2, &[1], &[2], false),  // served strictly below H
+            (A + 3, &[1, 2], &[], false),
+            (A + 4, &[1, 2], &[], false),
+            (A + 5, &[1, 2], &[9], false), // service outside the roster
+            (A + 6, &[1, 2], &[], true),   // member 1 rides the d=K edge
+            (A + 7, &[1, 2], &[], false),
+            (A + 8, &[1, 2], &[], false),
+            (A + 9, &[1, 2], &[2], false), // the H-1 served block
+        ];
+        for (h, v, s, edge) in below {
+            matrix_step(&mut st, h, v, s, edge, credit_activation, &mut roots, &mut snaps);
+        }
+        // from H on: member 2 never vouches again, service carries it
+        for h in H..=A + 17 {
+            matrix_step(&mut st, h, &[1], &[2, 9], false, credit_activation, &mut roots, &mut snaps);
+        }
+        (roots, snaps)
+    }
+
+    /// The parity matrix itself: below H the None and Some(H) twins are
+    /// byte-identical at every height; at H the credit table splits (the
+    /// served set records roster-intersected service on the Some twin and
+    /// nothing on the None twin) and the roots move apart; the vouch-path
+    /// backlog keeps member 2 paid on BOTH twins until it dies, then only
+    /// the served column keeps it earning.
+    #[test]
+    fn credit_gate_fire_parity_matrix() {
+        // attribution determinism first: each gate configuration replays
+        // its identical script twice and must land byte-identical states
+        let (roots_none, snaps_none) = run_credit_matrix(None);
+        let (roots_none2, snaps_none2) = run_credit_matrix(None);
+        assert_eq!(roots_none, roots_none2, "None-gate replay: identical roots");
+        assert_eq!(snaps_none, snaps_none2, "None-gate replay: identical states");
+        let (roots_some, snaps_some) = run_credit_matrix(Some(H));
+        let (roots_some2, snaps_some2) = run_credit_matrix(Some(H));
+        assert_eq!(roots_some, roots_some2, "Some(H)-gate replay: identical roots");
+        assert_eq!(snaps_some, snaps_some2, "Some(H)-gate replay: identical states");
+
+        let h_idx = (H - A) as usize;
+        // BELOW H: byte-identical full state — balances, duty and credit
+        // tables, burned, pool — at every height
+        for i in 0..h_idx {
+            assert_eq!(
+                snaps_none[i], snaps_some[i],
+                "h={}: below-gate twins must be byte-identical",
+                A + i as u64
+            );
+        }
+        // the Some(H) twin itself drops service below its own gate (the
+        // strictly-below and H-1 served blocks leave no trace)
+        for i in 0..h_idx {
+            assert!(
+                snaps_some[i].duty_log[&(A + i as u64)].served.is_empty(),
+                "h={}: service below the gate must not record",
+                A + i as u64
+            );
+        }
+        // FROM H: the roots split exactly at the fire, the served set
+        // records the roster-intersected service on the Some twin (the
+        // foreign address filters out), the None twin stays empty
+        assert_ne!(roots_none[h_idx], roots_some[h_idx], "the fire must move the root");
+        let served_at_h: std::collections::BTreeSet<[u8; 33]> =
+            [addr(2)].into_iter().collect();
+        assert_eq!(snaps_some[h_idx].duty_log[&H].served, served_at_h);
+        assert!(snaps_none[h_idx].duty_log[&H].served.is_empty());
+        for i in h_idx..snaps_some.len() {
+            let h = A + i as u64;
+            assert_eq!(
+                snaps_some[i].duty_log[&h].served, served_at_h,
+                "h={h}: service records at-gate, roster-intersected"
+            );
+            assert!(
+                snaps_none[i].duty_log[&h].served.is_empty(),
+                "h={h}: the None twin never records service"
+            );
+        }
+        // the window-edge pair counted (member 1 vouched via the d=K anchor)
+        assert_eq!(
+            snaps_some[6].duty_log[&(A + 6)].vouched,
+            [addr(1), addr(2)].into_iter().collect::<std::collections::BTreeSet<_>>()
+        );
+        // economics: the vouch backlog pays member 2 on BOTH twins through
+        // A+11, then dies on the None twin (frozen from A+12 on) while the
+        // served column keeps it earning on the Some twin
+        let b2 = |s: &StateV03| s.balances.get(&addr(2)).copied().unwrap_or(0);
+        assert_eq!(b2(&snaps_none[10]), b2(&snaps_some[10]), "the fire height pays both twins");
+        assert_eq!(b2(&snaps_none[11]), b2(&snaps_some[11]), "the backlog lasts one more height on both");
+        assert!(
+            b2(&snaps_some[11]) > b2(&snaps_some[10]),
+            "member 2 earns at H on the served column"
+        );
+        for i in 12..snaps_none.len() {
+            assert_eq!(
+                b2(&snaps_none[i]),
+                b2(&snaps_none[11]),
+                "h={}: the None twin freezes member 2",
+                A + i as u64
+            );
+            assert!(
+                b2(&snaps_some[i]) > b2(&snaps_some[i - 1]),
+                "h={}: the Some twin's served credit keeps member 2 earning",
+                A + i as u64
+            );
+        }
+        // member 1 keeps earning on both twins (vouch-compliant throughout)
+        let b1 = |s: &StateV03| s.balances.get(&addr(1)).copied().unwrap_or(0);
+        for i in 1..snaps_none.len() {
+            assert!(b1(&snaps_none[i]) > b1(&snaps_none[i - 1]), "index {i}");
+            assert!(b1(&snaps_some[i]) > b1(&snaps_some[i - 1]), "index {i}");
+        }
+        // member 3 never vouches and is never served: it is never credited
+        // on either twin. Its missed slice is not reserved — the split is
+        // pro-rata over the COMPLIANT base, which tiles the budget exactly
+        // here — so the burn face lives in the empty-committee and
+        // floor-leftover rows, while this row pins the absorption.
+        assert_eq!(snaps_none.last().unwrap().balances.get(&addr(3)), None);
+        assert_eq!(snaps_some.last().unwrap().balances.get(&addr(3)), None);
+    }
+
+    /// The matrix row for an EMPTY committee: a dust-only locked table
+    /// draws nobody, so no vouch or served face has anything to land on
+    /// at ANY gate — every height burns its whole budget identically and
+    /// the twins stay byte-identical everywhere. Each gate configuration
+    /// also replays twice.
+    #[test]
+    fn credit_gate_parity_holds_on_an_empty_committee() {
+        let build = |gate: Option<u64>| -> StateV03 {
+            let mut st = gate_state(&[(1, STAKE_GATE_MIN_STAKE / 2)]);
+            for h in A..=H + 3 {
+                let pairs = vec![(addr(1), h - 1), (addr(9), h - 1)];
+                let served = vec![addr(1), addr(9)];
+                st.settle_stake_share(h, BUDGET, h32(1), &pairs, &served, Some(A), gate, None)
+                    .unwrap();
+                // the whole budget burns every height, on either gate
+                assert_eq!(st.burned, BUDGET * (h - A + 1), "h={h}");
+                assert!(st.balances.is_empty(), "h={h}");
+            }
+            st
+        };
+        let none = build(None);
+        assert_eq!(none, build(None), "None-gate replay is deterministic");
+        let some = build(Some(H));
+        assert_eq!(some, build(Some(H)), "Some(H)-gate replay is deterministic");
+        // byte-identical everywhere: an empty roster erases the gate
+        assert_eq!(none, some);
+        assert_eq!(state_root_v03(&none), state_root_v03(&some));
+        // the duty faces still record, but every column stays empty
+        assert!(none.duty_log[&H].drawn.is_empty());
+        assert!(none.duty_log[&H].vouched.is_empty());
+        assert!(none.duty_log[&H].served.is_empty());
+    }
+
+    /// The matrix row for GRACE accounts (D == 0 in the compliance
+    /// window): 20 equal stakers with a roster of MAX_VOUCHES = 17 leaves
+    /// exactly three members undrawn at the first gated height, where the
+    /// window is that height alone — their face is D == 0, the grace
+    /// branch, and they earn their exact pro-rata slice on BOTH gate
+    /// twins while a served claim for them (outside the drawn roster)
+    /// filters out on both. The 20-way split tiles the budget with no
+    /// floor leftover, so nothing burns.
+    #[test]
+    fn credit_gate_parity_covers_grace_accounts_never_drawn() {
+        // the per-block roster cap is the header's vouch face, not 255
+        assert_eq!(MAX_VOUCHES, 17);
+        let tags: Vec<u8> = (1..=20).collect();
+        let locked: std::collections::BTreeMap<[u8; 33], u64> = tags
+            .iter()
+            .map(|t| (addr(*t), STAKE_GATE_MIN_STAKE))
+            .collect();
+        let roster = crate::committee::select_committee(
+            &locked,
+            &h32(1),
+            A,
+            stake_gate_roster_size(tags.len()),
+            STAKE_GATE_MIN_STAKE,
+        )
+        .expect("the draw resolves");
+        assert_eq!(roster.len(), MAX_VOUCHES, "k = min(MAX_VOUCHES, eligible)");
+        let drawn: std::collections::BTreeSet<[u8; 33]> = roster.iter().copied().collect();
+        let skipped: Vec<[u8; 33]> = tags
+            .iter()
+            .map(|t| addr(*t))
+            .filter(|a| !drawn.contains(a))
+            .collect();
+        assert_eq!(skipped.len(), tags.len() - MAX_VOUCHES, "the draw skips the remainder");
+
+        let build = |gate: Option<u64>| -> StateV03 {
+            let mut st = StateV03::default();
+            st.locked = locked.clone();
+            // vouch pairs for every drawn member; a service claim for ALL
+            // 20 (the undrawn ones must filter out on both twins)
+            let pairs: Vec<([u8; 33], u64)> = roster.iter().map(|a| (*a, A - 1)).collect();
+            let served: Vec<[u8; 33]> = tags.iter().map(|t| addr(*t)).collect();
+            st.settle_stake_share(A, BUDGET, h32(1), &pairs, &served, Some(A), gate, None)
+                .unwrap();
+            st
+        };
+        let none = build(None);
+        assert_eq!(none, build(None), "None-gate replay is deterministic");
+        let some = build(Some(H));
+        assert_eq!(some, build(Some(H)), "Some(H)-gate replay is deterministic");
+        // below the credit gate the twins are byte-identical, duty tables
+        // and balances alike
+        assert_eq!(none, some);
+        assert_eq!(state_root_v03(&none), state_root_v03(&some));
+        // grace economics: every undrawn member earns its exact slice on
+        // both twins, the drawn-and-vouched members theirs, and the
+        // 20-way split consumes the budget with zero floor leftover
+        for g in &skipped {
+            assert!(!none.duty_log[&A].drawn.contains(g));
+            assert_eq!(none.balances[g], BUDGET / tags.len() as u64);
+            assert_eq!(some.balances[g], BUDGET / tags.len() as u64);
+        }
+        assert_eq!(none.burned, 0);
+        assert_eq!(some.burned, 0);
+        // the served claims dropped below the gate on BOTH twins
+        assert!(none.duty_log[&A].served.is_empty());
+        assert!(some.duty_log[&A].served.is_empty());
+    }
+
+    /// The divergence-timing row: the gate fires at H but service only
+    /// rides at H+3. The twins stay byte-identical THROUGH H+2 — a live
+    /// gate with an empty served column is still the shipped face — and
+    /// split exactly at the FIRST served-carrying height. The credit
+    /// table moves first (the leaf flags) while the balances still tie
+    /// (the vouch backlog pays both twins): the economics follow the
+    /// flags, never lead them.
+    #[test]
+    fn credit_gate_divergence_starts_at_the_first_served_block() {
+        const FIRST_SERVED: u64 = A + 13;
+        let build = |gate: Option<u64>| -> (Vec<[u8; 32]>, Vec<StateV03>) {
+            let mut st = gate_state(&[
+                (1, 10 * STAKE_GATE_MIN_STAKE),
+                (2, 10 * STAKE_GATE_MIN_STAKE),
+            ]);
+            let mut roots = Vec::new();
+            let mut snaps = Vec::new();
+            for h in A..=A + 14 {
+                let served: Vec<u8> = if h == FIRST_SERVED { vec![2, 9] } else { vec![] };
+                matrix_step(&mut st, h, &[1, 2], &served, false, gate, &mut roots, &mut snaps);
+            }
+            (roots, snaps)
+        };
+        let (roots_none, snaps_none) = build(None);
+        assert_eq!(snaps_none, build(None).1, "None-gate replay is deterministic");
+        let (roots_some, snaps_some) = build(Some(H));
+        assert_eq!(snaps_some, build(Some(H)).1, "Some(H)-gate replay is deterministic");
+
+        let split_idx = (FIRST_SERVED - A) as usize;
+        for i in 0..split_idx {
+            assert_eq!(
+                roots_none[i], roots_some[i],
+                "h={}: a live gate with no service is still the shipped face",
+                A + i as u64
+            );
+            assert_eq!(snaps_none[i], snaps_some[i], "index {i}");
+        }
+        assert_ne!(roots_none[split_idx], roots_some[split_idx]);
+        let served_set: std::collections::BTreeSet<[u8; 33]> = [addr(2)].into_iter().collect();
+        assert_eq!(snaps_some[split_idx].duty_log[&FIRST_SERVED].served, served_set);
+        assert!(snaps_none[split_idx].duty_log[&FIRST_SERVED].served.is_empty());
+        // the leaf flags moved, the economics did not: everyone vouches,
+        // so both twins pay the identical split at the split height
+        assert_eq!(snaps_none[split_idx].balances, snaps_some[split_idx].balances);
+        assert_eq!(snaps_none[split_idx].burned, snaps_some[split_idx].burned);
+    }
+
+    // -------------------------------------------------------------------
+    // Participant-only gate parity matrix (doc 34z). The shipped constant
+    // is None, so the matrix runs the parameterized settlement core with
+    // the gate INJECTED: the None twin is the shipped face, the Some(H)
+    // twin is the pinned future fire (H shared with the credit matrix —
+    // the two gates pin one height, one fork event). Variant A semantics
+    // under test: below H every window reads the grace-inclusive rule and
+    // the twins are byte-identical; from H every window reads
+    // attendee-only, the d == 0 faces retire and their slice redistributes
+    // to the attendees through the untouched compliant-base arithmetic.
+    // -------------------------------------------------------------------
+
+    /// Heavy weight used to keep the light grace candidate out of the
+    /// draw: the roster is stake-weighted, so a 1:1_000_000 ratio makes
+    /// the light member's draw probability negligible at every scripted
+    /// height (and the fixture guards trip loudly if that ever changes).
+    fn heavy() -> u64 {
+        1_000_000 * STAKE_GATE_MIN_STAKE
+    }
+
+    /// The participant matrix fixture: 18 eligible members — the draw
+    /// takes min(MAX_VOUCHES, 18) = 17 of them per height, so at least
+    /// one eligible member is undrawn at every height (pigeonhole). Tag 3
+    /// rides a minimal stake: it is the scripted whole-window grace
+    /// candidate.
+    fn participant_fixture() -> StateV03 {
+        let mut st = StateV03::default();
+        for t in 1..=18u8 {
+            let w = if t == 3 { STAKE_GATE_MIN_STAKE } else { heavy() };
+            st.locked.insert(addr(t), w);
+        }
+        st
+    }
+
+    /// The single-height fixture: 18 eligible members with distinct
+    /// stakes, so a compliant split leaves exact, computable floor dust
+    /// and the undrawn member's lock is distinguishable in the base.
+    fn single_height_fixture() -> StateV03 {
+        let mut st = StateV03::default();
+        for t in 1..=18u8 {
+            st.locked.insert(addr(t), STAKE_GATE_MIN_STAKE * (t as u64));
+        }
+        st
+    }
+
+    /// The pure roster draw, exactly as the settlement runs it: same
+    /// locked table, same seed material, k = min(MAX_VOUCHES, eligible).
+    fn roster_with(
+        locked: &std::collections::BTreeMap<[u8; 33], u64>,
+        prev: [u8; 32],
+        h: u64,
+    ) -> std::collections::BTreeSet<[u8; 33]> {
+        let eligible = locked
+            .values()
+            .filter(|&&w| w >= STAKE_GATE_MIN_STAKE)
+            .count();
+        crate::committee::select_committee(
+            locked,
+            &prev,
+            h,
+            stake_gate_roster_size(eligible),
+            STAKE_GATE_MIN_STAKE,
+        )
+        .expect("the draw resolves")
+        .into_iter()
+        .collect()
+    }
+
+    /// One participant-matrix settle at `h`: `silent` tags are drawn but
+    /// never carry a vouch pair; every other drawn member carries a pair
+    /// at h-1 (inside the d=1 vouch window). Returns the drawn set.
+    fn participant_settle(
+        st: &mut StateV03,
+        h: u64,
+        prev: [u8; 32],
+        silent: &[u8],
+        participant: Option<u64>,
+    ) -> std::collections::BTreeSet<[u8; 33]> {
+        let drawn = roster_with(&st.locked, prev, h);
+        let pairs: Vec<([u8; 33], u64)> = drawn
+            .iter()
+            .filter(|a| !silent.iter().any(|t| *a == &addr(*t)))
+            .map(|a| (*a, h - 1))
+            .collect();
+        st.settle_stake_share(h, BUDGET, prev, &pairs, &[], Some(A), None, participant)
+            .unwrap_or_else(|e| panic!("h={h} settle: {e}"));
+        drawn
+    }
+
+    /// The window faces the settlement counts at `h`, derived from the
+    /// recorded duty_log (pure facts): (d, v, s) per member over the
+    /// trailing W window. A member absent from the map has d == 0.
+    fn window_faces(
+        st: &StateV03,
+        h: u64,
+    ) -> std::collections::BTreeMap<[u8; 33], (u64, u64, u64)> {
+        let mut faces: std::collections::BTreeMap<[u8; 33], (u64, u64, u64)> =
+            std::collections::BTreeMap::new();
+        for (_, duty) in st
+            .duty_log
+            .range(h.saturating_sub(STAKE_GATE_WINDOW_W - 1)..=h)
+        {
+            for a in &duty.drawn {
+                let e = faces.entry(*a).or_insert((0, 0, 0));
+                e.0 += 1;
+                if duty.vouched.contains(a) {
+                    e.1 += 1;
+                }
+                if duty.served.contains(a) {
+                    e.2 += 1;
+                }
+            }
+        }
+        faces
+    }
+
+    /// The compliance classes the predicate must produce for these
+    /// faces: passing (d > 0, formula holds), failing (d > 0, formula
+    /// fails) and grace (no window face at all — d == 0).
+    fn classify(
+        faces: &std::collections::BTreeMap<[u8; 33], (u64, u64, u64)>,
+        tags: &[u8],
+    ) -> (
+        std::collections::BTreeSet<[u8; 33]>,
+        std::collections::BTreeSet<[u8; 33]>,
+        std::collections::BTreeSet<[u8; 33]>,
+    ) {
+        let num = crate::v03::STAKE_GATE_NUM;
+        let den = crate::v03::STAKE_GATE_DEN_QUAL;
+        let mut passing = std::collections::BTreeSet::new();
+        let mut failing = std::collections::BTreeSet::new();
+        let mut grace = std::collections::BTreeSet::new();
+        for t in tags {
+            let a = addr(*t);
+            match faces.get(&a) {
+                Some(&(d, v, s)) if d > 0 && (v + s) * num >= d * den => {
+                    passing.insert(a);
+                }
+                Some(&(d, v, s)) => {
+                    debug_assert!(d > 0, "a recorded face always has d >= 1");
+                    let _ = (d, v, s);
+                    failing.insert(a);
+                }
+                None => {
+                    grace.insert(a);
+                }
+            }
+        }
+        (passing, failing, grace)
+    }
+
+    /// The per-height budget identity: the balances delta + the burned
+    /// delta == BUDGET exactly (the split conserves; nothing is created
+    /// or destroyed).
+    fn assert_budget_conservation(before: &StateV03, after: &StateV03, ctx: &str) {
+        let paid: u64 = after
+            .balances
+            .iter()
+            .map(|(a, v)| v.saturating_sub(before.balances.get(a).copied().unwrap_or(0)))
+            .sum();
+        let burned = after.burned - before.burned;
+        assert_eq!(paid + burned, BUDGET, "{ctx}: paid={paid} burned={burned}");
+    }
+
+    /// The participant gate is a mirror of the credit gate pair: the pinned
+    /// shipped height binds exactly at 501 (dormant through 500, active
+    /// from 501 on), and the injected face is the plain `height >= a`
+    /// branch.
+    #[test]
+    fn participant_gate_activation_branches() {
+        assert_eq!(crate::v03::STAKE_GATE_PARTICIPANT_ONLY_HEIGHT, Some(501));
+        assert!(!crate::v03::stake_gate_participant_only_active_at(0));
+        assert!(!crate::v03::stake_gate_participant_only_active_at(500));
+        assert!(crate::v03::stake_gate_participant_only_active_at(501));
+        assert!(crate::v03::stake_gate_participant_only_active_at(u64::MAX));
+        assert!(!crate::v03::stake_gate_participant_only_active_from(
+            None,
+            0
+        ));
+        assert!(!crate::v03::stake_gate_participant_only_active_from(
+            None,
+            u64::MAX
+        ));
+        assert!(!crate::v03::stake_gate_participant_only_active_from(
+            Some(1_000),
+            999
+        ));
+        assert!(crate::v03::stake_gate_participant_only_active_from(
+            Some(1_000),
+            1_000
+        ));
+        assert!(crate::v03::stake_gate_participant_only_active_from(
+            Some(1_000),
+            1_001
+        ));
+    }
+
+    /// The matrix script: settles at A..=A+17 around the injected fire
+    /// H=A+10. Tag 2 goes silent (drawn, never paired) from H-3 on —
+    /// once its drawn-but-unvouched heights clear the 3-in-4 line it
+    /// fails the formula on BOTH twins (that face is
+    /// participant-independent). Tag 3 (the light member) is the
+    /// scripted whole-window grace candidate.
+    fn run_participant_matrix(participant: Option<u64>) -> Vec<StateV03> {
+        let mut st = participant_fixture();
+        let mut snaps = Vec::new();
+        for h in A..=A + 17 {
+            let silent: &[u8] = if h >= H - 3 { &[2] } else { &[] };
+            participant_settle(&mut st, h, h32(1), silent, participant);
+            snaps.push(st.clone());
+        }
+        snaps
+    }
+
+    /// Below-gate double-face parity: the None and Some(H) twins are
+    /// byte-identical in full state at every height below H (grace earns
+    /// on both); at H the roots split, the d == 0 members freeze on the
+    /// Some twin while the None twin keeps paying them, the attendees'
+    /// exact floor shares widen onto the compliant-only base
+    /// (redistribution), conservation holds with exact dust on both
+    /// twins, and the split persists to the end of the script.
+    #[test]
+    fn participant_gate_fire_parity_matrix() {
+        // attribution determinism: each twin replays its identical
+        // script twice and must land byte-identical states
+        let none = run_participant_matrix(None);
+        assert_eq!(
+            none,
+            run_participant_matrix(None),
+            "None-twin replay: identical states"
+        );
+        let some = run_participant_matrix(Some(H));
+        assert_eq!(
+            some,
+            run_participant_matrix(Some(H)),
+            "Some(H)-twin replay: identical states"
+        );
+
+        let tags: Vec<u8> = (1..=18).collect();
+        let locked_of = |a: [u8; 33]| participant_fixture().locked[&a];
+        let h_idx = (H - A) as usize;
+
+        // BELOW H: byte-identical full state at every height — the gate
+        // may not move replay before it fires
+        for i in 0..h_idx {
+            assert_eq!(
+                none[i], some[i],
+                "h={}: below-gate twins must be byte-identical",
+                A + i as u64
+            );
+        }
+        // per-height budget conservation on both twins, all heights
+        let fresh = StateV03::default();
+        for i in 0..none.len() {
+            let before = if i == 0 { &fresh } else { &none[i - 1] };
+            assert_budget_conservation(before, &none[i], "None twin");
+            let before = if i == 0 { &fresh } else { &some[i - 1] };
+            assert_budget_conservation(before, &some[i], "Some twin");
+        }
+
+        // the first settle height's window is that height alone: 17 of
+        // 18 are drawn, so at least one eligible member is undrawn —
+        // grace — and it earns its exact pro-rata slice on BOTH twins
+        let faces0 = window_faces(&none[0], A);
+        let (passing0, _failing0, grace0) = classify(&faces0, &tags);
+        assert!(
+            !grace0.is_empty() && grace0.contains(&addr(3)),
+            "the light member is the scripted first-height grace face"
+        );
+        let base0: u128 = passing0.iter().map(|a| locked_of(*a) as u128).sum();
+        for g in &grace0 {
+            let want = ((BUDGET as u128) * (locked_of(*g) as u128) / base0) as u64;
+            assert!(
+                want > 0,
+                "the grace slice must be nonzero at the first height"
+            );
+            assert_eq!(
+                none[0].balances.get(g),
+                Some(&want),
+                "grace earns its exact slice on both twins below the gate"
+            );
+        }
+
+        // FROM H: the fire splits the twins; the faces at H are read
+        // under the attendee-only rule on Some and the grace-inclusive
+        // rule on None (the duty faces themselves are pure facts and
+        // identical on both)
+        let faces_h = window_faces(&none[h_idx], H);
+        assert_eq!(
+            window_faces(&some[h_idx], H),
+            faces_h,
+            "the duty faces are participant-independent facts"
+        );
+        let (passing_h, failing_h, grace_h) = classify(&faces_h, &tags);
+        assert!(
+            !grace_h.is_empty() && grace_h.contains(&addr(3)),
+            "the light member rides d == 0 at H (fixture guard)"
+        );
+        assert!(
+            failing_h.contains(&addr(2)),
+            "the scripted silent member fails the formula at H (fixture guard)"
+        );
+        assert!(!passing_h.is_empty());
+        assert_ne!(
+            state_root_v03(&none[h_idx]),
+            state_root_v03(&some[h_idx]),
+            "the fire must move the root"
+        );
+
+        // redistribution: the Some twin pays the passing set over THEIR
+        // base alone; every d == 0 member is frozen exactly where the
+        // H-1 step left it; the None twin keeps paying grace over the
+        // wider base. The failing set is frozen on BOTH twins (that
+        // face never needed the gate).
+        let base_some: u128 = passing_h.iter().map(|a| locked_of(*a) as u128).sum();
+        let base_none: u128 =
+            base_some + grace_h.iter().map(|a| locked_of(*a) as u128).sum::<u128>();
+        let mut paid_some = 0u64;
+        let mut paid_none = 0u64;
+        for p in &passing_h {
+            let want_some = ((BUDGET as u128) * (locked_of(*p) as u128) / base_some) as u64;
+            let want_none = ((BUDGET as u128) * (locked_of(*p) as u128) / base_none) as u64;
+            paid_some += want_some;
+            paid_none += want_none;
+            assert_eq!(
+                some[h_idx].balances.get(p).copied().unwrap_or(0)
+                    - some[h_idx - 1].balances.get(p).copied().unwrap_or(0),
+                want_some,
+                "h={H}: an attendee earns its exact Some-twin share"
+            );
+            assert_eq!(
+                none[h_idx].balances.get(p).copied().unwrap_or(0)
+                    - none[h_idx - 1].balances.get(p).copied().unwrap_or(0),
+                want_none,
+                "h={H}: the None twin's attendee share spans the wider base"
+            );
+        }
+        for g in &grace_h {
+            assert_eq!(
+                some[h_idx].balances.get(g),
+                some[h_idx - 1].balances.get(g),
+                "h={H}: a d == 0 member is frozen at/after the fire"
+            );
+            let want_none = ((BUDGET as u128) * (locked_of(*g) as u128) / base_none) as u64;
+            paid_none += want_none;
+            assert_eq!(
+                none[h_idx].balances.get(g).copied().unwrap_or(0)
+                    - none[h_idx - 1].balances.get(g).copied().unwrap_or(0),
+                want_none,
+                "h={H}: the None twin keeps paying grace"
+            );
+        }
+        for f in &failing_h {
+            assert_eq!(
+                some[h_idx].balances.get(f),
+                some[h_idx - 1].balances.get(f),
+                "h={H}: a formula-failing member is frozen on the Some twin"
+            );
+            assert_eq!(
+                none[h_idx].balances.get(f),
+                none[h_idx - 1].balances.get(f),
+                "h={H}: a formula-failing member is frozen on the None twin"
+            );
+        }
+        // budget identity with the exact floor dust on both twins
+        assert_eq!(
+            paid_some + (some[h_idx].burned - some[h_idx - 1].burned),
+            BUDGET,
+            "the Some twin's split tiles the budget exactly"
+        );
+        assert_eq!(
+            paid_none + (none[h_idx].burned - none[h_idx - 1].burned),
+            BUDGET,
+            "the None twin's split tiles the budget exactly"
+        );
+        // redistribution direction: the attendees' total grows when the
+        // grace slice leaves the base
+        assert!(
+            paid_some >= paid_none,
+            "the retired grace slice redistributes to the attendees"
+        );
+        // the split persists to the end of the script
+        for i in h_idx..none.len() {
+            assert_ne!(
+                state_root_v03(&none[i]),
+                state_root_v03(&some[i]),
+                "h={}: the fire's split persists",
+                A + i as u64
+            );
+        }
+    }
+
+    /// The boundary-sweep fixture: the window facts before the
+    /// observation heights are INJECTED as pure duty_log facts (the same
+    /// data the settlement counts), so the d/v/s faces at H-1/H/H+1 are
+    /// exactly scripted and draw-independent. Tag 3 (light) is never
+    /// drawn in the injected history — its whole-window face at H is
+    /// d == 0 unless the live draw picks it at a settle height (guarded).
+    /// Tag 7 is drawn every injected height but vouched only at 91..93:
+    /// it fails the formula on both twins at every observation height.
+    /// Everyone else is drawn and vouched throughout.
+    fn sweep_fixture() -> StateV03 {
+        let mut st = participant_fixture();
+        let injected_drawn: std::collections::BTreeSet<[u8; 33]> = (1..=18u8)
+            .map(addr)
+            .filter(|a| *a != addr(3))
+            .collect();
+        for hh in 91..=109u64 {
+            let vouched: std::collections::BTreeSet<[u8; 33]> = injected_drawn
+                .iter()
+                .copied()
+                .filter(|a| *a != addr(7) || matches!(hh, 91 | 92 | 93))
+                .collect();
+            st.duty_log.insert(
+                hh,
+                DutyBlock {
+                    drawn: injected_drawn.clone(),
+                    vouched,
+                    served: std::collections::BTreeSet::new(),
+                },
+            );
+        }
+        st
+    }
+
+    /// Boundary sweep: H-1 still byte-identical with grace earning on
+    /// both twins; H fires (Variant A — the rule effective AT H reads
+    /// the whole trailing window, whose d == 0 facts are all PRE-H, so
+    /// the retirement is retroactive-within-window); H+1 keeps the
+    /// split; the window slide-out edge drops the first injected pre-H
+    /// fact and the trim holds; the split persists past the slide-out.
+    #[test]
+    fn participant_gate_boundary_sweep_around_the_fire() {
+        let tags: Vec<u8> = (1..=18).collect();
+        let locked_of = |a: [u8; 33]| participant_fixture().locked[&a];
+
+        let build = |participant: Option<u64>| -> Vec<StateV03> {
+            let mut st = sweep_fixture();
+            let mut snaps = Vec::new();
+            for h in [109u64, 110, 111, 131] {
+                participant_settle(&mut st, h, h32(1), &[], participant);
+                snaps.push(st.clone());
+            }
+            snaps
+        };
+        let none = build(None);
+        assert_eq!(none, build(None), "None-twin replay is deterministic");
+        let some = build(Some(H));
+        assert_eq!(some, build(Some(H)), "Some(H)-twin replay is deterministic");
+
+        // H-1 = 109: the rule in force is still the grace-inclusive one
+        // on BOTH twins — byte-identical, and the scripted d == 0 member
+        // earns its exact slice on both
+        assert_eq!(
+            none[0], some[0],
+            "H-1: the twins are byte-identical below the fire"
+        );
+        {
+            let faces = window_faces(&none[0], 109);
+            let (passing, failing, grace) = classify(&faces, &tags);
+            assert!(grace.contains(&addr(3)), "d == 0 at H-1 (fixture guard)");
+            assert!(
+                failing.contains(&addr(7)),
+                "the 3-of-19 vouch face fails at H-1 (fixture guard)"
+            );
+            let base: u128 = passing.iter().map(|a| locked_of(*a) as u128).sum::<u128>()
+                + grace.iter().map(|a| locked_of(*a) as u128).sum::<u128>();
+            let want_g =
+                ((BUDGET as u128) * (locked_of(addr(3)) as u128) / base) as u64;
+            assert_eq!(
+                none[0].balances.get(&addr(3)),
+                Some(&want_g),
+                "grace earns its exact slice at H-1 on both twins"
+            );
+            let paid: u64 = passing
+                .iter()
+                .chain(grace.iter())
+                .map(|a| ((BUDGET as u128) * (locked_of(*a) as u128) / base) as u64)
+                .sum();
+            assert_eq!(paid + none[0].burned, BUDGET, "H-1: exact conservation");
+        }
+
+        // H = 110: Variant A in action — the rule effective AT H reads
+        // the whole trailing window under the attendee-only rule: the
+        // grace member retires on the Some twin and its slice
+        // redistributes; the None twin keeps paying it
+        assert_ne!(
+            state_root_v03(&none[1]),
+            state_root_v03(&some[1]),
+            "H: the fire splits the twins"
+        );
+        {
+            let faces = window_faces(&none[1], H);
+            let (passing, failing, grace) = classify(&faces, &tags);
+            assert!(
+                grace.contains(&addr(3)),
+                "the whole-window face at H is still d == 0 (fixture guard)"
+            );
+            assert!(failing.contains(&addr(7)), "H: tag 7 still fails (fixture guard)");
+            let base_some: u128 =
+                passing.iter().map(|a| locked_of(*a) as u128).sum();
+            let base_none: u128 = base_some
+                + grace.iter().map(|a| locked_of(*a) as u128).sum::<u128>();
+            // Some twin: grace frozen at its H-1 balance; attendees take
+            // the exact compliant-only shares; conservation exact
+            assert_eq!(
+                some[1].balances.get(&addr(3)),
+                some[0].balances.get(&addr(3)),
+                "H: the d == 0 member is frozen on the Some twin"
+            );
+            for p in &passing {
+                let want =
+                    ((BUDGET as u128) * (locked_of(*p) as u128) / base_some) as u64;
+                let got = some[1].balances.get(p).copied().unwrap_or(0)
+                    - some[0].balances.get(p).copied().unwrap_or(0);
+                assert_eq!(got, want, "H: exact Some-twin attendee share");
+            }
+            let paid_some: u64 = passing
+                .iter()
+                .map(|a| ((BUDGET as u128) * (locked_of(*a) as u128) / base_some) as u64)
+                .sum();
+            assert_eq!(
+                paid_some + (some[1].burned - some[0].burned),
+                BUDGET,
+                "H: exact Some-twin conservation"
+            );
+            // None twin: grace earns again over the wider base
+            let want_g_none =
+                ((BUDGET as u128) * (locked_of(addr(3)) as u128) / base_none) as u64;
+            assert_eq!(
+                none[1].balances.get(&addr(3)).copied().unwrap_or(0)
+                    - none[0].balances.get(&addr(3)).copied().unwrap_or(0),
+                want_g_none,
+                "H: the None twin keeps paying grace"
+            );
+        }
+
+        // H+1 = 111: the split persists and the Some twin's grace member
+        // stays frozen; the first injected pre-H fact (91) slides out of
+        // the window while 92 is still inside
+        assert_ne!(
+            state_root_v03(&none[2]),
+            state_root_v03(&some[2]),
+            "H+1: the split persists"
+        );
+        assert_eq!(
+            some[2].balances.get(&addr(3)),
+            some[1].balances.get(&addr(3)),
+            "H+1: the Some twin's grace member stays frozen"
+        );
+        assert!(
+            !some[2].duty_log.contains_key(&91),
+            "H+1: the first injected pre-H fact slid out of the window"
+        );
+        assert!(
+            some[2].duty_log.contains_key(&92),
+            "H+1: the second injected fact is still inside the window"
+        );
+
+        // the slide-out edge: at 131 every injected fact has left the
+        // [h-19, h] window, the trim holds exactly, conservation holds,
+        // and the H split persists in the balances
+        assert_eq!(
+            none.last().unwrap().duty_log.len(),
+            1,
+            "131: the window trim keeps only the settled 131"
+        );
+        assert!(none.last().unwrap().duty_log.contains_key(&131));
+        assert_budget_conservation(&none[2], &none[3], "131 None twin");
+        assert_budget_conservation(&some[2], &some[3], "131 Some twin");
+        assert_ne!(
+            state_root_v03(&none[3]),
+            state_root_v03(&some[3]),
+            "131: the H split persists after the slide-out"
+        );
+    }
+
+    /// At/after the fire the D == 0 member's slice REDISTRIBUTES to the
+    /// attendees (the compliant-base arithmetic is untouched): the Some
+    /// twin pays the drawn set exactly what an identical table WITHOUT
+    /// the grace member's lock pays, floor dust burns, and conservation
+    /// is exact. The drawn-but-failing attendee face rides the same
+    /// predicate's other arm and is pinned at the matrix and sweep
+    /// tests (a failing member is frozen on both twins there).
+    #[test]
+    fn participant_gate_dzero_slice_redistributes_to_the_attendees() {
+        let mut st = single_height_fixture();
+        // settle at the fire height on a fresh window: the window is
+        // {H} alone, the draw takes 17 of 18, the undrawn member's face
+        // is exactly d == 0
+        let drawn = roster_with(&st.locked, h32(1), H);
+        let pairs: Vec<([u8; 33], u64)> = drawn.iter().map(|a| (*a, H - 1)).collect();
+        st.settle_stake_share(
+            H,
+            BUDGET,
+            h32(1),
+            &pairs,
+            &[],
+            Some(A),
+            None,
+            Some(H),
+        )
+        .unwrap();
+        let grace: std::collections::BTreeSet<[u8; 33]> = (1..=18u8)
+            .map(addr)
+            .filter(|a| !drawn.contains(a))
+            .collect();
+        assert_eq!(grace.len(), 1, "17 of 18 drawn: exactly one undrawn member");
+        let g = *grace.iter().next().unwrap();
+        let w_g = single_height_fixture().locked[&g];
+        // the attendees take exactly what a table WITHOUT the grace lock
+        // pays — exclusion is observably as-if-absent
+        let mut control = single_height_fixture();
+        control.locked.remove(&g);
+        control
+            .settle_stake_share(
+                H,
+                BUDGET,
+                h32(1),
+                &pairs,
+                &[],
+                Some(A),
+                None,
+                Some(H),
+            )
+            .unwrap();
+        for a in &drawn {
+            assert_eq!(
+                st.balances.get(a),
+                control.balances.get(a),
+                "an attendee is paid as if the grace lock were absent"
+            );
+        }
+        assert!(
+            !st.balances.contains_key(&g),
+            "the grace member is not credited"
+        );
+        // exact split: base = the drawn set's locks; floor dust burns
+        let base: u128 = drawn
+            .iter()
+            .map(|a| single_height_fixture().locked[a] as u128)
+            .sum();
+        let paid: u64 = drawn
+            .iter()
+            .map(|a| {
+                ((BUDGET as u128) * (single_height_fixture().locked[a] as u128) / base)
+                    as u64
+            })
+            .sum();
+        assert_eq!(st.burned, BUDGET - paid, "burn = budget - paid (floor dust)");
+        assert_eq!(paid + st.burned, BUDGET, "exact conservation");
+        // the None twin keeps the same member earning its slice of the
+        // full base
+        let mut none_twin = single_height_fixture();
+        none_twin
+            .settle_stake_share(
+                H,
+                BUDGET,
+                h32(1),
+                &pairs,
+                &[],
+                Some(A),
+                None,
+                None,
+            )
+            .unwrap();
+        let base_none: u128 = base + w_g as u128;
+        let want_g = ((BUDGET as u128) * (w_g as u128) / base_none) as u64;
+        assert_eq!(
+            none_twin.balances.get(&g),
+            Some(&want_g),
+            "below the gate the same member earns its full-base slice"
+        );
+    }
+
+    /// THE VACUOUS-TRUTH ASSERTION (review-mandated): at a height at or
+    /// after the fire, a member whose whole-window face is d == 0 (and
+    /// v == 0, s == 0) must NOT pass the compliance predicate. The
+    /// two-branch shape makes the participant-only face total; the
+    /// rejected composite shape `(!p && d == 0) || formula` is vacuously
+    /// true at d == 0 through its second clause and would silently keep
+    /// grace alive — this test fails against that shape (verified by the
+    /// break-check) and pins the branch shape forever.
+    #[test]
+    fn participant_gate_vacuous_truth_dzero_must_not_pass() {
+        let mut st = single_height_fixture();
+        let drawn = roster_with(&st.locked, h32(1), H);
+        let pairs: Vec<([u8; 33], u64)> = drawn.iter().map(|a| (*a, H - 1)).collect();
+        st.settle_stake_share(
+            H,
+            BUDGET,
+            h32(1),
+            &pairs,
+            &[],
+            Some(A),
+            None,
+            Some(H),
+        )
+        .unwrap();
+        let grace: Vec<[u8; 33]> = (1..=18u8)
+            .map(addr)
+            .filter(|a| !drawn.contains(a))
+            .collect();
+        assert_eq!(grace.len(), 1, "17 of 18 drawn: exactly one undrawn member");
+        let g = grace[0];
+        // the member's recorded face is exactly the vacuous-truth shape:
+        // never drawn, never vouched, never served
+        let duty = &st.duty_log[&H];
+        assert!(!duty.drawn.contains(&g));
+        assert!(!duty.vouched.contains(&g));
+        assert!(!duty.served.contains(&g));
+        // it is NOT in the compliant set, observably: zero balance movement
+        assert_eq!(
+            st.balances.get(&g),
+            None,
+            "a d == 0 face at/after the fire must not pass the participant-only predicate"
+        );
+        // and the budget still lands fully on the attendee set: every
+        // drawn member takes its exact compliant-only share, the rest is
+        // floor dust
+        let base: u128 = drawn
+            .iter()
+            .map(|a| single_height_fixture().locked[a] as u128)
+            .sum();
+        let mut paid = 0u64;
+        for a in &drawn {
+            let want =
+                ((BUDGET as u128) * (single_height_fixture().locked[a] as u128) / base)
+                    as u64;
+            assert_eq!(
+                st.balances.get(a),
+                Some(&want),
+                "the budget lands on the attendee set alone"
+            );
+            paid += want;
+        }
+        assert_eq!(paid + st.burned, BUDGET, "exact conservation");
+    }
+
+    /// The empty-compliant-set edge at/after the fire: with every drawn
+    /// member failing the formula and every undrawn member retired by
+    /// the participant-only face, the compliant set is empty and the
+    /// WHOLE budget burns — paid + burned == budget conserves exactly.
+    /// The None twin at the same height still pays its grace member (the
+    /// contrast is the gate), and a dust-only table burns identically on
+    /// both faces.
+    #[test]
+    fn participant_gate_empty_compliant_set_burns_conserving() {
+        // nobody vouches at the fire height: drawn members fail
+        // (d = 1, v = 0), undrawn members fail (d == 0, retired)
+        let mut some = single_height_fixture();
+        some.settle_stake_share(H, BUDGET, h32(1), &[], &[], Some(A), None, Some(H))
+            .unwrap();
+        assert!(
+            some.balances.is_empty(),
+            "nobody is compliant at the fire"
+        );
+        assert_eq!(
+            some.burned, BUDGET,
+            "the whole budget burns: paid(0) + burned == budget"
+        );
+        // the None twin at the same height still pays its grace member
+        let mut none = single_height_fixture();
+        none.settle_stake_share(H, BUDGET, h32(1), &[], &[], Some(A), None, None)
+            .unwrap();
+        let drawn_n = roster_with(&none.locked, h32(1), H);
+        let grace_n: Vec<[u8; 33]> = (1..=18u8)
+            .map(addr)
+            .filter(|a| !drawn_n.contains(a))
+            .collect();
+        assert_eq!(grace_n.len(), 1, "exactly one undrawn member");
+        assert!(
+            none.balances.get(&grace_n[0]).copied().unwrap_or(0) > 0,
+            "below the gate the grace member still earns"
+        );
+        assert!(
+            none.burned < BUDGET,
+            "the None twin's burn covers only the drawn members' slices + dust"
+        );
+        // a dust-only locked table draws nobody: identical full burn on
+        // both faces
+        let mut dust_some = StateV03::default();
+        dust_some.locked.insert(addr(1), STAKE_GATE_MIN_STAKE / 2);
+        dust_some
+            .settle_stake_share(H, BUDGET, h32(1), &[], &[], Some(A), None, Some(H))
+            .unwrap();
+        let mut dust_none = StateV03::default();
+        dust_none.locked.insert(addr(1), STAKE_GATE_MIN_STAKE / 2);
+        dust_none
+            .settle_stake_share(H, BUDGET, h32(1), &[], &[], Some(A), None, None)
+            .unwrap();
+        assert_eq!(dust_some, dust_none, "an empty roster erases the gate");
+        assert_eq!(dust_some.burned, BUDGET);
+    }
+
+    /// Credit-gate interaction: served counts in (v + s) ONLY when the
+    /// credit gate is on — the two gates are independent constants until
+    /// the merged pin. With the participant-only face INJECTED and the
+    /// credit gate at its shipped None, a served claim never enters the
+    /// duty face (s stays 0) and the served-only member fails the
+    /// formula; with the credit gate also injected, the same script
+    /// records the roster-intersected service and s alone carries the
+    /// member through the formula. The d == 0 member is excluded on BOTH
+    /// credit faces — the participant-only face works standalone.
+    #[test]
+    fn participant_gate_credit_interaction_is_independent() {
+        let served_target_setup = single_height_fixture();
+        let drawn = roster_with(&served_target_setup.locked, h32(1), H);
+        let target = *drawn.iter().next().unwrap(); // a drawn member carries the claim
+        let g = (1..=18u8)
+            .map(addr)
+            .find(|a| !drawn.contains(a))
+            .expect("exactly one undrawn member exists");
+        let served = vec![target, g]; // the undrawn claim must filter out
+        // credit gate off (shipped): no service records, s == 0, the
+        // served-only member fails the formula, everything burns
+        let mut off = single_height_fixture();
+        off.settle_stake_share(H, BUDGET, h32(1), &[], &served, Some(A), None, Some(H))
+            .unwrap();
+        assert!(
+            off.duty_log[&H].served.is_empty(),
+            "below the credit gate no service records"
+        );
+        assert!(off.balances.is_empty(), "nobody passes without s");
+        assert_eq!(off.burned, BUDGET, "the whole budget burns");
+        // credit gate on: the same script records the roster-intersected
+        // service (the undrawn claim drops) and s carries the member
+        // through the formula: (0 + 1) * 4 >= 1 * 3
+        let mut on = single_height_fixture();
+        on.settle_stake_share(H, BUDGET, h32(1), &[], &served, Some(A), Some(H), Some(H))
+            .unwrap();
+        assert_eq!(
+            on.duty_log[&H].served,
+            [target].into_iter().collect::<std::collections::BTreeSet<_>>(),
+            "service records roster-intersected"
+        );
+        assert_eq!(
+            on.balances.get(&target),
+            Some(&BUDGET),
+            "s alone carries the formula; the lone compliant member takes the budget exactly"
+        );
+        assert_eq!(on.burned, 0, "the single-member base tiles the budget");
+        // the d == 0 member is excluded on BOTH credit faces
+        assert_eq!(off.balances.get(&g), None);
+        assert_eq!(on.balances.get(&g), None);
+    }
+
+    /// The consumer-level below-pin face: a full-advance replay through
+    /// advance_block_v03_duty — the production path that threads the
+    /// shipped (pinned, Some(501)) STAKE_GATE_PARTICIPANT_ONLY_HEIGHT —
+    /// must land byte-identical state at every height (300..=316 here, all
+    /// below the pin) against a replica that
+    /// drives the settlement core with the participant face explicitly
+    /// None: the exact pre-T7 semantics. The replica hand-rolls the
+    /// advance's non-settlement mutations for these fixtures (no txs, no
+    /// seals, no htlc, no unlock claims, governance dead): the coinbase
+    /// escrow push and the two coinbase totals, then the same settle
+    /// call. A future threading bug (a swapped or altered constant at
+    /// the production call site) splits the twins and fails this pin.
+    #[test]
+    fn participant_gate_shipped_none_full_advance_replay_is_bit_identical() {
+        let build = |replica: bool| -> Vec<StateV03> {
+            let mut st = participant_fixture();
+            let mut snaps = Vec::new();
+            for h in 300..=316u64 {
+                let silent: &[u8] = if h % 2 == 0 { &[2] } else { &[] };
+                let drawn = roster_with(&st.locked, h32(7), h);
+                let pairs: Vec<([u8; 33], u64)> = drawn
+                    .iter()
+                    .filter(|a| !silent.iter().any(|t| *a == &addr(*t)))
+                    .map(|a| (*a, h - 1))
+                    .collect();
+                if replica {
+                    let (cb_miner, cb_stake) = crate::v03::coinbase_for(h);
+                    if cb_miner > 0 {
+                        st.escrow.entry(addr(9)).or_default().push((h, cb_miner));
+                    }
+                    st.coinbase_miner_total = st
+                        .coinbase_miner_total
+                        .checked_add(cb_miner)
+                        .expect("replica miner total");
+                    st.coinbase_stake_total = st
+                        .coinbase_stake_total
+                        .checked_add(cb_stake)
+                        .expect("replica stake total");
+                    st.settle_stake_share(
+                        h,
+                        cb_stake,
+                        h32(7),
+                        &pairs,
+                        &[],
+                        crate::v03::STAKE_GATE_ACTIVATION_HEIGHT,
+                        crate::v03::STAKE_GATE_CREDIT_ACTIVATION_HEIGHT,
+                        None,
+                    )
+                    .unwrap();
+                } else {
+                    st.advance_block_v03_duty(
+                        h,
+                        addr(9),
+                        &[],
+                        0,
+                        &[],
+                        &BlockDuty {
+                            prev_hash: h32(7),
+                            vouches: &pairs,
+                            served: &[],
+                        },
+                    )
+                    .unwrap();
+                }
+                snaps.push(st.clone());
+            }
+            snaps
+        };
+        let prod = build(false);
+        assert_eq!(prod, build(false), "the production replay is deterministic");
+        let rep = build(true);
+        assert_eq!(rep, build(true), "the replica replay is deterministic");
+        assert_eq!(
+            prod, rep,
+            "the shipped-None threading must equal the pre-T7 core face at every height"
+        );
+        // and the below-gate face is alive in the production replay: the
+        // whole-window undrawn member keeps earning its grace slice
+        let grace: Vec<[u8; 33]> = (1..=18u8)
+            .map(addr)
+            .filter(|a| !roster_with(&prod[0].locked, h32(7), 300).contains(a))
+            .collect();
+        assert!(!grace.is_empty(), "fixture guard: an undrawn member exists at 300");
+        for g in grace {
+            assert!(
+                prod.last()
+                    .unwrap()
+                    .balances
+                    .get(&g)
+                    .copied()
+                    .unwrap_or(0)
+                    > 0,
+                "grace keeps earning below the shipped gate"
+            );
+        }
     }
 }

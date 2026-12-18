@@ -456,7 +456,7 @@ fn template_to_face(
     };
     let mut block = assemble_block(
         &params,
-        &BodyV03 {
+        &BodyV03 { service_vouches: vec![],
             txs,
             seals,
             vouches: vec![],

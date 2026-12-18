@@ -364,7 +364,7 @@ fn sync_replay_10k() {
             base_fee: common::drill_base_fee(h),
             fee_burned: 0,
         };
-        let mut block = assemble_block(&params, &BodyV03 {
+        let mut block = assemble_block(&params, &BodyV03 { service_vouches: vec![],
             txs: vec![],
             seals: vec![],
             vouches: vec![],
@@ -588,7 +588,7 @@ fn snapshot_100k_leaf_install() {
             base_fee: common::drill_base_fee(50),
             fee_burned: 0,
         };
-        let mut carrier = assemble_block(&params, &BodyV03 {
+        let mut carrier = assemble_block(&params, &BodyV03 { service_vouches: vec![],
             txs: vec![],
             seals: vec![],
             vouches: vec![],
@@ -1003,7 +1003,7 @@ fn seal_dense_1000_max() {
             base_fee: tpl.get("base_fee").and_then(Value::as_u64).unwrap_or(0),
             fee_burned: tpl.get("fee_burned").and_then(Value::as_u64).unwrap_or(0),
         };
-        let mut block = assemble_block(&params, &BodyV03 {
+        let mut block = assemble_block(&params, &BodyV03 { service_vouches: vec![],
             txs: vec![],
             seals,
             vouches: vec![],

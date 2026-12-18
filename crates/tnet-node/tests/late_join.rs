@@ -191,7 +191,7 @@ fn build_block(height: u64, tip_hash: &str) -> (String, String) {
         base_fee: common::drill_block_base_fee(height),
         fee_burned: 0,
     };
-    let body = BodyV03 {
+    let body = BodyV03 { service_vouches: vec![],
         txs: Vec::new(),
         seals: Vec::new(),
         vouches: Vec::new(),

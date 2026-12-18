@@ -423,7 +423,7 @@ fn template_to_face(tpl: &Value, ts: u64) -> (String, [u8; 32]) {
     };
     let mut block = assemble_block(
         &params,
-        &BodyV03 {
+        &BodyV03 { service_vouches: vec![],
             txs: vec![],
             seals: vec![],
             vouches: vec![],

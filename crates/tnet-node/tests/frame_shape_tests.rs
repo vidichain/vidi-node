@@ -528,7 +528,7 @@ fn wait_eof<S: GossipSession>(mut stream: S, what: &str, cap_secs: u64) {
 // ---------------- block building (honest faces from real chain artifacts) ----------------
 
 fn empty_body() -> BodyV03 {
-    BodyV03 {
+    BodyV03 { service_vouches: vec![],
         txs: vec![],
         seals: vec![],
         vouches: vec![],

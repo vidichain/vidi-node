@@ -244,7 +244,7 @@ fn synthesize_wire_golden_rows() {
     // h+1 lock (kind 0)
     height += 1;
     let lock = signed(&sk, &pk, base(TX_KIND_LOCK, 7_000, 11));
-    let face = assemble(height, prev, &BodyV03 { txs: vec![lock], seals: vec![], vouches: vec![] }, false);
+    let face = assemble(height, prev, &BodyV03 { service_vouches: vec![], txs: vec![lock], seals: vec![], vouches: vec![] }, false);
     prev = {
         let blk = decode_block_v03(&face).expect("decode");
         block_hash_v03(&blk).expect("hash")
@@ -254,7 +254,7 @@ fn synthesize_wire_golden_rows() {
     // h+2 unlock (kind 1)
     height += 1;
     let unlock = signed(&sk, &pk, base(TX_KIND_UNLOCK, 2_000, 12));
-    let face = assemble(height, prev, &BodyV03 { txs: vec![unlock], seals: vec![], vouches: vec![] }, false);
+    let face = assemble(height, prev, &BodyV03 { service_vouches: vec![], txs: vec![unlock], seals: vec![], vouches: vec![] }, false);
     prev = {
         let blk = decode_block_v03(&face).expect("decode");
         block_hash_v03(&blk).expect("hash")
@@ -269,7 +269,7 @@ fn synthesize_wire_golden_rows() {
     let mut vote = base(TX_KIND_GOV_VOTE, 0, 14);
     vote.gov = Some(GovOp::Vote { proposal_id: [3u8; 32], yes: true });
     let vote = signed(&sk, &pk, vote);
-    let face = assemble(height, prev, &BodyV03 { txs: vec![propose, vote], seals: vec![], vouches: vec![] }, false);
+    let face = assemble(height, prev, &BodyV03 { service_vouches: vec![], txs: vec![propose, vote], seals: vec![], vouches: vec![] }, false);
     prev = {
         let blk = decode_block_v03(&face).expect("decode");
         block_hash_v03(&blk).expect("hash")
@@ -278,9 +278,9 @@ fn synthesize_wire_golden_rows() {
 
     // h+4 gov challenge (kind 6 — two assembled headers as evidence segments)
     height += 1;
-    let eh1 = assemble(tip_height + 100, prev, &BodyV03 { txs: vec![], seals: vec![], vouches: vec![] }, false);
+    let eh1 = assemble(tip_height + 100, prev, &BodyV03 { service_vouches: vec![], txs: vec![], seals: vec![], vouches: vec![] }, false);
     let h1 = decode_block_v03(&eh1).expect("decode").header;
-    let eh2 = assemble(tip_height + 101, block_hash_v03(&decode_block_v03(&eh1).expect("decode")).expect("hash"), &BodyV03 { txs: vec![], seals: vec![], vouches: vec![] }, false);
+    let eh2 = assemble(tip_height + 101, block_hash_v03(&decode_block_v03(&eh1).expect("decode")).expect("hash"), &BodyV03 { service_vouches: vec![], txs: vec![], seals: vec![], vouches: vec![] }, false);
     let h2 = decode_block_v03(&eh2).expect("decode").header;
     let vouch = |bh: [u8; 32]| VouchV03 { signer: miner, block_hash: bh, work_nonce: [0u8; 32], work_logits: [0u8; 32], sig: vec![7u8; SIG_LEN] };
     let mut challenge = base(TX_KIND_GOV_CHALLENGE, 0, 15);
@@ -291,7 +291,7 @@ fn synthesize_wire_golden_rows() {
         vouch_b: vouch(block_hash_v03(&decode_block_v03(&eh2).expect("decode")).expect("hash")),
     });
     let challenge = signed(&sk, &pk, challenge);
-    let face = assemble(height, prev, &BodyV03 { txs: vec![challenge], seals: vec![], vouches: vec![] }, false);
+    let face = assemble(height, prev, &BodyV03 { service_vouches: vec![], txs: vec![challenge], seals: vec![], vouches: vec![] }, false);
     prev = {
         let blk = decode_block_v03(&face).expect("decode");
         block_hash_v03(&blk).expect("hash")
@@ -301,7 +301,7 @@ fn synthesize_wire_golden_rows() {
     // h+5 vouch-bearing block (empty txs + one vouch; vouch-verdict seam verdict=true)
     height += 1;
     let v = vouch(block_hash_v03(&decode_block_v03(&eh2).expect("decode")).expect("hash"));
-    let face = assemble(height, prev, &BodyV03 { txs: vec![], seals: vec![], vouches: vec![VouchEntryV03::Full(v)] }, true);
+    let face = assemble(height, prev, &BodyV03 { service_vouches: vec![], txs: vec![], seals: vec![], vouches: vec![VouchEntryV03::Full(v)] }, true);
     rows.push_str(&format!("synth-vouch-{height}\t{height}\t0\t0\tvouch-synth\t{}\t{}\n", digest(&face), hexs(&face)));
 
     std::fs::write(&out, &rows).unwrap_or_else(|e| panic!("write {out}: {e}"));

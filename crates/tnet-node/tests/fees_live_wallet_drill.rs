@@ -201,7 +201,7 @@ fn mine_from_template(
     };
     let mut block = assemble_block(
         &params,
-        &BodyV03 {
+        &BodyV03 { service_vouches: vec![],
             txs: body_txs,
             seals,
             vouches: vec![],

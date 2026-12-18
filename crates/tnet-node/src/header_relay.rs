@@ -264,7 +264,7 @@ pub fn fallback_required(err: &RelayError) -> bool {
 pub fn header_hash(h: &HeaderV03) -> Result<[u8; 32], String> {
     block_hash_v03(&BlockV03 {
         header: h.clone(),
-        body: BodyV03 {
+        body: BodyV03 { service_vouches: vec![],
             txs: Vec::new(),
             seals: Vec::new(),
             vouches: Vec::new(),

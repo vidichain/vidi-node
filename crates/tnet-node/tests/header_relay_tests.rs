@@ -63,7 +63,7 @@ fn miner_id(tag: u8) -> [u8; 33] {
 }
 
 fn empty_body() -> BodyV03 {
-    BodyV03 {
+    BodyV03 { service_vouches: vec![],
         txs: Vec::new(),
         seals: Vec::new(),
         vouches: Vec::new(),
