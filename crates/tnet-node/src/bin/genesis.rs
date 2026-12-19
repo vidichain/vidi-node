@@ -23721,7 +23721,14 @@ mod verify_committee_dynamic_tests {
     /// SETTLE-AT-h+1 makes h's checkpoint root independent of h's own vote
     /// VALUES (the settlement pays h-1's pending work), so the fixture's
     /// root is exact for whatever votes the block ends up carrying.
-    fn chain_at_700() -> Chain {
+    /// Synthetic chain of `n` pin-era-capable rows: empty bodies, walking
+    /// clock, fee/base derivation live, and at every verify-era checkpoint
+    /// height REAL well-formed seal votes spliced into the body (the
+    /// replay/acceptance face reads them like production). Parametrized so
+    /// tests can sit at/after the verify-committee pin — the walk's verdict
+    /// version and the transition's seal-quorum gate are both height-keyed,
+    /// so a sealing test below the pin exercises neither.
+    fn chain_at_height(n: u64) -> Chain {
         let mut c = Chain {
             rows: vec![],
             hashes: vec![],
@@ -23746,12 +23753,12 @@ mod verify_committee_dynamic_tests {
             hash_to_height: HashMap::new(),
             catchup: Default::default(),
         };
-        // the fixture walks the clock from 700s AGO so a candidate mined at
-        // test time fits both walls (ts > prev_ts, ts <= now + future skew)
-        let mut ts = now_s().saturating_sub(700);
+        // the fixture walks the clock from `n` seconds AGO so a candidate
+        // mined at test time fits both walls (ts > prev_ts, ts <= now + skew)
+        let mut ts = now_s().saturating_sub(n);
         let mut prev_base = 0u64;
         let mut prev_weight = 0u64;
-        for h in 1..=700u64 {
+        for h in 1..=n {
             let prev = c.hashes.last().copied().unwrap_or_else(|| {
                 genesis_anchor().expect("genesis anchor")
             });
@@ -23895,7 +23902,7 @@ mod verify_committee_dynamic_tests {
             prev_base = base_fee;
             prev_weight = 0; // empty body
         }
-        assert_eq!(c.tip_height(), 700);
+        assert_eq!(c.tip_height(), n);
         c
     }
 
@@ -23906,12 +23913,19 @@ mod verify_committee_dynamic_tests {
     /// transition owns the quorum), and the SEALED face passes phase1 with
     /// its votes riding (the root is fold-free by the joint-gate ruling: a
     /// reintroduced seal-vote fold fails exactly here — the regression
-    /// guard this test exists for).
+    /// guard this test exists for). The chain and candidate sit at
+    /// pin+1: the walk's verdict version (v2 duration face) and the
+    /// transition's seal-quorum gate are both keyed on the
+    /// verify-committee pin, so a below-pin candidate would exercise
+    /// neither and its v2-signed fixture votes would be refused as
+    /// unattributable by the shipped height-keyed dispatch.
     #[test]
     fn sealed_face_passes_full_acceptance_chain_roots() {
-        let c = chain_at_700();
+        let pin = tnet_core::v03::VERIFY_COMMITTEE_ACTIVATION_HEIGHT
+            .expect("verify-committee pin must be pinned in this tree");
+        let c = chain_at_height(pin);
         let (_, _pk_a, addr_hit) = leg_key(0xFA);
-        let h = 701;
+        let h = pin + 1;
         let prev = c.tip_hash();
         let bits = bits_for_height_v03(h, |hh| {
             row_at(&c, hh).map(|r| r.header.ts).unwrap_or(0)
@@ -24204,8 +24218,13 @@ mod verify_register_face_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A drawn leg below the 3-in-4 attendance bar is refused even at the
-    /// floor (d=4, w=2: 2*4 < 4*3).
+    /// A drawn leg beyond the bootstrap-exempt ranks, below the 3-in-4
+    /// attendance bar, is refused even at the floor (d=4, w=2: 2*4 < 4*3).
+    /// The bootstrap-entry policy exempts the FIRST N registered legs from
+    /// the attendance gate (locked gate stays strict for every leg), so a
+    /// slacker entering an empty registry is admitted by policy — three
+    /// filler legs seat the exempt ranks and this slacker registers at
+    /// rank N+1, where the attendance bar applies.
     #[test]
     fn slacker_refused() {
         let dir = temp_dir("slacker");
@@ -24220,6 +24239,17 @@ mod verify_register_face_tests {
             st.duty_log.insert(100 + h, duty);
         }
         let ctx = ctx_for(st, &dir);
+        // Seat BOOTSTRAP_ATTENDANCE_EXEMPT_LEGS fillers so this registration
+        // lands beyond the exempt ranks (handle_register exempts while the
+        // registry holds fewer than N legs).
+        {
+            let mut reg = lock_ok(&ctx.verify_registry);
+            for n in 0u8..verify_registry::BOOTSTRAP_ATTENDANCE_EXEMPT_LEGS as u8 {
+                let (_fsk, fpk) = keys::keypair_from_seed(&[0xB0u8 + n; 32]);
+                let faddr = addr_bytes_of_pk(&fpk);
+                reg.register(faddr, fpk, format!("10.0.9.{n}:9221"), unix_now_s());
+            }
+        }
         let sig = signed_register(&sk, &pk, "10.0.0.7:9221");
         let resp = handle_register(
             &ctx,
