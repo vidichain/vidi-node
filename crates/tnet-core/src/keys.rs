@@ -674,8 +674,7 @@ pub struct VrSignFields<'a> {
 }
 
 fn vr_hex32(field: &str, name: &str) -> Result<[u8; 32], String> {
-    let b = crate::tx::hex_to_bytes(field)
-        .map_err(|e| format!("vr sig {name} hex: {e}"))?;
+    let b = crate::tx::hex_to_bytes(field).map_err(|e| format!("vr sig {name} hex: {e}"))?;
     <[u8; 32]>::try_from(b).map_err(|_| format!("vr sig {name} not 32B"))
 }
 
@@ -738,6 +737,64 @@ pub fn vr_sig_verify(pk: &[u8], f: &VrSignFields, sig: &[u8]) -> bool {
     }
 }
 
+/// v2 lead byte. The v2 preimage is `[0x02] || [`vr_sig_preimage`] ||
+/// duration_ms u64 LE`: the lead version-separates the two preimage spaces
+/// (a v1 preimage opens with the `DOM_VR_SIG_V1` string, never 0x02, and a
+/// v2 preimage never opens with the domain string), so one signature can
+/// never verify under both. `duration_ms` is wall-clock verify telemetry —
+/// signature payload only; consensus arithmetic never reads it.
+pub const VR_SIG_V2_LEAD: u8 = 0x02;
+
+/// v2 preimage builder: the v1 field sequence EXACTLY (through the same
+/// one shared [`vr_sig_preimage`] builder — never a second field encoder),
+/// with the v2 lead byte in front and the duration appended. v1 keeps its
+/// exact current bytes.
+pub fn vr_sig_preimage_v2(f: &VrSignFields, duration_ms: u64) -> Result<Vec<u8>, String> {
+    let v1 = vr_sig_preimage(f)?;
+    let mut b = Vec::with_capacity(1 + v1.len() + 8);
+    b.push(VR_SIG_V2_LEAD);
+    b.extend_from_slice(&v1);
+    b.extend_from_slice(&duration_ms.to_le_bytes());
+    Ok(b)
+}
+
+/// v2 miner side: sign the verdict with the duration bound in (same
+/// deterministic ML-DSA-87 context as v1).
+pub fn vr_sig_sign_v2(sk: &[u8], f: &VrSignFields, duration_ms: u64) -> Result<Vec<u8>, String> {
+    sign(sk, &vr_sig_preimage_v2(f, duration_ms)?)
+}
+
+/// v2 ordering side: verify against the v2 preimage.
+pub fn vr_sig_verify_v2(pk: &[u8], f: &VrSignFields, duration_ms: u64, sig: &[u8]) -> bool {
+    match vr_sig_preimage_v2(f, duration_ms) {
+        Ok(msg) => verify(pk, &msg, sig),
+        Err(_) => false,
+    }
+}
+
+/// Version dispatch (ONE entry point for faces that may carry either
+/// era): a v2 verdict (`duration_ms = Some`) is verified ONLY against the
+/// v2 preimage, and the v2 path fail-closes unless the built bytes open
+/// with [`VR_SIG_V2_LEAD`] — a v2-labelled face whose preimage does not
+/// carry the lead is refused, never coerced to v1. `duration_ms = None`
+/// verifies the legacy v1 bytes exactly. An ambiguous try-both is
+/// deliberately absent: a signature verifies under one preimage space or
+/// it is invalid.
+pub fn vr_sig_verify_dispatch(
+    pk: &[u8],
+    f: &VrSignFields,
+    duration_ms: Option<u64>,
+    sig: &[u8],
+) -> bool {
+    match duration_ms {
+        Some(d) => match vr_sig_preimage_v2(f, d) {
+            Ok(msg) if msg.first() == Some(&VR_SIG_V2_LEAD) => verify(pk, &msg, sig),
+            _ => false,
+        },
+        None => vr_sig_verify(pk, f, sig),
+    }
+}
+
 /// Domain separator for the signed pack report: a miner's
 /// "running pack" claim. Deliberately independent from the verify-verdict
 /// preimage ([`DOM_VR_SIG_V1`]) — that preimage is frozen by an earlier
@@ -756,8 +813,7 @@ pub struct PackReportFields<'a> {
 }
 
 fn pack_hex32(field: &str, name: &str) -> Result<[u8; 32], String> {
-    let b = crate::tx::hex_to_bytes(field)
-        .map_err(|e| format!("pack report {name} hex: {e}"))?;
+    let b = crate::tx::hex_to_bytes(field).map_err(|e| format!("pack report {name} hex: {e}"))?;
     <[u8; 32]>::try_from(b).map_err(|_| format!("pack report {name} not 32B"))
 }
 
@@ -828,8 +884,8 @@ pub struct VerifyReceiptFields<'a> {
 }
 
 fn vr_receipt_hex32(field: &str, name: &str) -> Result<[u8; 32], String> {
-    let b = crate::tx::hex_to_bytes(field)
-        .map_err(|e| format!("verify receipt {name} hex: {e}"))?;
+    let b =
+        crate::tx::hex_to_bytes(field).map_err(|e| format!("verify receipt {name} hex: {e}"))?;
     <[u8; 32]>::try_from(b).map_err(|_| format!("verify receipt {name} not 32B"))
 }
 
@@ -837,14 +893,12 @@ fn vr_receipt_hex32(field: &str, name: &str) -> Result<[u8; 32], String> {
 /// `DOM ‖ endpoint_addr(33) ‖ height LE(8) ‖ seed(32) ‖ miner(33) ‖ toks(4×i64 LE=32) ‖ logits(32) ‖ pow(32) ‖ ok(1)`.
 pub fn verify_receipt_preimage(f: &VerifyReceiptFields) -> Result<Vec<u8>, String> {
     if f.toks.len() != 4 {
-        return Err(format!(
-            "verify receipt toks length {} != 4",
-            f.toks.len()
-        ));
+        return Err(format!("verify receipt toks length {} != 4", f.toks.len()));
     }
     let ld = vr_receipt_hex32(f.logits_digest_hex, "logits_digest")?;
     let pd = vr_receipt_hex32(f.pow_digest_hex, "pow_digest")?;
-    let mut b = Vec::with_capacity(DOM_VERIFY_RECEIPT_V1.len() + 33 + 8 + 32 + 33 + 32 + 32 + 32 + 1);
+    let mut b =
+        Vec::with_capacity(DOM_VERIFY_RECEIPT_V1.len() + 33 + 8 + 32 + 33 + 32 + 32 + 32 + 1);
     b.extend_from_slice(DOM_VERIFY_RECEIPT_V1);
     b.extend_from_slice(f.endpoint_addr);
     b.extend_from_slice(&f.height.to_le_bytes());
@@ -900,7 +954,11 @@ mod pack_report_tests {
         assert!(
             !pack_report_verify(
                 &pk,
-                &PackReportFields { addr: &addr2, digest_hex: &d, height: 47 },
+                &PackReportFields {
+                    addr: &addr2,
+                    digest_hex: &d,
+                    height: 47
+                },
                 &sig
             ),
             "another address must not carry this report"
@@ -909,7 +967,11 @@ mod pack_report_tests {
         assert!(
             !pack_report_verify(
                 &pk,
-                &PackReportFields { addr: &addr, digest_hex: &d2, height: 47 },
+                &PackReportFields {
+                    addr: &addr,
+                    digest_hex: &d2,
+                    height: 47
+                },
                 &sig
             ),
             "another digest must not carry this report"
@@ -917,7 +979,11 @@ mod pack_report_tests {
         assert!(
             !pack_report_verify(
                 &pk,
-                &PackReportFields { addr: &addr, digest_hex: &d, height: 48 },
+                &PackReportFields {
+                    addr: &addr,
+                    digest_hex: &d,
+                    height: 48
+                },
                 &sig
             ),
             "another height must not carry this report"
@@ -929,8 +995,15 @@ mod pack_report_tests {
     fn pack_report_rejects_a_malformed_digest() {
         let addr = [1u8; 33];
         for bad in ["", "zz", &"ab".repeat(31), &"ab".repeat(33)] {
-            let f = PackReportFields { addr: &addr, digest_hex: bad, height: 1 };
-            assert!(pack_report_preimage(&f).is_err(), "malformed digest accepted: {bad:?}");
+            let f = PackReportFields {
+                addr: &addr,
+                digest_hex: bad,
+                height: 1,
+            };
+            assert!(
+                pack_report_preimage(&f).is_err(),
+                "malformed digest accepted: {bad:?}"
+            );
             assert!(!pack_report_verify(&[2u8; 2592], &f, &[0u8; 4627]));
         }
     }
@@ -942,7 +1015,11 @@ mod pack_report_tests {
     fn pack_report_domain_is_separate_from_vr_sig() {
         let (sk, pk) = keypair_from_seed(&[0x23u8; 32]);
         let addr = crate::v03::addr_bytes_of_pk(&pk);
-        let f = PackReportFields { addr: &addr, digest_hex: &"00".repeat(32), height: 0 };
+        let f = PackReportFields {
+            addr: &addr,
+            digest_hex: &"00".repeat(32),
+            height: 0,
+        };
         let pre = pack_report_preimage(&f).expect("preimage");
         assert!(pre.starts_with(DOM_PACK_REPORT_V1));
         assert!(!pre.starts_with(DOM_VR_SIG_V1));
@@ -961,7 +1038,10 @@ mod pack_report_tests {
             prompt_sha_hex: "",
             extra: &[],
         };
-        assert!(!vr_sig_verify(&pk, &vr, &sig), "cross-domain signature must fail");
+        assert!(
+            !vr_sig_verify(&pk, &vr, &sig),
+            "cross-domain signature must fail"
+        );
     }
 }
 
@@ -1116,7 +1196,10 @@ mod vr_sig_tests {
             prompt_sha_hex: "not-hex",
             extra: &[],
         };
-        assert_eq!(vr_sig_preimage(&rej).unwrap(), vr_sig_preimage(&rej3).unwrap());
+        assert_eq!(
+            vr_sig_preimage(&rej).unwrap(),
+            vr_sig_preimage(&rej3).unwrap()
+        );
         // ok=true with a bad hex field is a CONSTRUCTION error (fail-closed),
         // never a silently-zeroed signature
         let bad = VrSignFields {
@@ -1230,7 +1313,8 @@ mod vr_sig_tests {
         let lg = "11".repeat(32);
         let pw = "22".repeat(32);
         let ps = "33".repeat(32);
-        let extra: [([u8; 32], [u8; 32]); 2] = [([1u8; 32], [0xAAu8; 32]), ([2u8; 32], [0xBBu8; 32])];
+        let extra: [([u8; 32], [u8; 32]); 2] =
+            [([1u8; 32], [0xAAu8; 32]), ([2u8; 32], [0xBBu8; 32])];
         let (sk, pk) = keypair_from_seed(&[5u8; 32]);
 
         let f = VrSignFields {
@@ -1259,7 +1343,11 @@ mod vr_sig_tests {
         })
         .unwrap();
         let pre = vr_sig_preimage(&f).unwrap();
-        assert_eq!(pre.len(), legacy.len() + 8 + 2 * 64, "8B count + 64B per pair");
+        assert_eq!(
+            pre.len(),
+            legacy.len() + 8 + 2 * 64,
+            "8B count + 64B per pair"
+        );
         assert!(pre.starts_with(&legacy), "extra is an APPEND-only tail");
         // exact tail layout: u64-LE count, then seed||logits per pair
         let mut want_tail = Vec::new();
@@ -1272,26 +1360,32 @@ mod vr_sig_tests {
 
         // roundtrip, then tamper one logits byte inside a pair
         let sig = vr_sig_sign(&sk, &f).expect("sign with extra pairs");
-        assert!(vr_sig_verify(&pk, &f, &sig), "honest verdict with extra pairs verifies");
+        assert!(
+            vr_sig_verify(&pk, &f, &sig),
+            "honest verdict with extra pairs verifies"
+        );
         let mut tampered_logits = [0xBBu8; 32];
         tampered_logits[0] = 0xBC;
         let tampered = [([1u8; 32], [0xAAu8; 32]), ([2u8; 32], tampered_logits)];
-        assert!(!vr_sig_verify(
-            &pk,
-            &VrSignFields {
-                seed: &seed,
-                nonce: 42,
-                height: 7,
-                miner: &miner,
-                ok: true,
-                toks: &toks,
-                logits_digest_hex: &lg,
-                pow_digest_hex: &pw,
-                prompt_sha_hex: &ps,
-                extra: &tampered,
-            },
-            &sig
-        ), "tampered extra logits byte must break verification");
+        assert!(
+            !vr_sig_verify(
+                &pk,
+                &VrSignFields {
+                    seed: &seed,
+                    nonce: 42,
+                    height: 7,
+                    miner: &miner,
+                    ok: true,
+                    toks: &toks,
+                    logits_digest_hex: &lg,
+                    pow_digest_hex: &pw,
+                    prompt_sha_hex: &ps,
+                    extra: &tampered,
+                },
+                &sig
+            ),
+            "tampered extra logits byte must break verification"
+        );
         assert!(
             !vr_sig_verify(
                 &pk,
@@ -1541,7 +1635,10 @@ mod tests {
         let msg = b"vidi/test/v0.1/sig/v1 KAT probe";
         let sig = sign_v02(&sk, msg).unwrap();
         assert_eq!(crate::tx::hex(&Sha256::digest(&sig)), KAT_SIG_SHA256);
-        assert!(verify_v02(&pk, msg, &sig), "the frozen face must verify its own KAT");
+        assert!(
+            verify_v02(&pk, msg, &sig),
+            "the frozen face must verify its own KAT"
+        );
         // same (sk, preimage) -> bitwise-identical signature, twice
         let sig2 = sign_v02(&sk, msg).unwrap();
         assert_eq!(sig, sig2);
@@ -1587,12 +1684,12 @@ mod tests {
         // The name is chosen against the build's own identity so the drill
         // survives the identity flip (mainnet build -> the paused testnet;
         // testnet build -> the mainnet example).
-        let other = if NETWORK == "vidi/test" { "vidi/mainnet" } else { "vidi/test" };
-        assert!(!pk.verify(
-            msg,
-            &sig_arr,
-            format!("{other}/v0.1/sig/v1").as_bytes()
-        ));
+        let other = if NETWORK == "vidi/test" {
+            "vidi/mainnet"
+        } else {
+            "vidi/test"
+        };
+        assert!(!pk.verify(msg, &sig_arr, format!("{other}/v0.1/sig/v1").as_bytes()));
         // frozen-face behavior follows the context identity (testnet freeze)
         let same = &CTX_V03[..] == CTX_V02;
         assert_eq!(pk.verify(msg, &sig_arr, CTX_V02), same);
@@ -1613,8 +1710,7 @@ mod tests {
     #[test]
     fn ctx_v03_mainnet_bytes_are_frozen() {
         assert_eq!(
-            &CTX_V03,
-            b"vidi/mainnet/v0.1/sig/v1",
+            &CTX_V03, b"vidi/mainnet/v0.1/sig/v1",
             "CTX_V03 must derive to the historical testnet bytes"
         );
         assert_eq!(CTX_V02, b"vidi/test/v0.1/sig/v1");
@@ -1860,5 +1956,100 @@ mod all_zero_key_tests {
         // shape-only, not a new restriction on honest keys)
         let (sk, _pk) = keypair_from_seed(&[7u8; 32]);
         assert!(addr_of_sk(&sk).is_ok(), "an honest key still loads");
+    }
+}
+
+/// v2 seal-vote signature space: preimage layout, v1 byte-identity, the
+/// dispatch fail-closed faces.
+#[cfg(test)]
+mod vr_sig_v2_tests {
+    use super::*;
+
+    #[allow(clippy::too_many_arguments)] // the verdict's field set is the shape under test
+    fn fields<'a>(
+        seed: &'a [u8; 32],
+        nonce: u64,
+        height: u64,
+        miner: &'a [u8; 33],
+        ok: bool,
+        logits: &'a str,
+        pow: &'a str,
+        prompt: &'a str,
+    ) -> VrSignFields<'a> {
+        VrSignFields {
+            seed,
+            nonce,
+            height,
+            miner,
+            ok,
+            toks: &[1, 2, 3, 4],
+            logits_digest_hex: logits,
+            pow_digest_hex: pow,
+            prompt_sha_hex: prompt,
+            extra: &[],
+        }
+    }
+
+    #[test]
+    fn vr_sig_v2_preimage_layout_leads_with_0x02_and_appends_duration() {
+        let seed = [0xA5; 32];
+        let miner = [0x33u8; 33];
+        let (lg, pw, pr) = ("ab".repeat(32), "cd".repeat(32), "ef".repeat(32));
+        let f = fields(&seed, 7, 700, &miner, true, &lg, &pw, &pr);
+        let v1 = vr_sig_preimage(&f).unwrap();
+        let v2 = vr_sig_preimage_v2(&f, 12_345).unwrap();
+        assert_eq!(v2[0], VR_SIG_V2_LEAD, "the v2 preimage leads with 0x02");
+        assert_eq!(
+            &v2[1..1 + v1.len()],
+            &v1[..],
+            "the v1 field sequence rides EXACTLY"
+        );
+        assert_eq!(v2.len(), 1 + v1.len() + 8);
+        assert_eq!(
+            &v2[1 + v1.len()..],
+            &12_345u64.to_le_bytes(),
+            "duration_ms rides as u64 LE at the tail"
+        );
+        // v1 keeps its exact current bytes: it still opens with the domain
+        assert!(v1.starts_with(DOM_VR_SIG_V1));
+    }
+
+    #[test]
+    fn vr_sig_v2_verify_and_dispatch_fail_closed() {
+        let (sk, pk) = keypair_from_seed(&[0x77; 32]);
+        let seed = [0xA5; 32];
+        let miner = [0x33u8; 33];
+        let (lg, pw, pr) = ("ab".repeat(32), "cd".repeat(32), "ef".repeat(32));
+        let f = fields(&seed, 7, 700, &miner, true, &lg, &pw, &pr);
+        let sig = vr_sig_sign_v2(&sk, &f, 3_000).unwrap();
+        assert!(vr_sig_verify_v2(&pk, &f, 3_000, &sig), "honest v2 verifies");
+        assert!(
+            vr_sig_verify_dispatch(&pk, &f, Some(3_000), &sig),
+            "dispatch picks v2"
+        );
+        assert!(
+            !vr_sig_verify(&pk, &f, &sig),
+            "a v2 signature never verifies under the v1 preimage"
+        );
+        // a different duration is a different preimage: fail closed
+        assert!(!vr_sig_verify_v2(&pk, &f, 3_001, &sig), "duration is bound");
+        // flipped verdict field fails
+        let flipped = fields(&seed, 7, 700, &miner, false, &lg, &pw, &pr);
+        assert!(!vr_sig_verify_v2(&pk, &flipped, 3_000, &sig));
+        // a v1 signature dispatches through the None arm and NEVER through v2
+        let sig_v1 = vr_sig_sign(&sk, &f).unwrap();
+        assert!(
+            vr_sig_verify_dispatch(&pk, &f, None, &sig_v1),
+            "None arm = exact v1"
+        );
+        assert!(
+            !vr_sig_verify_dispatch(&pk, &f, Some(3_000), &sig_v1),
+            "v1 bytes never verify under the v2 preimage"
+        );
+        // duration changes the verdict space: re-signing with a new duration
+        // verifies only at that duration
+        let sig2 = vr_sig_sign_v2(&sk, &f, 9_000).unwrap();
+        assert!(!vr_sig_verify_v2(&pk, &f, 3_000, &sig2));
+        assert!(vr_sig_verify_v2(&pk, &f, 9_000, &sig2));
     }
 }

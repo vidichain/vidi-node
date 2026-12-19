@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tnet_core::v03::{
-    assemble_block, block_hash_v03, encode_block_v03, pow_seed_v03, AssembleParams, BodyV03,
+    assemble_block, block_hash_v03, encode_block_v03, AssembleParams, BodyV03,
 };
 use tnet_core::{tx, START_BITS};
 
@@ -228,6 +228,7 @@ fn build_empty_face(height: u64, prev_hex: &str, ts: u64, miner: [u8; 33]) -> (S
         txs: Vec::new(),
         seals: Vec::new(),
         vouches: Vec::new(),
+        seal_votes: Vec::new(),
     };
     let mut block = assemble_block(&params, &body).expect("assemble empty v0.3 block");
     block.header.unit.seed =

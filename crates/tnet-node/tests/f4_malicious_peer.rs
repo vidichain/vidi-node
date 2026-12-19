@@ -252,6 +252,7 @@ fn build_block(height: u64, tip_hash: &str) -> (String, String) {
         txs: Vec::new(),
         seals: Vec::new(),
         vouches: Vec::new(),
+        seal_votes: Vec::new(),
     };
     let mut block = assemble_block(&params, &body).unwrap_or_else(|e| panic!("f4mp: assemble: {e}"));
     block.header.unit.seed = pow_seed_v03(&block.header, block.header.unit.nonce)

@@ -283,13 +283,14 @@ fn report_is_complete_and_keys_are_stable() {
     }
 
     // Verify delegation: the top-level segment is
-    // ALWAYS present, even at zero, with exactly three keys — zero is
-    // rendered, never omitted, so consumers can diff reports without
-    // key-set churn.
+    // ALWAYS present, even at zero, with exactly six keys (the three
+    // legacy counters plus the dynamic-registry trio: registry_size gauge,
+    // promotions_total, promote_timeouts_total) — zero is rendered, never
+    // omitted, so consumers can diff reports without key-set churn.
     let vd = r["verify_delegation"]
         .as_object()
         .expect("verify_delegation segment must always be present");
-    assert_eq!(vd.len(), 3, "verify_delegation carries exactly three keys");
+    assert_eq!(vd.len(), 6, "verify_delegation carries exactly six keys");
     assert_eq!(
         vd.get("nominee_dropped_total"),
         Some(&json!(0)),
@@ -435,7 +436,10 @@ fn mixed_sequence_ends_at_exact_numbers() {
         "verify_delegation": {
             "nominee_dropped_total": 2,
             "nominee_malformed_total": 1,
-            "liveness_degraded_total": 0
+            "liveness_degraded_total": 0,
+            "registry_size": 0,
+            "promotions_total": 0,
+            "promote_timeouts_total": 0
         },
         "verify_receipt": {
             "received_total": 0,
@@ -452,17 +456,20 @@ fn mixed_sequence_ends_at_exact_numbers() {
 
 #[test]
 fn verify_delegation_segment_always_present_and_bump_is_isolated() {
-    // (1) Fresh node: the top-level segment is present with exactly three
+    // (1) Fresh node: the top-level segment is present with exactly six
     // keys at zero — zero is rendered, never omitted (key-set stability for
     // report diffing).
     let fresh = NodeMetrics::new().snapshot();
     let vd = fresh["verify_delegation"]
         .as_object()
         .expect("verify_delegation segment must always be present");
-    assert_eq!(vd.len(), 3, "verify_delegation carries exactly three keys");
+    assert_eq!(vd.len(), 6, "verify_delegation carries exactly six keys");
     assert_eq!(vd.get("nominee_dropped_total"), Some(&json!(0)));
     assert_eq!(vd.get("nominee_malformed_total"), Some(&json!(0)));
     assert_eq!(vd.get("liveness_degraded_total"), Some(&json!(0)));
+    assert_eq!(vd.get("registry_size"), Some(&json!(0)));
+    assert_eq!(vd.get("promotions_total"), Some(&json!(0)));
+    assert_eq!(vd.get("promote_timeouts_total"), Some(&json!(0)));
 
     // (2) Each increment moves ONLY its own key: every pre-existing
     // segment is unchanged, the drop counter moves 0 -> 1 while the

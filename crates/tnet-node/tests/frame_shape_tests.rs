@@ -532,6 +532,7 @@ fn empty_body() -> BodyV03 {
         txs: vec![],
         seals: vec![],
         vouches: vec![],
+        seal_votes: vec![],
     }
 }
 

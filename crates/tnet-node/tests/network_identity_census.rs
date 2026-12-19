@@ -56,6 +56,7 @@ const RS_EXPECTED: &[(&str, usize)] = &[
     ("vidi-node/crates/tnet-core/src/keys.rs", 6),
     ("vidi-node/crates/tnet-core/src/lib.rs", 5),
     ("vidi-node/crates/tnet-core/src/v03.rs", 11),
+    ("vidi-node/crates/tnet-node/src/bin/genesis.rs", 1),
     ("vidi-node/crates/tnet-node/src/dns_seed.rs", 1),
     ("vidi-node/crates/tnet-node/src/transport_tls.rs", 2),
     ("vidi-node/crates/tnet-node/tests/fuzz_live.rs", 1),
@@ -86,12 +87,18 @@ const RS_EXPECTED: &[(&str, usize)] = &[
 /// and v03.rs +2, and the e2e TLS helpers admitted index-common +1,
 /// verify_envelope.rs +1 (draws domain) and vidi-verify common +1 (boot
 /// doc line). Fired-world pins below.
-const TOTALS_MONOREPO: (usize, usize, usize, usize, usize, usize) = (68, 69, 18, 90, 93, 40);
+/// Reclassified (the verify-committee registration face): the register
+/// verb's doc line names its mainnet registration domain once — genesis.rs
+/// +1 line/occurrence/file in the rs face (the domain constant itself is
+/// table-driven in verify_registry.rs, included per file).
+const TOTALS_MONOREPO: (usize, usize, usize, usize, usize, usize) = (69, 70, 19, 91, 94, 41);
 
 /// Standalone checkout (the published node repository): the sibling faces
 /// are absent, paths are node-rooted. Measured 2026-12-13 on the export;
 /// the 2026-12-18 reclassification adds v03.rs +2 (batch-face domains).
-const TOTALS_STANDALONE: (usize, usize, usize, usize, usize, usize) = (29, 30, 9, 29, 30, 9);
+/// The verify-committee registration face adds genesis.rs +1 (rs face;
+/// the standalone all-tracked face mirrors it).
+const TOTALS_STANDALONE: (usize, usize, usize, usize, usize, usize) = (30, 31, 10, 30, 31, 10);
 
 /// The census runs in two checkouts: the development monorepo (repo root
 /// holds every sibling repo, tracked paths carry the `vidi-node/` prefix)

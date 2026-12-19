@@ -321,6 +321,7 @@ fn junk_tx(rng: &mut Lcg, i: usize) -> TxV03 {
             Some(rng.bytes(keys::PK_LEN))
         },
         sig: rng.bytes(keys::SIG_LEN),
+        challenge: None,
     }
 }
 

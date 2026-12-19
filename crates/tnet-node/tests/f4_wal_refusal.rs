@@ -251,6 +251,7 @@ fn signed_lock0(seed_byte: u8) -> (String, String) {
         gov: None,
         first_pk: Some(pk.clone()),
         sig: Vec::new(),
+        challenge: None,
     };
     t.fee = common::fee_for(tnet_core::v03::FEE_BASE_INITIAL, &t);
     let msg = tx_sign_msg(&t).expect("f4wr: tx sign msg");

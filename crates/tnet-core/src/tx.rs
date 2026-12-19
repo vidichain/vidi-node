@@ -404,7 +404,7 @@ mod tests {
         assert_eq!(tx_id_checked(&tx).unwrap(), tx_id(&tx), "valid ids agree");
         for bad in ["zz".to_string(), "abc".to_string(), "0g".repeat(10)] {
             let mut b = tx.clone();
-            b.sig = bad.into();
+            b.sig = bad;
             let err = tx_id_checked(&b).expect_err("malformed sig hex must refuse");
             assert!(err.contains("tx sig hex"), "{err}");
             // the frozen face itself is unchanged (empty-sig hash)

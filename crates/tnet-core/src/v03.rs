@@ -357,9 +357,7 @@ pub fn vouch_batch_snapshot_pins_needed_from(
     checkpoint_height: u64,
 ) -> bool {
     match activation {
-        Some(a) => {
-            a <= checkpoint_height.saturating_add(VOUCH_BATCH_K.saturating_sub(1))
-        }
+        Some(a) => a <= checkpoint_height.saturating_add(VOUCH_BATCH_K.saturating_sub(1)),
         None => false,
     }
 }
@@ -478,23 +476,95 @@ pub fn stake_gate_roster_size(eligible: usize) -> usize {
     usize::min(MAX_VOUCHES, eligible)
 }
 
+/// VERIFY COMMITTEE activation (owner parameter-locked ruling; GOV/HTLC
+/// activation-constant doctrine). ONE pin gates the whole verifier
+/// settlement face: the carried seal-vote body segment (encode + decode +
+/// the folded vouches-root leaves), the sealing-quorum block validity rule,
+/// the by-work payment split in the stake settlement, and the
+/// seal-vote challenge tx (admission AND apply both check it). Below the
+/// pin every new face is unreachable and every encoding stays
+/// byte-identical: the body segment writes zero bytes, the folded root
+/// adds zero leaves, and the challenge dispatch arm is dead code (vouch
+/// batch face doctrine). `None` would keep every height fail-closed.
+/// Changing the constant after launch is a hard fork. The pin lands only
+/// after the fleet fully rolls the release that carries it, with the owner
+/// sign-off and a sha256 fingerprint of the constants section recorded in
+/// the pin commit (same convention as
+/// [`STAKE_GATE_CREDIT_ACTIVATION_HEIGHT`]); the exact height may still
+/// move before rollout — a constant-value change only.
+pub const VERIFY_COMMITTEE_ACTIVATION_HEIGHT: Option<u64> = Some(750);
+/// Height-gated verify-committee activation: `false` at every height while
+/// [`VERIFY_COMMITTEE_ACTIVATION_HEIGHT`] is `None`; from `Some(a)` on,
+/// `height >= a`.
+pub fn verify_committee_active_at(height: u64) -> bool {
+    verify_committee_active_from(VERIFY_COMMITTEE_ACTIVATION_HEIGHT, height)
+}
+/// The two-branch core of [`verify_committee_active_at`], separately
+/// addressable so the `Some(a)` semantics are unit-testable without
+/// touching the shipped constant — same convention as
+/// [`stake_gate_credit_active_from`].
+pub fn verify_committee_active_from(activation: Option<u64>, height: u64) -> bool {
+    match activation {
+        Some(a) => height >= a,
+        None => false,
+    }
+}
+/// Verifier admission floor: a seal-vote signer must hold at least this
+/// much locked stake at the settled height to be paid (10 tVIDI). A POLICY
+/// dial alongside the pin; below it a valid vote earns nothing and its
+/// work slice burns with the rest of the floor dust.
+pub const VERIFIER_MIN_LOCK: u64 = 10_000_000_000;
+/// Sealing quorum: the minimum number of DISTINCT signing keys carrying a
+/// valid ok=true seal vote for this height that a body must present at or
+/// after the pin (owner 2-of-3 ruling's acceptance face). The drawn
+/// committee size itself is producer-side and stays OUT of consensus —
+/// only this acceptance floor is a rule.
+pub const VERIFY_SEAL_QUORUM: usize = 2;
+/// Per-block seal-vote segment cap. The quorum is 2 and the producer-side
+/// committee is 3, so 8 leaves slack for repeat votes while bounding the
+/// body share: the worst entry costs [`SEAL_VOTE_MAX_ENTRY_BYTES`] + a
+/// 2-byte varint prefix, so 8 x ~8 KiB <= 64 KiB — the same envelope as
+/// the service segment. The cap is a wire face, not a consensus ruling on
+/// committee size.
+pub const MAX_SEAL_VOTES: usize = 8;
+/// Fixed part of the seal-vote face: pk 2592 + seed 32 + nonce LE8 +
+/// height LE8 + miner 33 + ok 1 + toks 4xi64 LE 32 + logits 32 + pow 32 +
+/// prompt 32 + extras count 1 + duration LE8 + sig 4627.
+pub const SEAL_VOTE_WIRE_BYTES: usize =
+    keys::PK_LEN + 32 + 8 + 8 + 33 + 1 + 32 + 96 + 1 + 8 + keys::SIG_LEN;
+/// Worst-case seal-vote entry: the fixed face + the extras count byte is
+/// already inside it, plus the capped extra (seed, logits) pairs — the
+/// same additive vouch-work section the verdict signature binds, capped by
+/// the shipped forward cap.
+pub const SEAL_VOTE_MAX_ENTRY_BYTES: usize = SEAL_VOTE_WIRE_BYTES + SERVICE_VOUCH_MAX_EXTRAS * 64;
+/// Per-challenge witness cap (DoS bound): the rule needs >= 2 distinct-key
+/// witness votes; 8 bounds the tx payload the same way
+/// [`MAX_SERVICE_VOUCHES`] bounds the service face.
+pub const MAX_SEAL_CHALLENGE_WITNESSES: usize = 8;
+
 /// Standalone tx wire cap (RPC submit / gossip MSG_TXS transport boundary) —
-/// computed from the worst-case canonical encoding, not guessed. Worst tx is a
-/// 256-op batch of Send ops with u64::MAX nonce/fee/amounts, ML-DSA-87 witness
-/// (PK_LEN = 2592, SIG_LEN = 4627):
+/// computed from the worst-case canonical encoding, not guessed. Two worst
+/// candidates:
 ///
 /// ```text
-/// body    = kind(1) + from(33) + nonce(<=10) + fee(<=10) + op_count(2)
-///           + 256 * (op kind(1) + to(33) + amount(<=10)) = 11,320B
-/// witness = pk_flag(1) + first_pk(2592) + sig(4627)             =  7,220B
-/// wire    = body_len varint(2) + body + witness_len varint(2) + witness
-///         = 18,544B
+/// batch:  kind(1) + from(33) + nonce(<=10) + fee(<=10) + op_count(2)
+///         + 256 * (op kind(1) + to(33) + amount(<=10))             = 11,320B
+///         + witness 7,220B + len varints(4)                        = 18,544B
+/// challenge (kind 10, verify-committee pin): 2 verdict faces
+///         + MAX_SEAL_CHALLENGE_WITNESSES witness faces, each at the
+///         arithmetic worst SEAL_VOTE_MAX_ENTRY_BYTES (7,694B) + 2B
+///         varint prefix                                            = 76,960B
+///         + witness 7,220B + counts/varints                        ≈ 84,230B
 /// ```
 ///
-/// 32 KiB leaves ~1.7x headroom over that ceiling and sits far below both the
-/// RPC line limit and MAX_FRAME; anything larger is rejected before any
-/// parsing (no allocation driven by attacker-declared lengths).
-pub const TX_MAX_BYTES: usize = 32 * 1024;
+/// 96 KiB leaves ~1.16x headroom over the challenge ceiling. The cap is an
+/// ADMISSION-FLOOR dial only: the in-block decoder never checks it (per-tx
+/// `body_len` + [`MAX_BLOCK_BYTES`] bound there), no kind 0-9 tx exceeds
+/// the old 18,544B ceiling, and kind 10 is unreachable below the verify
+/// pin — so this pre-pin retune changes no on-chain byte. Anything larger
+/// is rejected before any parsing (no allocation driven by attacker-
+/// declared lengths).
+pub const TX_MAX_BYTES: usize = 96 * 1024;
 
 pub const DOMAIN_ENV: &str = "vidi/mainnet/v0.3/env/v2";
 pub const DOMAIN_SEAL: &str = "vidi/mainnet/v0.3/seal/v1";
@@ -591,6 +661,17 @@ pub const TX_KIND_HTLC_CLAIM: u8 = 8;
 /// Refund arm: valid at/after the timeout height (exclusive with claim).
 pub const TX_KIND_HTLC_REFUND: u8 = 9;
 
+/// Seal-vote challenge (vouch-equivocation template, verify-committee
+/// pin-gated): the payload is TWO raw signed verdict faces from ONE signer
+/// over the SAME work identity (same height + same request) that conflict —
+/// differing ok, or differing result digests — plus >= 2 distinct-key
+/// witness verdicts agreeing on the same work identity. The side
+/// contradicting the witness majority is falsified and the equivocating
+/// signer is slashed. Activation is gated by the compile-time
+/// [`VERIFY_COMMITTEE_ACTIVATION_HEIGHT`]; admission and apply both check
+/// it (HTLC template).
+pub const TX_KIND_CHALLENGE: u8 = 10;
+
 /// HTLC activation (GOV/VOUCH activation-constant doctrine): the
 /// activation height is a COMPILE-TIME CONSTANT burned into the release
 /// binary — it is NOT a genesis parameter, NOT governable (the GOV
@@ -686,8 +767,14 @@ pub enum BatchOp {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)] // the wire/audit face is a fixed layout; boxing the evidence variant would move bytes
 pub enum GovOp {
-    Propose { param_id: u8, new_value: u16 },
-    Vote { proposal_id: [u8; 32], yes: bool },
+    Propose {
+        param_id: u8,
+        new_value: u16,
+    },
+    Vote {
+        proposal_id: [u8; 32],
+        yes: bool,
+    },
     /// Equivocation evidence: two (header, vouch) pairs, same
     /// signer, same target height, different block hashes. Pure evidence —
     /// the slash/reward application lives in the state module.
@@ -721,17 +808,18 @@ pub struct HtlcFields {
 /// until the Forks table activates fees.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TxV03 {
-    pub kind: u8,                  // TX_KIND_*
-    pub from: [u8; 33],            // address v2 binary
-    pub nonce: u64,                // single nonce (batch included)
-    pub fee: u64,                  // genesis: 0 (fail-closed)
-    pub to: [u8; 33],              // send only; zeroed otherwise
-    pub amount: u64,               // lock/unlock/send
-    pub ops: Vec<BatchOp>,         // batch only (1..=256)
-    pub gov: Option<GovOp>,        // gov kinds only; None elsewhere
-    pub htlc: Option<HtlcFields>,  // htlc kinds only (7/8/9); None elsewhere
-    pub first_pk: Option<Vec<u8>>, // witness: first-spend pk for the Step 2 registry
-    pub sig: Vec<u8>,              // witness: ML-DSA-87 over chain_id||DOMAIN_TX||body
+    pub kind: u8,                           // TX_KIND_*
+    pub from: [u8; 33],                     // address v2 binary
+    pub nonce: u64,                         // single nonce (batch included)
+    pub fee: u64,                           // genesis: 0 (fail-closed)
+    pub to: [u8; 33],                       // send only; zeroed otherwise
+    pub amount: u64,                        // lock/unlock/send
+    pub ops: Vec<BatchOp>,                  // batch only (1..=256)
+    pub gov: Option<GovOp>,                 // gov kinds only; None elsewhere
+    pub htlc: Option<HtlcFields>,           // htlc kinds only (7/8/9); None elsewhere
+    pub challenge: Option<ChallengeFields>, // challenge kind (10) only; None elsewhere
+    pub first_pk: Option<Vec<u8>>,          // witness: first-spend pk for the Step 2 registry
+    pub sig: Vec<u8>,                       // witness: ML-DSA-87 over chain_id||DOMAIN_TX||body
 }
 
 /// Aggregation seal (§4). Covers ALL canonical blocks mined by `miner` within
@@ -808,6 +896,61 @@ pub struct ServiceVouchV03 {
     /// The consumed verdict's own ML-DSA-87 signature (4627 B, ok=true —
     /// a carried rejection signature fails verification by construction).
     pub sig: Vec<u8>,
+}
+
+/// One raw signed sealing verdict (verify-committee face). The face is the
+/// FULL self-contained verdict: every field the frozen
+/// [`keys::DOM_VR_SIG_V1`]-shaped preimage binds rides on the wire, so a
+/// carried vote verifies from chain data alone with no block-header
+/// context, and the challenge tx can carry two conflicting faces for an
+/// ARBITRARY height. The signature is the v2 preimage
+/// ([`keys::vr_sig_preimage_v2`]: lead byte 0x02 || the v1 field sequence
+/// || duration_ms u64 LE) under the riding pk. `duration_ms` is
+/// wall-clock telemetry INSIDE the signature payload only — consensus
+/// arithmetic never reads it (owner ruling).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealVoteV03 {
+    /// ML-DSA-87 verify key of the voting leg (2592 B). The signer
+    /// identity is `addr_bytes_of_pk(pk)` — the same pure rule the
+    /// service face uses; the `miner` field names the REQUESTING node,
+    /// never the signer.
+    pub pk: Vec<u8>,
+    pub seed: [u8; 32],
+    pub nonce: u64,
+    /// The height the verdict was cast for — a carried vote must bind the
+    /// settled block's own height.
+    pub height: u64,
+    pub miner: [u8; 33],
+    pub ok: bool,
+    /// ok=true: exactly 4 token ids (the preimage builder pins the count).
+    /// ok=false: zeroed on both sides through the same builder.
+    pub toks: [i64; 4],
+    pub logits_digest: [u8; 32],
+    pub pow_digest: [u8; 32],
+    pub prompt_sha: [u8; 32],
+    /// Additive vouch-work section, AS SIGNED (same discipline as the
+    /// service face). Capped at [`SERVICE_VOUCH_MAX_EXTRAS`].
+    pub extras: Vec<([u8; 32], [u8; 32])>,
+    /// Wall-clock verify duration in ms — signature payload only, NEVER
+    /// consensus arithmetic.
+    pub duration_ms: u64,
+    /// ML-DSA-87 over the v2 preimage (4627 B).
+    pub sig: Vec<u8>,
+}
+
+/// Seal-vote challenge payload (kind 10, verify-committee pin-gated): the
+/// equivocation pair plus the witness majority, all raw signed faces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChallengeFields {
+    /// The two conflicting verdicts: ONE signer, SAME work identity
+    /// (height + seed + nonce + miner + prompt), differing ok or differing
+    /// result digests.
+    pub verdict_a: SealVoteV03,
+    pub verdict_b: SealVoteV03,
+    /// Independent-key witness verdicts on the same work identity; the
+    /// side contradicting the >= 2 distinct-key majority is falsified.
+    /// Capped at [`MAX_SEAL_CHALLENGE_WITNESSES`].
+    pub witnesses: Vec<SealVoteV03>,
 }
 
 /// One vouch entry in a window-batched body: the FULL claim (first sighting,
@@ -899,6 +1042,14 @@ pub struct BodyV03 {
     /// vouches riding the served block. Empty at every height below the
     /// credit gate — the segment is absent on the wire there.
     pub service_vouches: Vec<ServiceVouchV03>,
+    /// Verify-committee face: the sealing verdicts the legs cast on this
+    /// block. Absent on the wire at every height below the verify pin —
+    /// zero segment bytes, byte-identical encoding. The votes are body
+    /// payload committed to NO header root (they exist after the header is
+    /// fixed in the single-phase design); their integrity is the per-vote
+    /// ML-DSA-87 signature + height binding + the transition-side quorum,
+    /// never a header root.
+    pub seal_votes: Vec<SealVoteV03>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1066,6 +1217,12 @@ pub fn tx_body_bytes(t: &TxV03) -> Result<Vec<u8>, String> {
     {
         return Err("htlc payload mismatch".into());
     }
+    // Challenge mirror of the same rule, fail-closed both directions: only
+    // kind 10 may carry a challenge payload at all (the arm below checks the
+    // matching VARIANT).
+    if t.challenge.is_some() && t.kind != TX_KIND_CHALLENGE {
+        return Err("challenge payload mismatch".into());
+    }
     match t.kind {
         TX_KIND_LOCK | TX_KIND_UNLOCK => {
             if t.to != [0u8; 33] || !t.ops.is_empty() {
@@ -1121,7 +1278,10 @@ pub fn tx_body_bytes(t: &TxV03) -> Result<Vec<u8>, String> {
                 ));
             }
             match &t.gov {
-                Some(GovOp::Propose { param_id, new_value }) => {
+                Some(GovOp::Propose {
+                    param_id,
+                    new_value,
+                }) => {
                     // payload = param_id(1) + new_value LE(2) = 3B exactly
                     w.bytes(&[*param_id]);
                     w.bytes(&new_value.to_le_bytes());
@@ -1228,6 +1388,38 @@ pub fn tx_body_bytes(t: &TxV03) -> Result<Vec<u8>, String> {
             };
             w.bytes(&f.hash);
         }
+        TX_KIND_CHALLENGE => {
+            // payload = two varint-prefixed verdict faces (a, b) + a 1-byte
+            // witness count + the witness faces. Lazy common fields are an
+            // ambiguity face and are refused here (the challenge names no
+            // recipient, moves no amount, carries no ops).
+            if t.to != [0u8; 33] || t.amount != 0 || !t.ops.is_empty() {
+                return Err(format!(
+                    "tx kind {} must not carry recipient/ops/amount",
+                    t.kind
+                ));
+            }
+            let c = match t.challenge.as_ref() {
+                Some(c) => c,
+                None => return Err("challenge payload mismatch".into()),
+            };
+            if c.witnesses.is_empty() || c.witnesses.len() > MAX_SEAL_CHALLENGE_WITNESSES {
+                return Err(format!(
+                    "challenge witnesses must number 1..={MAX_SEAL_CHALLENGE_WITNESSES}"
+                ));
+            }
+            for v in [&c.verdict_a, &c.verdict_b] {
+                let face = seal_vote_face_bytes(v)?;
+                w.varint(face.len() as u64);
+                w.bytes(&face);
+            }
+            w.bytes(&[c.witnesses.len() as u8]);
+            for v in &c.witnesses {
+                let face = seal_vote_face_bytes(v)?;
+                w.varint(face.len() as u64);
+                w.bytes(&face);
+            }
+        }
         k => {
             return Err(format!(
                 "tx kind {k} is not defined on the v0.3 face (fail-closed)"
@@ -1263,7 +1455,9 @@ pub fn tx_weight(t: &TxV03) -> Result<u64, String> {
         | TX_KIND_GOV_CHALLENGE => 1,
         // HTLC carries no ops: weight = body_len (HTLC §2) — the hash/
         // secret/timeout payload bytes are already priced inside body_len.
-        TX_KIND_HTLC_CREATE | TX_KIND_HTLC_CLAIM | TX_KIND_HTLC_REFUND => 0,
+        // The challenge face is the same shape: verdict payload bytes are
+        // priced inside body_len, no ops.
+        TX_KIND_HTLC_CREATE | TX_KIND_HTLC_CLAIM | TX_KIND_HTLC_REFUND | TX_KIND_CHALLENGE => 0,
         TX_KIND_BATCH => t.ops.len() as u64,
         k => return Err(format!("tx kind {k} undefined")),
     };
@@ -1288,9 +1482,9 @@ pub fn min_fee_at(base: u64, t: &TxV03) -> Result<u64, String> {
         // overflow is an ERR, never a saturation — a hostile
         // status face (base_fee near u64::MAX) must not silently price a
         // u64::MAX fee; the caller reports the overflow instead of paying it
-        let charge = base.checked_mul(w).ok_or_else(|| {
-            format!("min fee overflow: base {base} x weight {w}")
-        })?;
+        let charge = base
+            .checked_mul(w)
+            .ok_or_else(|| format!("min fee overflow: base {base} x weight {w}"))?;
         if charge == fee {
             return Ok(fee);
         }
@@ -1361,6 +1555,7 @@ fn decode_tx(r: &mut Reader) -> Result<TxV03, String> {
         ops: vec![],
         gov: None,
         htlc: None,
+        challenge: None,
         first_pk: None,
         sig: Vec::new(),
     };
@@ -1429,7 +1624,10 @@ fn decode_tx(r: &mut Reader) -> Result<TxV03, String> {
                     .try_into()
                     .map_err(|_| "gov new_value not 2B".to_string())?,
             );
-            t.gov = Some(GovOp::Propose { param_id, new_value });
+            t.gov = Some(GovOp::Propose {
+                param_id,
+                new_value,
+            });
         }
         TX_KIND_GOV_VOTE => {
             // payload = proposal_id(32) + yes(1); the yes byte is 0x00/0x01
@@ -1455,17 +1653,16 @@ fn decode_tx(r: &mut Reader) -> Result<TxV03, String> {
             // payload = four length-prefixed standalone faces, in order:
             // header_a, vouch_a, header_b, vouch_b. Every short
             // read and trailing byte fails closed in the Reader below.
-            let read_pair = |br: &mut Reader,
-                                 what: &'static str|
-             -> Result<(HeaderV03, VouchV03), String> {
-                let hlen = br.varint(what).map_err(b2s)? as usize;
-                let hraw = br.take(hlen, what).map_err(b2s)?;
-                let header = decode_header_v03(hraw)?;
-                let vlen = br.varint(what).map_err(b2s)? as usize;
-                let vraw = br.take(vlen, what).map_err(b2s)?;
-                let vouch = decode_vouch_v03(vraw)?;
-                Ok((header, vouch))
-            };
+            let read_pair =
+                |br: &mut Reader, what: &'static str| -> Result<(HeaderV03, VouchV03), String> {
+                    let hlen = br.varint(what).map_err(b2s)? as usize;
+                    let hraw = br.take(hlen, what).map_err(b2s)?;
+                    let header = decode_header_v03(hraw)?;
+                    let vlen = br.varint(what).map_err(b2s)? as usize;
+                    let vraw = br.take(vlen, what).map_err(b2s)?;
+                    let vouch = decode_vouch_v03(vraw)?;
+                    Ok((header, vouch))
+                };
             let (header_a, vouch_a) = read_pair(&mut br, "gov challenge A")?;
             let (header_b, vouch_b) = read_pair(&mut br, "gov challenge B")?;
             t.gov = Some(GovOp::Challenge {
@@ -1537,6 +1734,37 @@ fn decode_tx(r: &mut Reader) -> Result<TxV03, String> {
                 hash,
                 secret: [0u8; 32],
                 timeout: 0,
+            });
+        }
+        TX_KIND_CHALLENGE => {
+            // wire = two varint-prefixed verdict faces + 1-byte witness
+            // count + the witness faces; mirrors the encoder arm. Short
+            // reads and trailing bytes fail closed in the Reader below.
+            let read_face = |br: &mut Reader| -> Result<SealVoteV03, String> {
+                let face_len = br.varint("challenge face_len").map_err(b2s)? as usize;
+                if !(SEAL_VOTE_WIRE_BYTES..=SEAL_VOTE_MAX_ENTRY_BYTES).contains(&face_len) {
+                    return Err(format!(
+                        "challenge verdict face {face_len} bytes outside the legal arithmetic range (fail-closed)"
+                    ));
+                }
+                decode_seal_vote_face(br, face_len)
+            };
+            let verdict_a = read_face(&mut br)?;
+            let verdict_b = read_face(&mut br)?;
+            let wn = br.u8("challenge witnesses_count").map_err(b2s)? as usize;
+            if wn == 0 || wn > MAX_SEAL_CHALLENGE_WITNESSES {
+                return Err(format!(
+                    "challenge witnesses_count {wn} outside 1..={MAX_SEAL_CHALLENGE_WITNESSES}"
+                ));
+            }
+            let mut witnesses = Vec::with_capacity(wn);
+            for _ in 0..wn {
+                witnesses.push(read_face(&mut br)?);
+            }
+            t.challenge = Some(ChallengeFields {
+                verdict_a,
+                verdict_b,
+                witnesses,
             });
         }
         k => {
@@ -1778,10 +2006,7 @@ pub fn decode_vouch_v03(buf: &[u8]) -> Result<VouchV03, String> {
     let block_hash = take32(&mut r, "vouch block_hash")?;
     let work_nonce = take32(&mut r, "vouch work_nonce")?;
     let work_logits = take32(&mut r, "vouch work_logits")?;
-    let sig = r
-        .take(keys::SIG_LEN, "vouch sig")
-        .map_err(b2s)?
-        .to_vec();
+    let sig = r.take(keys::SIG_LEN, "vouch sig").map_err(b2s)?.to_vec();
     r.done().map_err(b2s)?;
     Ok(VouchV03 {
         signer,
@@ -1983,8 +2208,7 @@ pub(crate) fn encode_vouch_segment_on(
         for e in entries {
             if let VouchEntryV03::Ref(_) = e {
                 return Err(
-                    "ref-form vouch entry is fail-closed before the batch activation height"
-                        .into(),
+                    "ref-form vouch entry is fail-closed before the batch activation height".into(),
                 );
             }
         }
@@ -2128,7 +2352,7 @@ pub(crate) fn decode_service_segment_on(
     let mut entries = Vec::with_capacity(n);
     for _ in 0..n {
         let face_len = r.varint("service vouch length").map_err(b2s)? as usize;
-        if face_len < SERVICE_VOUCH_WIRE_BYTES + 1 || face_len > SERVICE_VOUCH_MAX_ENTRY_BYTES {
+        if !(SERVICE_VOUCH_WIRE_BYTES + 1..=SERVICE_VOUCH_MAX_ENTRY_BYTES).contains(&face_len) {
             return Err(format!(
                 "service vouch face {face_len} bytes outside the legal arithmetic range (fail-closed)"
             ));
@@ -2168,6 +2392,482 @@ pub(crate) fn decode_service_segment_on(
         });
     }
     Ok(entries)
+}
+
+// ---------------- seal votes (verify-committee face) ----------------
+
+/// Canonical face bytes of one raw sealing verdict (see [`SealVoteV03`]):
+/// pk(2592) || seed(32) || nonce LE(8) || height LE(8) || miner(33) ||
+/// ok(1) || toks 4xi64 LE(32) || logits(32) || pow(32) || prompt(32) ||
+/// extras count(1) + 64 B per pair || duration LE(8) || sig(4627). The
+/// fixed LE8 layout mirrors the signed preimage byte for byte, which makes
+/// the face length arithmetic-pinned from the extras count alone.
+pub fn seal_vote_face_bytes(e: &SealVoteV03) -> Result<Vec<u8>, String> {
+    if e.pk.len() != keys::PK_LEN {
+        return Err(format!(
+            "seal vote pk {} bytes, != {}",
+            e.pk.len(),
+            keys::PK_LEN
+        ));
+    }
+    if e.sig.len() != keys::SIG_LEN {
+        return Err(format!(
+            "seal vote sig {} bytes, != {}",
+            e.sig.len(),
+            keys::SIG_LEN
+        ));
+    }
+    if e.extras.len() > SERVICE_VOUCH_MAX_EXTRAS {
+        return Err(format!(
+            "seal vote carries {} extra answers, cap {SERVICE_VOUCH_MAX_EXTRAS}",
+            e.extras.len()
+        ));
+    }
+    let mut f = Vec::with_capacity(SEAL_VOTE_WIRE_BYTES + e.extras.len() * 64);
+    f.extend_from_slice(&e.pk);
+    f.extend_from_slice(&e.seed);
+    f.extend_from_slice(&e.nonce.to_le_bytes());
+    f.extend_from_slice(&e.height.to_le_bytes());
+    f.extend_from_slice(&e.miner);
+    f.push(u8::from(e.ok));
+    for t in &e.toks {
+        f.extend_from_slice(&t.to_le_bytes());
+    }
+    f.extend_from_slice(&e.logits_digest);
+    f.extend_from_slice(&e.pow_digest);
+    f.extend_from_slice(&e.prompt_sha);
+    f.push(e.extras.len() as u8);
+    for (seed, logits) in &e.extras {
+        f.extend_from_slice(seed);
+        f.extend_from_slice(logits);
+    }
+    f.extend_from_slice(&e.duration_ms.to_le_bytes());
+    f.extend_from_slice(&e.sig);
+    Ok(f)
+}
+
+/// Leaf id of a sealing verdict: the 0x04-domain hash of the face (FULL
+/// vouch faces hash the plain face, REF entries the 0x02-domain leaf,
+/// service entries the 0x03 leaf — 0x04 is the next sibling, no
+/// collision). RESERVED: the seal votes fold into NO header root (they are
+/// body payload in the single-phase design — see the no-fold note on
+/// [`vouches_root_of_body`]); the helper stays one implementation for any
+/// future commitment or audit face that names a verdict.
+pub fn seal_vote_leaf_id(e: &SealVoteV03) -> Result<[u8; 32], String> {
+    let mut h = Sha256::new();
+    h.update([0x04]);
+    h.update(seal_vote_face_bytes(e)?);
+    Ok(h.finalize().into())
+}
+
+/// The v2 preimage a seal vote's signature must verify against, rebuilt
+/// from the face's own fields through the ONE shared builder
+/// ([`keys::VrSignFields`]) — never a second preimage implementation.
+fn seal_vote_v2_preimage(e: &SealVoteV03) -> Result<Vec<u8>, String> {
+    let logits_hex = hexs(&e.logits_digest);
+    let pow_hex = hexs(&e.pow_digest);
+    let prompt_hex = hexs(&e.prompt_sha);
+    let f = keys::VrSignFields {
+        seed: &e.seed,
+        nonce: e.nonce,
+        height: e.height,
+        miner: &e.miner,
+        ok: e.ok,
+        toks: &e.toks[..],
+        logits_digest_hex: &logits_hex,
+        pow_digest_hex: &pow_hex,
+        prompt_sha_hex: &prompt_hex,
+        extra: &e.extras,
+    };
+    keys::vr_sig_preimage_v2(&f, e.duration_ms)
+}
+
+/// Structural + cryptographic well-formedness of one raw verdict face
+/// (ONE implementation for body carriage, quorum, settlement and
+/// challenge). The ok=true shape rule is fail-closed: the shared builder
+/// zeroes the result-digest slots on the rejection path ONLY, so an
+/// ok=true face carrying zeroed digests is a face no real leg could ever
+/// have signed. `duration_ms` is verified as signature payload and never
+/// read again.
+pub fn seal_vote_well_formed(e: &SealVoteV03) -> Result<(), String> {
+    if e.pk.len() != keys::PK_LEN {
+        return Err(format!(
+            "seal vote pk {} bytes, != {}",
+            e.pk.len(),
+            keys::PK_LEN
+        ));
+    }
+    if e.sig.len() != keys::SIG_LEN {
+        return Err(format!(
+            "seal vote sig {} bytes, != {}",
+            e.sig.len(),
+            keys::SIG_LEN
+        ));
+    }
+    if e.extras.len() > SERVICE_VOUCH_MAX_EXTRAS {
+        return Err(format!(
+            "seal vote carries {} extra answers, cap {SERVICE_VOUCH_MAX_EXTRAS}",
+            e.extras.len()
+        ));
+    }
+    if e.ok
+        && (e.logits_digest == [0u8; 32] || e.pow_digest == [0u8; 32] || e.prompt_sha == [0u8; 32])
+    {
+        return Err(
+            "ok=true seal vote carries zeroed result digests (never signable, fail-closed)".into(),
+        );
+    }
+    let preimage = seal_vote_v2_preimage(e)?;
+    if !keys::verify(&e.pk, &preimage, &e.sig) {
+        return Err("seal vote signature does not verify under the riding pk (v2 preimage)".into());
+    }
+    Ok(())
+}
+
+/// A vote counts for height `h` only when it affirms the work (`ok ==
+/// true`), binds exactly this height, and is well-formed (structure +
+/// v2 signature). This is the single validity definition shared by the
+/// quorum rule and the settlement payment filter.
+pub fn seal_vote_valid_at(e: &SealVoteV03, h: u64) -> bool {
+    e.ok && e.height == h && seal_vote_well_formed(e).is_ok()
+}
+
+/// Distinct signing keys carrying a valid ok=true vote for height `h` —
+/// the quorum counter behind the block validity rule. Keys are the raw pk
+/// bytes; two entries from one key count once here (the settlement's
+/// work counting is the separate, per-vote face).
+pub fn distinct_valid_seal_vote_keys(votes: &[SealVoteV03], h: u64) -> usize {
+    let mut keys = std::collections::HashSet::new();
+    for v in votes {
+        if seal_vote_valid_at(v, h) {
+            keys.insert(v.pk.clone());
+        }
+    }
+    keys.len()
+}
+
+/// Face-level checks of the carried seal-vote segment (ONE implementation
+/// for assemble and acceptance): the pin gate, the cap, and per-vote
+/// well-formedness. The quorum rule itself lives in the block transition
+/// (it must bind replay too).
+pub fn check_seal_votes(votes: &[SealVoteV03], verify_active: bool) -> Result<(), String> {
+    if !verify_active && !votes.is_empty() {
+        return Err("seal votes are fail-closed until the verify pin activates".into());
+    }
+    if votes.len() > MAX_SEAL_VOTES {
+        return Err(format!(
+            "seal votes {} exceed MAX_SEAL_VOTES={}",
+            votes.len(),
+            MAX_SEAL_VOTES
+        ));
+    }
+    for v in votes {
+        seal_vote_well_formed(v)?;
+    }
+    Ok(())
+}
+
+/// The challenge ruling (pure, fail-closed): verify BOTH pair faces and
+/// every witness, demand one signer + one work identity + a real conflict,
+/// then count the witness majority. Returns the falsified signer's
+/// address and the agreed side's pow digest (the idempotency key). A
+/// witness that agrees with neither side exactly — or with both — is a
+/// malformed challenge and refuses the whole tx, never a guess.
+pub fn seal_challenge_falsified(
+    a: &SealVoteV03,
+    b: &SealVoteV03,
+    witnesses: &[SealVoteV03],
+) -> Result<([u8; 33], [u8; 32]), String> {
+    seal_vote_well_formed(a)?;
+    seal_vote_well_formed(b)?;
+    if a.pk != b.pk {
+        return Err("challenge pair is not one signer's equivocation (pk mismatch)".into());
+    }
+    let signer_addr = addr_bytes_of_pk(&a.pk);
+    if signer_addr[0] != 0x01 {
+        return Err("challenge signer address ver byte != 0x01 (fail-closed)".into());
+    }
+    // Same work identity — the DELEGATED REQUEST: height + seed + nonce +
+    // miner. The result slots (logits/pow/prompt) are structurally zeroed
+    // on a rejection vote by the shared builder, so they cannot be part of
+    // the identity; the faces must additionally CONFLICT on ok or on the
+    // result digests (two identical faces are not a crime).
+    if a.height != b.height || a.seed != b.seed || a.nonce != b.nonce || a.miner != b.miner {
+        return Err("challenge pair does not bind one work identity".into());
+    }
+    if a.ok == b.ok && a.logits_digest == b.logits_digest && a.pow_digest == b.pow_digest {
+        return Err("challenge pair does not conflict".into());
+    }
+    if witnesses.len() < VERIFY_SEAL_QUORUM {
+        return Err(format!(
+            "challenge carries {} witnesses, {} distinct agreeing keys required",
+            witnesses.len(),
+            VERIFY_SEAL_QUORUM
+        ));
+    }
+    if witnesses.len() > MAX_SEAL_CHALLENGE_WITNESSES {
+        return Err(format!(
+            "challenge witnesses {} exceed MAX_SEAL_CHALLENGE_WITNESSES={}",
+            witnesses.len(),
+            MAX_SEAL_CHALLENGE_WITNESSES
+        ));
+    }
+    let agrees = |w: &SealVoteV03, v: &SealVoteV03| -> bool {
+        w.ok == v.ok
+            && (!w.ok || (w.logits_digest == v.logits_digest && w.pow_digest == v.pow_digest))
+    };
+    let mut agree_a = 0usize;
+    let mut agree_b = 0usize;
+    let mut seen = std::collections::HashSet::new();
+    for w in witnesses {
+        seal_vote_well_formed(w)?;
+        if w.pk == a.pk {
+            return Err("challenge witness key equals the challenged signer (fail-closed)".into());
+        }
+        if !seen.insert(w.pk.clone()) {
+            return Err("duplicate challenge witness key (fail-closed)".into());
+        }
+        if w.height != a.height || w.seed != a.seed || w.nonce != a.nonce || w.miner != a.miner {
+            return Err("challenge witness does not bind the pair's work identity".into());
+        }
+        let with_a = agrees(w, a);
+        let with_b = agrees(w, b);
+        if with_a == with_b {
+            // agrees with both (impossible on a well-formed pair) or with
+            // neither: the testimony is malformed — refuse, never guess
+            return Err("challenge witness agrees with neither side exactly (fail-closed)".into());
+        }
+        if with_a {
+            agree_a += 1;
+        } else {
+            agree_b += 1;
+        }
+    }
+    let (agreed, other, agreed_count, other_count) = if agree_a > agree_b {
+        (a, b, agree_a, agree_b)
+    } else {
+        (b, a, agree_b, agree_a)
+    };
+    if agreed_count < VERIFY_SEAL_QUORUM || agreed_count <= other_count {
+        return Err(format!(
+            "challenge witness majority not met: {agree_a} vs {agree_b}, {} distinct agreeing keys required",
+            VERIFY_SEAL_QUORUM
+        ));
+    }
+    // The idempotency key names the unit by the AGREED side's pow digest;
+    // when the majority affirms a rejection that slot is zeroed, so the
+    // claimed (ok=true) face's pow digest names the unit instead (both
+    // faces share the work identity by the check above).
+    let pow = if agreed.ok {
+        agreed.pow_digest
+    } else {
+        other.pow_digest
+    };
+    Ok((signer_addr, pow))
+}
+
+/// Segment encoder (mirror of the service segment): below the verify pin
+/// the segment is ABSENT — zero bytes, every encoding byte-identical — and
+/// a caller handing votes there is a loud bug; at-pin it is a 1-byte count
+/// with varint-prefixed faces. No header count: the segment owns its count
+/// byte, the header layout is untouched.
+pub(crate) fn encode_seal_votes_segment_on(
+    w: &mut Writer,
+    votes: &[SealVoteV03],
+    verify_active: bool,
+) -> Result<(), String> {
+    if votes.len() > MAX_SEAL_VOTES {
+        return Err(format!(
+            "seal votes count {} exceeds MAX_SEAL_VOTES={}",
+            votes.len(),
+            MAX_SEAL_VOTES
+        ));
+    }
+    if !verify_active {
+        if !votes.is_empty() {
+            return Err("seal votes are fail-closed until the verify pin activates".into());
+        }
+        return Ok(());
+    }
+    w.bytes(&[votes.len() as u8]);
+    for v in votes {
+        let face = seal_vote_face_bytes(v)?;
+        w.varint(face.len() as u64);
+        w.bytes(&face);
+    }
+    Ok(())
+}
+
+/// Segment decoder (mirror): below-pin reads NOTHING (an at-pin block's
+/// trailing segment then fails the block-level `done()` — the semantic
+/// fork is fail-closed); at-pin reads count + entries. The face length is
+/// arithmetic-pinned from the decoded extras count before anything is
+/// accepted.
+pub(crate) fn decode_seal_votes_segment_on(
+    r: &mut Reader,
+    verify_active: bool,
+) -> Result<Vec<SealVoteV03>, String> {
+    if !verify_active {
+        return Ok(Vec::new());
+    }
+    let n = r.u8("body seal_votes_count").map_err(b2s)? as usize;
+    if n > MAX_SEAL_VOTES {
+        return Err(format!(
+            "seal votes count {n} exceeds MAX_SEAL_VOTES={MAX_SEAL_VOTES}"
+        ));
+    }
+    let mut votes = Vec::with_capacity(n);
+    for _ in 0..n {
+        let face_len = r.varint("seal vote length").map_err(b2s)? as usize;
+        if !(SEAL_VOTE_WIRE_BYTES..=SEAL_VOTE_MAX_ENTRY_BYTES).contains(&face_len) {
+            return Err(format!(
+                "seal vote face {face_len} bytes outside the legal arithmetic range (fail-closed)"
+            ));
+        }
+        votes.push(decode_seal_vote_face(r, face_len)?);
+    }
+    Ok(votes)
+}
+
+/// Fixed-shape face reader: exactly [`SEAL_VOTE_WIRE_BYTES`] + 64 B per
+/// extra pair, caller has already range-checked `face_len` (challenge and
+/// segment decode share it). Non-zero trailing bytes cannot exist — the
+/// arithmetic expectation pins every byte.
+fn decode_seal_vote_face(r: &mut Reader, face_len: usize) -> Result<SealVoteV03, String> {
+    let pk = r.take(keys::PK_LEN, "seal vote pk").map_err(b2s)?.to_vec();
+    let seed = take32(r, "seal vote seed")?;
+    let nonce = u64::from_le_bytes(
+        r.take(8, "seal vote nonce")
+            .map_err(b2s)?
+            .try_into()
+            .map_err(|_| "seal vote nonce not 8B".to_string())?,
+    );
+    let height = u64::from_le_bytes(
+        r.take(8, "seal vote height")
+            .map_err(b2s)?
+            .try_into()
+            .map_err(|_| "seal vote height not 8B".to_string())?,
+    );
+    let miner: [u8; 33] = r
+        .take(33, "seal vote miner")
+        .map_err(b2s)?
+        .try_into()
+        .map_err(|_| "seal vote miner not 33B".to_string())?;
+    let ok_byte = r.u8("seal vote ok").map_err(b2s)?;
+    if ok_byte > 1 {
+        return Err(format!(
+            "seal vote ok byte must be 0x00 or 0x01, got {ok_byte:#x}"
+        ));
+    }
+    let mut toks = [0i64; 4];
+    for t in &mut toks {
+        *t = i64::from_le_bytes(
+            r.take(8, "seal vote tok")
+                .map_err(b2s)?
+                .try_into()
+                .map_err(|_| "seal vote tok not 8B".to_string())?,
+        );
+    }
+    let logits_digest = take32(r, "seal vote logits")?;
+    let pow_digest = take32(r, "seal vote pow")?;
+    let prompt_sha = take32(r, "seal vote prompt")?;
+    let extras_n = r.u8("seal vote extras count").map_err(b2s)? as usize;
+    if extras_n > SERVICE_VOUCH_MAX_EXTRAS {
+        return Err(format!(
+            "seal vote carries {extras_n} extra answers, cap {SERVICE_VOUCH_MAX_EXTRAS}"
+        ));
+    }
+    let expected = SEAL_VOTE_WIRE_BYTES + extras_n * 64;
+    if face_len != expected {
+        return Err(format!(
+            "seal vote face {face_len} bytes != arithmetic expectation {expected} (fail-closed)"
+        ));
+    }
+    let mut extras = Vec::with_capacity(extras_n);
+    for _ in 0..extras_n {
+        let seed = take32(r, "seal extra seed")?;
+        let logits = take32(r, "seal extra logits")?;
+        extras.push((seed, logits));
+    }
+    let duration_ms = u64::from_le_bytes(
+        r.take(8, "seal vote duration")
+            .map_err(b2s)?
+            .try_into()
+            .map_err(|_| "seal vote duration not 8B".to_string())?,
+    );
+    let sig = r
+        .take(keys::SIG_LEN, "seal vote sig")
+        .map_err(b2s)?
+        .to_vec();
+    Ok(SealVoteV03 {
+        pk,
+        seed,
+        nonce,
+        height,
+        miner,
+        ok: ok_byte == 1,
+        toks,
+        logits_digest,
+        pow_digest,
+        prompt_sha,
+        extras,
+        duration_ms,
+        sig,
+    })
+}
+
+/// Mint a signed seal vote — the producer-side ONE implementation for
+/// assemble and every test face: fills [`SealVoteV03`] from the verdict
+/// fields and signs the v2 preimage under `sk` (the pk must be `sk`'s
+/// verify key; [`keys::vr_sig_sign_v2`] does not cross-check, the riding
+/// pk is what acceptance holds accountable).
+#[allow(clippy::too_many_arguments)]
+pub fn seal_vote_sign(
+    sk: &[u8],
+    pk: &[u8],
+    seed: [u8; 32],
+    nonce: u64,
+    height: u64,
+    miner: [u8; 33],
+    ok: bool,
+    toks: [i64; 4],
+    logits_digest: [u8; 32],
+    pow_digest: [u8; 32],
+    prompt_sha: [u8; 32],
+    extras: Vec<([u8; 32], [u8; 32])>,
+    duration_ms: u64,
+) -> Result<SealVoteV03, String> {
+    let logits_hex = hexs(&logits_digest);
+    let pow_hex = hexs(&pow_digest);
+    let prompt_hex = hexs(&prompt_sha);
+    let f = keys::VrSignFields {
+        seed: &seed,
+        nonce,
+        height,
+        miner: &miner,
+        ok,
+        toks: &toks[..],
+        logits_digest_hex: &logits_hex,
+        pow_digest_hex: &pow_hex,
+        prompt_sha_hex: &prompt_hex,
+        extra: &extras,
+    };
+    let sig = keys::vr_sig_sign_v2(sk, &f, duration_ms)?;
+    Ok(SealVoteV03 {
+        pk: pk.to_vec(),
+        seed,
+        nonce,
+        height,
+        miner,
+        ok,
+        toks,
+        logits_digest,
+        pow_digest,
+        prompt_sha,
+        extras,
+        duration_ms,
+        sig,
+    })
 }
 
 pub fn encode_vouch_segment_bytes(
@@ -2223,6 +2923,17 @@ pub fn vouches_root_of_body(b: &BodyV03, height: u64) -> Result<[u8; 32], String
             leaves.push((addr_bytes_of_pk(&e.pk).to_vec(), service_vouch_leaf_id(e)?));
         }
     }
+    // Deliberately NO seal-vote fold (joint-gate ruling): the sealing
+    // verdicts are BODY payload, not a header-committed root — in the
+    // single-phase design a block's votes exist only AFTER the header (and
+    // its PoW) are fixed, so a producer-side fold is unreachable and an
+    // acceptance-side fold would refuse every post-pin block
+    // ("vouches_root mismatch"). Their integrity stands on per-vote
+    // ML-DSA-87 signatures + the height/work-identity binding + the
+    // sealing quorum, all enforced in the block transition: stripping the
+    // segment fails the quorum rule, adding or swapping faces fails the
+    // signature/binding checks. [`seal_vote_leaf_id`] keeps the 0x04
+    // domain reserved.
     leaves.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(merkle_root(&leaves.iter().map(|e| e.1).collect::<Vec<_>>()))
 }
@@ -2293,9 +3004,7 @@ pub fn check_service_vouches(
             return Err("duplicate service vouch address (dedup by address)".into());
         }
         if e.answer_digest != header.unit.logits_digest {
-            return Err(
-                "service vouch answer_digest != the block's own unit logits digest".into(),
-            );
+            return Err("service vouch answer_digest != the block's own unit logits digest".into());
         }
         let f = keys::VrSignFields {
             seed: &header.unit.seed,
@@ -2388,11 +3097,7 @@ pub fn vouch_work_prompt_seed(
 /// signature/registry/window layer because a CPU node cannot afford the
 /// forward, and enforcement delegates to the same legs that recompute the
 /// block unit.
-pub fn vouch_work_check(
-    v: &VouchV03,
-    toks: &[i64],
-    logits_digest_hex: &str,
-) -> Result<(), String> {
+pub fn vouch_work_check(v: &VouchV03, toks: &[i64], logits_digest_hex: &str) -> Result<(), String> {
     // legacy wrapper: the shipped constant, exactly the pre-batch target —
     // every existing caller stays byte-identical until rewired to the
     // height-derived path.
@@ -2706,6 +3411,7 @@ pub fn check_vouch_entry_batch(
 /// committee-bound entries, and `deferred` holds the overflow tail — so the
 /// live acceptance face AND every replay rebuild inherit the identical
 /// capped duty/claim-table semantics from this one function.
+#[allow(clippy::too_many_arguments)] // the duty/claims/deferred triple split is the ruled shape
 pub fn check_vouch_entry_batch_gated(
     carrying_height: u64,
     entries: &[VouchEntryV03],
@@ -2717,9 +3423,7 @@ pub fn check_vouch_entry_batch_gated(
     batch_active: bool,
 ) -> Result<VouchBatchOutcomeV03, String> {
     if !batch_active {
-        return Err(
-            "batch vouch face is fail-closed before the batch activation height".into(),
-        );
+        return Err("batch vouch face is fail-closed before the batch activation height".into());
     }
     if entries.len() > MAX_VOUCHES {
         return Err(format!(
@@ -2749,8 +3453,8 @@ pub fn check_vouch_entry_batch_gated(
                 break;
             }
         }
-        let anchor_height = anchor_height
-            .ok_or_else(|| "claim anchor not within the K window".to_string())?;
+        let anchor_height =
+            anchor_height.ok_or_else(|| "claim anchor not within the K window".to_string())?;
         match e {
             VouchEntryV03::Full(v) => {
                 let pk = match pk_of(&v.signer) {
@@ -2779,21 +3483,14 @@ pub fn check_vouch_entry_batch_gated(
                 all_pairs.push((v.signer, anchor_height));
             }
             VouchEntryV03::Ref(r) => {
-                let record = table
-                    .get(&r.claim_digest)
-                    .ok_or_else(|| {
-                        "claim reference unknown (no verified first sighting)".to_string()
-                    })?;
+                let record = table.get(&r.claim_digest).ok_or_else(|| {
+                    "claim reference unknown (no verified first sighting)".to_string()
+                })?;
                 if record.signer != r.signer {
-                    return Err(
-                        "claim reference signer mismatch (bound-signer violation)".into(),
-                    );
+                    return Err("claim reference signer mismatch (bound-signer violation)".into());
                 }
-                if record.anchor_hash != r.anchor_hash || record.anchor_height != anchor_height
-                {
-                    return Err(
-                        "claim reference anchor mismatch (bound-anchor violation)".into(),
-                    );
+                if record.anchor_hash != r.anchor_hash || record.anchor_height != anchor_height {
+                    return Err("claim reference anchor mismatch (bound-anchor violation)".into());
                 }
                 all_pairs.push((r.signer, anchor_height));
             }
@@ -2804,8 +3501,7 @@ pub fn check_vouch_entry_batch_gated(
     // consensus data, so every honest node (and every replay face) derives
     // the identical split.
     let mut first_sightings = fresh;
-    let deferred =
-        first_sightings.split_off(forward_cap.min(first_sightings.len()));
+    let deferred = first_sightings.split_off(forward_cap.min(first_sightings.len()));
     let deferred_indexes: std::collections::HashSet<usize> =
         deferred.iter().map(|f| f.body_index).collect();
     let duty_pairs: Vec<([u8; 33], u64)> = all_pairs
@@ -3018,10 +3714,24 @@ fn encode_body(w: &mut Writer, b: &BodyV03, height: u64) -> Result<(), String> {
     // header count — the segment owns its 1-byte count; the header layout
     // is untouched.
     let credit_active = stake_gate_credit_active_at(height);
-    encode_service_segment_on(w, &b.service_vouches, credit_active)
+    encode_service_segment_on(w, &b.service_vouches, credit_active)?;
+    // Height-gated SEAL-VOTE segment (verify-committee pin): appended LAST
+    // so every pre-pin body prefix stays byte-identical — absent below the
+    // pin (zero bytes), count + entries at/after it. No header count — the
+    // segment owns its 1-byte count; the header layout is untouched. The
+    // votes commit to NO header root: they exist after the header is fixed
+    // (single-phase splice), and their integrity is the per-vote signature
+    // + height binding + the transition-side quorum (see
+    // vouches_root_of_body's no-fold note).
+    let verify_active = verify_committee_active_at(height);
+    encode_seal_votes_segment_on(w, &b.seal_votes, verify_active)
 }
 
-fn decode_body(r: &mut Reader, hdr_counts: (u32, u32, u32), height: u64) -> Result<BodyV03, String> {
+fn decode_body(
+    r: &mut Reader,
+    hdr_counts: (u32, u32, u32),
+    height: u64,
+) -> Result<BodyV03, String> {
     let (tx_count, seals_count, vouches_count) = hdr_counts;
     // the body segment carries its own count; it must match the header's
     let body_tx_count = u32::try_from(r.varint("body tx_count").map_err(b2s)?)
@@ -3057,11 +3767,14 @@ fn decode_body(r: &mut Reader, hdr_counts: (u32, u32, u32), height: u64) -> Resu
     let vouches = decode_vouch_segment_on(r, vouches_count, batch_active)?;
     let credit_active = stake_gate_credit_active_at(height);
     let service_vouches = decode_service_segment_on(r, credit_active)?;
+    let verify_active = verify_committee_active_at(height);
+    let seal_votes = decode_seal_votes_segment_on(r, verify_active)?;
     Ok(BodyV03 {
         txs,
         seals,
         vouches,
         service_vouches,
+        seal_votes,
     })
 }
 
@@ -3276,6 +3989,13 @@ pub fn assemble_block_with_vouch_verdict(
             MAX_SERVICE_VOUCHES
         ));
     }
+    if body.seal_votes.len() > MAX_SEAL_VOTES {
+        return Err(format!(
+            "seal votes {} exceed MAX_SEAL_VOTES={}",
+            body.seal_votes.len(),
+            MAX_SEAL_VOTES
+        ));
+    }
     // duplicate tx_id rejection (debt ⑩, SPEC-14)
     let mut seen_ids = std::collections::HashSet::new();
     for t in &body.txs {
@@ -3295,6 +4015,9 @@ pub fn assemble_block_with_vouch_verdict(
     }
     if !stake_gate_credit_active_at(p.height) && !body.service_vouches.is_empty() {
         return Err("service vouches are fail-closed until the credit gate activates".into());
+    }
+    if !verify_committee_active_at(p.height) && !body.seal_votes.is_empty() {
+        return Err("seal votes are fail-closed until the verify pin activates".into());
     }
     let tx_ids: Vec<[u8; 32]> = body
         .txs
@@ -3352,6 +4075,11 @@ pub fn assemble_block_with_vouch_verdict(
         &block.body.service_vouches,
         stake_gate_credit_active_at(p.height),
     )?;
+    // The seal-vote face is checked HERE, on the assembled block (ONE
+    // implementation with acceptance): pin gate, cap, per-vote structure +
+    // v2 signature. The quorum itself is enforced in the block transition
+    // so replay binds it too.
+    check_seal_votes(&body.seal_votes, verify_committee_active_at(p.height))?;
     Ok(block)
 }
 
@@ -3390,10 +4118,7 @@ pub fn validate_state_root_rule(h: &HeaderV03) -> Result<(), String> {
 // ---------------- roots over bodies ----------------
 
 pub fn tx_root_of_body(txs: &[TxV03]) -> Result<[u8; 32], String> {
-    let ids: Vec<[u8; 32]> = txs
-        .iter()
-        .map(tx_id_v03)
-        .collect::<Result<_, String>>()?;
+    let ids: Vec<[u8; 32]> = txs.iter().map(tx_id_v03).collect::<Result<_, String>>()?;
     Ok(merkle_root(&ids))
 }
 
@@ -3834,7 +4559,9 @@ mod tests {
     }
 
     fn sample_body() -> BodyV03 {
-        BodyV03 { service_vouches: vec![],
+        BodyV03 {
+            service_vouches: vec![],
+            seal_votes: vec![],
             txs: vec![],
             seals: vec![],
             vouches: vec![],
@@ -3875,6 +4602,7 @@ mod tests {
         for i in 0..8u64 {
             txs.push(TxV03 {
                 htlc: None,
+                challenge: None,
                 kind: TX_KIND_SEND,
                 from: full.header.miner,
                 nonce: 100 + i,
@@ -3894,6 +4622,7 @@ mod tests {
         for i in 0..8u64 {
             txs.push(TxV03 {
                 htlc: None,
+                challenge: None,
                 kind: TX_KIND_BATCH,
                 from: full.header.miner,
                 nonce: 200 + i,
@@ -4003,6 +4732,7 @@ mod tests {
         let mut dup = sample_block();
         let t0 = TxV03 {
             htlc: None,
+            challenge: None,
             kind: TX_KIND_LOCK,
             from: dup.header.miner,
             nonce: 0,
@@ -4267,6 +4997,7 @@ mod tests {
     fn tx_id_preimage_and_weight() {
         let t = TxV03 {
             htlc: None,
+            challenge: None,
             kind: TX_KIND_BATCH,
             from: fixed_addr(0x10),
             nonce: 7,
@@ -4298,6 +5029,7 @@ mod tests {
         );
         let s = TxV03 {
             htlc: None,
+            challenge: None,
             kind: TX_KIND_SEND,
             from: fixed_addr(0x10),
             nonce: 8,
@@ -4318,6 +5050,7 @@ mod tests {
     fn tx_standalone_roundtrip() {
         let batch = TxV03 {
             htlc: None,
+            challenge: None,
             kind: TX_KIND_BATCH,
             from: fixed_addr(0x10),
             nonce: 7,
@@ -4336,6 +5069,7 @@ mod tests {
         };
         let lock = TxV03 {
             htlc: None,
+            challenge: None,
             kind: TX_KIND_LOCK,
             from: fixed_addr(0x11),
             nonce: u64::MAX,
@@ -4349,6 +5083,7 @@ mod tests {
         };
         let send = TxV03 {
             htlc: None,
+            challenge: None,
             kind: TX_KIND_SEND,
             from: fixed_addr(0x12),
             nonce: 1,
@@ -4386,6 +5121,7 @@ mod tests {
     fn tx_standalone_rejects_trailing() {
         let t = TxV03 {
             htlc: None,
+            challenge: None,
             kind: TX_KIND_LOCK,
             from: fixed_addr(0x10),
             nonce: 3,
@@ -4416,6 +5152,7 @@ mod tests {
     fn tx_standalone_rejects_truncation() {
         let t = TxV03 {
             htlc: None,
+            challenge: None,
             kind: TX_KIND_BATCH,
             from: fixed_addr(0x10),
             nonce: 5,
@@ -4892,7 +5629,10 @@ mod tests {
         );
         let burned_small = signed_seal(&sk, &pk, 1, 32, 7, root, true);
         assert!(
-            matches!(validate_seal(&burned_small, &ctx_burn(53)), SealVerdict::Valid(_)),
+            matches!(
+                validate_seal(&burned_small, &ctx_burn(53)),
+                SealVerdict::Valid(_)
+            ),
             "any in-span claim passes when nothing below is anchored (delegation)"
         );
 
@@ -4901,8 +5641,7 @@ mod tests {
         // itself is below-boundary, its row is not held but its escrow entry
         // is anchored) — exact again (0 unverifiable), so 21 passes and 20/22
         // refuse.
-        let str_leaves: Vec<[u8; 32]> =
-            (40..=60).map(|h| seal_leaf(h, &fake_hash(h))).collect();
+        let str_leaves: Vec<[u8; 32]> = (40..=60).map(|h| seal_leaf(h, &fake_hash(h))).collect();
         let str_root = merkle_root(&str_leaves);
         let straddle = signed_seal(&sk, &pk, 40, 60, 21, str_root, true);
         assert!(
@@ -4994,11 +5733,13 @@ mod tests {
         // a tail seal fully above the horizon verifies the EXACT way on the
         // replica: right count+root passes, wrong count or wrong root refuse
         // (original recount semantics, now actually reachable on a replica).
-        let tail_leaves: Vec<[u8; 32]> =
-            (51..=52).map(|h| seal_leaf(h, &fake_hash(h))).collect();
+        let tail_leaves: Vec<[u8; 32]> = (51..=52).map(|h| seal_leaf(h, &fake_hash(h))).collect();
         let tail_root = merkle_root(&tail_leaves);
         let good = signed_seal(&sk, &pk, 51, 52, 2, tail_root, true);
-        assert!(matches!(validate_seal(&good, &ctx(53)), SealVerdict::Valid(_)));
+        assert!(matches!(
+            validate_seal(&good, &ctx(53)),
+            SealVerdict::Valid(_)
+        ));
         let bad_count = signed_seal(&sk, &pk, 51, 52, 1, tail_root, true);
         assert!(
             matches!(validate_seal(&bad_count, &ctx(53)), SealVerdict::Reject(_)),
@@ -5027,7 +5768,10 @@ mod tests {
         let leaves: Vec<[u8; 32]> = (1..=32).map(|h| seal_leaf(h, &fake_hash(h))).collect();
         let crossing = signed_seal(&sk, &pk, 1, 32, 32, merkle_root(&leaves), true);
         assert!(
-            matches!(validate_seal(&crossing, &ctx_full(53)), SealVerdict::Reject(_)),
+            matches!(
+                validate_seal(&crossing, &ctx_full(53)),
+                SealVerdict::Reject(_)
+            ),
             "full nodes keep recounting from rows only — no horizon shortcut"
         );
     }
@@ -5074,8 +5818,7 @@ mod tests {
         };
 
         // honest 64-wide shape: span exactly at the window, count at the cap
-        let leaves: Vec<[u8; 32]> =
-            mined.iter().map(|&h| seal_leaf(h, &fake_hash(h))).collect();
+        let leaves: Vec<[u8; 32]> = mined.iter().map(|&h| seal_leaf(h, &fake_hash(h))).collect();
         let honest = signed_seal(&sk, &pk, 1, 64, 32, merkle_root(&leaves), true);
         assert!(
             matches!(validate_seal(&honest, &ctx), SealVerdict::Valid(_)),
@@ -5194,7 +5937,10 @@ mod tests {
         // replica: cannot rebuild below-horizon leaves -> the known
         // over-acceptance, now a pinned reproducible fact
         assert!(
-            matches!(validate_seal(&forged, &ctx_replica(53)), SealVerdict::Valid(_)),
+            matches!(
+                validate_seal(&forged, &ctx_replica(53)),
+                SealVerdict::Valid(_)
+            ),
             "the replica's one-directional over-acceptance of a forged-root \
              crossing seal is the documented divergence"
         );
@@ -5246,15 +5992,18 @@ mod tests {
             // `first` is always mined so every iteration exercises the
             // invariants)
             let mask = lcg(&mut rng);
-            let mut mined: Vec<u64> =
-                (first..=last).filter(|hh| (mask >> (hh % 64)) & 1 == 1).collect();
+            let mut mined: Vec<u64> = (first..=last)
+                .filter(|hh| (mask >> (hh % 64)) & 1 == 1)
+                .collect();
             if !mined.contains(&first) {
                 mined.push(first);
                 mined.sort_unstable();
             }
             let count = mined.len() as u32;
-            let leaves: Vec<[u8; 32]> =
-                mined.iter().map(|&hh| seal_leaf(hh, &fake_hash(hh))).collect();
+            let leaves: Vec<[u8; 32]> = mined
+                .iter()
+                .map(|&hh| seal_leaf(hh, &fake_hash(hh)))
+                .collect();
             let honest_root = merkle_root(&leaves);
             let honest_seal = signed_seal(&sk, &pk, first, last, count, honest_root, true);
 
@@ -5419,6 +6168,7 @@ mod tests {
         let mut body = sample_body();
         body.txs.push(TxV03 {
             htlc: None,
+            challenge: None,
             kind: TX_KIND_SEND,
             from: fixed_addr(0x10),
             nonce: 1,
@@ -5525,7 +6275,10 @@ mod tests {
     #[test]
     fn emission_constants_express_the_documented_calendar() {
         assert_eq!(REWARD_HOLD, 90 * 86400 / crate::TARGET_BLOCK_S);
-        assert_eq!(REWARD_DECAY, (90 + 13 * 365) * 86400 / crate::TARGET_BLOCK_S);
+        assert_eq!(
+            REWARD_DECAY,
+            (90 + 13 * 365) * 86400 / crate::TARGET_BLOCK_S
+        );
         assert_eq!(
             REWARD_DECAY - REWARD_HOLD,
             13 * 365 * 86400 / crate::TARGET_BLOCK_S
@@ -5568,6 +6321,7 @@ mod tests {
     fn payer_identity_never_feeds_the_fee_schedule() {
         let mk = |from: [u8; 33]| TxV03 {
             htlc: None,
+            challenge: None,
             kind: TX_KIND_SEND,
             from,
             nonce: 4,
@@ -5616,7 +6370,10 @@ mod tests {
         let expected_via_single = expected_base_fee(9, 1_000, sum(&txs_one_payer));
         assert_eq!(expected_via_payers, expected_via_single);
         // (c) FEE_BASE_CAP: the second wall is a bare constant (no payer dim)
-        assert_eq!(FEE_BASE_CAP, 1_000_000_000, "the CAP wall, pinned for the long run");
+        assert_eq!(
+            FEE_BASE_CAP, 1_000_000_000,
+            "the CAP wall, pinned for the long run"
+        );
         // (d) the count cap is a bare count (MAX_TXS=44 pinned elsewhere): a
         // full 44-tx block MAY carry 44 DISTINCT payers — nothing in the
         // cap face is per-payer (behavioral half of the payer-neutrality
@@ -5646,16 +6403,18 @@ mod tests {
         assert!(HEADER_MAX_BYTES < MAX_BLOCK_BYTES);
     }
 
-    /// TX_MAX_BYTES' doc block derives the worst-case wire encoding
+    /// TX_MAX_BYTES' doc block derives the worst-case batch wire encoding
     /// at 18,544 B (256-op batch, u64::MAX fields, full ML-DSA-87 witness =
-    /// PK 2592 + SIG 4627) with ~1.7x headroom under the 32 KiB cap. Recompute
-    /// the actual encoding here so the derivation cannot rot: any wire-format
-    /// or signature-parameter change trips this before the cap stops covering
-    /// the true worst case.
+    /// PK 2592 + SIG 4627). Recompute the actual encoding here so the
+    /// derivation cannot rot: any wire-format or signature-parameter change
+    /// trips this before the cap stops covering the true worst case. (The
+    /// challenge face's own worst case is pinned in
+    /// seal_vote_wire_tests::challenge_tx_roundtrips_and_refuses_garbage.)
     #[test]
     fn tx_wire_cap_covers_the_recomputed_worst_case_batch() {
         let worst = TxV03 {
             htlc: None,
+            challenge: None,
             kind: TX_KIND_BATCH,
             from: [0x11u8; 33],
             nonce: u64::MAX,
@@ -5802,7 +6561,10 @@ mod tests {
             msg.starts_with(&prefix),
             "preimage must lead with varint(chain_id)"
         );
-        assert_eq!(&msg[prefix.len()..prefix.len() + DOMAIN_VOUCH.len()], DOMAIN_VOUCH.as_bytes());
+        assert_eq!(
+            &msg[prefix.len()..prefix.len() + DOMAIN_VOUCH.len()],
+            DOMAIN_VOUCH.as_bytes()
+        );
         assert_eq!(
             &msg[prefix.len() + DOMAIN_VOUCH.len()..],
             &[&signer[..], &target[..], &[0u8; 32][..], &[0u8; 32][..]].concat()[..],
@@ -5885,7 +6647,10 @@ mod tests {
             "one more vouch would burst the budget: the cap is tight"
         );
         // keep: documented constant pin, shape-preserving allow
-        assert!(MAX_VOUCHES <= 255, "the u8 count field is the encoding ceiling");
+        assert!(
+            MAX_VOUCHES <= 255,
+            "the u8 count field is the encoding ceiling"
+        );
     }
 
     /// One vouch over the derived cap is refused on every path —
@@ -6050,8 +6815,7 @@ mod tests {
 
         // rule 5: the same signer twice
         assert_eq!(
-            check_vouch_set(3, &[ok1.clone(), ok1.clone()], &pk_of, hash_at)
-                .unwrap_err(),
+            check_vouch_set(3, &[ok1.clone(), ok1.clone()], &pk_of, hash_at).unwrap_err(),
             "duplicate vouch signer"
         );
 
@@ -6112,7 +6876,10 @@ mod tests {
         // wrong sig length at ENCODE (face bytes != the pinned cap)
         let mut short_sig = v.clone();
         short_sig.sig = vec![0u8; keys::SIG_LEN - 1];
-        assert!(encode_vouch_v03(&short_sig).is_err(), "short sig must refuse");
+        assert!(
+            encode_vouch_v03(&short_sig).is_err(),
+            "short sig must refuse"
+        );
 
         // trailing bytes INSIDE the cap: a hand-built face with a short sig
         // parses 33+32+32+32+(SIG_LEN-1), then done() sees the buffer ended mid-sig
@@ -6179,8 +6946,7 @@ mod tests {
         );
         // keep: documented constant pin, shape-preserving allow
         assert!(
-            MAX_VOUCHES * VOUCH_WIRE_BYTES + 34 * FIRST_SPEND_TX_BYTES
-                > MAX_BLOCK_BYTES,
+            MAX_VOUCHES * VOUCH_WIRE_BYTES + 34 * FIRST_SPEND_TX_BYTES > MAX_BLOCK_BYTES,
             "80,852 + 34×7,300 = 329,052 > 327,680: the 34th first-spend tx overflows the body"
         );
     }
@@ -6203,16 +6969,18 @@ mod tests {
             base_fee: 0,
             fee_burned: 0,
         };
-        let empty = BodyV03 { service_vouches: vec![],
+        let empty = BodyV03 {
+            service_vouches: vec![],
+            seal_votes: vec![],
             txs: vec![],
             seals: vec![],
             vouches: vec![],
         };
         let prod = assemble_block(&params, &empty).expect("prod assemble");
-        let seam_off = assemble_block_with_vouch_verdict(&params, &empty, false)
-            .expect("seam, verdict off");
-        let seam_on = assemble_block_with_vouch_verdict(&params, &empty, true)
-            .expect("seam, verdict on");
+        let seam_off =
+            assemble_block_with_vouch_verdict(&params, &empty, false).expect("seam, verdict off");
+        let seam_on =
+            assemble_block_with_vouch_verdict(&params, &empty, true).expect("seam, verdict on");
         let bytes = encode_block_v03(&prod).expect("prod bytes");
         assert_eq!(bytes, encode_block_v03(&seam_off).expect("seam-off bytes"));
         assert_eq!(
@@ -6232,7 +7000,9 @@ mod tests {
             sig: vec![],
         };
         sign_vouch(&sk, &pk, &mut vv).expect("vouch sign");
-        let carrying = BodyV03 { service_vouches: vec![],
+        let carrying = BodyV03 {
+            service_vouches: vec![],
+            seal_votes: vec![],
             txs: vec![],
             seals: vec![],
             vouches: vec![VouchEntryV03::Full(vv)],
@@ -6252,8 +7022,7 @@ mod tests {
             .expect("verdict=true carries the vouch face");
         assert_eq!(opened.header.vouches_count, 1);
         assert_ne!(
-            opened.header.vouches_root,
-            [0u8; 32],
+            opened.header.vouches_root, [0u8; 32],
             "the vouch face is rooted, not silently dropped"
         );
     }
@@ -6358,7 +7127,10 @@ mod tests {
         assert!(!verify_vouch(&v, &pk).unwrap(), "nonce flip breaks the sig");
         v.work_nonce = before;
         v.work_logits[31] ^= 1;
-        assert!(!verify_vouch(&v, &pk).unwrap(), "logits flip breaks the sig");
+        assert!(
+            !verify_vouch(&v, &pk).unwrap(),
+            "logits flip breaks the sig"
+        );
     }
 }
 
@@ -6371,7 +7143,11 @@ mod vouch_batch_tests {
     use super::*;
 
     fn batch_hash(h: u64) -> [u8; 32] {
-        sha(&[0xB5, 0, 0, 0, 0, 0, 0, 0].iter().copied().chain(h.to_le_bytes()).collect::<Vec<u8>>())
+        sha(&[0xB5, 0, 0, 0, 0, 0, 0, 0]
+            .iter()
+            .copied()
+            .chain(h.to_le_bytes())
+            .collect::<Vec<u8>>())
     }
 
     /// A fake spine tall enough for the K=8 window: height h's hash is
@@ -6448,7 +7224,11 @@ mod vouch_batch_tests {
             );
         }
         for h in [0u64, 1, 2499] {
-            assert_eq!(vouch_window_from(Some(2500), h), VOUCH_WINDOW, "window at {h}");
+            assert_eq!(
+                vouch_window_from(Some(2500), h),
+                VOUCH_WINDOW,
+                "window at {h}"
+            );
             assert_eq!(
                 vouch_target_bits_from(Some(2500), h),
                 VOUCH_TARGET_BITS,
@@ -6456,7 +7236,11 @@ mod vouch_batch_tests {
             );
         }
         for h in [2500u64, 2501, u64::MAX] {
-            assert_eq!(vouch_window_from(Some(2500), h), VOUCH_BATCH_K, "window at {h}");
+            assert_eq!(
+                vouch_window_from(Some(2500), h),
+                VOUCH_BATCH_K,
+                "window at {h}"
+            );
             assert_eq!(
                 vouch_target_bits_from(Some(2500), h),
                 VOUCH_BATCH_TARGET_BITS,
@@ -6562,14 +7346,20 @@ mod vouch_batch_tests {
         let seg = encode_vouch_segment_bytes(&[full.clone(), ref_entry.clone()], true).unwrap();
         assert_eq!(seg[0], 2, "count byte counts BOTH forms");
         assert_eq!(&seg[1..3], &varint_bytes(VOUCH_WIRE_BYTES as u64)[..]);
-        assert_eq!(&seg[3..3 + VOUCH_WIRE_BYTES], &vouch_face_bytes(&v).unwrap()[..]);
+        assert_eq!(
+            &seg[3..3 + VOUCH_WIRE_BYTES],
+            &vouch_face_bytes(&v).unwrap()[..]
+        );
         let roff = 3 + VOUCH_WIRE_BYTES;
         assert_eq!(seg[roff], VOUCH_REF_WIRE_BYTES as u8);
         assert_eq!(
             &seg[roff + 1..roff + 1 + VOUCH_REF_WIRE_BYTES],
             &vouch_ref_face_bytes(&r)[..]
         );
-        assert_eq!(seg.len(), 1 + 2 + VOUCH_WIRE_BYTES + 1 + VOUCH_REF_WIRE_BYTES);
+        assert_eq!(
+            seg.len(),
+            1 + 2 + VOUCH_WIRE_BYTES + 1 + VOUCH_REF_WIRE_BYTES
+        );
         let back = decode_vouch_segment_bytes(&seg, 2, true).unwrap();
         assert_eq!(back, vec![full.clone(), ref_entry.clone()]);
 
@@ -6782,7 +7572,15 @@ mod vouch_batch_tests {
         let hash_at = spine();
         let table = VouchClaimTableV03::new();
         let v = batch_vouch(&sk1, &pk1, batch_hash(10));
-        let err = check_vouch_entry_batch(12, &[VouchEntryV03::Full(v)], pk_of, hash_at, &table, VOUCH_BATCH_K).unwrap_err();
+        let err = check_vouch_entry_batch(
+            12,
+            &[VouchEntryV03::Full(v)],
+            pk_of,
+            hash_at,
+            &table,
+            VOUCH_BATCH_K,
+        )
+        .unwrap_err();
         assert_eq!(
             err,
             "batch vouch face is fail-closed before the batch activation height"
@@ -6841,7 +7639,10 @@ mod vouch_batch_tests {
         assert_eq!(fs.anchor_hash, batch_hash(10));
         assert_eq!(fs.anchor_height, 10);
         assert_eq!(fs.body_index, 0);
-        assert_eq!(fs.seed, vouch_work_prompt_seed(&batch_hash(10), &a1, &[1u8; 32]));
+        assert_eq!(
+            fs.seed,
+            vouch_work_prompt_seed(&batch_hash(10), &a1, &[1u8; 32])
+        );
 
         // COMMIT (the caller's job): the table gains the record
         let mut committed = VouchClaimTableV03::new();
@@ -7145,11 +7946,7 @@ mod vouch_batch_tests {
         let mut pks = Vec::new();
         for i in 0..=MAX_VOUCHES {
             let (sk, pk) = keys::keypair_from_seed(&[i as u8; 32]);
-            flooded.push(VouchEntryV03::Full(batch_vouch(
-                &sk,
-                &pk,
-                batch_hash(10),
-            )));
+            flooded.push(VouchEntryV03::Full(batch_vouch(&sk, &pk, batch_hash(10))));
             pks.push(pk);
         }
         let pk_of_all = move |a: &[u8; 33]| -> Option<Vec<u8>> {
@@ -7207,8 +8004,8 @@ mod vouch_batch_tests {
             },
         );
         let v2 = batch_vouch(&sk2, &pk2, batch_hash(9)); // d=3 from carrying 12
-        // body order: [Ref(a1), Full(a2)] — a2's signer sorts LATER, the
-        // body order must win over any sorting
+                                                         // body order: [Ref(a1), Full(a2)] — a2's signer sorts LATER, the
+                                                         // body order must win over any sorting
         let entries = vec![
             VouchEntryV03::Ref(VouchRefV03 {
                 signer: a1,
@@ -7251,11 +8048,7 @@ mod vouch_batch_tests {
         let mut pks = Vec::new();
         for i in 0..MAX_VOUCHES {
             let (sk, pk) = keys::keypair_from_seed(&[0x30u8 + i as u8; 32]);
-            entries.push(VouchEntryV03::Full(batch_vouch(
-                &sk,
-                &pk,
-                batch_hash(10),
-            )));
+            entries.push(VouchEntryV03::Full(batch_vouch(&sk, &pk, batch_hash(10))));
             pks.push(pk);
         }
         assert_eq!(entries.len(), 17, "the activation-fill body size");
@@ -7274,7 +8067,10 @@ mod vouch_batch_tests {
         )
         .expect("activation-fill body accepted");
         // the split sizes
-        assert_eq!(out.first_sightings.len(), VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST);
+        assert_eq!(
+            out.first_sightings.len(),
+            VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST
+        );
         assert_eq!(
             out.deferred.len(),
             17 - VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST
@@ -7336,10 +8132,30 @@ mod vouch_batch_tests {
         }
         assert_eq!(t.len(), 10);
         t.retain_in_window(12);
-        assert!(!t.contains(&claim_digest_v03(&[4u8; 33], &batch_hash(4), &[0u8; 32], &[0u8; 32])));
-        assert!(!t.contains(&claim_digest_v03(&[3u8; 33], &batch_hash(3), &[0u8; 32], &[0u8; 32])));
-        assert!(t.contains(&claim_digest_v03(&[5u8; 33], &batch_hash(5), &[0u8; 32], &[0u8; 32])));
-        assert!(t.contains(&claim_digest_v03(&[12u8; 33], &batch_hash(12), &[0u8; 32], &[0u8; 32])));
+        assert!(!t.contains(&claim_digest_v03(
+            &[4u8; 33],
+            &batch_hash(4),
+            &[0u8; 32],
+            &[0u8; 32]
+        )));
+        assert!(!t.contains(&claim_digest_v03(
+            &[3u8; 33],
+            &batch_hash(3),
+            &[0u8; 32],
+            &[0u8; 32]
+        )));
+        assert!(t.contains(&claim_digest_v03(
+            &[5u8; 33],
+            &batch_hash(5),
+            &[0u8; 32],
+            &[0u8; 32]
+        )));
+        assert!(t.contains(&claim_digest_v03(
+            &[12u8; 33],
+            &batch_hash(12),
+            &[0u8; 32],
+            &[0u8; 32]
+        )));
         assert_eq!(t.len(), 8);
         // idempotent first-seen insert: re-installing a digest keeps the record
         t.insert(
@@ -7351,7 +8167,17 @@ mod vouch_batch_tests {
                 first_seen_height: 99,
             },
         );
-        assert_eq!(t.get(&claim_digest_v03(&[5u8; 33], &batch_hash(5), &[0u8; 32], &[0u8; 32])).unwrap().first_seen_height, 6);
+        assert_eq!(
+            t.get(&claim_digest_v03(
+                &[5u8; 33],
+                &batch_hash(5),
+                &[0u8; 32],
+                &[0u8; 32]
+            ))
+            .unwrap()
+            .first_seen_height,
+            6
+        );
     }
 
     /// Assemble's vouches root and the entries helper are ONE implementation:
@@ -7373,10 +8199,15 @@ mod vouch_batch_tests {
             base_fee: 0,
             fee_burned: 0,
         };
-        let body = BodyV03 { service_vouches: vec![],
+        let body = BodyV03 {
+            service_vouches: vec![],
+            seal_votes: vec![],
             txs: vec![],
             seals: vec![],
-            vouches: vec![VouchEntryV03::Full(v1.clone()), VouchEntryV03::Full(v2.clone())],
+            vouches: vec![
+                VouchEntryV03::Full(v1.clone()),
+                VouchEntryV03::Full(v2.clone()),
+            ],
         };
         let blk = assemble_block_with_vouch_verdict(&params, &body, true).unwrap();
         assert_eq!(
@@ -7413,7 +8244,9 @@ mod vouch_batch_tests {
             base_fee: 0,
             fee_burned: 0,
         };
-        let body = BodyV03 { service_vouches: vec![],
+        let body = BodyV03 {
+            service_vouches: vec![],
+            seal_votes: vec![],
             txs: vec![],
             seals: vec![],
             vouches: vec![VouchEntryV03::Full(v)],
@@ -7425,8 +8258,7 @@ mod vouch_batch_tests {
         assert_eq!(back.body.vouches.len(), 1);
         assert_eq!(encode_block_v03(&back).unwrap(), face, "roundtrip");
         // the vouch segment is the legacy layout: count byte + fixed face
-        let seg =
-            encode_vouch_segment_bytes(&[back.body.vouches[0].clone()], false).unwrap();
+        let seg = encode_vouch_segment_bytes(&[back.body.vouches[0].clone()], false).unwrap();
         assert_eq!(seg.len(), 1 + VOUCH_WIRE_BYTES, "no varint prefix");
     }
 }
@@ -7449,7 +8281,10 @@ mod fee_adjustment_tests {
         // prev=1000 & full: 1000 + 125 = 1125
         assert_eq!(next_base_fee(1000, MAX_BLOCK_BYTES as u64), 1125);
         // prev=1e9 & over-target: the cap clamps 1e9 + 125e6 back to 1e9
-        assert_eq!(next_base_fee(FEE_BASE_CAP, MAX_BLOCK_BYTES as u64), FEE_BASE_CAP);
+        assert_eq!(
+            next_base_fee(FEE_BASE_CAP, MAX_BLOCK_BYTES as u64),
+            FEE_BASE_CAP
+        );
         // prev=1 & empty: the floor eats the whole step (1 - 1 = 0)
         assert_eq!(next_base_fee(1, 0), 0);
         // exactly at target: unchanged
@@ -7461,11 +8296,17 @@ mod fee_adjustment_tests {
     fn expected_base_fee_h1_is_the_initial_constant() {
         // h=1 ignores the genesis header's base fee (0) entirely
         assert_eq!(expected_base_fee(1, 0, 0), FEE_BASE_INITIAL);
-        assert_eq!(expected_base_fee(1, FEE_BASE_CAP, MAX_BLOCK_BYTES as u64), FEE_BASE_INITIAL);
+        assert_eq!(
+            expected_base_fee(1, FEE_BASE_CAP, MAX_BLOCK_BYTES as u64),
+            FEE_BASE_INITIAL
+        );
         assert_eq!(FEE_BASE_INITIAL, 1000, "user-approved initial (h=1)");
         // h>=2 follows the schedule from the previous header's base fee
         assert_eq!(expected_base_fee(2, FEE_BASE_INITIAL, 0), 875);
-        assert_eq!(expected_base_fee(2, FEE_BASE_INITIAL, MAX_BLOCK_BYTES as u64), 1125);
+        assert_eq!(
+            expected_base_fee(2, FEE_BASE_INITIAL, MAX_BLOCK_BYTES as u64),
+            1125
+        );
     }
 
     fn assembled_header(base_fee: u64, fee_burned: u64, tx: Option<TxV03>) -> HeaderV03 {
@@ -7503,6 +8344,7 @@ mod fee_adjustment_tests {
         let (_sk, pk) = keys::keypair_from_seed(&[0x41u8; 32]);
         let tx = TxV03 {
             htlc: None,
+            challenge: None,
             kind: TX_KIND_SEND,
             from: addr_bytes_of_pk(&pk),
             nonce: 0,
@@ -7544,6 +8386,7 @@ mod fee_adjustment_tests {
         let (_sk, pk) = keys::keypair_from_seed(&[0x42u8; 32]);
         let tx = TxV03 {
             htlc: None,
+            challenge: None,
             kind: TX_KIND_SEND,
             from: addr_bytes_of_pk(&pk),
             nonce: 0,
@@ -7559,6 +8402,7 @@ mod fee_adjustment_tests {
         let min = min_fee_at(1_000, &tx).unwrap();
         let w_min = tx_weight(&TxV03 {
             htlc: None,
+            challenge: None,
             fee: min,
             ..tx.clone()
         })
@@ -7637,6 +8481,7 @@ mod gov_tx_codec_tests {
         to[0] = 0x01;
         let mut t = TxV03 {
             htlc: None,
+            challenge: None,
             kind,
             from,
             nonce: 7,
@@ -7665,6 +8510,7 @@ mod gov_tx_codec_tests {
     fn gov_propose_tx(param_id: u8, new_value: u16) -> TxV03 {
         TxV03 {
             htlc: None,
+            challenge: None,
             kind: TX_KIND_GOV_PROPOSE,
             from: fixed_addr(0x60),
             nonce: 7,
@@ -7672,7 +8518,10 @@ mod gov_tx_codec_tests {
             to: [0u8; 33],
             amount: 0,
             ops: vec![],
-            gov: Some(GovOp::Propose { param_id, new_value }),
+            gov: Some(GovOp::Propose {
+                param_id,
+                new_value,
+            }),
             first_pk: None,
             sig: vec![0x5Au8; keys::SIG_LEN],
         }
@@ -7681,6 +8530,7 @@ mod gov_tx_codec_tests {
     fn gov_vote_tx(proposal_id: [u8; 32], yes: bool) -> TxV03 {
         TxV03 {
             htlc: None,
+            challenge: None,
             kind: TX_KIND_GOV_VOTE,
             from: fixed_addr(0x61),
             nonce: 7,
@@ -7810,7 +8660,10 @@ mod gov_tx_codec_tests {
         assert_eq!(tx_body_bytes(&t).unwrap_err(), "gov payload mismatch");
         // (d) a payload on a non-GOV kind
         let mut t = golden_sample(TX_KIND_SEND);
-        t.gov = Some(GovOp::Propose { param_id: 0, new_value: 1 });
+        t.gov = Some(GovOp::Propose {
+            param_id: 0,
+            new_value: 1,
+        });
         assert_eq!(tx_body_bytes(&t).unwrap_err(), "gov payload mismatch");
         // (e) GOV kind with stray recipient / ops / amount
         let mut t = gov_propose_tx(0, 1500);
@@ -7849,10 +8702,7 @@ mod gov_tx_codec_tests {
         payload.push(0x02);
         let body = raw_gov_body(TX_KIND_GOV_VOTE, 0x61, &payload);
         let err = decode_tx_v03(&wire_face(&body)).unwrap_err();
-        assert_eq!(
-            err,
-            "gov vote yes byte must be 0x00 or 0x01, got 0x2"
-        );
+        assert_eq!(err, "gov vote yes byte must be 0x00 or 0x01, got 0x2");
     }
 
     /// The gov payload sits INSIDE the signed preimage (tx_sign_msg covers
@@ -7866,7 +8716,10 @@ mod gov_tx_codec_tests {
         t.sig = Vec::new();
         let msg = tx_sign_msg(&t).expect("sign msg");
         t.sig = keys::sign(&sk, &msg).expect("sign");
-        assert!(keys::verify(&pk, &msg, &t.sig), "payload signs and verifies");
+        assert!(
+            keys::verify(&pk, &msg, &t.sig),
+            "payload signs and verifies"
+        );
         // one unit of payload difference => different preimage, dead signature
         let mut t2 = t.clone();
         if let Some(GovOp::Propose { new_value, .. }) = &mut t2.gov {
@@ -7943,6 +8796,7 @@ mod gov_tx_codec_tests {
         let (ha, va, hb, vb) = signed_challenge_pair();
         TxV03 {
             htlc: None,
+            challenge: None,
             kind: TX_KIND_GOV_CHALLENGE,
             from: fixed_addr(0x60),
             nonce: 7,
@@ -8104,6 +8958,7 @@ mod htlc_wire_tests {
                 secret: [0; 32],
                 timeout: 1000,
             }),
+            challenge: None,
             first_pk: None,
             sig: vec![0u8; keys::SIG_LEN],
         }
@@ -8126,6 +8981,7 @@ mod htlc_wire_tests {
                 secret: h32(0x53),
                 timeout: 0,
             }),
+            challenge: None,
             first_pk: None,
             sig: vec![0u8; keys::SIG_LEN],
         }
@@ -8147,6 +9003,7 @@ mod htlc_wire_tests {
                 secret: [0; 32],
                 timeout: 0,
             }),
+            challenge: None,
             first_pk: None,
             sig: vec![0u8; keys::SIG_LEN],
         }
@@ -8261,10 +9118,16 @@ mod htlc_wire_tests {
             };
             let mut t = fresh();
             t.to = addr(9);
-            assert!(tx_body_bytes(&t).is_err(), "kind {kind}: nonzero to must refuse");
+            assert!(
+                tx_body_bytes(&t).is_err(),
+                "kind {kind}: nonzero to must refuse"
+            );
             let mut t = fresh();
             t.amount = 7;
-            assert!(tx_body_bytes(&t).is_err(), "kind {kind}: nonzero amount must refuse");
+            assert!(
+                tx_body_bytes(&t).is_err(),
+                "kind {kind}: nonzero amount must refuse"
+            );
             let mut t = fresh();
             t.ops = vec![BatchOp::Lock { amount: 1 }];
             assert!(tx_body_bytes(&t).is_err(), "kind {kind}: ops must refuse");
@@ -8282,7 +9145,10 @@ mod htlc_wire_tests {
                 t.amount = 0;
             }
             t.htlc = None;
-            assert!(tx_body_bytes(&t).is_err(), "kind {kind} without payload must refuse");
+            assert!(
+                tx_body_bytes(&t).is_err(),
+                "kind {kind} without payload must refuse"
+            );
         }
         // 0-6 must NOT carry htlc fields (mirror guard)
         let mut t = create_tx();
@@ -8350,7 +9216,7 @@ mod service_vouch_wire_tests {
         };
         let sig = keys::vr_sig_sign(&_sk, &f).expect("signs");
         ServiceVouchV03 {
-            pk: pk,
+            pk,
             answer_digest: h32(4),
             extras,
             sig,
@@ -8361,7 +9227,7 @@ mod service_vouch_wire_tests {
     fn service_segment_round_trips_and_fail_closes_below_gate() {
         let e = entry_with(vec![(h32(1), h32(2))]);
         let mut w = Writer::new();
-        encode_service_segment_on(&mut w, &[e.clone()], true).expect("at-gate encode");
+        encode_service_segment_on(&mut w, std::slice::from_ref(&e), true).expect("at-gate encode");
         let mut r = Reader::new(&w.out);
         let out = decode_service_segment_on(&mut r, true).expect("at-gate decode");
         r.done().expect("no trailing bytes");
@@ -8403,6 +9269,7 @@ mod service_vouch_wire_tests {
             seals: vec![],
             vouches: vec![],
             service_vouches: vec![e.clone()],
+            seal_votes: vec![],
         };
         // below-gate (the shipped gate): the fold is entries-only, so a
         // service-bearing body roots exactly like an empty one
@@ -8414,9 +9281,330 @@ mod service_vouch_wire_tests {
         // the branch itself runs at the pin (the shipped gate is None)
         let leaf = service_vouch_leaf_id(&e).expect("leaf");
         assert_ne!(merkle_root(&[leaf]), leaf, "leaf ids are pre-domain");
-        assert_eq!(
-            service_vouch_leaf_id(&e).expect("deterministic"),
-            leaf
+        assert_eq!(service_vouch_leaf_id(&e).expect("deterministic"), leaf);
+    }
+}
+
+/// The seal-vote wire face: segment gating (byte-identity below the pin),
+/// face arithmetic, challenge codec.
+#[cfg(test)]
+mod seal_vote_wire_tests {
+    use super::*;
+
+    fn signed_vote(tag: u8, height: u64) -> SealVoteV03 {
+        let (sk, pk) = keys::keypair_from_seed(&[tag; 32]);
+        seal_vote_sign(
+            &sk,
+            &pk,
+            [tag; 32],
+            tag as u64,
+            height,
+            [
+                0x01u8, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40,
+                0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40,
+                0x40, 0x40, 0x40, 0x40, 0x40, 0x40,
+            ],
+            true,
+            [1, 2, 3, 4],
+            [tag; 32],
+            [tag; 32],
+            [tag; 32],
+            vec![],
+            1_000,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn seal_vote_face_length_is_arithmetic_pinned() {
+        let v = signed_vote(1, 700);
+        let face = seal_vote_face_bytes(&v).unwrap();
+        assert_eq!(face.len(), SEAL_VOTE_WIRE_BYTES, "zero extras pin");
+        let mut with_extra = v.clone();
+        with_extra.extras.push(([0x11; 32], [0x22; 32]));
+        let face2 = seal_vote_face_bytes(&with_extra).unwrap();
+        assert_eq!(face2.len(), SEAL_VOTE_WIRE_BYTES + 64);
+        // roundtrip through the fixed-shape reader
+        let mut r = Reader::new(&face2);
+        let back = decode_seal_vote_face(&mut r, face2.len()).unwrap();
+        r.done().map_err(b2s).unwrap();
+        assert_eq!(back, with_extra);
+    }
+
+    #[test]
+    fn seal_votes_segment_is_byte_absent_below_the_pin() {
+        let body_empty = BodyV03 {
+            txs: vec![],
+            seals: vec![],
+            vouches: vec![],
+            service_vouches: vec![],
+            seal_votes: vec![],
+        };
+        // below the pin: the segment writes NOTHING — the same body bytes
+        // an encode produced before the face existed
+        let mut w = Writer::new();
+        encode_service_segment_on(&mut w, &[], false).unwrap();
+        let before = w.out.clone();
+        let mut w2 = Writer::new();
+        encode_service_segment_on(&mut w2, &[], false).unwrap();
+        encode_seal_votes_segment_on(&mut w2, &body_empty.seal_votes, false).unwrap();
+        assert_eq!(before, w2.out, "below-pin encode is byte-identical");
+        // a caller handing votes below the pin is a loud bug
+        let mut w3 = Writer::new();
+        let e = encode_seal_votes_segment_on(&mut w3, &[signed_vote(1, 700)], false).unwrap_err();
+        assert!(e.contains("fail-closed"));
+        // decode below the pin reads nothing
+        let mut r = Reader::new(&before);
+        let votes = decode_seal_votes_segment_on(&mut r, false).unwrap();
+        r.done().map_err(b2s).unwrap();
+        assert!(votes.is_empty());
+    }
+
+    #[test]
+    fn seal_votes_segment_roundtrips_at_the_pin_and_fails_closed_cross_era() {
+        let votes = vec![signed_vote(1, 700), signed_vote(2, 700)];
+        let mut w = Writer::new();
+        encode_seal_votes_segment_on(&mut w, &votes, true).unwrap();
+        let seg = w.out.clone();
+        let mut r = Reader::new(&seg);
+        let back = decode_seal_votes_segment_on(&mut r, true).unwrap();
+        r.done().map_err(b2s).unwrap();
+        assert_eq!(back, votes);
+        // cross-era decode: an at-pin body handed to a below-pin decoder is
+        // a trailing-bytes refusal (the fail-closed fork)
+        let mut r2 = Reader::new(&seg);
+        let empty = decode_seal_votes_segment_on(&mut r2, false).unwrap();
+        assert!(empty.is_empty());
+        assert!(
+            r2.done().map_err(b2s).is_err(),
+            "the at-pin bytes refuse below-pin decode"
         );
+        // count over the cap refuses
+        let many: Vec<SealVoteV03> = (0..=MAX_SEAL_VOTES)
+            .map(|i| signed_vote(1 + (i as u8), 700))
+            .collect();
+        let mut w3 = Writer::new();
+        assert!(encode_seal_votes_segment_on(&mut w3, &many, true).is_err());
+    }
+
+    #[test]
+    fn seal_vote_leaf_id_is_0x04_domain_split() {
+        let v = signed_vote(3, 700);
+        let face = seal_vote_face_bytes(&v).unwrap();
+        let leaf = seal_vote_leaf_id(&v).unwrap();
+        let mut h = Sha256::new();
+        h.update([0x04]);
+        h.update(&face);
+        let expected: [u8; 32] = h.finalize().into();
+        assert_eq!(leaf, expected);
+        // and it differs from every sibling domain over the same face
+        let mut s = Sha256::new();
+        s.update([0x03]);
+        s.update(&face);
+        let sibling: [u8; 32] = s.finalize().into();
+        assert_ne!(leaf, sibling);
+    }
+
+    #[test]
+    fn challenge_tx_roundtrips_and_refuses_garbage() {
+        let a = signed_vote(1, 690);
+        // the conflicting face: a REAL rejection by the same key over the
+        // same request (ok flips; the rejection slots zero through the
+        // shared builder)
+        let (sk, pk) = keys::keypair_from_seed(&[1; 32]);
+        let b = seal_vote_sign(
+            &sk,
+            &pk,
+            a.seed,
+            a.nonce,
+            a.height,
+            a.miner,
+            false,
+            [0, 0, 0, 0],
+            [0; 32],
+            [0; 32],
+            [0; 32],
+            vec![],
+            2_000,
+        )
+        .unwrap();
+        let tx = TxV03 {
+            htlc: None,
+            challenge: Some(ChallengeFields {
+                verdict_a: a.clone(),
+                verdict_b: b.clone(),
+                witnesses: vec![signed_vote(2, 690), signed_vote(3, 690)],
+            }),
+            kind: TX_KIND_CHALLENGE,
+            from: [
+                0x01, 0x2A, 0x2A, 0x2A, 0x2A, 0x2A, 0x2A, 0x2A, 0x2A, 0x2A, 0x2A, 0x2A, 0x2A, 0x2A,
+                0x2A, 0x2A, 0x2A, 0x2A, 0x2A, 0x2A, 0x2A, 0x2A, 0x2A, 0x2A, 0x2A, 0x2A, 0x2A, 0x2A,
+                0x2A, 0x2A, 0x2A, 0x2A, 0x2A,
+            ],
+            nonce: 0,
+            fee: 0,
+            to: [0u8; 33],
+            amount: 0,
+            ops: vec![],
+            gov: None,
+            first_pk: None,
+            sig: vec![0xAA; keys::SIG_LEN],
+        };
+        let body = tx_body_bytes(&tx).unwrap();
+        let back = decode_tx_v03(&encode_tx_v03(&tx).unwrap()).unwrap();
+        assert_eq!(back.challenge.as_ref().unwrap().witnesses.len(), 2);
+        assert_eq!(back.challenge.as_ref().unwrap().verdict_a, a);
+        assert_eq!(back.challenge.as_ref().unwrap().verdict_b, b);
+        assert_eq!(back.challenge.as_ref().unwrap().witnesses.len(), 2);
+        // the wire golden discipline: the tx_id is the body hash either way
+        assert_eq!(tx_id_v03(&tx).unwrap(), sha(&body));
+        // the cap derivation's live half: the WORST challenge shape (8
+        // witnesses at max extras) still fits the standalone wire cap
+        let worst_witnesses: Vec<SealVoteV03> = (0..MAX_SEAL_CHALLENGE_WITNESSES)
+            .map(|i| {
+                let mut v = signed_vote(2 + (i as u8), 690);
+                v.extras = vec![([0x11; 32], [0x22; 32]); SERVICE_VOUCH_MAX_EXTRAS];
+                v
+            })
+            .collect();
+        let mut worst_a = signed_vote(1, 690);
+        worst_a.extras = vec![([0x11; 32], [0x22; 32]); SERVICE_VOUCH_MAX_EXTRAS];
+        let mut worst_b = worst_a.clone();
+        worst_b.ok = false;
+        let (sk, pk) = keys::keypair_from_seed(&[1; 32]);
+        let worst_b = seal_vote_sign(
+            &sk,
+            &pk,
+            worst_a.seed,
+            worst_a.nonce,
+            worst_a.height,
+            worst_a.miner,
+            false,
+            [0, 0, 0, 0],
+            [0; 32],
+            [0; 32],
+            [0; 32],
+            vec![([0x11; 32], [0x22; 32]); SERVICE_VOUCH_MAX_EXTRAS],
+            2_000,
+        )
+        .unwrap();
+        let worst = TxV03 {
+            htlc: None,
+            challenge: Some(ChallengeFields {
+                verdict_a: worst_a,
+                verdict_b: worst_b,
+                witnesses: worst_witnesses,
+            }),
+            kind: TX_KIND_CHALLENGE,
+            from: [0x01u8; 33],
+            nonce: 0,
+            fee: 0,
+            to: [0u8; 33],
+            amount: 0,
+            ops: vec![],
+            gov: None,
+            first_pk: None,
+            sig: vec![0xAA; keys::SIG_LEN],
+        };
+        let wire = encode_tx_v03(&worst).unwrap();
+        assert!(
+            wire.len() <= TX_MAX_BYTES,
+            "the worst canonical challenge {}B must fit TX_MAX_BYTES={}",
+            wire.len(),
+            TX_MAX_BYTES
+        );
+    }
+
+    #[test]
+    fn challenge_body_refuses_lazy_common_fields_and_count_violations() {
+        let v = signed_vote(1, 690);
+        let base = ChallengeFields {
+            verdict_a: v.clone(),
+            verdict_b: v.clone(),
+            witnesses: vec![signed_vote(2, 690), signed_vote(3, 690)],
+        };
+        let zero33 = [
+            0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0,
+        ];
+        let with_to = TxV03 {
+            htlc: None,
+            challenge: Some(base.clone()),
+            kind: TX_KIND_CHALLENGE,
+            from: zero33,
+            nonce: 0,
+            fee: 0,
+            to: [0x01; 33],
+            amount: 0,
+            ops: vec![],
+            gov: None,
+            first_pk: None,
+            sig: Vec::new(),
+        };
+        assert!(tx_body_bytes(&with_to)
+            .unwrap_err()
+            .contains("must not carry recipient/ops/amount"));
+        let with_amount = TxV03 {
+            amount: 1,
+            ..with_to.clone()
+        };
+        assert!(tx_body_bytes(&with_amount).is_err());
+        let with_ops = TxV03 {
+            ops: vec![BatchOp::Lock { amount: 1 }],
+            ..with_to.clone()
+        };
+        assert!(tx_body_bytes(&with_ops).is_err());
+        // no payload at all
+        let bare = TxV03 {
+            challenge: None,
+            to: [0u8; 33],
+            ..with_to.clone()
+        };
+        assert!(tx_body_bytes(&bare)
+            .unwrap_err()
+            .contains("challenge payload mismatch"));
+        // a challenge payload on another kind
+        let misplaced = TxV03 {
+            kind: TX_KIND_SEND,
+            to: [0u8; 33],
+            amount: 0,
+            ops: vec![],
+            ..with_to
+        };
+        assert!(tx_body_bytes(&misplaced)
+            .unwrap_err()
+            .contains("challenge payload mismatch"));
+        // witness count violations on the encode face
+        let zero_witnesses = ChallengeFields {
+            witnesses: vec![],
+            ..base.clone()
+        };
+        let z = TxV03 {
+            htlc: None,
+            challenge: Some(zero_witnesses),
+            kind: TX_KIND_CHALLENGE,
+            from: zero33,
+            nonce: 0,
+            fee: 0,
+            to: [0u8; 33],
+            amount: 0,
+            ops: vec![],
+            gov: None,
+            first_pk: None,
+            sig: Vec::new(),
+        };
+        assert!(tx_body_bytes(&z).unwrap_err().contains("witnesses"));
+        let many: Vec<SealVoteV03> = (0..=MAX_SEAL_CHALLENGE_WITNESSES)
+            .map(|i| signed_vote(2 + (i as u8), 690))
+            .collect();
+        let over = ChallengeFields {
+            witnesses: many,
+            ..base
+        };
+        let o = TxV03 {
+            challenge: Some(over),
+            ..z
+        };
+        assert!(tx_body_bytes(&o).unwrap_err().contains("witnesses"));
     }
 }

@@ -207,6 +207,7 @@ fn template_to_face(tpl: &Value, txs: Vec<TxV03>, seals: Vec<SealV03>, ts: u64) 
             txs,
             seals,
             vouches: vec![],
+            seal_votes: vec![],
         },
     )
     .unwrap_or_else(|e| panic!("assemble template block h{height}: {e}"));
@@ -339,6 +340,7 @@ fn signed_send(
         gov: None,
         first_pk: Some(pk.to_vec()),
         sig: Vec::new(),
+        challenge: None,
     };
     if let Some(h) = landing_h {
         common::stamp_drill_fee(h, &mut t);

@@ -127,6 +127,7 @@ fn pinned_participant_gate_binds_at_501_and_helpers_track_it() {
 }
 
 #[test]
+#[allow(clippy::assertions_on_constants)] // keep: documented constant pins
 fn budget_derivation_pins_the_ruled_cap_inside_the_ruled_budget() {
     assert_eq!(keys::PK_LEN, 2592);
     assert_eq!(keys::SIG_LEN, 4627);
@@ -160,9 +161,10 @@ fn service_check_accepts_the_minted_verdict_and_refuses_every_tamper() {
     let (sk, pk) = keys::keypair_from_seed(&h32(11));
     let good = minted_entry(&sk, &pk, &header, &[]);
     // the minted verdict passes (the credit gate rides the parameter seam)
-    check_service_vouches(&header, &[good.clone()], true).expect("the minted verdict verifies");
+    check_service_vouches(&header, std::slice::from_ref(&good), true)
+        .expect("the minted verdict verifies");
     // below the gate the same face is a loud refuse; empty is fine both worlds
-    assert!(check_service_vouches(&header, &[good.clone()], false).is_err());
+    assert!(check_service_vouches(&header, std::slice::from_ref(&good), false).is_err());
     check_service_vouches(&header, &[], true).unwrap();
     check_service_vouches(&header, &[], false).unwrap();
 
@@ -210,7 +212,7 @@ fn service_check_accepts_the_minted_verdict_and_refuses_every_tamper() {
     // extras AS SIGNED verify; drifted or emptied sections refuse
     let extras = vec![(h32(21).to_vec(), h32(22).to_vec())];
     let with_extra = minted_entry(&sk, &pk, &header, &extras);
-    check_service_vouches(&header, &[with_extra.clone()], true)
+    check_service_vouches(&header, std::slice::from_ref(&with_extra), true)
         .expect("a verdict's carried section verifies byte-exactly");
     let mut drifted = with_extra.clone();
     drifted.extras[0].1 = h32(23);
@@ -290,13 +292,14 @@ fn verdict_preimage_is_a_pinned_byte_string() {
         pre.len(),
         keys::DOM_VR_SIG_V1.len() + 32 + 8 + 8 + 33 + 1 + 32 + 96 + 8 + 64
     );
-    assert_eq!(pre[keys::DOM_VR_SIG_V1.len() + 32 + 8 + 8 + 33], 1, "ok byte");
+    assert_eq!(
+        pre[keys::DOM_VR_SIG_V1.len() + 32 + 8 + 8 + 33],
+        1,
+        "ok byte"
+    );
     let digest = Sha256::digest(&pre);
     if PREIMAGE_GOLDEN.is_empty() {
-        panic!(
-            "pin the preimage golden: {}",
-            tnet_core::tx::hex(&digest)
-        );
+        panic!("pin the preimage golden: {}", tnet_core::tx::hex(&digest));
     }
     assert_eq!(
         tnet_core::tx::hex_to_bytes(PREIMAGE_GOLDEN).expect("golden is hex"),
@@ -325,13 +328,14 @@ fn a_minted_entry_is_untransplantable_across_blocks() {
     let (sk, pk) = keys::keypair_from_seed(&h32(11));
     let entry = minted_entry(&sk, &pk, &header_a, &[]);
     // the entry verifies against its own block
-    check_service_vouches(&header_a, &[entry.clone()], true).expect("own block verifies");
+    check_service_vouches(&header_a, std::slice::from_ref(&entry), true)
+        .expect("own block verifies");
     // a different height AND seed/nonce: the fast answer_digest check is
     // kept passing on purpose — ONLY the verdict binding must fail
     let mut header_b = unit_header(4_001);
     header_b.unit.seed = h32(6);
     header_b.unit.nonce = 8;
-    assert!(check_service_vouches(&header_b, &[entry.clone()], true).is_err());
+    assert!(check_service_vouches(&header_b, std::slice::from_ref(&entry), true).is_err());
     // same height, different seed only
     let mut header_c = unit_header(4_000);
     header_c.unit.seed = h32(6);
@@ -345,6 +349,7 @@ fn vouches_root_identity_below_gate_and_empty_tree_pin() {
         seals: vec![],
         vouches: vec![],
         service_vouches: vec![],
+        seal_votes: vec![],
     };
     // below-gate: the body-level root is bit-identical to the entries-level
     // root (an empty service list folds zero extra leaves)
@@ -391,6 +396,7 @@ use tnet_core::state_v03::{duty_vouched_set, state_root_v03, zero_addr, BlockDut
 fn lock_tx(from: [u8; 33], nonce: u64, amount: u64) -> TxV03 {
     TxV03 {
         htlc: None,
+        challenge: None,
         kind: TX_KIND_LOCK,
         from,
         nonce,
@@ -407,6 +413,7 @@ fn lock_tx(from: [u8; 33], nonce: u64, amount: u64) -> TxV03 {
 fn send_tx(from: [u8; 33], to: [u8; 33], nonce: u64, amount: u64) -> TxV03 {
     TxV03 {
         htlc: None,
+        challenge: None,
         kind: TX_KIND_SEND,
         from,
         nonce,
@@ -557,6 +564,7 @@ fn run_duty_replay() -> ReplayRun {
             prev_hash: [step.height as u8; 32],
             vouches: &step.vouches,
             served: &step.served,
+            seal_votes: &[],
         };
         st.advance_block_v03_duty(step.height, miner, &step.txs, 0, &[], &duty)
             .unwrap_or_else(|e| panic!("h={} duty advance: {e}", step.height));
@@ -572,7 +580,10 @@ fn run_duty_replay() -> ReplayRun {
                 "h={}: paid + gate burn must reassemble the stake share",
                 step.height
             );
-            assert_eq!(share, 15_000_000_000, "the fired heights mint 15 VIDI of stake share");
+            assert_eq!(
+                share, 15_000_000_000,
+                "the fired heights mint 15 VIDI of stake share"
+            );
         }
         roots.push(state_root_v03(&st));
         snaps.push(st.clone());
@@ -612,6 +623,7 @@ fn run_empty_duty_replay() -> ReplayRun {
             prev_hash: [step.height as u8; 32],
             vouches: &[],
             served: &[],
+            seal_votes: &[],
         };
         st.advance_block_v03_duty(step.height, miner, &step.txs, 0, &[], &duty)
             .unwrap_or_else(|e| panic!("h={} empty-duty advance: {e}", step.height));
@@ -642,13 +654,48 @@ fn expected_duty_balances(h: u64) -> Vec<([u8; 33], u64)> {
     let pre_oo: u64 = 1_363_636_363 + 2 * 1_111_111_111;
     let (a1, a2, cc, oo) = (addr(1), addr(2), addr(3), addr(8));
     let (e1, e2, c, o): (u64, u64, u64, u64) = match h {
-        300 => (pre_each + 7_500_000_000, pre_each + 7_500_000_000, pre_cc, pre_oo),
-        301 => (pre_each + 15_000_000_000, pre_each + 15_000_000_000, pre_cc, 0),
-        302 => (pre_each + 30_000_000_000, pre_each + 15_000_000_000, pre_cc, 0),
-        303 => (pre_each + 37_500_000_000 + 1_000_000_000, pre_each + 22_500_000_000, pre_cc - 1_000_000_000, 0),
-        304 => (pre_each + 45_000_000_000 + 1_000_000_000, pre_each + 30_000_000_000, pre_cc - 1_000_000_000, 0),
-        305 => (pre_each + 60_000_000_000 + 1_000_000_000, pre_each + 30_000_000_000, pre_cc - 1_000_000_000, 0),
-        306 => (pre_each + 75_000_000_000 + 1_000_000_000, pre_each + 30_000_000_000, pre_cc - 1_000_000_000, 0),
+        300 => (
+            pre_each + 7_500_000_000,
+            pre_each + 7_500_000_000,
+            pre_cc,
+            pre_oo,
+        ),
+        301 => (
+            pre_each + 15_000_000_000,
+            pre_each + 15_000_000_000,
+            pre_cc,
+            0,
+        ),
+        302 => (
+            pre_each + 30_000_000_000,
+            pre_each + 15_000_000_000,
+            pre_cc,
+            0,
+        ),
+        303 => (
+            pre_each + 37_500_000_000 + 1_000_000_000,
+            pre_each + 22_500_000_000,
+            pre_cc - 1_000_000_000,
+            0,
+        ),
+        304 => (
+            pre_each + 45_000_000_000 + 1_000_000_000,
+            pre_each + 30_000_000_000,
+            pre_cc - 1_000_000_000,
+            0,
+        ),
+        305 => (
+            pre_each + 60_000_000_000 + 1_000_000_000,
+            pre_each + 30_000_000_000,
+            pre_cc - 1_000_000_000,
+            0,
+        ),
+        306 => (
+            pre_each + 75_000_000_000 + 1_000_000_000,
+            pre_each + 30_000_000_000,
+            pre_cc - 1_000_000_000,
+            0,
+        ),
         other => panic!("no scripted ledger for h={other}"),
     };
     vec![(a1, e1), (a2, e2), (cc, c), (oo, o)]
@@ -665,17 +712,29 @@ fn advance_duty_replay_is_byte_identical_across_the_consumer_entry_points() {
     // -- attribution determinism: each runner twice, byte-identical --
     let (final_a, roots_a, snaps_a) = run_duty_replay();
     let (final_b, roots_b, snaps_b) = run_duty_replay();
-    assert_eq!(roots_a, roots_b, "duty-face replay: identical per-height roots");
+    assert_eq!(
+        roots_a, roots_b,
+        "duty-face replay: identical per-height roots"
+    );
     assert_eq!(final_a, final_b, "duty-face replay: identical final state");
-    assert_eq!(snaps_a, snaps_b, "duty-face replay: identical per-height states");
+    assert_eq!(
+        snaps_a, snaps_b,
+        "duty-face replay: identical per-height states"
+    );
     let (lfinal_a, lroots_a, lsnaps_a) = run_legacy_replay();
     let (lfinal_b, lroots_b, lsnaps_b) = run_legacy_replay();
-    assert_eq!(lroots_a, lroots_b, "legacy replay: identical per-height roots");
+    assert_eq!(
+        lroots_a, lroots_b,
+        "legacy replay: identical per-height roots"
+    );
     assert_eq!(lfinal_a, lfinal_b, "legacy replay: identical final state");
     assert_eq!(lsnaps_a, lsnaps_b);
     let (efinal, _, esnaps) = run_empty_duty_replay();
     let (efinal2, _, esnaps2) = run_empty_duty_replay();
-    assert_eq!(esnaps, esnaps2, "empty-duty replay: identical per-height states");
+    assert_eq!(
+        esnaps, esnaps2,
+        "empty-duty replay: identical per-height states"
+    );
     assert_eq!(efinal, efinal2);
 
     let h_of = |i: usize| 297 + i as u64;
@@ -684,12 +743,16 @@ fn advance_duty_replay_is_byte_identical_across_the_consumer_entry_points() {
     //    vouches and service leave no duty_log and match the wrapper --
     for i in 0..3 {
         assert_eq!(
-            roots_a[i], lroots_a[i],
+            roots_a[i],
+            lroots_a[i],
             "h={}: the pre-gate duty face must be inert",
             h_of(i)
         );
         assert_eq!(snaps_a[i], lsnaps_a[i], "h={h_of}", h_of = h_of(i));
-        assert!(snaps_a[i].duty_log.is_empty(), "pre-gate duty_log must stay empty");
+        assert!(
+            snaps_a[i].duty_log.is_empty(),
+            "pre-gate duty_log must stay empty"
+        );
     }
 
     // -- while the roster is the whole table (k >= n at every height of
@@ -698,7 +761,8 @@ fn advance_duty_replay_is_byte_identical_across_the_consumer_entry_points() {
     //    face are the same face --
     for i in 0..snaps_a.len() {
         assert_eq!(
-            lsnaps_a[i], esnaps[i],
+            lsnaps_a[i],
+            esnaps[i],
             "h={}: wrapper == empty duty face",
             h_of(i)
         );
@@ -724,14 +788,22 @@ fn advance_duty_replay_is_byte_identical_across_the_consumer_entry_points() {
     let drawn_300: std::collections::BTreeSet<[u8; 33]> =
         [addr(1), addr(2), addr(3), addr(8)].into_iter().collect();
     let duty_300 = &snaps_a[3].duty_log[&300];
-    assert_eq!(duty_300.drawn, drawn_300, "the roster is the whole eligible table");
+    assert_eq!(
+        duty_300.drawn, drawn_300,
+        "the roster is the whole eligible table"
+    );
     let carried: Vec<([u8; 33], u64)> = vec![(addr(1), 299), (addr(2), 298)];
     assert_eq!(
         duty_300.vouched,
         duty_vouched_set(300, vouch_window_at(300), &drawn_300, &carried),
         "the vouched column is duty_vouched_set's own verdict"
     );
-    assert_eq!(duty_300.vouched, [addr(1), addr(2)].into_iter().collect::<std::collections::BTreeSet<_>>());
+    assert_eq!(
+        duty_300.vouched,
+        [addr(1), addr(2)]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+    );
     // every gated height: drawn == the post-tx eligible table (k >= n)
     for (i, snap) in snaps_a.iter().enumerate() {
         let h = h_of(i);
@@ -791,7 +863,10 @@ fn advance_duty_replay_is_byte_identical_across_the_consumer_entry_points() {
     // -- final totals: pre-gate floor carries pool exactly 5 atoms, the
     //    escrow conservation identity holds (the index's post-advance
     //    check), and the counters match ten minted blocks --
-    assert_eq!(final_a.pool, 5, "the three pre-gate splits carry 5 floor atoms");
+    assert_eq!(
+        final_a.pool, 5,
+        "the three pre-gate splits carry 5 floor atoms"
+    );
     assert_eq!(final_a.burned, 3_585_858_585 + 2_000_000_000);
     assert_eq!(final_a.coinbase_miner_total, 10 * 35_000_000_000);
     assert_eq!(final_a.coinbase_stake_total, 10 * 15_000_000_000);

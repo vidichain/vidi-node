@@ -432,6 +432,7 @@ fn lock_tx(with_pk: bool) -> v03::TxV03 {
             None
         },
         sig: vec![0xaau8; keys::SIG_LEN],
+        challenge: None,
     }
 }
 
@@ -448,6 +449,7 @@ fn send_tx() -> v03::TxV03 {
         gov: None,
         first_pk: None,
         sig: vec![0xbbu8; keys::SIG_LEN],
+            challenge: None,
     }
 }
 
@@ -469,6 +471,7 @@ fn batch_tx() -> v03::TxV03 {
         gov: None,
         first_pk: Some(vec![9u8; keys::PK_LEN]),
         sig: vec![0xccu8; keys::SIG_LEN],
+            challenge: None,
     }
 }
 
@@ -510,6 +513,7 @@ fn valid_block_1tx() -> v03::BlockV03 {
         txs: vec![lock_tx(false)],
         seals: vec![],
         vouches: vec![],
+        seal_votes: vec![],
     };
     v03::assemble_block(
         &v03::AssembleParams {
@@ -543,6 +547,7 @@ fn valid_block_empty() -> v03::BlockV03 {
             txs: vec![],
             seals: vec![],
             vouches: vec![],
+            seal_votes: vec![],
         },
     )
     .unwrap()

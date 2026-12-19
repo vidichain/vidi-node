@@ -368,6 +368,7 @@ fn sync_replay_10k() {
             txs: vec![],
             seals: vec![],
             vouches: vec![],
+            seal_votes: vec![],
         })
         .unwrap_or_else(|e| panic!("assemble h{h}: {e}"));
         block.header.unit.seed = pow_seed_v03(&block.header, block.header.unit.nonce).expect("seed");
@@ -592,6 +593,7 @@ fn snapshot_100k_leaf_install() {
             txs: vec![],
             seals: vec![],
             vouches: vec![],
+            seal_votes: vec![],
         })
         .expect("anchor face");
         carrier.header.unit.seed =
@@ -1007,6 +1009,7 @@ fn seal_dense_1000_max() {
             txs: vec![],
             seals,
             vouches: vec![],
+            seal_votes: vec![],
         })
         .unwrap_or_else(|e| panic!("assemble h{h}: {e}"));
         block.header.unit.seed = pow_seed_v03(&block.header, block.header.unit.nonce).expect("seed");

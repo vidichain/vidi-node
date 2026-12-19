@@ -295,6 +295,7 @@ fn make_send(tag: u8, idx: u64, nonce: u64, first: bool, to: [u8; 33]) -> (TxV03
         gov: None,
         first_pk: first.then(|| pk.clone()),
         sig: Vec::new(),
+        challenge: None,
     };
     t.fee = common::fee_for(FEE_STAMP_BASE, &t);
     let msg = tx_sign_msg(&t).expect("sign msg");
@@ -415,6 +416,7 @@ fn mine_pooled_block(
             txs: body_txs,
             seals,
             vouches: vec![],
+            seal_votes: vec![],
         },
     )
     .unwrap_or_else(|e| panic!("{label}: assemble h{height}: {e}"));
@@ -588,6 +590,7 @@ fn n32_end_to_end() {
                 gov: None,
                 first_pk: (m_nonce == 0).then(|| m_pk.clone()),
                 sig: Vec::new(),
+                challenge: None,
             };
             t.fee = 0;
             common::stamp_drill_fee(mined + 1, &mut t); // lands at h=mined+1 (base 0 post-decay)
@@ -840,6 +843,7 @@ fn cost_only_counts() {
                 txs: txs.clone(),
                 seals: vec![],
                 vouches: vec![],
+                seal_votes: vec![],
             },
         );
         if count > MAX_TXS {

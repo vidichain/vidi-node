@@ -35,11 +35,11 @@ use crate::gov::{
 };
 use crate::stake::MATURITY;
 use crate::v03::{
-    coinbase_for, merkle_root, tx_id_v03, tx_weight, BatchOp, GovOp, SealRelease, SealedRange,
-    DOMAIN_STATE_LEAF, ESCROW_WINDOW, HTLC_MAX_TIMEOUT, HTLC_MIN_TIMEOUT_MARGIN,
-    MAX_HTLC_ACTIVE, TX_KIND_BATCH, TX_KIND_GOV_CHALLENGE, TX_KIND_GOV_PROPOSE,
-    TX_KIND_GOV_VOTE, TX_KIND_HTLC_CLAIM, TX_KIND_HTLC_CREATE, TX_KIND_HTLC_REFUND,
-    TX_KIND_LOCK, TX_KIND_SEND, TX_KIND_UNLOCK, htlc_active_at,
+    coinbase_for, htlc_active_at, merkle_root, tx_id_v03, tx_weight, BatchOp, GovOp, SealRelease,
+    SealedRange, DOMAIN_STATE_LEAF, ESCROW_WINDOW, HTLC_MAX_TIMEOUT, HTLC_MIN_TIMEOUT_MARGIN,
+    MAX_HTLC_ACTIVE, TX_KIND_BATCH, TX_KIND_CHALLENGE, TX_KIND_GOV_CHALLENGE, TX_KIND_GOV_PROPOSE,
+    TX_KIND_GOV_VOTE, TX_KIND_HTLC_CLAIM, TX_KIND_HTLC_CREATE, TX_KIND_HTLC_REFUND, TX_KIND_LOCK,
+    TX_KIND_SEND, TX_KIND_UNLOCK,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -104,6 +104,21 @@ pub enum StateLeafComp {
     /// structurally empty before the stake-gate activation height, so every
     /// pre-gate state_root is bit-identical (zero new leaves).
     DutyLog = 18,
+    /// one leaf per applied seal-vote challenge (verify-committee pin face,
+    /// appended under the same strict-prefix convention): key = signer 33B
+    /// || pow digest 32B (the idempotency key — one crime, one slash,
+    /// forever), value = the amount actually confiscated. Structurally
+    /// empty below the pin (challenges are refused before it), so every
+    /// pre-pin state_root is bit-identical (zero new leaves).
+    SlashedVote = 19,
+    /// the pending verifier-pay map (verify-committee pin face, appended
+    /// under the same strict-prefix convention): one leaf per signer keyed
+    /// by addr, value = the vote-work count recorded by the PREVIOUS
+    /// block's transition and paid by THIS block's settlement (settle-at-
+    /// h+1). Structurally empty below the pin, so every pre-pin state_root
+    /// is bit-identical (zero new leaves); at/after the pin it is bounded
+    /// by one block's distinct valid signers and REPLACED every block.
+    PendingVerifierPay = 20,
 }
 
 /// One live HTLC. Keyed by H in `StateV03.htlc`; H is
@@ -197,6 +212,20 @@ pub struct StateV03 {
     /// empty before the activation height — every pre-gate state_root is
     /// bit-identical (zero new leaves), same convention as `htlc`.
     pub duty_log: BTreeMap<u64, DutyBlock>,
+    /// Applied seal-vote challenges: keyed `(signer, pow digest)` — the
+    /// idempotency key (one crime, one slash), the value the amount actually
+    /// taken at conviction time. Empty below the verify pin (challenges are
+    /// refused before it), so every pre-pin state_root is bit-identical
+    /// (zero new leaves), same convention as `duty_log`.
+    pub slashed_vote: BTreeMap<([u8; 33], [u8; 32]), u64>,
+    /// Pending verifier-pay work (settle-at-h+1): written by block h's
+    /// transition from h's own carried votes (valid ok=true, deduped by
+    /// work identity, capped at one per signer, lock floor judged at h) and
+    /// PAID by block h+1's settlement against h+1's budget. Empty below the
+    /// verify pin — every pre-pin state_root is bit-identical (zero new
+    /// leaves); at/after the pin the map is bounded by one block's distinct
+    /// valid signers and replaced every block, never carried across two.
+    pub pending_verifier_pay: BTreeMap<[u8; 33], u64>,
 }
 
 /// One block's duty face for the stake gate.
@@ -233,6 +262,15 @@ pub struct BlockDuty<'a> {
     /// credit gate — the pre-gate face (`NONE`) leaves them unused and
     /// replay stays bit-identical.
     pub served: &'a [[u8; 33]],
+    /// The raw sealing verdicts this block's body carries (the caller
+    /// passes the decoded body's `seal_votes` — acceptance and replay both
+    /// read them from the same chain data). Ignored below the verify pin:
+    /// the pre-pin face (`NONE`) leaves them unused, the quorum rule is
+    /// absent, and replay stays bit-identical. At/after the pin the
+    /// transition enforces the sealing quorum on them and the settlement
+    /// pays by their work — a caller omitting them there fails the block
+    /// (fail-closed), never silently pays nobody.
+    pub seal_votes: &'a [crate::v03::SealVoteV03],
 }
 
 impl<'a> BlockDuty<'a> {
@@ -241,6 +279,7 @@ impl<'a> BlockDuty<'a> {
             prev_hash: [0u8; 32],
             vouches: &[],
             served: &[],
+            seal_votes: &[],
         }
     }
 }
@@ -465,6 +504,29 @@ fn collect_state_leaves(st: &StateV03, legacy: bool) -> Vec<[u8; 32]> {
             leaves.push(state_leaf(StateLeafComp::DutyLog, &k, flags));
         }
     }
+    // seal-vote challenges: appended AFTER DutyLog under the same
+    // strict-prefix convention. An empty slashed_vote mints zero leaves —
+    // every pre-pin state_root fixture stays bit-identical. Key = signer
+    // 33B || pow digest 32B (the idempotency key), value = the amount
+    // actually confiscated.
+    for ((signer, pow), amount) in &st.slashed_vote {
+        let mut k = signer.to_vec();
+        k.extend_from_slice(pow);
+        leaves.push(state_leaf(StateLeafComp::SlashedVote, &k, *amount));
+    }
+    // pending verifier pay: BOOTSTRAP RULING 2026-12-19 — these leaves are
+    // REMOVED from the root fold before the first post-pin block exists.
+    // The map is derived from h's OWN carried seal votes, so folding it made
+    // the checkpoint root unpredictable at template time (the preview draft
+    // cannot know the real committee's signer set) and every post-pin
+    // candidate died on a state_root mismatch (observed live at h=750,
+    // 2026-12-19 ~09:3xZ). Below the pin the map is always empty, so every
+    // already-produced root stays bit-identical; no post-pin block existed
+    // when this ruling landed, so no historical root changes. Integrity is
+    // unchanged: the votes the map derives from ride the body's duty
+    // segment, committed by the block hash, and the h+1 settlement replays
+    // them from the body. The settlement still reads
+    // st.pending_verifier_pay — only the ROOT FOLD excludes it.
     leaves
 }
 
@@ -588,10 +650,7 @@ impl StateV03 {
             .map(|(k, _)| *k)
             .collect();
         for id in due_ids {
-            let p = self
-                .proposals
-                .remove(&id)
-                .expect("filtered key must exist");
+            let p = self.proposals.remove(&id).expect("filtered key must exist");
             // Weights are computed NOW from the CURRENT locked/locked_since
             // (settlement ruling): vote-then-unlock and vote-then-top-up both
             // zero out — only stake locked continuously since before the
@@ -624,7 +683,9 @@ impl StateV03 {
                         .is_some_and(|since| *since <= p.proposed_at)
                 })
                 .map(|(_, v)| *v)
-                .try_fold(0u64, |acc, v| acc.checked_add(v).ok_or("gov tally overflow"))?;
+                .try_fold(0u64, |acc, v| {
+                    acc.checked_add(v).ok_or("gov tally overflow")
+                })?;
             if proposal_passes(
                 GovTally {
                     yes_stake: yes,
@@ -798,14 +859,17 @@ impl StateV03 {
                 .escrow_claimed
                 .checked_add(released)
                 .ok_or_else(|| "escrow_claimed counter overflow".to_string())?;
-            self.sealed_ranges.entry(r.miner_addr).or_default().push(SealedRange {
-                first: r.first,
-                last: r.last,
-                block_root: r.block_root,
-                count: r.count,
-                sig: r.sig.clone(),
-                pk: r.registered_pk.clone(),
-            });
+            self.sealed_ranges
+                .entry(r.miner_addr)
+                .or_default()
+                .push(SealedRange {
+                    first: r.first,
+                    last: r.last,
+                    block_root: r.block_root,
+                    count: r.count,
+                    sig: r.sig.clone(),
+                    pk: r.registered_pk.clone(),
+                });
             // First-seal registration (2026-11-18, scheduler-approved):
             // The registry's admission paths widen from "tx first-spend" to
             // "tx first-spend + first seal" — cryptographically equivalent,
@@ -857,6 +921,25 @@ impl StateV03 {
             .coinbase_stake_total
             .checked_add(coinbase_stake)
             .ok_or_else(|| "coinbase_stake_total overflow".to_string())?;
+        // Sealing quorum (block validity at/after the verify pin, replay-
+        // deterministic): a body whose carried sealing votes do not include
+        // >= VERIFY_SEAL_QUORUM distinct-key valid ok=true v2 votes for
+        // THIS height fails validation (fail-closed rejection, whole
+        // block). Below the pin the rule is absent. The votes arrive via
+        // the duty face — callers (acceptance and replay alike) pass the
+        // decoded body's `seal_votes`, so a transition without the body's
+        // votes cannot sneak past the rule (the legacy `advance_block_v03`
+        // wrapper hands the empty `BlockDuty::none()` face and therefore
+        // refuses every at-pin block by construction).
+        if crate::v03::verify_committee_active_at(h) {
+            let keys = crate::v03::distinct_valid_seal_vote_keys(duty.seal_votes, h);
+            if keys < crate::v03::VERIFY_SEAL_QUORUM {
+                return Err(format!(
+                    "seal-vote quorum not met: {keys} distinct valid votes, {} required at/after the verify pin",
+                    crate::v03::VERIFY_SEAL_QUORUM
+                ));
+            }
+        }
         let gate_on = crate::v03::stake_gate_active_at(h);
         if gate_on {
             // Stake-gate settlement (post-activation): duty rosters are
@@ -869,9 +952,11 @@ impl StateV03 {
                 duty.prev_hash,
                 duty.vouches,
                 duty.served,
+                duty.seal_votes,
                 crate::v03::STAKE_GATE_ACTIVATION_HEIGHT,
                 crate::v03::STAKE_GATE_CREDIT_ACTIVATION_HEIGHT,
                 crate::v03::STAKE_GATE_PARTICIPANT_ONLY_HEIGHT,
+                crate::v03::VERIFY_COMMITTEE_ACTIVATION_HEIGHT,
             )?;
         } else {
             let total_locked: u64 = self.locked.values().sum();
@@ -933,8 +1018,24 @@ impl StateV03 {
     ///    accumulator is untouched by the gate). A participant-only
     ///    removal therefore REDISTRIBUTES a grace slice to the attendees;
     ///    the burn grows only from floor dust or an empty compliant set.
+    ///    At/after the verify pin this step is REPLACED by the
+    ///    settle-at-h+1 face (see the verify-committee branch): block h
+    ///    pays the pending map recorded at h-1 against h's budget and
+    ///    records h's own vote work as the new pending — a vote's
+    ///    settled height is the block AFTER the vote's block.
     /// 5. trim: duty_log entries below h - W + 1 leave the window and the
     ///    map (bounded state).
+    // The allow list covers the PRE-GATE attendee path, kept verbatim: the
+    // newer clippy flags its let-then-pass closure tail and the base-
+    // guarded floor division; rewriting consensus arithmetic text for lint
+    // taste is not worth the diff. The arity is the seam's own shape: four
+    // activation constants plus the vote face thread through one call
+    // site.
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::let_and_return,
+        clippy::manual_checked_ops
+    )]
     fn settle_stake_share(
         &mut self,
         h: u64,
@@ -942,9 +1043,11 @@ impl StateV03 {
         prev_hash: [u8; 32],
         carried: &[([u8; 33], u64)],
         served: &[[u8; 33]],
+        seal_votes: &[crate::v03::SealVoteV03],
         activation: Option<u64>,
         credit_activation: Option<u64>,
         participant_activation: Option<u64>,
+        verify_activation: Option<u64>,
     ) -> Result<(), String> {
         let min_stake = crate::v03::STAKE_GATE_MIN_STAKE;
         let window = crate::v03::STAKE_GATE_WINDOW_W;
@@ -969,12 +1072,8 @@ impl StateV03 {
         //    anchor + K), deduped per signer. Signers outside the roster
         //    are not duty faces — they neither help nor hurt compliance.
         let drawn: std::collections::BTreeSet<[u8; 33]> = roster.iter().copied().collect();
-        let vouched: std::collections::BTreeSet<[u8; 33]> = duty_vouched_set(
-            h,
-            crate::v03::vouch_window_at(h),
-            &drawn,
-            carried,
-        );
+        let vouched: std::collections::BTreeSet<[u8; 33]> =
+            duty_vouched_set(h, crate::v03::vouch_window_at(h), &drawn, carried);
         // Service evidence (doc 39 §6.3): only at-gate, intersected with
         // the drawn roster — service outside the roster neither helps nor
         // hurts, the same convention as vouches. Below the credit gate the
@@ -982,7 +1081,11 @@ impl StateV03 {
         // bytes.
         let credit_on = crate::v03::stake_gate_credit_active_from(credit_activation, h);
         let served: std::collections::BTreeSet<[u8; 33]> = if credit_on {
-            served.iter().copied().filter(|a| drawn.contains(a)).collect()
+            served
+                .iter()
+                .copied()
+                .filter(|a| drawn.contains(a))
+                .collect()
         } else {
             std::collections::BTreeSet::new()
         };
@@ -994,6 +1097,131 @@ impl StateV03 {
                 served,
             },
         );
+        // VERIFY-COMMITTEE REGIME (pin-gated early branch). Below the pin
+        // this is unreachable and the attendee path below runs
+        // byte-for-byte unchanged. The duty machinery above (eligible
+        // table, roster draw, duty recording, vouch + served sets) keeps
+        // running unchanged so admission queries keep working; ONLY
+        // the payment step changes shape: the budget pays the carried
+        // sealing votes by verified work instead of pro-rata over the
+        // compliant locked base.
+        if crate::v03::verify_committee_active_from(verify_activation, h) {
+            // SETTLE-AT-h+1 (checkpoint ruling): block h's settlement PAYS
+            // the pending map — the vote work recorded by the PREVIOUS
+            // block's transition (h-1's votes, already on chain when h is
+            // mined) — against THIS block's budget, then records h's own
+            // vote work as the NEW pending. h's state root is therefore
+            // computable from chain data plus the miner's own vote choice,
+            // and the header's state_root checkpoints stay binding. The
+            // block-validity quorum stays on h's OWN votes (the transition
+            // gate above); only the payment lags one height. The
+            // settled-height semantics change is recorded in the T7
+            // archive (doc 49).
+            //
+            // Pending composition (FIX#1 + FIX#2 semantics, evaluated on
+            // h's own votes): DISTINCT signing keys whose verdict is
+            // ok=true, signature-valid (v2 preimage, height == h) and
+            // whose signer holds >= VERIFIER_MIN_LOCK locked AT h;
+            // work_i is in {0, 1}. Consensus verifies SIGNATURES only —
+            // it never recomputes the forward; a signed ok=true verdict
+            // is trusted-but-falsifiable through the challenge tx.
+            // `duration_ms` is never read here: it is wall-clock
+            // signature payload, never consensus arithmetic.
+            //
+            // Work-identity dedup (anti vote-stuffing, observer ruling #1):
+            // the same signer re-presenting the same verdict — byte-
+            // identical or re-signed — counts ONCE. Without the dedup a
+            // key could ride 8 copies of one valid vote inside the
+            // MAX_SEAL_VOTES segment cap and inflate its work to 8/9 of
+            // the budget while committing nothing chargeable (a challenge
+            // refuses two identical faces by design — no equivocation to
+            // slash).
+            //
+            // Per-signer cap = 1 (anti forged-identity stuffing, observer
+            // ruling #2): one block carries ONE hit identity — the header's
+            // single unit seed — so chain data can attest at most one
+            // honest recompute per signer per block. Self-signed votes over
+            // INVENTED identities are all well-formed, valid_at-passing and
+            // mutually non-conflicting (a challenge never fires on them),
+            // yet only the signer's first valid identity counts; work_i is
+            // therefore always in {0, 1}.
+            type SeenWork =
+                std::collections::BTreeSet<([u8; 33], [u8; 32], u64, [u8; 33], [u8; 32])>;
+            let mut seen: SeenWork = std::collections::BTreeSet::new();
+            let mut work: BTreeMap<[u8; 33], u64> = BTreeMap::new();
+            for v in seal_votes {
+                if !crate::v03::seal_vote_valid_at(v, h) {
+                    continue;
+                }
+                let signer = crate::v03::addr_bytes_of_pk(&v.pk);
+                if self.locked.get(&signer).copied().unwrap_or(0) < crate::v03::VERIFIER_MIN_LOCK {
+                    continue;
+                }
+                if !seen.insert((signer, v.seed, v.nonce, v.miner, v.prompt_sha)) {
+                    continue;
+                }
+                if work.contains_key(&signer) {
+                    continue;
+                }
+                let cur = work.entry(signer).or_insert(0);
+                *cur = cur
+                    .checked_add(1)
+                    .ok_or_else(|| "seal-vote work overflow".to_string())?;
+            }
+            // ① pay the PENDING map floor-divided against THIS block's
+            //    budget (deterministic BTreeMap order). An empty pending
+            //    (nothing recorded at h-1 — e.g. the pin height itself)
+            //    pays nothing and the WHOLE budget burns.
+            let total_work: u64 = self.pending_verifier_pay.values().sum();
+            let mut paid = 0u64;
+            if total_work > 0 {
+                let mut distributed: BTreeMap<[u8; 33], u64> = BTreeMap::new();
+                for (addr, w) in &self.pending_verifier_pay {
+                    let share = ((budget as u128) * (*w as u128) / (total_work as u128)) as u64;
+                    if share > 0 {
+                        let cur = distributed.entry(*addr).or_insert(0);
+                        *cur = cur.checked_add(share).ok_or_else(|| {
+                            "stake share overflow (verifier distributed)".to_string()
+                        })?;
+                        paid = paid
+                            .checked_add(share)
+                            .ok_or_else(|| "stake share overflow (verifier paid)".to_string())?;
+                    }
+                }
+                for (addr, share) in distributed {
+                    let cur = self.balances.entry(addr).or_insert(0);
+                    *cur = cur
+                        .checked_add(share)
+                        .ok_or_else(|| "balance overflow (verifier stake share)".to_string())?;
+                }
+            }
+            // ② Every atom that did not land in a verifier balance BURNS:
+            //    the floor dust of the per-voter division, the slices of
+            //    pending entries below the lock floor (filtered at write
+            //    time), and the WHOLE budget when the pending map is empty.
+            //    Compliant-but-not-voting attendees are simply not paid —
+            //    no separate carve-out: at or after the pin the stake
+            //    share CONCENTRATES ON THE VERIFIERS (owner ruling; their
+            //    slice no longer spreads across the attendee base).
+            //    `paid + burned == budget` is exact by construction.
+            let gate_burn = budget.saturating_sub(paid);
+            debug_assert_eq!(paid + gate_burn, budget);
+            self.burned = self
+                .burned
+                .checked_add(gate_burn)
+                .ok_or_else(|| "stake-gate burn overflow".to_string())?;
+            // ③ record THIS block's vote work as the new pending — the map
+            //    is REPLACED every block (bounded: one block's distinct
+            //    signers at most), so a stale entry can never survive a
+            //    block. The lock floor was judged at the vote's own height
+            //    (the write above); payment does not re-judge it.
+            self.pending_verifier_pay = work;
+            // 5) trim: the window is the last W entries; anything older
+            // leaves (identical to the attendee path)
+            let keep_from = h.saturating_sub(window - 1);
+            self.duty_log.retain(|&hh, _| hh >= keep_from);
+            return Ok(());
+        }
         // 3+4) compliance over the trailing window INCLUDING h, then the
         // gated split. The parameterized activation keeps the core
         // testable (gov_active_from convention); `gate_on` is true here by
@@ -1011,10 +1239,7 @@ impl StateV03 {
                 .iter()
                 .filter(|(addr, _)| {
                     let (mut d, mut v, mut s) = (0u64, 0u64, 0u64);
-                    for (_, duty) in self
-                        .duty_log
-                        .range(h.saturating_sub(window - 1)..=h)
-                    {
+                    for (_, duty) in self.duty_log.range(h.saturating_sub(window - 1)..=h) {
                         if duty.drawn.contains(addr) {
                             d += 1;
                             if duty.vouched.contains(addr) {
@@ -1068,9 +1293,9 @@ impl StateV03 {
                     let share = ((budget as u128) * (*amt as u128) / base) as u64;
                     if share > 0 {
                         let cur = distributed.entry(*addr).or_insert(0);
-                        *cur = cur
-                            .checked_add(share)
-                            .ok_or_else(|| "stake share overflow (gated distributed)".to_string())?;
+                        *cur = cur.checked_add(share).ok_or_else(|| {
+                            "stake share overflow (gated distributed)".to_string()
+                        })?;
                         paid = paid
                             .checked_add(share)
                             .ok_or_else(|| "stake share overflow (gated paid)".to_string())?;
@@ -1233,10 +1458,7 @@ impl StateV03 {
         // checks below see the post-fee balance.
         let bal = proj.balances.get(&t.from).copied().unwrap_or(0);
         if bal < t.fee {
-            return Err(format!(
-                "insufficient balance for fee: {bal} < {}",
-                t.fee
-            ));
+            return Err(format!("insufficient balance for fee: {bal} < {}", t.fee));
         }
         *proj.balances.entry(t.from).or_insert(0) -= t.fee;
         // registry first-spend: registration happens BEFORE this tx's ops run (§5,
@@ -1285,294 +1507,418 @@ impl StateV03 {
                     }
                 }
             }
-        TX_KIND_GOV_PROPOSE => {
-            // governance lifecycle (the tx body already proved payload coherence
-            // in tx_body_bytes). EVERY branch below happens inside the
-            // projection — a failing branch leaves no deposit deduction, no
-            // proposal entry, no nonce.
-            let Some(GovOp::Propose { param_id, new_value }) = &t.gov else {
-                return Err("gov payload mismatch".into());
-            };
-            // 1) the requested change must be a real, in-range parameter flip
-            //    (fail-closed texts from gov_param_set)
-            gov_param_set(&proj.gov_params, *param_id, *new_value)?;
-            // 2) one open proposal per parameter (three parameters -> at
-            //    most three open proposals chain-wide)
-            if proj.proposals.values().any(|p| p.param_id == *param_id) {
-                return Err("duplicate open proposal for this parameter".into());
-            }
-            // 3) the deposit comes from BALANCES (never locked stake)
-            let bal = proj.balances.get(&t.from).copied().unwrap_or(0);
-            if bal < GOV_PROPOSAL_DEPOSIT {
-                return Err("insufficient balance for gov proposal deposit".into());
-            }
-            *proj.balances.entry(t.from).or_insert(0) -= GOV_PROPOSAL_DEPOSIT;
-            // 4) id = the tx's own hash; the proposal enters state atomically
-            let id = tx_id_v03(t)?;
-            proj.proposals.insert(
-                id,
-                GovProposal {
-                    param_id: *param_id,
-                    new_value: *new_value,
-                    proposed_at: h,
-                    deposit_from: t.from,
-                    voters: std::collections::BTreeMap::new(),
-                },
-            );
-        }
-        TX_KIND_GOV_CHALLENGE => {
-            // the slash state machine. Everything below happens on
-            // the projection — any failing step leaves no confiscation, no
-            // reward, no burn, no nonce.
-            let Some(GovOp::Challenge {
-                header_a,
-                vouch_a,
-                header_b,
-                vouch_b,
-            }) = &t.gov
-            else {
-                return Err("gov payload mismatch".into());
-            };
-            // (1) the evidence must stand on its own (pure check, verbatim
-            //     texts from gov::check_vouch_equivocation)
-            let pk_of = |a: &[u8; 33]| proj.pubkeys.get(a).cloned();
-            let (signer, height) =
-                check_vouch_equivocation(header_a, vouch_a, header_b, vouch_b, pk_of)?;
-            // (2) idempotency: one crime, one slash — the same
-            //     (signer, target_height) can never be convicted twice
-            if proj.slashed_vouch.contains_key(&(signer, height)) {
-                return Err("duplicate vouch challenge".into());
-            }
-            // (3) the base is the signer's TOTAL holdings (owner ruling
-            //     2026-12-12, mirroring slash_double_seal's 2026-11-23 base):
-            //     balance + locked + EVERY in-flight unlocking entry at face
-            //     value — parking funds in the maturity window cannot shrink
-            //     the crime below the holdings line
-            let locked_amt = proj.locked.get(&signer).copied().unwrap_or(0);
-            let bal_amt = proj.balances.get(&signer).copied().unwrap_or(0);
-            let unl_amt = proj
-                .unlocking
-                .iter()
-                .filter(|(a, _, _)| a == &signer)
-                .map(|(_, amt, _)| *amt)
-                .try_fold(0u64, |acc, amt| {
-                    acc.checked_add(amt).ok_or_else(|| "gov slash base overflow".to_string())
-                })?;
-            let base = locked_amt
-                .checked_add(bal_amt)
-                .and_then(|t| t.checked_add(unl_amt))
-                .ok_or_else(|| "gov slash base overflow".to_string())?;
-            let slash = apply_bps(base, proj.gov_params.vouch_slash_bps);
-            // (4) locked first, balance makes up the rest, unlocking entries
-            //     make up the remainder at face value (earliest entries
-            //     first — Vec order is append order, so the seizure is
-            //     deterministic). slash <= base holds by construction;
-            //     the exhaustion check below is defense in depth.
-            let from_locked = locked_amt.min(slash);
-            let mut from_unlocking = slash - from_locked;
-            let from_balance = from_unlocking.min(bal_amt);
-            from_unlocking -= from_balance;
-            if from_locked > 0 {
-                *proj
-                    .locked
-                    .get_mut(&signer)
-                    .ok_or_else(|| "locked entry vanished (internal)".to_string())? -=
-                    from_locked;
-            }
-            if from_balance > 0 {
-                *proj.balances.entry(signer).or_insert(0) -= from_balance;
-            }
-            if from_unlocking > 0 {
-                for e in proj.unlocking.iter_mut() {
-                    if from_unlocking == 0 {
-                        break;
-                    }
-                    if e.0 != signer {
-                        continue;
-                    }
-                    let take = e.1.min(from_unlocking);
-                    e.1 -= take;
-                    from_unlocking -= take;
+            TX_KIND_GOV_PROPOSE => {
+                // governance lifecycle (the tx body already proved payload coherence
+                // in tx_body_bytes). EVERY branch below happens inside the
+                // projection — a failing branch leaves no deposit deduction, no
+                // proposal entry, no nonce.
+                let Some(GovOp::Propose {
+                    param_id,
+                    new_value,
+                }) = &t.gov
+                else {
+                    return Err("gov payload mismatch".into());
+                };
+                // 1) the requested change must be a real, in-range parameter flip
+                //    (fail-closed texts from gov_param_set)
+                gov_param_set(&proj.gov_params, *param_id, *new_value)?;
+                // 2) one open proposal per parameter (three parameters -> at
+                //    most three open proposals chain-wide)
+                if proj.proposals.values().any(|p| p.param_id == *param_id) {
+                    return Err("duplicate open proposal for this parameter".into());
                 }
-                if from_unlocking > 0 {
-                    return Err("insufficient holdings for vouch slash".into());
-                }
-                // zeroed entries leave the state (a 0-amt entry would mint
-                // an unlocking leaf on an empty seizure remainder)
-                proj.unlocking.retain(|e| !(e.0 == signer && e.1 == 0));
-            }
-            // emptied stake loses its establishment record (same rule as
-            // slash_double_seal)
-            if locked_amt - from_locked == 0 {
-                proj.locked_since.remove(&signer);
-            }
-            // (5) challenger reward out of the slash, remainder burns
-            let reward = apply_bps(slash, proj.gov_params.challenger_share_bps);
-            let burn = slash - reward;
-            if reward > 0 {
-                let cur = proj.balances.entry(t.from).or_insert(0);
-                *cur = cur
-                    .checked_add(reward)
-                    .ok_or_else(|| "balance overflow (gov challenge reward)".to_string())?;
-            }
-            if burn > 0 {
-                proj.burned = proj
-                    .burned
-                    .checked_add(burn)
-                    .ok_or_else(|| "burned overflow (gov challenge forfeit)".to_string())?;
-            }
-            // (6) the conviction is recorded even at slash = 0 (bps = 0):
-            //     the idempotency key must still bite
-            proj.slashed_vouch.insert((signer, height), slash);
-        }
-        TX_KIND_GOV_VOTE => {
-            // weights are NOT recorded here — the finalize tick
-            // computes them from the CURRENT locked/locked_since, so voting
-            // and then unlocking (or topping up) zeroes the weight.
-            let Some(GovOp::Vote { proposal_id, yes }) = &t.gov else {
-                return Err("gov payload mismatch".into());
-            };
-            let Some(p) = proj.proposals.get_mut(proposal_id) else {
-                return Err("unknown gov proposal".into());
-            };
-            if h > p.proposed_at + GOV_VOTE_WINDOW_BLOCKS {
-                return Err("gov voting window is closed".into());
-            }
-            let established = proj.locked_since.get(&t.from).copied();
-            if !established.is_some_and(|s| s <= p.proposed_at)
-                || proj.locked.get(&t.from).copied().unwrap_or(0) == 0
-            {
-                return Err(
-                    "gov voter is not eligible: locked stake must predate the proposal"
-                        .into(),
-                );
-            }
-            if p.voters.contains_key(&t.from) {
-                return Err("duplicate gov vote".into());
-            }
-            p.voters.insert(t.from, *yes);
-        }
-        TX_KIND_HTLC_CREATE | TX_KIND_HTLC_CLAIM | TX_KIND_HTLC_REFUND => {
-            // §4 activation gate (apply face), BEFORE any other judgment:
-            // the deterministic refusal text fires no matter what else the tx
-            // carries (same doctrine as the gov gate at the top of this fn).
-            if !htlc_active {
-                return Err(
-                    "htlc txs are fail-closed to zero until the activation height".into(),
-                );
-            }
-            let Some(f) = &t.htlc else {
-                return Err("htlc payload mismatch".into());
-            };
-            if t.kind == TX_KIND_HTLC_CREATE {
-                // §1.2 CREATE: lock t.amount from the sender. The fee is
-                // already debited above, so this balance check sees the
-                // post-fee balance — amount+fee sufficiency is ONE
-                // inequality (same face as the ops' own checks).
-                if t.amount == 0 {
-                    return Err("htlc create amount must be positive".into());
-                }
-                if t.to == zero_addr() {
-                    return Err("htlc create missing recipient".into());
-                }
-                if f.hash == [0u8; 32] {
-                    return Err("htlc create hash must be nonzero".into());
-                }
-                if proj.htlc.contains_key(&f.hash) {
-                    return Err("duplicate live htlc for this hash".into());
-                }
-                let lo = h
-                    .checked_add(HTLC_MIN_TIMEOUT_MARGIN)
-                    .ok_or_else(|| "htlc timeout window overflow".to_string())?;
-                let hi = h
-                    .checked_add(HTLC_MAX_TIMEOUT)
-                    .ok_or_else(|| "htlc timeout window overflow".to_string())?;
-                if f.timeout <= lo || f.timeout > hi {
-                    return Err(format!("htlc timeout {} outside ({lo}, {hi}]", f.timeout));
-                }
-                if proj.htlc.len() >= MAX_HTLC_ACTIVE {
-                    return Err(format!(
-                        "live htlc table full ({MAX_HTLC_ACTIVE} entries); create refused"
-                    ));
-                }
+                // 3) the deposit comes from BALANCES (never locked stake)
                 let bal = proj.balances.get(&t.from).copied().unwrap_or(0);
-                if bal < t.amount {
-                    return Err(format!("insufficient balance: {bal} < {}", t.amount));
+                if bal < GOV_PROPOSAL_DEPOSIT {
+                    return Err("insufficient balance for gov proposal deposit".into());
                 }
-                *proj.balances.entry(t.from).or_insert(0) -= t.amount;
-                proj.htlc.insert(
-                    f.hash,
-                    HtlcEntry {
-                        from: t.from,
-                        to: t.to,
-                        amount: t.amount,
-                        timeout: f.timeout,
-                        created_h: h,
+                *proj.balances.entry(t.from).or_insert(0) -= GOV_PROPOSAL_DEPOSIT;
+                // 4) id = the tx's own hash; the proposal enters state atomically
+                let id = tx_id_v03(t)?;
+                proj.proposals.insert(
+                    id,
+                    GovProposal {
+                        param_id: *param_id,
+                        new_value: *new_value,
+                        proposed_at: h,
+                        deposit_from: t.from,
+                        voters: std::collections::BTreeMap::new(),
                     },
                 );
-                proj.htlc_created = proj
-                    .htlc_created
-                    .checked_add(t.amount)
-                    .ok_or_else(|| "htlc_created counter overflow".to_string())?;
-            } else {
-                // CLAIM/REFUND: lazy common fields are an ambiguity face —
-                // re-checked here even though decode/encode refuse them
-                // (ruling 6, defense in depth on the apply face too).
+            }
+            TX_KIND_GOV_CHALLENGE => {
+                // the slash state machine. Everything below happens on
+                // the projection — any failing step leaves no confiscation, no
+                // reward, no burn, no nonce.
+                let Some(GovOp::Challenge {
+                    header_a,
+                    vouch_a,
+                    header_b,
+                    vouch_b,
+                }) = &t.gov
+                else {
+                    return Err("gov payload mismatch".into());
+                };
+                // (1) the evidence must stand on its own (pure check, verbatim
+                //     texts from gov::check_vouch_equivocation)
+                let pk_of = |a: &[u8; 33]| proj.pubkeys.get(a).cloned();
+                let (signer, height) =
+                    check_vouch_equivocation(header_a, vouch_a, header_b, vouch_b, pk_of)?;
+                // (2) idempotency: one crime, one slash — the same
+                //     (signer, target_height) can never be convicted twice
+                if proj.slashed_vouch.contains_key(&(signer, height)) {
+                    return Err("duplicate vouch challenge".into());
+                }
+                // (3) the base is the signer's TOTAL holdings (owner ruling
+                //     2026-12-12, mirroring slash_double_seal's 2026-11-23 base):
+                //     balance + locked + EVERY in-flight unlocking entry at face
+                //     value — parking funds in the maturity window cannot shrink
+                //     the crime below the holdings line
+                let locked_amt = proj.locked.get(&signer).copied().unwrap_or(0);
+                let bal_amt = proj.balances.get(&signer).copied().unwrap_or(0);
+                let unl_amt = proj
+                    .unlocking
+                    .iter()
+                    .filter(|(a, _, _)| a == &signer)
+                    .map(|(_, amt, _)| *amt)
+                    .try_fold(0u64, |acc, amt| {
+                        acc.checked_add(amt)
+                            .ok_or_else(|| "gov slash base overflow".to_string())
+                    })?;
+                let base = locked_amt
+                    .checked_add(bal_amt)
+                    .and_then(|t| t.checked_add(unl_amt))
+                    .ok_or_else(|| "gov slash base overflow".to_string())?;
+                let slash = apply_bps(base, proj.gov_params.vouch_slash_bps);
+                // (4) locked first, balance makes up the rest, unlocking entries
+                //     make up the remainder at face value (earliest entries
+                //     first — Vec order is append order, so the seizure is
+                //     deterministic). slash <= base holds by construction;
+                //     the exhaustion check below is defense in depth.
+                let from_locked = locked_amt.min(slash);
+                let mut from_unlocking = slash - from_locked;
+                let from_balance = from_unlocking.min(bal_amt);
+                from_unlocking -= from_balance;
+                if from_locked > 0 {
+                    *proj
+                        .locked
+                        .get_mut(&signer)
+                        .ok_or_else(|| "locked entry vanished (internal)".to_string())? -=
+                        from_locked;
+                }
+                if from_balance > 0 {
+                    *proj.balances.entry(signer).or_insert(0) -= from_balance;
+                }
+                if from_unlocking > 0 {
+                    for e in proj.unlocking.iter_mut() {
+                        if from_unlocking == 0 {
+                            break;
+                        }
+                        if e.0 != signer {
+                            continue;
+                        }
+                        let take = e.1.min(from_unlocking);
+                        e.1 -= take;
+                        from_unlocking -= take;
+                    }
+                    if from_unlocking > 0 {
+                        return Err("insufficient holdings for vouch slash".into());
+                    }
+                    // zeroed entries leave the state (a 0-amt entry would mint
+                    // an unlocking leaf on an empty seizure remainder)
+                    proj.unlocking.retain(|e| !(e.0 == signer && e.1 == 0));
+                }
+                // emptied stake loses its establishment record (same rule as
+                // slash_double_seal)
+                if locked_amt - from_locked == 0 {
+                    proj.locked_since.remove(&signer);
+                }
+                // (5) challenger reward out of the slash, remainder burns
+                let reward = apply_bps(slash, proj.gov_params.challenger_share_bps);
+                let burn = slash - reward;
+                if reward > 0 {
+                    let cur = proj.balances.entry(t.from).or_insert(0);
+                    *cur = cur
+                        .checked_add(reward)
+                        .ok_or_else(|| "balance overflow (gov challenge reward)".to_string())?;
+                }
+                if burn > 0 {
+                    proj.burned = proj
+                        .burned
+                        .checked_add(burn)
+                        .ok_or_else(|| "burned overflow (gov challenge forfeit)".to_string())?;
+                }
+                // (6) the conviction is recorded even at slash = 0 (bps = 0):
+                //     the idempotency key must still bite
+                proj.slashed_vouch.insert((signer, height), slash);
+            }
+            TX_KIND_GOV_VOTE => {
+                // weights are NOT recorded here — the finalize tick
+                // computes them from the CURRENT locked/locked_since, so voting
+                // and then unlocking (or topping up) zeroes the weight.
+                let Some(GovOp::Vote { proposal_id, yes }) = &t.gov else {
+                    return Err("gov payload mismatch".into());
+                };
+                let Some(p) = proj.proposals.get_mut(proposal_id) else {
+                    return Err("unknown gov proposal".into());
+                };
+                if h > p.proposed_at + GOV_VOTE_WINDOW_BLOCKS {
+                    return Err("gov voting window is closed".into());
+                }
+                let established = proj.locked_since.get(&t.from).copied();
+                if !established.is_some_and(|s| s <= p.proposed_at)
+                    || proj.locked.get(&t.from).copied().unwrap_or(0) == 0
+                {
+                    return Err(
+                        "gov voter is not eligible: locked stake must predate the proposal".into(),
+                    );
+                }
+                if p.voters.contains_key(&t.from) {
+                    return Err("duplicate gov vote".into());
+                }
+                p.voters.insert(t.from, *yes);
+            }
+            TX_KIND_HTLC_CREATE | TX_KIND_HTLC_CLAIM | TX_KIND_HTLC_REFUND => {
+                // §4 activation gate (apply face), BEFORE any other judgment:
+                // the deterministic refusal text fires no matter what else the tx
+                // carries (same doctrine as the gov gate at the top of this fn).
+                if !htlc_active {
+                    return Err(
+                        "htlc txs are fail-closed to zero until the activation height".into(),
+                    );
+                }
+                let Some(f) = &t.htlc else {
+                    return Err("htlc payload mismatch".into());
+                };
+                if t.kind == TX_KIND_HTLC_CREATE {
+                    // §1.2 CREATE: lock t.amount from the sender. The fee is
+                    // already debited above, so this balance check sees the
+                    // post-fee balance — amount+fee sufficiency is ONE
+                    // inequality (same face as the ops' own checks).
+                    if t.amount == 0 {
+                        return Err("htlc create amount must be positive".into());
+                    }
+                    if t.to == zero_addr() {
+                        return Err("htlc create missing recipient".into());
+                    }
+                    if f.hash == [0u8; 32] {
+                        return Err("htlc create hash must be nonzero".into());
+                    }
+                    if proj.htlc.contains_key(&f.hash) {
+                        return Err("duplicate live htlc for this hash".into());
+                    }
+                    let lo = h
+                        .checked_add(HTLC_MIN_TIMEOUT_MARGIN)
+                        .ok_or_else(|| "htlc timeout window overflow".to_string())?;
+                    let hi = h
+                        .checked_add(HTLC_MAX_TIMEOUT)
+                        .ok_or_else(|| "htlc timeout window overflow".to_string())?;
+                    if f.timeout <= lo || f.timeout > hi {
+                        return Err(format!("htlc timeout {} outside ({lo}, {hi}]", f.timeout));
+                    }
+                    if proj.htlc.len() >= MAX_HTLC_ACTIVE {
+                        return Err(format!(
+                            "live htlc table full ({MAX_HTLC_ACTIVE} entries); create refused"
+                        ));
+                    }
+                    let bal = proj.balances.get(&t.from).copied().unwrap_or(0);
+                    if bal < t.amount {
+                        return Err(format!("insufficient balance: {bal} < {}", t.amount));
+                    }
+                    *proj.balances.entry(t.from).or_insert(0) -= t.amount;
+                    proj.htlc.insert(
+                        f.hash,
+                        HtlcEntry {
+                            from: t.from,
+                            to: t.to,
+                            amount: t.amount,
+                            timeout: f.timeout,
+                            created_h: h,
+                        },
+                    );
+                    proj.htlc_created = proj
+                        .htlc_created
+                        .checked_add(t.amount)
+                        .ok_or_else(|| "htlc_created counter overflow".to_string())?;
+                } else {
+                    // CLAIM/REFUND: lazy common fields are an ambiguity face —
+                    // re-checked here even though decode/encode refuse them
+                    // (ruling 6, defense in depth on the apply face too).
+                    if t.to != zero_addr() || t.amount != 0 || !t.ops.is_empty() {
+                        return Err("tx kind must not carry recipient/ops/amount".into());
+                    }
+                    let Some(e) = proj.htlc.get(&f.hash) else {
+                        return Err("unknown or settled htlc hash".into());
+                    };
+                    let (entry_from, entry_to, amount, timeout) =
+                        (e.from, e.to, e.amount, e.timeout);
+                    if t.kind == TX_KIND_HTLC_CLAIM {
+                        // claim window: strictly BEFORE the timeout height; the
+                        // signer must be the entry's recipient; the secret must
+                        // hash to H. The entry is removed on success — claim
+                        // after claim, refund after claim, double claim all die
+                        // on the removed key (single-live semantics).
+                        if t.from != entry_to {
+                            return Err("htlc claim signer is not the entry recipient".into());
+                        }
+                        if sha(&f.secret) != f.hash {
+                            return Err("htlc secret does not hash to H".into());
+                        }
+                        if h >= timeout {
+                            return Err("htlc claim after timeout (refund window)".into());
+                        }
+                        proj.htlc.remove(&f.hash);
+                        let cur = proj.balances.entry(entry_to).or_insert(0);
+                        *cur = cur
+                            .checked_add(amount)
+                            .ok_or_else(|| "balance overflow (htlc claim)".to_string())?;
+                        proj.htlc_claimed = proj
+                            .htlc_claimed
+                            .checked_add(amount)
+                            .ok_or_else(|| "htlc_claimed counter overflow".to_string())?;
+                    } else {
+                        // refund window: AT/AFTER the timeout height (mutually
+                        // exclusive with claim: claim is h < timeout, refund is
+                        // h >= timeout); the signer must be the creator.
+                        if t.from != entry_from {
+                            return Err("htlc refund signer is not the entry creator".into());
+                        }
+                        if h < timeout {
+                            return Err("htlc refund before timeout (claim window)".into());
+                        }
+                        proj.htlc.remove(&f.hash);
+                        let cur = proj.balances.entry(entry_from).or_insert(0);
+                        *cur = cur
+                            .checked_add(amount)
+                            .ok_or_else(|| "balance overflow (htlc refund)".to_string())?;
+                        proj.htlc_refunded = proj
+                            .htlc_refunded
+                            .checked_add(amount)
+                            .ok_or_else(|| "htlc_refunded counter overflow".to_string())?;
+                    }
+                }
+            }
+            TX_KIND_CHALLENGE => {
+                // Activation gate (apply face), BEFORE any other judgment: the
+                // deterministic refusal fires no matter what else the tx
+                // carries (same doctrine as the gov gate at the top of this fn
+                // and the htlc door). Admission (mempool face) re-checks the
+                // same constant in the node layer.
+                if !crate::v03::verify_committee_active_at(h) {
+                    return Err(
+                    "seal-vote challenge txs are fail-closed to zero until the activation height"
+                        .into(),
+                );
+                }
+                // Defense in depth: lazy common fields re-checked here even
+                // though the codec refuses them (htlc lazy-field ruling
+                // template).
                 if t.to != zero_addr() || t.amount != 0 || !t.ops.is_empty() {
                     return Err("tx kind must not carry recipient/ops/amount".into());
                 }
-                let Some(e) = proj.htlc.get(&f.hash) else {
-                    return Err("unknown or settled htlc hash".into());
+                let Some(c) = &t.challenge else {
+                    return Err("challenge payload mismatch".into());
                 };
-                let (entry_from, entry_to, amount, timeout) =
-                    (e.from, e.to, e.amount, e.timeout);
-                if t.kind == TX_KIND_HTLC_CLAIM {
-                    // claim window: strictly BEFORE the timeout height; the
-                    // signer must be the entry's recipient; the secret must
-                    // hash to H. The entry is removed on success — claim
-                    // after claim, refund after claim, double claim all die
-                    // on the removed key (single-live semantics).
-                    if t.from != entry_to {
-                        return Err("htlc claim signer is not the entry recipient".into());
-                    }
-                    if sha(&f.secret) != f.hash {
-                        return Err("htlc secret does not hash to H".into());
-                    }
-                    if h >= timeout {
-                        return Err("htlc claim after timeout (refund window)".into());
-                    }
-                    proj.htlc.remove(&f.hash);
-                    let cur = proj.balances.entry(entry_to).or_insert(0);
-                    *cur = cur
-                        .checked_add(amount)
-                        .ok_or_else(|| "balance overflow (htlc claim)".to_string())?;
-                    proj.htlc_claimed = proj
-                        .htlc_claimed
-                        .checked_add(amount)
-                        .ok_or_else(|| "htlc_claimed counter overflow".to_string())?;
-                } else {
-                    // refund window: AT/AFTER the timeout height (mutually
-                    // exclusive with claim: claim is h < timeout, refund is
-                    // h >= timeout); the signer must be the creator.
-                    if t.from != entry_from {
-                        return Err("htlc refund signer is not the entry creator".into());
-                    }
-                    if h < timeout {
-                        return Err("htlc refund before timeout (claim window)".into());
-                    }
-                    proj.htlc.remove(&f.hash);
-                    let cur = proj.balances.entry(entry_from).or_insert(0);
-                    *cur = cur
-                        .checked_add(amount)
-                        .ok_or_else(|| "balance overflow (htlc refund)".to_string())?;
-                    proj.htlc_refunded = proj
-                        .htlc_refunded
-                        .checked_add(amount)
-                        .ok_or_else(|| "htlc_refunded counter overflow".to_string())?;
+                // 1) the evidence must stand on its own (pure check, verbatim
+                //    texts from seal_challenge_falsified): both pair faces and
+                //    every witness verify, one signer, one work identity, a
+                //    real conflict, a >= 2 distinct-key witness majority.
+                let (signer, pow) =
+                    crate::v03::seal_challenge_falsified(&c.verdict_a, &c.verdict_b, &c.witnesses)?;
+                // 2) idempotency: one crime, one slash — the same (signer,
+                //    pow digest) can never be convicted twice.
+                if proj.slashed_vote.contains_key(&(signer, pow)) {
+                    return Err("duplicate seal-vote challenge".into());
                 }
+                // 3) the base is the signer's TOTAL holdings (owner ruling,
+                //    mirroring the gov challenge base): balance + locked +
+                //    EVERY in-flight unlocking entry at face value — parking
+                //    funds in the maturity window cannot shrink the crime
+                //    below the holdings line.
+                let locked_amt = proj.locked.get(&signer).copied().unwrap_or(0);
+                let bal_amt = proj.balances.get(&signer).copied().unwrap_or(0);
+                let unl_amt = proj
+                    .unlocking
+                    .iter()
+                    .filter(|(a, _, _)| a == &signer)
+                    .map(|(_, amt, _)| *amt)
+                    .try_fold(0u64, |acc, amt| {
+                        acc.checked_add(amt)
+                            .ok_or_else(|| "seal challenge base overflow".to_string())
+                    })?;
+                let base = locked_amt
+                    .checked_add(bal_amt)
+                    .and_then(|tot| tot.checked_add(unl_amt))
+                    .ok_or_else(|| "seal challenge base overflow".to_string())?;
+                let slash = apply_bps(base, proj.gov_params.vouch_slash_bps);
+                // 4) challenger reward out of the slash, remainder burns. The
+                //    bps parameters come from the state's GovParams — the
+                //    genesis pack (vouch 1000 / challenger 1000 / missed 0)
+                //    serves as the constant until governance ever activates
+                //    (GOV_ACTIVATION_HEIGHT stays None).
+                let reward = apply_bps(slash, proj.gov_params.challenger_share_bps);
+                let burn = slash - reward;
+                if reward > 0 {
+                    let cur = proj.balances.entry(t.from).or_insert(0);
+                    *cur = cur
+                        .checked_add(reward)
+                        .ok_or_else(|| "balance overflow (seal challenge reward)".to_string())?;
+                }
+                if burn > 0 {
+                    proj.burned = proj
+                        .burned
+                        .checked_add(burn)
+                        .ok_or_else(|| "burned overflow (seal challenge forfeit)".to_string())?;
+                }
+                // seizure order mirrors the gov challenge: locked first,
+                // balance makes up the rest, unlocking entries make up the
+                // remainder at face value (earliest entries first — Vec order
+                // is append order, so the seizure is deterministic). slash <=
+                // base holds by construction; the exhaustion check below is
+                // defense in depth.
+                let from_locked = locked_amt.min(slash);
+                let mut from_unlocking = slash - from_locked;
+                let from_balance = from_unlocking.min(bal_amt);
+                from_unlocking -= from_balance;
+                if from_locked > 0 {
+                    *proj
+                        .locked
+                        .get_mut(&signer)
+                        .ok_or_else(|| "locked entry vanished (internal)".to_string())? -=
+                        from_locked;
+                }
+                if from_balance > 0 {
+                    *proj.balances.entry(signer).or_insert(0) -= from_balance;
+                }
+                if from_unlocking > 0 {
+                    for e in proj.unlocking.iter_mut() {
+                        if from_unlocking == 0 {
+                            break;
+                        }
+                        if e.0 != signer {
+                            continue;
+                        }
+                        let take = e.1.min(from_unlocking);
+                        e.1 -= take;
+                        from_unlocking -= take;
+                    }
+                    if from_unlocking > 0 {
+                        return Err("insufficient holdings for seal-vote slash".into());
+                    }
+                    // zeroed entries leave the state (a 0-amt entry would mint
+                    // an unlocking leaf on an empty seizure remainder)
+                    proj.unlocking.retain(|e| !(e.0 == signer && e.1 == 0));
+                }
+                // emptied stake loses its establishment record (same rule as
+                // the gov challenge)
+                if locked_amt - from_locked == 0 {
+                    proj.locked_since.remove(&signer);
+                }
+                // (5) the conviction is recorded even at slash = 0 (bps = 0):
+                //     the idempotency key must still bite
+                proj.slashed_vote.insert((signer, pow), slash);
             }
-        }
-        k => return Err(format!("tx kind {k} undefined (fail-closed)")),
+            k => return Err(format!("tx kind {k} undefined (fail-closed)")),
         }
         proj.nonces.insert(t.from, t.nonce + 1);
         *self = proj;
@@ -1715,6 +2061,7 @@ mod tests {
         let mut st = StateV03::default();
         let mk_unlock = |nonce: u64, amount: u64| crate::v03::TxV03 {
             htlc: None,
+            challenge: None,
             kind: crate::v03::TX_KIND_UNLOCK,
             from,
             nonce,
@@ -1738,6 +2085,7 @@ mod tests {
         st.balances.insert(from, 1000);
         let lock = crate::v03::TxV03 {
             htlc: None,
+            challenge: None,
             kind: crate::v03::TX_KIND_LOCK,
             from,
             nonce: 0,
@@ -1749,12 +2097,17 @@ mod tests {
             first_pk: Some(pk.clone()),
             sig: Vec::new(),
         };
-        st.advance_block_v03(3, fixed_addr(0x10), &[lock], 0, &[]).unwrap();
+        st.advance_block_v03(3, fixed_addr(0x10), &[lock], 0, &[])
+            .unwrap();
         let r = st.advance_block_v03(4, fixed_addr(0x10), &[mk_unlock(1, 301)], 0, &[]);
         assert!(r.is_err(), "over-unlock must reject");
-        assert!(r.unwrap_err().contains("insufficient locked"), "typed reason");
+        assert!(
+            r.unwrap_err().contains("insufficient locked"),
+            "typed reason"
+        );
         // happy path: exact unlock schedules the maturity entry
-        st.advance_block_v03(5, fixed_addr(0x10), &[mk_unlock(1, 300)], 0, &[]).unwrap();
+        st.advance_block_v03(5, fixed_addr(0x10), &[mk_unlock(1, 300)], 0, &[])
+            .unwrap();
         assert_eq!(
             st.unlocking.last().copied(),
             Some((from, 300, 5 + crate::stake::MATURITY))
@@ -1775,6 +2128,7 @@ mod tests {
         let base_fee = 50u64;
         let tx = crate::v03::TxV03 {
             htlc: None,
+            challenge: None,
             kind: crate::v03::TX_KIND_SEND,
             from: sender,
             nonce: 0,
@@ -1791,9 +2145,13 @@ mod tests {
         let base_charge = base_fee * crate::v03::tx_weight(&tx).unwrap();
         assert!(base_charge > 0, "precondition: a non-zero base charge");
         assert!(base_charge < 50_000, "precondition: tip positive");
-        st.advance_block_v03(1, miner, &[tx], base_fee, &[]).unwrap();
+        st.advance_block_v03(1, miner, &[tx], base_fee, &[])
+            .unwrap();
         let tip = 50_000 - base_charge;
-        assert_eq!(st.balances.get(&sender).copied(), Some(1_000_000 - 100_000 - 50_000));
+        assert_eq!(
+            st.balances.get(&sender).copied(),
+            Some(1_000_000 - 100_000 - 50_000)
+        );
         assert_eq!(st.balances.get(&recipient).copied(), Some(100_000));
         assert_eq!(st.balances.get(&miner).copied(), Some(tip), "tip only");
         assert_eq!(st.fee_burned_total, base_charge);
@@ -1808,6 +2166,7 @@ mod tests {
         // an unaffordable fee+amount fails closed without touching anything
         let tx2 = crate::v03::TxV03 {
             htlc: None,
+            challenge: None,
             kind: crate::v03::TX_KIND_SEND,
             from: sender,
             nonce: 1,
@@ -1826,7 +2185,11 @@ mod tests {
             Some(1_000_000 - 100_000 - 50_000),
             "rejected tx must leave the balance untouched"
         );
-        assert_eq!(st.nonces.get(&sender).copied(), Some(1), "rejected tx must not burn a nonce");
+        assert_eq!(
+            st.nonces.get(&sender).copied(),
+            Some(1),
+            "rejected tx must not burn a nonce"
+        );
     }
 
     /// The ACCEPTANCE-side floor. An UNDERPRICED tx (fee <
@@ -1849,6 +2212,7 @@ mod tests {
         let base_fee = 50u64;
         let tx = crate::v03::TxV03 {
             htlc: None,
+            challenge: None,
             kind: crate::v03::TX_KIND_SEND,
             from: sender,
             nonce: 0,
@@ -1861,7 +2225,10 @@ mod tests {
             sig: Vec::new(),
         };
         let charge = base_fee * crate::v03::tx_weight(&tx).unwrap();
-        assert!(charge > 0, "precondition: a real base charge to fall short of");
+        assert!(
+            charge > 0,
+            "precondition: a real base charge to fall short of"
+        );
         let before_bal = st.balances.get(&sender).copied();
         let before_burn = st.fee_burned_total;
         let err = st
@@ -1872,15 +2239,14 @@ mod tests {
             "typed undercharge refusal: {err}"
         );
         // zero mutation: the pure pre-check ran, nothing else did
-        assert_eq!(st.balances.get(&sender).copied(), before_bal, "balance untouched");
-        assert_eq!(st.fee_burned_total, before_burn, "burn untouched");
         assert_eq!(
-            st.nonces.get(&sender).copied(),
-            None,
-            "no nonce burned"
+            st.balances.get(&sender).copied(),
+            before_bal,
+            "balance untouched"
         );
+        assert_eq!(st.fee_burned_total, before_burn, "burn untouched");
+        assert_eq!(st.nonces.get(&sender).copied(), None, "no nonce burned");
     }
-
 
     /// Regression (FC-7 node drill): zero-amount ops from addresses with NO
     /// balance entry must apply/reject cleanly — the old
@@ -1894,6 +2260,7 @@ mod tests {
         let mut st = StateV03::default();
         let send = crate::v03::TxV03 {
             htlc: None,
+            challenge: None,
             kind: crate::v03::TX_KIND_SEND,
             from,
             nonce: 0,
@@ -1915,6 +2282,7 @@ mod tests {
         let from2 = addr_bytes_of_pk(&pk2);
         let lock = crate::v03::TxV03 {
             htlc: None,
+            challenge: None,
             kind: crate::v03::TX_KIND_LOCK,
             from: from2,
             nonce: 0,
@@ -1932,6 +2300,7 @@ mod tests {
         // a NON-zero amount without balance still fails closed (clean Err)
         let send3 = crate::v03::TxV03 {
             htlc: None,
+            challenge: None,
             kind: crate::v03::TX_KIND_SEND,
             from: from2,
             nonce: 1,
@@ -2099,19 +2468,19 @@ mod tests {
             "other addresses' unlocking entries survive"
         );
         assert_eq!(st.burned, 1_000);
-        assert_eq!(
-            st.slashed_double_seal.get(&a).copied(),
-            Some((1_000, 20))
-        );
+        assert_eq!(st.slashed_double_seal.get(&a).copied(), Some((1_000, 20)));
         // order face: had the entry survived, h=25 would credit the offender;
         // the confiscation removed it, so the matured claim finds nothing
-        st.advance_block_v03(25, fixed_addr(0x39), &[], 0, &[]).unwrap();
+        st.advance_block_v03(25, fixed_addr(0x39), &[], 0, &[])
+            .unwrap();
         assert_eq!(
             st.balances.get(&a).copied().unwrap_or(0),
             0,
             "no post-confiscation maturity credit (the entry is gone)"
         );
-        println!("==== REPORT [unlocking-confiscation] full-base confiscation, no order arbitrage ====");
+        println!(
+            "==== REPORT [unlocking-confiscation] full-base confiscation, no order arbitrage ===="
+        );
     }
 
     /// SPEC-3: registry first-spend semantics on the native state.
@@ -2130,6 +2499,7 @@ mod tests {
 
         let tx = |pk_field: Option<Vec<u8>>, nonce: u64, amount: u64| crate::v03::TxV03 {
             htlc: None,
+            challenge: None,
             kind: crate::v03::TX_KIND_SEND,
             from: alice,
             nonce,
@@ -2164,7 +2534,8 @@ mod tests {
         assert!(!st.pubkeys.contains_key(&alice));
 
         // first spend WITH the correct pk -> registered BEFORE ops, spend applies
-        st.apply_tx(1, &tx(Some(pk_a.clone()), 0, 100), 0, &miner).unwrap();
+        st.apply_tx(1, &tx(Some(pk_a.clone()), 0, 100), 0, &miner)
+            .unwrap();
         assert_eq!(st.pubkeys.get(&alice).unwrap(), &pk_a);
         assert_eq!(st.balances.get(&alice).copied(), Some(9_900));
         assert_eq!(st.balances.get(&bob).copied(), Some(100));
@@ -2200,6 +2571,7 @@ mod tests {
 
         let batch = |ops: Vec<crate::v03::BatchOp>, nonce: u64| crate::v03::TxV03 {
             htlc: None,
+            challenge: None,
             kind: crate::v03::TX_KIND_BATCH,
             from: alice,
             nonce,
@@ -2253,7 +2625,9 @@ mod tests {
 
         // duplicate nonce (replay protection)
         let ok_ops = vec![crate::v03::BatchOp::Lock { amount: 100 }];
-        let e = st.apply_tx(1, &batch(ok_ops.clone(), 0), 0, &miner).unwrap_err();
+        let e = st
+            .apply_tx(1, &batch(ok_ops.clone(), 0), 0, &miner)
+            .unwrap_err();
         assert!(e.contains("nonce mismatch"), "replayed nonce rejected");
 
         // lock/unlock ops inside a batch; unlock respects MATURITY
@@ -2326,7 +2700,11 @@ mod tests {
         let paid2 = (st.balances[&alice] - b_before.0) + (st.balances[&bob] - b_before.1);
         let carry2 = st.pool - b_before.2;
         assert!(paid2 <= budget2, "paid {paid2} over budget {budget2}");
-        assert_eq!(paid2 + carry2, budget2, "two-staker floor split must conserve");
+        assert_eq!(
+            paid2 + carry2,
+            budget2,
+            "two-staker floor split must conserve"
+        );
     }
 
     /// SPEC-12 port: state root determinism + full-bucket sensitivity (native type).
@@ -2406,6 +2784,7 @@ mod tests {
                   to: [u8; 33],
                   kind: u8| crate::v03::TxV03 {
             htlc: None,
+            challenge: None,
             kind,
             from: alice,
             nonce,
@@ -2573,11 +2952,16 @@ mod tests {
          -> crate::v03::TxV03 {
             let probe = crate::v03::TxV03 {
                 htlc: None,
+                challenge: None,
                 kind,
                 from,
                 nonce,
                 fee: 0,
-                to: if kind == TX_KIND_SEND { sink } else { [0u8; 33] },
+                to: if kind == TX_KIND_SEND {
+                    sink
+                } else {
+                    [0u8; 33]
+                },
                 amount: if kind == TX_KIND_SEND { amount } else { 0 },
                 ops,
                 gov: None,
@@ -2585,7 +2969,10 @@ mod tests {
                 sig: vec![1u8; crate::keys::SIG_LEN],
             };
             let w = crate::v03::tx_weight(&probe).unwrap();
-            crate::v03::TxV03 { fee: base_fee * w + 11, ..probe }
+            crate::v03::TxV03 {
+                fee: base_fee * w + 11,
+                ..probe
+            }
         };
         let txs = vec![
             mk(a, 0, 1_000, TX_KIND_SEND, vec![]),
@@ -2596,7 +2983,10 @@ mod tests {
                 0,
                 TX_KIND_BATCH,
                 (0..3)
-                    .map(|_| BatchOp::Send { to: sink, amount: 10 })
+                    .map(|_| BatchOp::Send {
+                        to: sink,
+                        amount: 10,
+                    })
                     .collect(),
             ),
             mk(a, 1, 500, TX_KIND_SEND, vec![]),
@@ -2606,7 +2996,10 @@ mod tests {
                 0,
                 TX_KIND_BATCH,
                 (0..2)
-                    .map(|_| BatchOp::Send { to: sink, amount: 7 })
+                    .map(|_| BatchOp::Send {
+                        to: sink,
+                        amount: 7,
+                    })
                     .collect(),
             ),
         ];
@@ -2628,13 +3021,21 @@ mod tests {
 
         // ---- per-payer ledger (each payer debited ONLY its own fee+sends) ----
         let fee_of = |t: &crate::v03::TxV03| t.fee as i128;
-        let sends_of =
-            |t: &crate::v03::TxV03| if t.kind == TX_KIND_SEND { t.amount as i128 } else { 0 };
+        let sends_of = |t: &crate::v03::TxV03| {
+            if t.kind == TX_KIND_SEND {
+                t.amount as i128
+            } else {
+                0
+            }
+        };
         let ops_sum = |t: &crate::v03::TxV03| -> i128 {
-            t.ops.iter().map(|o| match o {
-                BatchOp::Send { amount, .. } => *amount as i128,
-                _ => 0,
-            }).sum()
+            t.ops
+                .iter()
+                .map(|o| match o {
+                    BatchOp::Send { amount, .. } => *amount as i128,
+                    _ => 0,
+                })
+                .sum()
         };
         let payer_delta = |who: [u8; 33]| -> i128 {
             txs.iter()
@@ -2642,8 +3043,16 @@ mod tests {
                 .map(|t| -(fee_of(t) + sends_of(t) + ops_sum(t)))
                 .sum()
         };
-        assert_eq!(delta(&st, a), payer_delta(a), "payer A debited exactly its own");
-        assert_eq!(delta(&st, c), payer_delta(c), "payer C debited exactly its own");
+        assert_eq!(
+            delta(&st, a),
+            payer_delta(a),
+            "payer A debited exactly its own"
+        );
+        assert_eq!(
+            delta(&st, c),
+            payer_delta(c),
+            "payer C debited exactly its own"
+        );
         // the MINER-PAYER nets tips IN minus its own fee/sends OUT
         assert_eq!(
             delta(&st, b),
@@ -2651,10 +3060,7 @@ mod tests {
             "miner-as-payer: all tips credited, its own fee+sends debited"
         );
         // the sink received every send exactly
-        let sink_in: i128 = txs
-            .iter()
-            .map(|t| sends_of(t) + ops_sum(t))
-            .sum();
+        let sink_in: i128 = txs.iter().map(|t| sends_of(t) + ops_sum(t)).sum();
         assert_eq!(delta(&st, sink), sink_in, "sinks see every atom sent");
 
         // ---- aggregate ledger ----
@@ -2679,7 +3085,11 @@ mod tests {
             -(charges_sum as i128),
             "both ledgers reconcile to the same burn atom"
         );
-        assert_eq!(st.escrow_conservation_v03(), Ok(()), "escrow identity intact");
+        assert_eq!(
+            st.escrow_conservation_v03(),
+            Ok(()),
+            "escrow identity intact"
+        );
 
         // ---- cross-payer ORDER independence (per-from relative order kept:
         // nonce semantics pin each payer's own sequence; only the payer
@@ -2692,8 +3102,12 @@ mod tests {
             txs[4].clone(), // C n1
             txs[3].clone(), // A n1
         ];
-        st2.advance_block_v03(2, miner, &reordered, base_fee, &[]).unwrap();
-        assert_eq!(st, st2, "block state depends on the tx SET, not payer interleaving");
+        st2.advance_block_v03(2, miner, &reordered, base_fee, &[])
+            .unwrap();
+        assert_eq!(
+            st, st2,
+            "block state depends on the tx SET, not payer interleaving"
+        );
     }
 
     /// Text pin ②: the fee-era rejection TEXTS are pinned verbatim
@@ -2716,6 +3130,7 @@ mod tests {
         st.pubkeys.insert(payer, vec![7u8; crate::keys::PK_LEN]);
         let mk = |fee: u64, amount: u64| crate::v03::TxV03 {
             htlc: None,
+            challenge: None,
             kind: TX_KIND_SEND,
             from: payer,
             nonce: 0,
@@ -2755,27 +3170,34 @@ mod tests {
         let fee = 1_000_001u64; // balance is 1,000,000 — one atom short
         let e = st.apply_tx(2, &mk(fee, 0), base_fee, &miner).unwrap_err();
         assert!(
-            e.starts_with("insufficient balance for fee: ")
-                && e.contains("1000000 < 1000001"),
+            e.starts_with("insufficient balance for fee: ") && e.contains("1000000 < 1000001"),
             "fee insufficiency is the named full-fee family with numbers: {e}"
         );
         assert_eq!(st.balances.get(&payer).copied(), Some(1_000_000));
         assert_eq!(st.fee_burned_total, 0, "no burn on fee insufficiency");
-        assert_eq!(st.nonces.get(&payer).copied(), None, "no nonce on fee insufficiency");
+        assert_eq!(
+            st.nonces.get(&payer).copied(),
+            None,
+            "no nonce on fee insufficiency"
+        );
 
         // (3) fee affordable, send amount not — the apply_single family, a
         // DIFFERENT text from (2) (same "insufficient balance:" prefix by
         // design, no "for fee"). Semantics: the ops see the POST-fee
         // balance (1,000,000 − 50,000 fee = 950,000 first), so the numbers
         // in the text pin that ordering too.
-        let e = st.apply_tx(2, &mk(50_000, 2_000_000), base_fee, &miner).unwrap_err();
+        let e = st
+            .apply_tx(2, &mk(50_000, 2_000_000), base_fee, &miner)
+            .unwrap_err();
         assert!(
-            e.starts_with("insufficient balance: 950000 < 2000000")
-                && !e.contains("for fee"),
+            e.starts_with("insufficient balance: 950000 < 2000000") && !e.contains("for fee"),
             "send insufficiency is the apply_single family on the post-fee balance: {e}"
         );
         assert_eq!(st.balances.get(&payer).copied(), Some(1_000_000));
-        assert_eq!(st.fee_burned_total, 0, "no burn: the ops failed after the fee check");
+        assert_eq!(
+            st.fee_burned_total, 0,
+            "no burn: the ops failed after the fee check"
+        );
     }
 
     /// Multi-payer LIVE SOAK — #[ignore]: evidence, not CI. Run standalone:
@@ -2820,7 +3242,10 @@ mod tests {
             st.pubkeys.insert(*p, vec![7u8; crate::keys::PK_LEN]);
         }
         let ops: Vec<BatchOp> = (0..crate::v03::MAX_BATCH_OPS)
-            .map(|_| BatchOp::Send { to: sink, amount: 1 })
+            .map(|_| BatchOp::Send {
+                to: sink,
+                amount: 1,
+            })
             .collect();
         const TOTAL_TXS: usize = 10;
         // per-block tx counts: the single payer takes all 10 (the
@@ -2866,6 +3291,7 @@ mod tests {
                     let tx = loop {
                         let probe = crate::v03::TxV03 {
                             htlc: None,
+                            challenge: None,
                             kind: TX_KIND_BATCH,
                             from: payer,
                             nonce: nonce[idx],
@@ -2935,7 +3361,10 @@ mod tests {
                 "SOAK[{label}] h_end={} full_blocks={} blocks_any={} total_burn={} max_base={}",
                 m.h_end, m.full_blocks, m.blocks_any, m.total_burn, m.max_base
             );
-            println!("SOAK[{label}] exhausted={:?} nonces={:?}", m.exhausted, m.nonces);
+            println!(
+                "SOAK[{label}] exhausted={:?} nonces={:?}",
+                m.exhausted, m.nonces
+            );
             println!("SOAK[{label}] base_path={:?}", m.base_path);
             println!(
                 "SOAK[{label}] walls: FEE_BASE_CAP={} cap_reached={}",
@@ -3309,7 +3738,9 @@ mod tests {
                 escrow_heights_of: &|_: &[u8; 33]| Vec::new(),
             };
             match validate_seal(&s2, &ctx) {
-                crate::v03::SealVerdict::DoubleSeal { evidence, against, .. } => {
+                crate::v03::SealVerdict::DoubleSeal {
+                    evidence, against, ..
+                } => {
                     assert_eq!(against, (1, 3, root));
                     let prior = &evidence.1;
                     assert_eq!((prior.first_height, prior.last_height), (1, 3));
@@ -3346,6 +3777,7 @@ mod tests {
         let base_fee = 1_000u64;
         let good = crate::v03::TxV03 {
             htlc: None,
+            challenge: None,
             kind: crate::v03::TX_KIND_SEND,
             from: sender,
             nonce: 0,
@@ -3361,6 +3793,7 @@ mod tests {
         // beyond what the sender can cover
         let bad = crate::v03::TxV03 {
             htlc: None,
+            challenge: None,
             kind: crate::v03::TX_KIND_SEND,
             from: sender,
             nonce: 1,
@@ -3378,9 +3811,21 @@ mod tests {
         assert!(r.is_err(), "the block must reject (tx 2 cannot pay)");
         // zero-change on the caller's state
         assert_eq!(st.fee_burned_total, 0, "no burn from a rejected block");
-        assert_eq!(st.balances.get(&sender).copied(), Some(1_000_000), "sender untouched");
-        assert_eq!(st.balances.get(&recipient).copied(), None, "recipient untouched");
-        assert_eq!(st.balances.get(&miner).copied(), None, "no tip from a rejected block");
+        assert_eq!(
+            st.balances.get(&sender).copied(),
+            Some(1_000_000),
+            "sender untouched"
+        );
+        assert_eq!(
+            st.balances.get(&recipient).copied(),
+            None,
+            "recipient untouched"
+        );
+        assert_eq!(
+            st.balances.get(&miner).copied(),
+            None,
+            "no tip from a rejected block"
+        );
         assert_eq!(st.nonces.get(&sender).copied(), None, "nonce never spent");
         // the scratch clone holds the first tx's effects (pre-abort commit) —
         // visible only to the caller that kept it, never to the chain
@@ -3404,6 +3849,7 @@ mod tests {
         for n in 0..3u64 {
             let tx = crate::v03::TxV03 {
                 htlc: None,
+                challenge: None,
                 kind: crate::v03::TX_KIND_SEND,
                 from: sender,
                 nonce: n,
@@ -3446,9 +3892,9 @@ mod tests {
 mod gov_state_tests {
     use super::*;
     use crate::keys;
+    use crate::v03::addr_bytes_of_pk;
     use crate::v03::TX_KIND_LOCK;
     use crate::v03::TX_KIND_UNLOCK;
-    use crate::v03::addr_bytes_of_pk;
 
     /// local copy of the sibling tests-module helper (module-private there)
     fn fixed_addr(tag: u8) -> [u8; 33] {
@@ -3463,6 +3909,7 @@ mod gov_state_tests {
     fn lock_tx(from: [u8; 33], nonce: u64, amount: u64) -> crate::v03::TxV03 {
         crate::v03::TxV03 {
             htlc: None,
+            challenge: None,
             kind: TX_KIND_LOCK,
             from,
             nonce,
@@ -3479,6 +3926,7 @@ mod gov_state_tests {
     fn unlock_tx(from: [u8; 33], nonce: u64, amount: u64) -> crate::v03::TxV03 {
         crate::v03::TxV03 {
             htlc: None,
+            challenge: None,
             kind: TX_KIND_UNLOCK,
             from,
             nonce,
@@ -3625,7 +4073,11 @@ mod gov_state_tests {
             "a gov_params change moves the root"
         );
         p.gov_params = crate::gov::GOV_PARAMS_GENESIS;
-        assert_eq!(state_root_v03(&p), base, "genesis values reproduce the base");
+        assert_eq!(
+            state_root_v03(&p),
+            base,
+            "genesis values reproduce the base"
+        );
 
         let mut q = StateV03::default();
         let mut prop = crate::gov::GovProposal {
@@ -3696,8 +4148,8 @@ mod gov_lifecycle_tests {
     };
     use crate::keys;
     use crate::v03::{
-        addr_bytes_of_pk, header_hash_v03, tx_id_v03, VouchV03,
-        TX_KIND_GOV_PROPOSE, TX_KIND_GOV_VOTE,
+        addr_bytes_of_pk, header_hash_v03, tx_id_v03, VouchV03, TX_KIND_GOV_PROPOSE,
+        TX_KIND_GOV_VOTE,
     };
 
     /// local copy of the sibling tests-module helper (module-private there)
@@ -3722,6 +4174,7 @@ mod gov_lifecycle_tests {
     fn gov_propose(from: [u8; 33], nonce: u64, param_id: u8, new_value: u16) -> crate::v03::TxV03 {
         crate::v03::TxV03 {
             htlc: None,
+            challenge: None,
             kind: TX_KIND_GOV_PROPOSE,
             from,
             nonce,
@@ -3729,7 +4182,10 @@ mod gov_lifecycle_tests {
             to: [0u8; 33],
             amount: 0,
             ops: vec![],
-            gov: Some(GovOp::Propose { param_id, new_value }),
+            gov: Some(GovOp::Propose {
+                param_id,
+                new_value,
+            }),
             first_pk: None,
             sig: Vec::new(),
         }
@@ -3738,6 +4194,7 @@ mod gov_lifecycle_tests {
     fn gov_vote(from: [u8; 33], nonce: u64, proposal_id: [u8; 32], yes: bool) -> crate::v03::TxV03 {
         crate::v03::TxV03 {
             htlc: None,
+            challenge: None,
             kind: TX_KIND_GOV_VOTE,
             from,
             nonce,
@@ -3754,6 +4211,7 @@ mod gov_lifecycle_tests {
     fn lock_at(st: &mut StateV03, who: &[u8; 33], nonce: u64, amount: u64, h: u64) {
         let t = crate::v03::TxV03 {
             htlc: None,
+            challenge: None,
             kind: TX_KIND_LOCK,
             from: *who,
             nonce,
@@ -3772,6 +4230,7 @@ mod gov_lifecycle_tests {
     fn unlock_at(st: &mut StateV03, who: &[u8; 33], nonce: u64, amount: u64, h: u64) {
         let t = crate::v03::TxV03 {
             htlc: None,
+            challenge: None,
             kind: TX_KIND_UNLOCK,
             from: *who,
             nonce,
@@ -4061,11 +4520,20 @@ mod gov_lifecycle_tests {
         lock_at(&mut st2, &b2, 0, 600, 50);
         st2.apply_tx_with_gov_verdict(120, &gov_vote(a2, 1, id2, true), 0, &fixed_addr(0x10), true)
             .expect("a votes yes");
-        st2.apply_tx_with_gov_verdict(121, &gov_vote(b2, 1, id2, false), 0, &fixed_addr(0x10), true)
-            .expect("b votes no");
+        st2.apply_tx_with_gov_verdict(
+            121,
+            &gov_vote(b2, 1, id2, false),
+            0,
+            &fixed_addr(0x10),
+            true,
+        )
+        .expect("b votes no");
         st2.gov_lifecycle_tick_with(finalize_h, true).expect("tick");
         assert!(st2.proposals.is_empty(), "proposal removed");
-        assert!(st2.scheduled.is_empty(), "a failed change schedules nothing");
+        assert!(
+            st2.scheduled.is_empty(),
+            "a failed change schedules nothing"
+        );
         assert_eq!(
             st2.balances.get(&proposer2).copied(),
             Some(GOV_PROPOSAL_DEPOSIT * 9),
@@ -4166,7 +4634,10 @@ mod gov_lifecycle_tests {
         assert_eq!(st.gov_params.challenger_share_bps, 1000, "not yet");
         assert_eq!(st.scheduled.get(&(500, 1)), Some(&2500));
         st.gov_lifecycle_tick_with(500, true).expect("tick 500");
-        assert_eq!(st.gov_params.challenger_share_bps, 2500, "the change is live");
+        assert_eq!(
+            st.gov_params.challenger_share_bps, 2500,
+            "the change is live"
+        );
         assert!(st.scheduled.is_empty(), "the entry is consumed");
         st.scheduled.insert((600, 0), 9999);
         assert_eq!(
@@ -4184,12 +4655,18 @@ mod gov_lifecycle_tests {
         let mut st = StateV03::default();
         st.scheduled.insert((500, 1), 2500);
         let before = st.clone();
-        st.gov_lifecycle_tick(500).expect("the production tick no-ops");
+        st.gov_lifecycle_tick(500)
+            .expect("the production tick no-ops");
         assert_eq!(st, before, "ungated tick must not touch the state");
         let (proposer, mut st2) = funded(0xC5);
         let before2 = st2.clone();
         let err = st2
-            .apply_tx(100, &gov_propose(proposer, 0, 0, 1500), 0, &fixed_addr(0x10))
+            .apply_tx(
+                100,
+                &gov_propose(proposer, 0, 0, 1500),
+                0,
+                &fixed_addr(0x10),
+            )
             .unwrap_err();
         assert_eq!(
             err,
@@ -4225,10 +4702,22 @@ mod gov_lifecycle_tests {
             )
             .expect("proposal opens");
             let id = *st.proposals.keys().next().unwrap();
-            st.apply_tx_with_gov_verdict(120, &gov_vote(a, 1, id, true), 0, &fixed_addr(0x10), true)
-                .expect("a votes");
-            st.apply_tx_with_gov_verdict(121, &gov_vote(b, 1, id, false), 0, &fixed_addr(0x10), true)
-                .expect("b votes");
+            st.apply_tx_with_gov_verdict(
+                120,
+                &gov_vote(a, 1, id, true),
+                0,
+                &fixed_addr(0x10),
+                true,
+            )
+            .expect("a votes");
+            st.apply_tx_with_gov_verdict(
+                121,
+                &gov_vote(b, 1, id, false),
+                0,
+                &fixed_addr(0x10),
+                true,
+            )
+            .expect("b votes");
             let finalize_h = 100 + GOV_VOTE_WINDOW_BLOCKS + 1;
             st.gov_lifecycle_tick_with(finalize_h, true).expect("tick");
             let eff = effective_height(finalize_h).expect("no overflow");
@@ -4302,6 +4791,7 @@ mod gov_lifecycle_tests {
         crate::v03::sign_vouch(&sk, &pk, &mut vb).expect("sign b");
         let t = crate::v03::TxV03 {
             htlc: None,
+            challenge: None,
             kind: TX_KIND_GOV_CHALLENGE,
             from: challenger,
             nonce,
@@ -4387,7 +4877,11 @@ mod gov_lifecycle_tests {
         // base = 0 locked + 5000 balance + 1000 unlocking = 6000
         // -> slash = 600, all from balance (the balance covers it)
         assert_eq!(st.slashed_vouch.get(&(signer, height)), Some(&600));
-        assert_eq!(st.locked.get(&signer).copied(), Some(0), "nothing to lock-take");
+        assert_eq!(
+            st.locked.get(&signer).copied(),
+            Some(0),
+            "nothing to lock-take"
+        );
         assert_eq!(
             st.balances.get(&signer).copied(),
             Some(4400),
@@ -4503,7 +4997,10 @@ mod gov_lifecycle_tests {
         st3.pubkeys.insert(challenger, Vec::new());
         st3.pubkeys.insert(signer3, pk3);
         {
-            let Some(GovOp::Challenge { header_b, vouch_b, .. }) = &mut tx.gov else {
+            let Some(GovOp::Challenge {
+                header_b, vouch_b, ..
+            }) = &mut tx.gov
+            else {
                 unreachable!()
             };
             header_b.height = 200;
@@ -4531,7 +5028,12 @@ mod gov_lifecycle_tests {
         st4.pubkeys.insert(challenger, Vec::new());
         st4.pubkeys.insert(signer4, pk4);
         {
-            let Some(GovOp::Challenge { header_a, vouch_a, header_b, vouch_b }) = &mut tx.gov
+            let Some(GovOp::Challenge {
+                header_a,
+                vouch_a,
+                header_b,
+                vouch_b,
+            }) = &mut tx.gov
             else {
                 unreachable!()
             };
@@ -4566,7 +5068,6 @@ mod gov_lifecycle_tests {
         assert_eq!(x, y, "two independent conviction runs agree byte-for-byte");
         assert_eq!(state_root_v03(&x), state_root_v03(&y));
     }
-
 
     /// The commitment of a proposal binds the voter set (the finalize reads
     /// weights from state, but the leaf still witnesses WHO voted and in
@@ -4651,6 +5152,7 @@ mod gov_lifecycle_tests {
     fn unsigned_lock(from: [u8; 33], nonce: u64, amount: u64) -> crate::v03::TxV03 {
         crate::v03::TxV03 {
             htlc: None,
+            challenge: None,
             kind: TX_KIND_LOCK,
             from,
             nonce,
@@ -4667,6 +5169,7 @@ mod gov_lifecycle_tests {
     fn unsigned_unlock(from: [u8; 33], nonce: u64, amount: u64) -> crate::v03::TxV03 {
         crate::v03::TxV03 {
             htlc: None,
+            challenge: None,
             kind: TX_KIND_UNLOCK,
             from,
             nonce,
@@ -4690,7 +5193,7 @@ mod gov_lifecycle_tests {
     /// way (proven: empty production advances never finalize the open
     /// proposal), and the whole run replays with byte-identical per-height
     /// state roots.
-
+    ///
     /// Advance with a COMPLIANT duty face: every currently-locked address is
     /// drawn (roster k >= eligible) and signs, so the gate pays pro-rata
     /// exactly like the pre-gate split. Fixtures for governance semantics —
@@ -4711,15 +5214,54 @@ mod gov_lifecycle_tests {
             .copied()
             .map(|a| (a, h.saturating_sub(1)))
             .collect();
-        let prev = [ (h as u8); 32 ];
+        // At/after the verify pin a legal block carries the sealing quorum —
+        // these rehearsals present two real signed votes (no lock floor is
+        // met by the fixtures, so the stake budget still lands in `burned`
+        // exactly as a locked-less fleet would).
+        let votes: Vec<crate::v03::SealVoteV03> = if crate::v03::verify_committee_active_at(h) {
+            quorum_votes(h)
+        } else {
+            Vec::new()
+        };
+        let prev = [(h as u8); 32];
         st.advance_block_v03_duty(
             h,
             miner,
             txs,
             base_fee,
             &[],
-            &BlockDuty { served: &[], prev_hash: prev, vouches: &pairs },
+            &BlockDuty {
+                served: &[],
+                seal_votes: &votes,
+                prev_hash: prev,
+                vouches: &pairs,
+            },
         )
+    }
+    /// Two real signed ok=true seal votes for `h` from two fixed keys — the
+    /// minimal quorum face a post-pin advance must present.
+    fn quorum_votes(h: u64) -> Vec<crate::v03::SealVoteV03> {
+        (0xA0u8..0xA2)
+            .map(|tag| {
+                let (sk, pk) = keys::keypair_from_seed(&[tag; 32]);
+                crate::v03::seal_vote_sign(
+                    &sk,
+                    &pk,
+                    [tag; 32],
+                    tag as u64,
+                    h,
+                    fixed_addr(0x10),
+                    true,
+                    [1, 2, 3, 4],
+                    [tag; 32],
+                    [tag; 32],
+                    [tag; 32],
+                    vec![],
+                    3_000,
+                )
+                .expect("quorum vote signs")
+            })
+            .collect()
     }
 
     #[test]
@@ -4781,8 +5323,7 @@ mod gov_lifecycle_tests {
             // false at every height, so the open proposal must survive
             // every production advance untouched
             for h in (PROPOSE_H + 3)..FINALIZE_H {
-                advance_compliant(&mut st, h, miner, &[], 0)
-                    .expect("empty production advance");
+                advance_compliant(&mut st, h, miner, &[], 0).expect("empty production advance");
                 roots.push(state_root_v03(&st));
             }
             assert_eq!(
@@ -4806,14 +5347,29 @@ mod gov_lifecycle_tests {
                 GOV_PROPOSAL_DEPOSIT * 10,
                 "deposit refunded on pass"
             );
-            assert_eq!(st.burned, 0, "nothing burned on pass");
-            assert_eq!(st.locked[&a], 3_000_000_000, "voter stake untouched by the lifecycle");
+            // Below the pin nothing burned at all; at/after it the ONLY
+            // burn is the verifier regime's stake settlement (these
+            // fixtures hold no 10 VIDI lock, so every post-pin stake
+            // budget burns whole) — the governance lifecycle itself still
+            // burns nothing on a pass. The assert sits before the timelock
+            // wait, so only the first wait loop's post-pin heights count.
+            let post_pin_burn: u64 = ((PROPOSE_H + 3)..FINALIZE_H)
+                .filter(|&h| crate::v03::verify_committee_active_at(h))
+                .map(|h| crate::v03::coinbase_for(h).1)
+                .sum();
+            assert_eq!(
+                st.burned, post_pin_burn,
+                "the only burn is the post-pin settlement, never the lifecycle"
+            );
+            assert_eq!(
+                st.locked[&a], 3_000_000_000,
+                "voter stake untouched by the lifecycle"
+            );
             roots.push(state_root_v03(&st));
 
             // timelock wait on the production face
             for h in (FINALIZE_H + 1)..EFFECT_H {
-                advance_compliant(&mut st, h, miner, &[], 0)
-                    .expect("timelock advance");
+                advance_compliant(&mut st, h, miner, &[], 0).expect("timelock advance");
                 roots.push(state_root_v03(&st));
             }
             assert_eq!(
@@ -4933,9 +5489,17 @@ mod gov_lifecycle_tests {
             st.scheduled.is_empty(),
             "vote-time pass (5_000_000_000>3_000_000_000) flipped to settle-time fail (2_000_000_000<3_000_000_000)"
         );
+        // the deposit burns into `burned` — alongside, at/after the verify
+        // pin, the verifier regime's settlement burn (no fixture meets the
+        // 10 VIDI lock, so every post-pin stake budget burns whole): the
+        // exact expectation is deposit + the post-pin settlement total.
+        let post_pin_burn: u64 = (131..FINALIZE_H)
+            .filter(|&h| crate::v03::verify_committee_active_at(h))
+            .map(|h| crate::v03::coinbase_for(h).1)
+            .sum();
         assert_eq!(
             st.burned,
-            GOV_PROPOSAL_DEPOSIT,
+            GOV_PROPOSAL_DEPOSIT + post_pin_burn,
             "deposit burned on the flipped fail"
         );
         assert_eq!(
@@ -5025,18 +5589,13 @@ mod gov_lifecycle_tests {
             .unwrap_err();
         assert_eq!(err, "duplicate open proposal for this parameter");
         assert_eq!(
-            st.nonces[&proposer],
-            1,
+            st.nonces[&proposer], 1,
             "only the first PROPOSE burned a nonce — the refused tx consumed none"
         );
         assert_eq!(st.proposals.len(), 1);
 
         // different parameter: opens (three parameters -> at most three open)
-        let other = signed_real(
-            &sk_p,
-            &pk(&st, &proposer),
-            gov_propose(proposer, 1, 1, 500),
-        );
+        let other = signed_real(&sk_p, &pk(&st, &proposer), gov_propose(proposer, 1, 1, 500));
         st.apply_tx_with_gov_verdict(102, &other, 0, &fixed_addr(0x10), true)
             .expect("a different parameter opens");
         assert_eq!(st.proposals.len(), 2);
@@ -5054,8 +5613,8 @@ mod gov_lifecycle_tests {
 mod htlc_apply_tests {
     use super::*;
     use crate::v03::{
-        HTLC_ACTIVATION_HEIGHT, HTLC_MAX_TIMEOUT, HTLC_MIN_TIMEOUT_MARGIN, HtlcFields,
-        MAX_HTLC_ACTIVE, TxV03,
+        HtlcFields, TxV03, HTLC_ACTIVATION_HEIGHT, HTLC_MAX_TIMEOUT, HTLC_MIN_TIMEOUT_MARGIN,
+        MAX_HTLC_ACTIVE,
     };
 
     fn addr(tag: u8) -> [u8; 33] {
@@ -5080,7 +5639,14 @@ mod htlc_apply_tests {
         st
     }
 
-    fn tx_build(kind: u8, from: [u8; 33], nonce: u64, to: [u8; 33], amount: u64, f: HtlcFields) -> TxV03 {
+    fn tx_build(
+        kind: u8,
+        from: [u8; 33],
+        nonce: u64,
+        to: [u8; 33],
+        amount: u64,
+        f: HtlcFields,
+    ) -> TxV03 {
         TxV03 {
             kind,
             from,
@@ -5091,6 +5657,7 @@ mod htlc_apply_tests {
             ops: vec![],
             gov: None,
             htlc: Some(f),
+            challenge: None,
             first_pk: None,
             sig: vec![0u8; crate::keys::SIG_LEN],
         }
@@ -5098,7 +5665,14 @@ mod htlc_apply_tests {
 
     /// CREATE: hash = sha256(secret) with secret = [stop; 32] — the apply
     /// face checks sha256(secret) == H, so the builders derive H properly.
-    fn create(from: [u8; 33], nonce: u64, to: [u8; 33], amount: u64, timeout: u64, stop: u8) -> TxV03 {
+    fn create(
+        from: [u8; 33],
+        nonce: u64,
+        to: [u8; 33],
+        amount: u64,
+        timeout: u64,
+        stop: u8,
+    ) -> TxV03 {
         let secret = h32(stop);
         tx_build(
             TX_KIND_HTLC_CREATE,
@@ -5167,7 +5741,11 @@ mod htlc_apply_tests {
         let hh = sha(&h32(0x53));
         let t = create(a, 0, b, 5_000, 200, 0x53);
         apply_ok(&mut st, 10, &t);
-        assert_eq!(st.balances[&a], 1_000_000 - 5_000, "create locks the amount");
+        assert_eq!(
+            st.balances[&a],
+            1_000_000 - 5_000,
+            "create locks the amount"
+        );
         assert_eq!(st.htlc.len(), 1);
         assert_eq!(st.htlc[&hh].to, b);
         assert_eq!(st.htlc[&hh].timeout, 200);
@@ -5178,7 +5756,11 @@ mod htlc_apply_tests {
         let c = claim(b, 0, 0x53);
         apply_ok(&mut st, 11, &c);
         assert!(st.htlc.is_empty(), "claim removes the entry");
-        assert_eq!(st.balances[&b], 1_000_000 + 5_000, "claim pays the full locked amount");
+        assert_eq!(
+            st.balances[&b],
+            1_000_000 + 5_000,
+            "claim pays the full locked amount"
+        );
         assert_eq!(st.htlc_claimed, 5_000);
         assert_eq!(st.nonces[&b], 1);
         st.htlc_conservation_v03().unwrap();
@@ -5196,7 +5778,10 @@ mod htlc_apply_tests {
         // refund AT the timeout height succeeds (h >= timeout)
         apply_ok(&mut st, 50, &refund(a, 1, 0xB1));
         assert!(st.htlc.is_empty());
-        assert_eq!(st.balances[&a], 1_000_000, "refund restores the full amount");
+        assert_eq!(
+            st.balances[&a], 1_000_000,
+            "refund restores the full amount"
+        );
         assert_eq!(st.htlc_refunded, 700);
         st.htlc_conservation_v03().unwrap();
 
@@ -5232,8 +5817,15 @@ mod htlc_apply_tests {
         );
         let before = st.balances[&a];
         apply_ok(&mut st, 20, &refund(a, 1, 0x51));
-        assert!(!st.htlc.contains_key(&hash), "the refund consumes the entry");
-        assert_eq!(st.balances[&a], before + 700, "full amount returns to the creator");
+        assert!(
+            !st.htlc.contains_key(&hash),
+            "the refund consumes the entry"
+        );
+        assert_eq!(
+            st.balances[&a],
+            before + 700,
+            "full amount returns to the creator"
+        );
         assert_eq!(st.htlc_refunded, 700);
         st.htlc_conservation_v03().unwrap();
 
@@ -5243,7 +5835,10 @@ mod htlc_apply_tests {
         let before = st.balances[&a];
         st.sweep_htlc_expired(40, &std::collections::BTreeSet::new())
             .expect("sweep runs");
-        assert!(!st.htlc.contains_key(&sha(&h32(0x52))), "untargeted entry swept");
+        assert!(
+            !st.htlc.contains_key(&sha(&h32(0x52))),
+            "untargeted entry swept"
+        );
         assert_eq!(st.balances[&a], before + 300);
         assert_eq!(st.htlc_refunded, 1_000);
         st.htlc_conservation_v03().unwrap();
@@ -5307,7 +5902,10 @@ mod htlc_apply_tests {
             },
         );
         let err = apply_err(&st, 11, &zero_secret);
-        assert!(err.contains("does not hash to H"), "the zero secret is not a wildcard");
+        assert!(
+            err.contains("does not hash to H"),
+            "the zero secret is not a wildcard"
+        );
         // the good claim lands; everything else dies on the removed entry
         apply_ok(&mut st, 11, &claim(b, 0, 0xD1));
         let err = apply_err(&st, 12, &claim(b, 1, 0xD1));
@@ -5344,13 +5942,25 @@ mod htlc_apply_tests {
         let err = apply_err(&st, 10, &zero_h);
         assert!(err.contains("hash must be nonzero"), "H=0 is refused");
         // timeout window at h=10: exclusive lo=h+MARGIN, inclusive hi=h+MAX
-        let err = apply_err(&st, 10, &create(a, 0, b, 5, HTLC_MIN_TIMEOUT_MARGIN + 10, 0xE1));
+        let err = apply_err(
+            &st,
+            10,
+            &create(a, 0, b, 5, HTLC_MIN_TIMEOUT_MARGIN + 10, 0xE1),
+        );
         assert!(err.contains("outside"));
-        let err = apply_err(&st, 10, &create(a, 0, b, 5, 10 + HTLC_MAX_TIMEOUT + 1, 0xE1));
+        let err = apply_err(
+            &st,
+            10,
+            &create(a, 0, b, 5, 10 + HTLC_MAX_TIMEOUT + 1, 0xE1),
+        );
         assert!(err.contains("outside"));
         // the two in-window boundary points accept
         let mut c = st.clone();
-        apply_ok(&mut c, 10, &create(a, 0, b, 5, HTLC_MIN_TIMEOUT_MARGIN + 10 + 1, 0xE2));
+        apply_ok(
+            &mut c,
+            10,
+            &create(a, 0, b, 5, HTLC_MIN_TIMEOUT_MARGIN + 10 + 1, 0xE2),
+        );
         apply_ok(&mut c, 10, &create(a, 1, b, 5, 10 + HTLC_MAX_TIMEOUT, 0xE3));
         // duplicate live H
         let err = apply_err(&c, 11, &create(a, 2, b, 5, 200, 0xE2));
@@ -5452,8 +6062,8 @@ mod htlc_apply_tests {
 mod stake_gate_tests {
     use super::*;
     use crate::v03::{
-        stake_gate_active_from, stake_gate_roster_size, STAKE_GATE_MIN_STAKE,
-        STAKE_GATE_WINDOW_W, MAX_VOUCHES,
+        stake_gate_active_from, stake_gate_roster_size, MAX_VOUCHES, STAKE_GATE_MIN_STAKE,
+        STAKE_GATE_WINDOW_W,
     };
 
     const A: u64 = 100; // test activation height
@@ -5480,8 +6090,19 @@ mod stake_gate_tests {
 
     fn settle(st: &mut StateV03, h: u64, signers: &[[u8; 33]]) {
         let pairs: Vec<([u8; 33], u64)> = signers.iter().map(|a| (*a, h - 1)).collect();
-        st.settle_stake_share(h, BUDGET, h32(1), &pairs, &[], Some(A), None, None)
-            .unwrap();
+        st.settle_stake_share(
+            h,
+            BUDGET,
+            h32(1),
+            &pairs,
+            &[],
+            &[],
+            Some(A),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -5508,9 +6129,7 @@ mod stake_gate_tests {
     #[test]
     fn duty_window_edges_are_anchor_relative() {
         let k = crate::v03::VOUCH_BATCH_K;
-        let drawn: std::collections::BTreeSet<[u8; 33]> = [addr(1), addr(2)]
-            .into_iter()
-            .collect();
+        let drawn: std::collections::BTreeSet<[u8; 33]> = [addr(1), addr(2)].into_iter().collect();
         let h = A + 50;
         // d = 0: the anchor IS this block — not a carried claim yet
         assert!(duty_vouched_set(h, k, &drawn, &[(addr(1), h)]).is_empty());
@@ -5536,9 +6155,7 @@ mod stake_gate_tests {
         // one claim across the whole window: exactly K bodies credit it
         let mut credits = 0u64;
         for hh in (h - k + 1)..=h {
-            if !duty_vouched_set(hh, k, &drawn, &[(addr(1), h - k)])
-                .is_empty()
-            {
+            if !duty_vouched_set(hh, k, &drawn, &[(addr(1), h - k)]).is_empty() {
                 credits += 1;
             }
         }
@@ -5547,13 +6164,7 @@ mod stake_gate_tests {
         assert!(duty_vouched_set(h + 1, k, &drawn, &[(addr(1), h - k)]).is_empty());
         // per-body dedupe: two live claims of one signer, one vote
         assert_eq!(
-            duty_vouched_set(
-                h,
-                k,
-                &drawn,
-                &[(addr(1), h - 1), (addr(1), h - 2)],
-            )
-            .len(),
+            duty_vouched_set(h, k, &drawn, &[(addr(1), h - 1), (addr(1), h - 2)],).len(),
             1
         );
         // drawn gate: a carried signer outside the roster is no duty face
@@ -5579,7 +6190,9 @@ mod stake_gate_tests {
             &[],
             0,
             &[],
-            &BlockDuty { served: &[],
+            &BlockDuty {
+                served: &[],
+                seal_votes: &[],
                 prev_hash: h32(7),
                 vouches: &pairs,
             },
@@ -5631,7 +6244,10 @@ mod stake_gate_tests {
     fn dust_stake_is_ineligible_and_burns() {
         let big = addr(1);
         let dust = addr(2);
-        let mut st = gate_state(&[(1, 10 * STAKE_GATE_MIN_STAKE), (2, STAKE_GATE_MIN_STAKE / 2)]);
+        let mut st = gate_state(&[
+            (1, 10 * STAKE_GATE_MIN_STAKE),
+            (2, STAKE_GATE_MIN_STAKE / 2),
+        ]);
         settle(&mut st, A, &[big]);
         // roster = the eligible table only; the dust slice burns whole
         assert_eq!(st.balances.get(&big), Some(&BUDGET));
@@ -5643,14 +6259,17 @@ mod stake_gate_tests {
     fn non_compliant_slice_burns_not_carries() {
         let a = addr(1);
         let b = addr(2);
-        let mut st = gate_state(&[(1, 10 * STAKE_GATE_MIN_STAKE), (2, 10 * STAKE_GATE_MIN_STAKE)]);
+        let mut st = gate_state(&[
+            (1, 10 * STAKE_GATE_MIN_STAKE),
+            (2, 10 * STAKE_GATE_MIN_STAKE),
+        ]);
         // both drawn every block (roster = whole table); only `a` vouches
         settle(&mut st, A, &[a]);
         // base = a's locked alone -> a takes the budget, b's slice burns
         assert_eq!(st.balances.get(&a), Some(&BUDGET));
         assert_eq!(st.balances.get(&b), None);
         assert_eq!(st.burned, 0); // exact: a's share consumed the whole budget
-        // and b stays unpaid while silent
+                                  // and b stays unpaid while silent
         settle(&mut st, A + 1, &[a]);
         assert_eq!(st.balances.get(&b), None);
     }
@@ -5677,7 +6296,9 @@ mod stake_gate_tests {
             &[],
             0,
             &[],
-            &BlockDuty { served: &[],
+            &BlockDuty {
+                served: &[],
+                seal_votes: &[],
                 prev_hash: h32(1),
                 vouches: &[(addr(1), 0)],
             },
@@ -5696,8 +6317,11 @@ mod stake_gate_tests {
         let b = addr(2);
         let c = addr(3);
         // a vouches always; b vouches never; c is dust
-        let mut st =
-            gate_state(&[(1, 10 * STAKE_GATE_MIN_STAKE), (2, 10 * STAKE_GATE_MIN_STAKE), (3, STAKE_GATE_MIN_STAKE / 4)]);
+        let mut st = gate_state(&[
+            (1, 10 * STAKE_GATE_MIN_STAKE),
+            (2, 10 * STAKE_GATE_MIN_STAKE),
+            (3, STAKE_GATE_MIN_STAKE / 4),
+        ]);
         let mut total_paid = 0u64;
         for h in A..A + 10 {
             let before = st.balances.get(&a).copied().unwrap_or(0);
@@ -5719,16 +6343,38 @@ mod stake_gate_tests {
     fn served_credit_is_recorded_roster_intersected() {
         let mut st = gate_state(&[(1, STAKE_GATE_MIN_STAKE), (2, STAKE_GATE_MIN_STAKE)]);
         let pairs: Vec<([u8; 33], u64)> = vec![];
-        st.settle_stake_share(A, BUDGET, h32(1), &pairs, &[addr(1)], Some(A), Some(A), None)
-            .unwrap();
+        st.settle_stake_share(
+            A,
+            BUDGET,
+            h32(1),
+            &pairs,
+            &[addr(1)],
+            &[],
+            Some(A),
+            Some(A),
+            None,
+            None,
+        )
+        .unwrap();
         let duty = &st.duty_log[&A];
         assert!(duty.drawn.contains(&addr(1)) && duty.drawn.contains(&addr(2)));
         assert!(duty.served.contains(&addr(1)));
         assert!(!duty.served.contains(&addr(2)));
         // service outside the roster filters out entirely
         let mut st2 = gate_state(&[(1, STAKE_GATE_MIN_STAKE)]);
-        st2.settle_stake_share(A, BUDGET, h32(1), &pairs, &[addr(9)], Some(A), Some(A), None)
-            .unwrap();
+        st2.settle_stake_share(
+            A,
+            BUDGET,
+            h32(1),
+            &pairs,
+            &[addr(9)],
+            &[],
+            Some(A),
+            Some(A),
+            None,
+            None,
+        )
+        .unwrap();
         assert!(st2.duty_log[&A].served.is_empty());
     }
 
@@ -5739,14 +6385,29 @@ mod stake_gate_tests {
     fn served_alone_earns_and_silence_burns() {
         let mut st = gate_state(&[(1, STAKE_GATE_MIN_STAKE * 3), (2, STAKE_GATE_MIN_STAKE)]);
         for h in A..A + STAKE_GATE_WINDOW_W {
-            st.settle_stake_share(h, BUDGET, h32(1), &[], &[addr(1)], Some(A), Some(A), None)
-                .unwrap();
+            st.settle_stake_share(
+                h,
+                BUDGET,
+                h32(1),
+                &[],
+                &[addr(1)],
+                &[],
+                Some(A),
+                Some(A),
+                None,
+                None,
+            )
+            .unwrap();
         }
         let e1 = st.balances.get(&addr(1)).copied().unwrap_or(0);
         let e2 = st.balances.get(&addr(2)).copied().unwrap_or(0);
-        assert_eq!(e1, BUDGET * STAKE_GATE_WINDOW_W, "a serving address takes its full pro-rata slice");
+        assert_eq!(
+            e1,
+            BUDGET * STAKE_GATE_WINDOW_W,
+            "a serving address takes its full pro-rata slice"
+        );
         assert_eq!(e2, 0, "a silent address keeps burning");
-        assert_eq!(e1 + e2 + st.burned, BUDGET * STAKE_GATE_WINDOW_W as u64);
+        assert_eq!(e1 + e2 + st.burned, BUDGET * STAKE_GATE_WINDOW_W);
     }
 
     /// Below-gate byte-identity (the ⑤ control): with the credit gate at
@@ -5757,9 +6418,20 @@ mod stake_gate_tests {
     fn below_credit_gate_served_faces_are_byte_identical() {
         let mut a = gate_state(&[(1, STAKE_GATE_MIN_STAKE), (2, STAKE_GATE_MIN_STAKE)]);
         let mut b = gate_state(&[(1, STAKE_GATE_MIN_STAKE), (2, STAKE_GATE_MIN_STAKE)]);
-        a.settle_stake_share(A, BUDGET, h32(1), &[], &[addr(1)], Some(A), None, None)
-            .unwrap();
-        b.settle_stake_share(A, BUDGET, h32(1), &[], &[], Some(A), None, None)
+        a.settle_stake_share(
+            A,
+            BUDGET,
+            h32(1),
+            &[],
+            &[addr(1)],
+            &[],
+            Some(A),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        b.settle_stake_share(A, BUDGET, h32(1), &[], &[], &[], Some(A), None, None, None)
             .unwrap();
         assert_eq!(a.duty_log[&A].served, b.duty_log[&A].served);
         assert!(a.duty_log[&A].served.is_empty());
@@ -5772,14 +6444,38 @@ mod stake_gate_tests {
     fn served_flips_the_leaf_bit_and_the_root_at_gate() {
         let mut with = gate_state(&[(1, STAKE_GATE_MIN_STAKE)]);
         let mut without = gate_state(&[(1, STAKE_GATE_MIN_STAKE)]);
-        with.settle_stake_share(A, BUDGET, h32(1), &[], &[addr(1)], Some(A), Some(A), None)
-            .unwrap();
+        with.settle_stake_share(
+            A,
+            BUDGET,
+            h32(1),
+            &[],
+            &[addr(1)],
+            &[],
+            Some(A),
+            Some(A),
+            None,
+            None,
+        )
+        .unwrap();
         without
-            .settle_stake_share(A, BUDGET, h32(1), &[], &[], Some(A), Some(A), None)
+            .settle_stake_share(
+                A,
+                BUDGET,
+                h32(1),
+                &[],
+                &[],
+                &[],
+                Some(A),
+                Some(A),
+                None,
+                None,
+            )
             .unwrap();
         assert_eq!(
             with.duty_log[&A].served,
-            [addr(1)].into_iter().collect::<std::collections::BTreeSet<_>>()
+            [addr(1)]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
         );
         assert_ne!(state_root_v03(&with), state_root_v03(&without));
     }
@@ -5807,6 +6503,7 @@ mod stake_gate_tests {
     /// at pre-batch heights) instead of h-1. Captures the per-height state
     /// root and a full state snapshot, and asserts the per-height budget
     /// split: paid + burned == BUDGET exactly.
+    #[allow(clippy::too_many_arguments)] // the scripted duty face is the shape under test
     fn matrix_step(
         st: &mut StateV03,
         h: u64,
@@ -5827,8 +6524,19 @@ mod stake_gate_tests {
             })
             .collect();
         let served_list: Vec<[u8; 33]> = served.iter().map(|t| addr(*t)).collect();
-        st.settle_stake_share(h, BUDGET, h32(1), &pairs, &served_list, Some(A), credit_activation, None)
-            .unwrap_or_else(|e| panic!("h={h} settle: {e}"));
+        st.settle_stake_share(
+            h,
+            BUDGET,
+            h32(1),
+            &pairs,
+            &served_list,
+            &[],
+            Some(A),
+            credit_activation,
+            None,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("h={h} settle: {e}"));
         let paid = st.balances.values().sum::<u64>() - before_bal;
         assert_eq!(
             paid + (st.burned - before_burn),
@@ -5858,7 +6566,7 @@ mod stake_gate_tests {
         let below: [(u64, &[u8], &[u8], bool); 10] = [
             (A, &[1, 2], &[], false),
             (A + 1, &[1, 2], &[], false),
-            (A + 2, &[1], &[2], false),  // served strictly below H
+            (A + 2, &[1], &[2], false), // served strictly below H
             (A + 3, &[1, 2], &[], false),
             (A + 4, &[1, 2], &[], false),
             (A + 5, &[1, 2], &[9], false), // service outside the roster
@@ -5868,11 +6576,29 @@ mod stake_gate_tests {
             (A + 9, &[1, 2], &[2], false), // the H-1 served block
         ];
         for (h, v, s, edge) in below {
-            matrix_step(&mut st, h, v, s, edge, credit_activation, &mut roots, &mut snaps);
+            matrix_step(
+                &mut st,
+                h,
+                v,
+                s,
+                edge,
+                credit_activation,
+                &mut roots,
+                &mut snaps,
+            );
         }
         // from H on: member 2 never vouches again, service carries it
         for h in H..=A + 17 {
-            matrix_step(&mut st, h, &[1], &[2, 9], false, credit_activation, &mut roots, &mut snaps);
+            matrix_step(
+                &mut st,
+                h,
+                &[1],
+                &[2, 9],
+                false,
+                credit_activation,
+                &mut roots,
+                &mut snaps,
+            );
         }
         (roots, snaps)
     }
@@ -5890,27 +6616,42 @@ mod stake_gate_tests {
         let (roots_none, snaps_none) = run_credit_matrix(None);
         let (roots_none2, snaps_none2) = run_credit_matrix(None);
         assert_eq!(roots_none, roots_none2, "None-gate replay: identical roots");
-        assert_eq!(snaps_none, snaps_none2, "None-gate replay: identical states");
+        assert_eq!(
+            snaps_none, snaps_none2,
+            "None-gate replay: identical states"
+        );
         let (roots_some, snaps_some) = run_credit_matrix(Some(H));
         let (roots_some2, snaps_some2) = run_credit_matrix(Some(H));
-        assert_eq!(roots_some, roots_some2, "Some(H)-gate replay: identical roots");
-        assert_eq!(snaps_some, snaps_some2, "Some(H)-gate replay: identical states");
+        assert_eq!(
+            roots_some, roots_some2,
+            "Some(H)-gate replay: identical roots"
+        );
+        assert_eq!(
+            snaps_some, snaps_some2,
+            "Some(H)-gate replay: identical states"
+        );
 
         let h_idx = (H - A) as usize;
         // BELOW H: byte-identical full state — balances, duty and credit
         // tables, burned, pool — at every height
-        for i in 0..h_idx {
+        for (i, (none, some)) in snaps_none
+            .iter()
+            .zip(snaps_some.iter())
+            .enumerate()
+            .take(h_idx)
+        {
             assert_eq!(
-                snaps_none[i], snaps_some[i],
+                none,
+                some,
                 "h={}: below-gate twins must be byte-identical",
                 A + i as u64
             );
         }
         // the Some(H) twin itself drops service below its own gate (the
         // strictly-below and H-1 served blocks leave no trace)
-        for i in 0..h_idx {
+        for (i, snap) in snaps_some.iter().enumerate().take(h_idx) {
             assert!(
-                snaps_some[i].duty_log[&(A + i as u64)].served.is_empty(),
+                snap.duty_log[&(A + i as u64)].served.is_empty(),
                 "h={}: service below the gate must not record",
                 A + i as u64
             );
@@ -5918,9 +6659,11 @@ mod stake_gate_tests {
         // FROM H: the roots split exactly at the fire, the served set
         // records the roster-intersected service on the Some twin (the
         // foreign address filters out), the None twin stays empty
-        assert_ne!(roots_none[h_idx], roots_some[h_idx], "the fire must move the root");
-        let served_at_h: std::collections::BTreeSet<[u8; 33]> =
-            [addr(2)].into_iter().collect();
+        assert_ne!(
+            roots_none[h_idx], roots_some[h_idx],
+            "the fire must move the root"
+        );
+        let served_at_h: std::collections::BTreeSet<[u8; 33]> = [addr(2)].into_iter().collect();
         assert_eq!(snaps_some[h_idx].duty_log[&H].served, served_at_h);
         assert!(snaps_none[h_idx].duty_log[&H].served.is_empty());
         for i in h_idx..snaps_some.len() {
@@ -5937,14 +6680,24 @@ mod stake_gate_tests {
         // the window-edge pair counted (member 1 vouched via the d=K anchor)
         assert_eq!(
             snaps_some[6].duty_log[&(A + 6)].vouched,
-            [addr(1), addr(2)].into_iter().collect::<std::collections::BTreeSet<_>>()
+            [addr(1), addr(2)]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
         );
         // economics: the vouch backlog pays member 2 on BOTH twins through
         // A+11, then dies on the None twin (frozen from A+12 on) while the
         // served column keeps it earning on the Some twin
         let b2 = |s: &StateV03| s.balances.get(&addr(2)).copied().unwrap_or(0);
-        assert_eq!(b2(&snaps_none[10]), b2(&snaps_some[10]), "the fire height pays both twins");
-        assert_eq!(b2(&snaps_none[11]), b2(&snaps_some[11]), "the backlog lasts one more height on both");
+        assert_eq!(
+            b2(&snaps_none[10]),
+            b2(&snaps_some[10]),
+            "the fire height pays both twins"
+        );
+        assert_eq!(
+            b2(&snaps_none[11]),
+            b2(&snaps_some[11]),
+            "the backlog lasts one more height on both"
+        );
         assert!(
             b2(&snaps_some[11]) > b2(&snaps_some[10]),
             "member 2 earns at H on the served column"
@@ -5989,8 +6742,19 @@ mod stake_gate_tests {
             for h in A..=H + 3 {
                 let pairs = vec![(addr(1), h - 1), (addr(9), h - 1)];
                 let served = vec![addr(1), addr(9)];
-                st.settle_stake_share(h, BUDGET, h32(1), &pairs, &served, Some(A), gate, None)
-                    .unwrap();
+                st.settle_stake_share(
+                    h,
+                    BUDGET,
+                    h32(1),
+                    &pairs,
+                    &served,
+                    &[],
+                    Some(A),
+                    gate,
+                    None,
+                    None,
+                )
+                .unwrap();
                 // the whole budget burns every height, on either gate
                 assert_eq!(st.burned, BUDGET * (h - A + 1), "h={h}");
                 assert!(st.balances.is_empty(), "h={h}");
@@ -6042,17 +6806,34 @@ mod stake_gate_tests {
             .map(|t| addr(*t))
             .filter(|a| !drawn.contains(a))
             .collect();
-        assert_eq!(skipped.len(), tags.len() - MAX_VOUCHES, "the draw skips the remainder");
+        assert_eq!(
+            skipped.len(),
+            tags.len() - MAX_VOUCHES,
+            "the draw skips the remainder"
+        );
 
         let build = |gate: Option<u64>| -> StateV03 {
-            let mut st = StateV03::default();
-            st.locked = locked.clone();
+            let mut st = StateV03 {
+                locked: locked.clone(),
+                ..StateV03::default()
+            };
             // vouch pairs for every drawn member; a service claim for ALL
             // 20 (the undrawn ones must filter out on both twins)
             let pairs: Vec<([u8; 33], u64)> = roster.iter().map(|a| (*a, A - 1)).collect();
             let served: Vec<[u8; 33]> = tags.iter().map(|t| addr(*t)).collect();
-            st.settle_stake_share(A, BUDGET, h32(1), &pairs, &served, Some(A), gate, None)
-                .unwrap();
+            st.settle_stake_share(
+                A,
+                BUDGET,
+                h32(1),
+                &pairs,
+                &served,
+                &[],
+                Some(A),
+                gate,
+                None,
+                None,
+            )
+            .unwrap();
             st
         };
         let none = build(None);
@@ -6096,20 +6877,42 @@ mod stake_gate_tests {
             let mut roots = Vec::new();
             let mut snaps = Vec::new();
             for h in A..=A + 14 {
-                let served: Vec<u8> = if h == FIRST_SERVED { vec![2, 9] } else { vec![] };
-                matrix_step(&mut st, h, &[1, 2], &served, false, gate, &mut roots, &mut snaps);
+                let served: Vec<u8> = if h == FIRST_SERVED {
+                    vec![2, 9]
+                } else {
+                    vec![]
+                };
+                matrix_step(
+                    &mut st,
+                    h,
+                    &[1, 2],
+                    &served,
+                    false,
+                    gate,
+                    &mut roots,
+                    &mut snaps,
+                );
             }
             (roots, snaps)
         };
         let (roots_none, snaps_none) = build(None);
-        assert_eq!(snaps_none, build(None).1, "None-gate replay is deterministic");
+        assert_eq!(
+            snaps_none,
+            build(None).1,
+            "None-gate replay is deterministic"
+        );
         let (roots_some, snaps_some) = build(Some(H));
-        assert_eq!(snaps_some, build(Some(H)).1, "Some(H)-gate replay is deterministic");
+        assert_eq!(
+            snaps_some,
+            build(Some(H)).1,
+            "Some(H)-gate replay is deterministic"
+        );
 
         let split_idx = (FIRST_SERVED - A) as usize;
         for i in 0..split_idx {
             assert_eq!(
-                roots_none[i], roots_some[i],
+                roots_none[i],
+                roots_some[i],
                 "h={}: a live gate with no service is still the shipped face",
                 A + i as u64
             );
@@ -6117,11 +6920,19 @@ mod stake_gate_tests {
         }
         assert_ne!(roots_none[split_idx], roots_some[split_idx]);
         let served_set: std::collections::BTreeSet<[u8; 33]> = [addr(2)].into_iter().collect();
-        assert_eq!(snaps_some[split_idx].duty_log[&FIRST_SERVED].served, served_set);
-        assert!(snaps_none[split_idx].duty_log[&FIRST_SERVED].served.is_empty());
+        assert_eq!(
+            snaps_some[split_idx].duty_log[&FIRST_SERVED].served,
+            served_set
+        );
+        assert!(snaps_none[split_idx].duty_log[&FIRST_SERVED]
+            .served
+            .is_empty());
         // the leaf flags moved, the economics did not: everyone vouches,
         // so both twins pay the identical split at the split height
-        assert_eq!(snaps_none[split_idx].balances, snaps_some[split_idx].balances);
+        assert_eq!(
+            snaps_none[split_idx].balances,
+            snaps_some[split_idx].balances
+        );
         assert_eq!(snaps_none[split_idx].burned, snaps_some[split_idx].burned);
     }
 
@@ -6153,7 +6964,11 @@ mod stake_gate_tests {
     fn participant_fixture() -> StateV03 {
         let mut st = StateV03::default();
         for t in 1..=18u8 {
-            let w = if t == 3 { STAKE_GATE_MIN_STAKE } else { heavy() };
+            let w = if t == 3 {
+                STAKE_GATE_MIN_STAKE
+            } else {
+                heavy()
+            };
             st.locked.insert(addr(t), w);
         }
         st
@@ -6179,7 +6994,7 @@ mod stake_gate_tests {
     ) -> std::collections::BTreeSet<[u8; 33]> {
         let eligible = locked
             .values()
-            .filter(|&&w| w >= STAKE_GATE_MIN_STAKE)
+            .filter(|&&w| w >= crate::v03::STAKE_GATE_MIN_STAKE)
             .count();
         crate::committee::select_committee(
             locked,
@@ -6209,8 +7024,19 @@ mod stake_gate_tests {
             .filter(|a| !silent.iter().any(|t| *a == &addr(*t)))
             .map(|a| (*a, h - 1))
             .collect();
-        st.settle_stake_share(h, BUDGET, prev, &pairs, &[], Some(A), None, participant)
-            .unwrap_or_else(|e| panic!("h={h} settle: {e}"));
+        st.settle_stake_share(
+            h,
+            BUDGET,
+            prev,
+            &pairs,
+            &[],
+            &[],
+            Some(A),
+            None,
+            participant,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("h={h} settle: {e}"));
         drawn
     }
 
@@ -6244,14 +7070,17 @@ mod stake_gate_tests {
     /// The compliance classes the predicate must produce for these
     /// faces: passing (d > 0, formula holds), failing (d > 0, formula
     /// fails) and grace (no window face at all — d == 0).
+    /// passing / failing / grace classes, in that order
+    type FaceClasses = (
+        std::collections::BTreeSet<[u8; 33]>,
+        std::collections::BTreeSet<[u8; 33]>,
+        std::collections::BTreeSet<[u8; 33]>,
+    );
+
     fn classify(
         faces: &std::collections::BTreeMap<[u8; 33], (u64, u64, u64)>,
         tags: &[u8],
-    ) -> (
-        std::collections::BTreeSet<[u8; 33]>,
-        std::collections::BTreeSet<[u8; 33]>,
-        std::collections::BTreeSet<[u8; 33]>,
-    ) {
+    ) -> FaceClasses {
         let num = crate::v03::STAKE_GATE_NUM;
         let den = crate::v03::STAKE_GATE_DEN_QUAL;
         let mut passing = std::collections::BTreeSet::new();
@@ -6301,8 +7130,7 @@ mod stake_gate_tests {
         assert!(crate::v03::stake_gate_participant_only_active_at(501));
         assert!(crate::v03::stake_gate_participant_only_active_at(u64::MAX));
         assert!(!crate::v03::stake_gate_participant_only_active_from(
-            None,
-            0
+            None, 0
         ));
         assert!(!crate::v03::stake_gate_participant_only_active_from(
             None,
@@ -6371,7 +7199,8 @@ mod stake_gate_tests {
         // may not move replay before it fires
         for i in 0..h_idx {
             assert_eq!(
-                none[i], some[i],
+                none[i],
+                some[i],
                 "h={}: below-gate twins must be byte-identical",
                 A + i as u64
             );
@@ -6528,15 +7357,13 @@ mod stake_gate_tests {
     /// Everyone else is drawn and vouched throughout.
     fn sweep_fixture() -> StateV03 {
         let mut st = participant_fixture();
-        let injected_drawn: std::collections::BTreeSet<[u8; 33]> = (1..=18u8)
-            .map(addr)
-            .filter(|a| *a != addr(3))
-            .collect();
+        let injected_drawn: std::collections::BTreeSet<[u8; 33]> =
+            (1..=18u8).map(addr).filter(|a| *a != addr(3)).collect();
         for hh in 91..=109u64 {
             let vouched: std::collections::BTreeSet<[u8; 33]> = injected_drawn
                 .iter()
                 .copied()
-                .filter(|a| *a != addr(7) || matches!(hh, 91 | 92 | 93))
+                .filter(|a| *a != addr(7) || matches!(hh, 91..=93))
                 .collect();
             st.duty_log.insert(
                 hh,
@@ -6592,8 +7419,7 @@ mod stake_gate_tests {
             );
             let base: u128 = passing.iter().map(|a| locked_of(*a) as u128).sum::<u128>()
                 + grace.iter().map(|a| locked_of(*a) as u128).sum::<u128>();
-            let want_g =
-                ((BUDGET as u128) * (locked_of(addr(3)) as u128) / base) as u64;
+            let want_g = ((BUDGET as u128) * (locked_of(addr(3)) as u128) / base) as u64;
             assert_eq!(
                 none[0].balances.get(&addr(3)),
                 Some(&want_g),
@@ -6623,11 +7449,13 @@ mod stake_gate_tests {
                 grace.contains(&addr(3)),
                 "the whole-window face at H is still d == 0 (fixture guard)"
             );
-            assert!(failing.contains(&addr(7)), "H: tag 7 still fails (fixture guard)");
-            let base_some: u128 =
-                passing.iter().map(|a| locked_of(*a) as u128).sum();
-            let base_none: u128 = base_some
-                + grace.iter().map(|a| locked_of(*a) as u128).sum::<u128>();
+            assert!(
+                failing.contains(&addr(7)),
+                "H: tag 7 still fails (fixture guard)"
+            );
+            let base_some: u128 = passing.iter().map(|a| locked_of(*a) as u128).sum();
+            let base_none: u128 =
+                base_some + grace.iter().map(|a| locked_of(*a) as u128).sum::<u128>();
             // Some twin: grace frozen at its H-1 balance; attendees take
             // the exact compliant-only shares; conservation exact
             assert_eq!(
@@ -6636,8 +7464,7 @@ mod stake_gate_tests {
                 "H: the d == 0 member is frozen on the Some twin"
             );
             for p in &passing {
-                let want =
-                    ((BUDGET as u128) * (locked_of(*p) as u128) / base_some) as u64;
+                let want = ((BUDGET as u128) * (locked_of(*p) as u128) / base_some) as u64;
                 let got = some[1].balances.get(p).copied().unwrap_or(0)
                     - some[0].balances.get(p).copied().unwrap_or(0);
                 assert_eq!(got, want, "H: exact Some-twin attendee share");
@@ -6652,8 +7479,7 @@ mod stake_gate_tests {
                 "H: exact Some-twin conservation"
             );
             // None twin: grace earns again over the wider base
-            let want_g_none =
-                ((BUDGET as u128) * (locked_of(addr(3)) as u128) / base_none) as u64;
+            let want_g_none = ((BUDGET as u128) * (locked_of(addr(3)) as u128) / base_none) as u64;
             assert_eq!(
                 none[1].balances.get(&addr(3)).copied().unwrap_or(0)
                     - none[0].balances.get(&addr(3)).copied().unwrap_or(0),
@@ -6723,9 +7549,11 @@ mod stake_gate_tests {
             h32(1),
             &pairs,
             &[],
+            &[],
             Some(A),
             None,
             Some(H),
+            None,
         )
         .unwrap();
         let grace: std::collections::BTreeSet<[u8; 33]> = (1..=18u8)
@@ -6746,9 +7574,11 @@ mod stake_gate_tests {
                 h32(1),
                 &pairs,
                 &[],
+                &[],
                 Some(A),
                 None,
                 Some(H),
+                None,
             )
             .unwrap();
         for a in &drawn {
@@ -6769,12 +7599,13 @@ mod stake_gate_tests {
             .sum();
         let paid: u64 = drawn
             .iter()
-            .map(|a| {
-                ((BUDGET as u128) * (single_height_fixture().locked[a] as u128) / base)
-                    as u64
-            })
+            .map(|a| ((BUDGET as u128) * (single_height_fixture().locked[a] as u128) / base) as u64)
             .sum();
-        assert_eq!(st.burned, BUDGET - paid, "burn = budget - paid (floor dust)");
+        assert_eq!(
+            st.burned,
+            BUDGET - paid,
+            "burn = budget - paid (floor dust)"
+        );
         assert_eq!(paid + st.burned, BUDGET, "exact conservation");
         // the None twin keeps the same member earning its slice of the
         // full base
@@ -6786,7 +7617,9 @@ mod stake_gate_tests {
                 h32(1),
                 &pairs,
                 &[],
+                &[],
                 Some(A),
+                None,
                 None,
                 None,
             )
@@ -6819,9 +7652,11 @@ mod stake_gate_tests {
             h32(1),
             &pairs,
             &[],
+            &[],
             Some(A),
             None,
             Some(H),
+            None,
         )
         .unwrap();
         let grace: Vec<[u8; 33]> = (1..=18u8)
@@ -6852,8 +7687,7 @@ mod stake_gate_tests {
         let mut paid = 0u64;
         for a in &drawn {
             let want =
-                ((BUDGET as u128) * (single_height_fixture().locked[a] as u128) / base)
-                    as u64;
+                ((BUDGET as u128) * (single_height_fixture().locked[a] as u128) / base) as u64;
             assert_eq!(
                 st.balances.get(a),
                 Some(&want),
@@ -6876,19 +7710,27 @@ mod stake_gate_tests {
         // nobody vouches at the fire height: drawn members fail
         // (d = 1, v = 0), undrawn members fail (d == 0, retired)
         let mut some = single_height_fixture();
-        some.settle_stake_share(H, BUDGET, h32(1), &[], &[], Some(A), None, Some(H))
-            .unwrap();
-        assert!(
-            some.balances.is_empty(),
-            "nobody is compliant at the fire"
-        );
+        some.settle_stake_share(
+            H,
+            BUDGET,
+            h32(1),
+            &[],
+            &[],
+            &[],
+            Some(A),
+            None,
+            Some(H),
+            None,
+        )
+        .unwrap();
+        assert!(some.balances.is_empty(), "nobody is compliant at the fire");
         assert_eq!(
             some.burned, BUDGET,
             "the whole budget burns: paid(0) + burned == budget"
         );
         // the None twin at the same height still pays its grace member
         let mut none = single_height_fixture();
-        none.settle_stake_share(H, BUDGET, h32(1), &[], &[], Some(A), None, None)
+        none.settle_stake_share(H, BUDGET, h32(1), &[], &[], &[], Some(A), None, None, None)
             .unwrap();
         let drawn_n = roster_with(&none.locked, h32(1), H);
         let grace_n: Vec<[u8; 33]> = (1..=18u8)
@@ -6909,12 +7751,23 @@ mod stake_gate_tests {
         let mut dust_some = StateV03::default();
         dust_some.locked.insert(addr(1), STAKE_GATE_MIN_STAKE / 2);
         dust_some
-            .settle_stake_share(H, BUDGET, h32(1), &[], &[], Some(A), None, Some(H))
+            .settle_stake_share(
+                H,
+                BUDGET,
+                h32(1),
+                &[],
+                &[],
+                &[],
+                Some(A),
+                None,
+                Some(H),
+                None,
+            )
             .unwrap();
         let mut dust_none = StateV03::default();
         dust_none.locked.insert(addr(1), STAKE_GATE_MIN_STAKE / 2);
         dust_none
-            .settle_stake_share(H, BUDGET, h32(1), &[], &[], Some(A), None, None)
+            .settle_stake_share(H, BUDGET, h32(1), &[], &[], &[], Some(A), None, None, None)
             .unwrap();
         assert_eq!(dust_some, dust_none, "an empty roster erases the gate");
         assert_eq!(dust_some.burned, BUDGET);
@@ -6939,11 +7792,22 @@ mod stake_gate_tests {
             .find(|a| !drawn.contains(a))
             .expect("exactly one undrawn member exists");
         let served = vec![target, g]; // the undrawn claim must filter out
-        // credit gate off (shipped): no service records, s == 0, the
-        // served-only member fails the formula, everything burns
+                                      // credit gate off (shipped): no service records, s == 0, the
+                                      // served-only member fails the formula, everything burns
         let mut off = single_height_fixture();
-        off.settle_stake_share(H, BUDGET, h32(1), &[], &served, Some(A), None, Some(H))
-            .unwrap();
+        off.settle_stake_share(
+            H,
+            BUDGET,
+            h32(1),
+            &[],
+            &served,
+            &[],
+            Some(A),
+            None,
+            Some(H),
+            None,
+        )
+        .unwrap();
         assert!(
             off.duty_log[&H].served.is_empty(),
             "below the credit gate no service records"
@@ -6954,11 +7818,24 @@ mod stake_gate_tests {
         // service (the undrawn claim drops) and s carries the member
         // through the formula: (0 + 1) * 4 >= 1 * 3
         let mut on = single_height_fixture();
-        on.settle_stake_share(H, BUDGET, h32(1), &[], &served, Some(A), Some(H), Some(H))
-            .unwrap();
+        on.settle_stake_share(
+            H,
+            BUDGET,
+            h32(1),
+            &[],
+            &served,
+            &[],
+            Some(A),
+            Some(H),
+            Some(H),
+            None,
+        )
+        .unwrap();
         assert_eq!(
             on.duty_log[&H].served,
-            [target].into_iter().collect::<std::collections::BTreeSet<_>>(),
+            [target]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>(),
             "service records roster-intersected"
         );
         assert_eq!(
@@ -7016,8 +7893,10 @@ mod stake_gate_tests {
                         h32(7),
                         &pairs,
                         &[],
+                        &[],
                         crate::v03::STAKE_GATE_ACTIVATION_HEIGHT,
                         crate::v03::STAKE_GATE_CREDIT_ACTIVATION_HEIGHT,
+                        None,
                         None,
                     )
                     .unwrap();
@@ -7032,6 +7911,7 @@ mod stake_gate_tests {
                             prev_hash: h32(7),
                             vouches: &pairs,
                             served: &[],
+                            seal_votes: &[],
                         },
                     )
                     .unwrap();
@@ -7054,18 +7934,1002 @@ mod stake_gate_tests {
             .map(addr)
             .filter(|a| !roster_with(&prod[0].locked, h32(7), 300).contains(a))
             .collect();
-        assert!(!grace.is_empty(), "fixture guard: an undrawn member exists at 300");
+        assert!(
+            !grace.is_empty(),
+            "fixture guard: an undrawn member exists at 300"
+        );
         for g in grace {
             assert!(
-                prod.last()
-                    .unwrap()
-                    .balances
-                    .get(&g)
-                    .copied()
-                    .unwrap_or(0)
-                    > 0,
+                prod.last().unwrap().balances.get(&g).copied().unwrap_or(0) > 0,
                 "grace keeps earning below the shipped gate"
             );
         }
+    }
+}
+
+/// The verify-committee face: the twin-replay pin, the by-work payment
+/// math, the validity filters, the transition quorum rule and the challenge
+/// slash machine — the consensus-critical set for the pin (owner
+/// parameter-locked ruling).
+#[cfg(test)]
+mod verify_committee_tests {
+    use super::*;
+    use crate::keys;
+    use crate::v03::{
+        addr_bytes_of_pk, coinbase_for, distinct_valid_seal_vote_keys, seal_challenge_falsified,
+        seal_vote_sign, seal_vote_valid_at, seal_vote_well_formed, verify_committee_active_at,
+        ChallengeFields, SealVoteV03, VERIFIER_MIN_LOCK, VERIFY_COMMITTEE_ACTIVATION_HEIGHT,
+        VERIFY_SEAL_QUORUM,
+    };
+
+    const PIN: u64 = 750;
+
+    fn vc_addr(tag: u8) -> [u8; 33] {
+        let mut a = [0u8; 33];
+        a[0] = 0x01;
+        a[1] = tag;
+        a
+    }
+
+    fn h32(tag: u8) -> [u8; 32] {
+        [tag; 32]
+    }
+
+    fn vc_hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    struct Actor {
+        sk: Vec<u8>,
+        pk: Vec<u8>,
+        addr: [u8; 33],
+    }
+
+    fn actor(tag: u8) -> Actor {
+        let (sk, pk) = keys::keypair_from_seed(&[tag; 32]);
+        let addr = addr_bytes_of_pk(&pk);
+        Actor { sk, pk, addr }
+    }
+
+    /// One honest ok=true verdict cast by `a` for height `h` over a fixed
+    /// per-actor unit identity.
+    fn vote(a: &Actor, h: u64) -> SealVoteV03 {
+        seal_vote_sign(
+            &a.sk,
+            &a.pk,
+            [a.addr[1]; 32],
+            a.addr[1] as u64,
+            h,
+            vc_addr(0x40),
+            true,
+            [1, 2, 3, 4],
+            [a.addr[1]; 32],
+            [a.addr[1]; 32],
+            [a.addr[1]; 32],
+            vec![],
+            3_000,
+        )
+        .expect("vote signs")
+    }
+
+    fn vc_state(actors: &[&Actor]) -> StateV03 {
+        let mut st = StateV03::default();
+        for a in actors {
+            st.locked.insert(a.addr, VERIFIER_MIN_LOCK);
+        }
+        st
+    }
+
+    fn duty(prev: [u8; 32], votes: &[SealVoteV03]) -> BlockDuty<'_> {
+        BlockDuty {
+            prev_hash: prev,
+            vouches: &[],
+            served: &[],
+            seal_votes: votes,
+        }
+    }
+
+    fn settle_direct(st: &mut StateV03, h: u64, budget: u64, votes: &[SealVoteV03]) {
+        st.settle_stake_share(
+            h,
+            budget,
+            h32(1),
+            &[],
+            &[],
+            votes,
+            Some(PIN),
+            Some(PIN),
+            Some(PIN),
+            Some(PIN),
+        )
+        .unwrap();
+    }
+
+    /// The below-pin face: a full-advance production replay through
+    /// advance_block_v03_duty — the production path threading the shipped
+    /// (Some(750)) VERIFY_COMMITTEE_ACTIVATION_HEIGHT — must land
+    /// byte-identical state at every height (300..=316 here, all below the
+    /// pin) against a replica driving the settlement core with the verify
+    /// face explicitly None. A future threading bug (a swapped or altered
+    /// constant at the production call site) splits the twins and fails
+    /// this pin.
+    #[test]
+    fn verify_committee_shipped_none_full_advance_replay_is_bit_identical() {
+        let twin_fixture = || {
+            let mut st = StateV03::default();
+            for t in 1..=18u8 {
+                // 18 members: the draw takes min(MAX_VOUCHES, 18) = 17, so
+                // at least one eligible member is undrawn at every height
+                // (pigeonhole). Tag 3 rides a minimal stake: it is the
+                // designated undrawn grace candidate (the stake-weighted
+                // draw takes it with negligible probability).
+                let w = if t == 3 {
+                    crate::v03::STAKE_GATE_MIN_STAKE
+                } else {
+                    1_000_000 * crate::v03::STAKE_GATE_MIN_STAKE
+                };
+                st.locked.insert(vc_addr(t), w);
+            }
+            st
+        };
+        let twin_roster = |st: &StateV03, prev: [u8; 32], h: u64| {
+            let eligible = st
+                .locked
+                .values()
+                .filter(|&&w| w >= crate::v03::STAKE_GATE_MIN_STAKE)
+                .count();
+            crate::committee::select_committee(
+                &st.locked,
+                &prev,
+                h,
+                crate::v03::stake_gate_roster_size(eligible),
+                crate::v03::STAKE_GATE_MIN_STAKE,
+            )
+            .expect("the draw resolves")
+            .into_iter()
+            .collect::<std::collections::BTreeSet<[u8; 33]>>()
+        };
+        let build = |replica: bool| -> Vec<StateV03> {
+            let mut st = twin_fixture();
+            let mut snaps = Vec::new();
+            for h in 300..=316u64 {
+                let silent: &[u8] = if h % 2 == 0 { &[2] } else { &[] };
+                let drawn = twin_roster(&st, h32(7), h);
+                let pairs: Vec<([u8; 33], u64)> = drawn
+                    .iter()
+                    .filter(|a| !silent.iter().any(|t| *a == &vc_addr(*t)))
+                    .map(|a| (*a, h - 1))
+                    .collect();
+                if replica {
+                    let (cb_miner, cb_stake) = coinbase_for(h);
+                    if cb_miner > 0 {
+                        st.escrow.entry(vc_addr(9)).or_default().push((h, cb_miner));
+                    }
+                    st.coinbase_miner_total = st
+                        .coinbase_miner_total
+                        .checked_add(cb_miner)
+                        .expect("replica miner total");
+                    st.coinbase_stake_total = st
+                        .coinbase_stake_total
+                        .checked_add(cb_stake)
+                        .expect("replica stake total");
+                    st.settle_stake_share(
+                        h,
+                        cb_stake,
+                        h32(7),
+                        &pairs,
+                        &[],
+                        &[],
+                        crate::v03::STAKE_GATE_ACTIVATION_HEIGHT,
+                        crate::v03::STAKE_GATE_CREDIT_ACTIVATION_HEIGHT,
+                        crate::v03::STAKE_GATE_PARTICIPANT_ONLY_HEIGHT,
+                        None,
+                    )
+                    .unwrap();
+                } else {
+                    st.advance_block_v03_duty(
+                        h,
+                        vc_addr(9),
+                        &[],
+                        0,
+                        &[],
+                        &BlockDuty {
+                            prev_hash: h32(7),
+                            vouches: &pairs,
+                            served: &[],
+                            seal_votes: &[],
+                        },
+                    )
+                    .unwrap();
+                }
+                snaps.push(st.clone());
+            }
+            snaps
+        };
+        let prod = build(false);
+        assert_eq!(prod, build(false), "the production replay is deterministic");
+        let rep = build(true);
+        assert_eq!(rep, build(true), "the replica replay is deterministic");
+        assert_eq!(
+            prod, rep,
+            "the shipped-None verify threading must equal the pre-pin core face at every height"
+        );
+        // the below-pin face is alive in the production replay: the
+        // whole-window undrawn member keeps earning its grace slice
+        let drawn_at_300 = twin_roster(&prod[0], h32(7), 300);
+        let grace: Vec<[u8; 33]> = (1..=18u8)
+            .map(vc_addr)
+            .filter(|a| !drawn_at_300.contains(a))
+            .collect();
+        assert!(!grace.is_empty(), "fixture guard: an undrawn member exists");
+        for g in grace {
+            assert!(
+                prod.last().unwrap().balances.get(&g).copied().unwrap_or(0) > 0,
+                "grace keeps earning below the shipped pin"
+            );
+        }
+    }
+
+    #[test]
+    fn two_valid_votes_split_fifty_fifty_floor_dust_burns() {
+        let a = actor(1);
+        let b = actor(2);
+        let mut st = vc_state(&[&a, &b]);
+        // settle at the pin: the pending map is empty (nothing recorded at
+        // the previous block), so the whole budget burns and the votes are
+        // only RECORDED as the new pending
+        let budget1 = 15_000_000_001u64; // odd: a floor dust atom exists
+        let votes = vec![vote(&a, PIN), vote(&b, PIN)];
+        settle_direct(&mut st, PIN, budget1, &votes);
+        assert!(
+            st.balances.is_empty(),
+            "settle-at-h+1: nothing paid at the vote's own height"
+        );
+        assert_eq!(st.burned, budget1, "empty pending burns whole");
+        assert_eq!(
+            st.pending_verifier_pay,
+            BTreeMap::from([(a.addr, 1), (b.addr, 1)])
+        );
+        // the duty machinery kept running through the verifier regime
+        let duty = &st.duty_log[&PIN];
+        assert!(!duty.drawn.is_empty(), "the draw still records duty");
+        // settle one height later: the recorded work is paid out of the NEW
+        // block's budget 50/50, the fresh votes replace the pending
+        let budget2 = 15_000_000_003u64;
+        let votes2 = vec![vote(&a, PIN + 1), vote(&b, PIN + 1)];
+        settle_direct(&mut st, PIN + 1, budget2, &votes2);
+        assert_eq!(st.balances[&a.addr], budget2 / 2, "work 1 of 2");
+        assert_eq!(st.balances[&b.addr], budget2 / 2, "work 1 of 2");
+        assert_eq!(st.burned, budget1 + (budget2 - 2 * (budget2 / 2)));
+        assert_eq!(
+            st.balances.values().sum::<u64>() + st.burned,
+            budget1 + budget2,
+            "paid + burned == budget, exact across both blocks"
+        );
+        assert_eq!(
+            st.pending_verifier_pay,
+            BTreeMap::from([(a.addr, 1), (b.addr, 1)])
+        );
+    }
+
+    #[test]
+    fn single_valid_voter_takes_whole_budget() {
+        let a = actor(1);
+        let mut st = vc_state(&[&a]);
+        let budget1 = 15_000_000_000u64;
+        let votes = vec![vote(&a, PIN)];
+        settle_direct(&mut st, PIN, budget1, &votes);
+        assert_eq!(
+            st.burned, budget1,
+            "record-only face at the vote's own height"
+        );
+        assert_eq!(st.pending_verifier_pay, BTreeMap::from([(a.addr, 1)]));
+        let budget2 = 15_000_000_000u64;
+        settle_direct(&mut st, PIN + 1, budget2, &[]);
+        assert_eq!(
+            st.balances[&a.addr], budget2,
+            "work 1 of 1 tiles the budget"
+        );
+        assert_eq!(st.burned, budget1, "nothing left to burn");
+    }
+
+    #[test]
+    fn zero_valid_votes_burn_whole_budget_but_duty_still_records() {
+        let a = actor(1);
+        let mut st = vc_state(&[&a]);
+        let budget = 15_000_000_000u64;
+        settle_direct(&mut st, PIN, budget, &[]);
+        assert!(st.balances.is_empty(), "nobody paid");
+        assert_eq!(st.burned, budget, "the whole budget burns");
+        assert!(st.pending_verifier_pay.is_empty(), "no work recorded");
+        let duty = &st.duty_log[&PIN];
+        assert!(!duty.drawn.is_empty(), "duty records even on the burn face");
+        // and the same through an all-invalid segment (wrong height votes):
+        // every later block burns too — nothing was ever recorded
+        let mut st2 = vc_state(&[&a]);
+        let votes = vec![vote(&a, PIN + 5)];
+        settle_direct(&mut st2, PIN, budget, &votes);
+        assert_eq!(st2.burned, budget, "votes for another height are not work");
+        assert!(st2.pending_verifier_pay.is_empty());
+        settle_direct(&mut st2, PIN + 1, budget, &[]);
+        assert_eq!(st2.burned, 2 * budget, "the empty pending keeps burning");
+    }
+
+    #[test]
+    fn voter_below_lock_floor_excluded_slice_concentrates_on_verifiers() {
+        let big = actor(1);
+        let small = actor(2);
+        let mut st = StateV03::default();
+        st.locked.insert(big.addr, VERIFIER_MIN_LOCK);
+        st.locked.insert(small.addr, VERIFIER_MIN_LOCK - 1);
+        let budget1 = 15_000_000_000u64;
+        let votes = vec![vote(&big, PIN), vote(&small, PIN)];
+        settle_direct(&mut st, PIN, budget1, &votes);
+        assert_eq!(
+            st.pending_verifier_pay,
+            BTreeMap::from([(big.addr, 1)]),
+            "the below-floor signer is filtered at write time"
+        );
+        let budget2 = 15_000_000_000u64;
+        settle_direct(&mut st, PIN + 1, budget2, &[]);
+        assert_eq!(
+            st.balances[&big.addr], budget2,
+            "the below-floor slice concentrates on the compliant verifier"
+        );
+        assert!(
+            !st.balances.contains_key(&small.addr),
+            "below floor: not paid"
+        );
+        assert_eq!(st.burned, budget1);
+        // only a below-floor voter: nothing is ever recorded, everything burns
+        let mut st2 = StateV03::default();
+        st2.locked.insert(small.addr, VERIFIER_MIN_LOCK - 1);
+        let votes2 = vec![vote(&small, PIN)];
+        settle_direct(&mut st2, PIN, budget2, &votes2);
+        assert!(st2.pending_verifier_pay.is_empty());
+        settle_direct(&mut st2, PIN + 1, budget2, &[]);
+        assert_eq!(
+            st2.burned,
+            2 * budget2,
+            "no vote clears the floor: burn all"
+        );
+    }
+
+    #[test]
+    fn vote_bound_to_another_height_is_not_work() {
+        let a = actor(1);
+        let mut st = vc_state(&[&a]);
+        let budget = 15_000_000_000u64;
+        let votes = vec![vote(&a, PIN + 1)];
+        assert!(!seal_vote_valid_at(&votes[0], PIN), "height binding bites");
+        settle_direct(&mut st, PIN, budget, &votes);
+        assert_eq!(st.burned, budget);
+        assert!(st.pending_verifier_pay.is_empty());
+        settle_direct(&mut st, PIN + 1, budget, &[]);
+        assert_eq!(st.burned, 2 * budget);
+    }
+
+    #[test]
+    fn bad_signature_and_v1_signature_are_fail_closed() {
+        let a = actor(1);
+        let mut st = vc_state(&[&a]);
+        let budget = 15_000_000_000u64;
+        // corrupted sig byte
+        let mut tampered = vote(&a, PIN);
+        let last = tampered.sig.len() - 1;
+        tampered.sig[last] ^= 0xff;
+        assert!(seal_vote_well_formed(&tampered).is_err(), "tamper kills");
+        settle_direct(&mut st, PIN, budget, &[tampered]);
+        assert_eq!(st.burned, budget, "a bad signature is not work");
+        assert!(st.pending_verifier_pay.is_empty());
+        settle_direct(&mut st, PIN + 1, budget, &[]);
+        assert_eq!(st.burned, 2 * budget);
+        // a v1-signed verdict (no duration): the v2 preimage never matches
+        let (sk, pk) = keys::keypair_from_seed(&[9; 32]);
+        let f = keys::VrSignFields {
+            seed: &[9; 32],
+            nonce: 9,
+            height: PIN,
+            miner: &vc_addr(0x40),
+            ok: true,
+            toks: &[1, 2, 3, 4],
+            logits_digest_hex: &vc_hex(&[0x11; 32]),
+            pow_digest_hex: &vc_hex(&[0x22; 32]),
+            prompt_sha_hex: &vc_hex(&[0x33; 32]),
+            extra: &[],
+        };
+        let v1_sig = keys::vr_sig_sign(&sk, &f).unwrap();
+        let mut v1_vote = vote(&actor(9), PIN);
+        v1_vote.pk = pk.clone();
+        v1_vote.sig = v1_sig;
+        assert!(
+            seal_vote_well_formed(&v1_vote).is_err(),
+            "v1 bytes never verify under the v2 preimage"
+        );
+    }
+
+    /// THE PIN-BOUNDARY PIN (settle-at-h+1): the 700 block's own settlement
+    /// face is the empty-pending burn (nothing was recorded before the
+    /// pin), and the 700 votes are paid by the 701 settlement out of the
+    /// 701 budget — one block late, exactly once.
+    #[test]
+    fn verifier_pending_pays_one_block_late_at_the_pin() {
+        let a = actor(1);
+        let b = actor(2);
+        let mut st = vc_state(&[&a, &b]);
+        let budget700 = 15_000_000_001u64;
+        let budget701 = 15_000_000_003u64;
+        let votes700 = vec![vote(&a, PIN), vote(&b, PIN)];
+        settle_direct(&mut st, PIN, budget700, &votes700);
+        assert_eq!(
+            st.burned, budget700,
+            "700 settles an empty pending: burn whole"
+        );
+        assert_eq!(
+            st.pending_verifier_pay,
+            BTreeMap::from([(a.addr, 1), (b.addr, 1)])
+        );
+        let votes701 = vec![vote(&a, PIN + 1), vote(&b, PIN + 1)];
+        settle_direct(&mut st, PIN + 1, budget701, &votes701);
+        assert_eq!(
+            st.balances[&a.addr],
+            budget701 / 2,
+            "the 700 votes pay out of the 701 budget"
+        );
+        assert_eq!(st.balances[&b.addr], budget701 / 2);
+        assert_eq!(
+            st.burned,
+            budget700 + (budget701 - 2 * (budget701 / 2)),
+            "both floor dust atoms burn, nothing else"
+        );
+        assert_eq!(
+            st.pending_verifier_pay,
+            BTreeMap::from([(a.addr, 1), (b.addr, 1)]),
+            "the 701 votes replaced the map"
+        );
+    }
+
+    #[test]
+    fn quorum_rule_in_transition() {
+        let a = actor(1);
+        let b = actor(2);
+        let mut st = vc_state(&[&a, &b]);
+        // below the pin the rule is absent: an empty face advances
+        st.advance_block_v03_duty(699, vc_addr(9), &[], 0, &[], &duty(h32(1), &[]))
+            .expect("below pin: no quorum rule");
+        // at the pin: empty face refuses
+        let e = st
+            .advance_block_v03_duty(PIN, vc_addr(9), &[], 0, &[], &duty(h32(1), &[]))
+            .unwrap_err();
+        assert!(e.contains("quorum"), "typed refusal: {e}");
+        // a single vote refuses
+        let one = vec![vote(&a, PIN)];
+        let e = st
+            .advance_block_v03_duty(PIN, vc_addr(9), &[], 0, &[], &duty(h32(1), &one))
+            .unwrap_err();
+        assert!(e.contains("quorum"), "typed refusal: {e}");
+        // two votes from ONE key refuse (the rule counts distinct keys)
+        let same = vec![vote(&a, PIN), vote(&a, PIN)];
+        assert_eq!(distinct_valid_seal_vote_keys(&same, PIN), 1);
+        let e = st
+            .advance_block_v03_duty(PIN, vc_addr(9), &[], 0, &[], &duty(h32(1), &same))
+            .unwrap_err();
+        assert!(e.contains("quorum"), "typed refusal: {e}");
+        // two distinct keys pass — the 700 settlement itself pays the
+        // (empty) pending and only RECORDS the work; the payment lands one
+        // block later
+        let two = vec![vote(&a, PIN), vote(&b, PIN)];
+        st.advance_block_v03_duty(PIN, vc_addr(9), &[], 0, &[], &duty(h32(1), &two))
+            .expect("quorum met");
+        assert!(st.balances.is_empty(), "settle-at-h+1: not paid at 700");
+        assert_eq!(
+            st.pending_verifier_pay,
+            BTreeMap::from([(a.addr, 1), (b.addr, 1)])
+        );
+        let budget701 = coinbase_for(PIN + 1).1;
+        let two_701 = vec![vote(&a, PIN + 1), vote(&b, PIN + 1)];
+        st.advance_block_v03_duty(PIN + 1, vc_addr(9), &[], 0, &[], &duty(h32(1), &two_701))
+            .expect("701 quorum met");
+        assert_eq!(
+            st.balances[&a.addr],
+            budget701 / 2,
+            "the 700 votes pay at 701"
+        );
+        assert_eq!(st.balances[&b.addr], budget701 / 2);
+    }
+
+    /// The full challenge machine through the production advance: the two
+    /// witnesses both carry this block's quorum votes AND the height-690
+    /// witness votes inside the challenge payload; the equivocating victim
+    /// loses 10% of holdings, the challenger earns 10% of the slash, the
+    /// remainder burns, and the conviction is recorded. The block's own
+    /// settlement only RECORDS the witnesses' work (settle-at-h+1).
+    #[test]
+    fn challenge_slashes_falsified_signer_and_rewards_challenger() {
+        let victim = actor(0x0B);
+        let w1 = actor(0x15);
+        let w2 = actor(0x16);
+        let challenger = actor(0x1E);
+        let mut st = StateV03::default();
+        for a in [&victim, &w1, &w2] {
+            st.locked.insert(a.addr, VERIFIER_MIN_LOCK);
+        }
+        st.balances.insert(victim.addr, 500);
+        st.balances.insert(challenger.addr, 0);
+
+        // the disputed unit at height 690: honest result (L, P) vs a lying
+        // rejection from the SAME key
+        const DISPUTED: u64 = 690;
+        let honest = seal_vote_sign(
+            &victim.sk,
+            &victim.pk,
+            [0xAB; 32],
+            77,
+            DISPUTED,
+            vc_addr(0x33),
+            true,
+            [1, 2, 3, 4],
+            [0x0D; 32],
+            [0x0E; 32],
+            [0x0C; 32],
+            vec![],
+            4_000,
+        )
+        .unwrap();
+        let lie = seal_vote_sign(
+            &victim.sk,
+            &victim.pk,
+            [0xAB; 32],
+            77,
+            DISPUTED,
+            vc_addr(0x33),
+            false,
+            [0, 0, 0, 0],
+            [0; 32],
+            [0; 32],
+            [0; 32],
+            vec![],
+            4_100,
+        )
+        .unwrap();
+        let witness_on = |a: &Actor| {
+            seal_vote_sign(
+                &a.sk,
+                &a.pk,
+                [0xAB; 32],
+                77,
+                DISPUTED,
+                vc_addr(0x33),
+                true,
+                [1, 2, 3, 4],
+                [0x0D; 32],
+                [0x0E; 32],
+                [0x0C; 32],
+                vec![],
+                5_000,
+            )
+            .unwrap()
+        };
+        let tx = crate::v03::TxV03 {
+            htlc: None,
+            challenge: Some(ChallengeFields {
+                verdict_a: honest,
+                verdict_b: lie,
+                witnesses: vec![witness_on(&w1), witness_on(&w2)],
+            }),
+            kind: crate::v03::TX_KIND_CHALLENGE,
+            from: challenger.addr,
+            nonce: 0,
+            fee: 0,
+            to: [0u8; 33],
+            amount: 0,
+            ops: vec![],
+            gov: None,
+            first_pk: Some(challenger.pk.clone()),
+            sig: Vec::new(),
+        };
+        // this block's own quorum: the witnesses' height-700 votes
+        let block_votes = vec![vote(&w1, PIN), vote(&w2, PIN)];
+        st.advance_block_v03_duty(
+            PIN,
+            vc_addr(0x44),
+            &[tx],
+            0,
+            &[],
+            &duty(h32(1), &block_votes),
+        )
+        .expect("challenge block applies");
+        // slash = 10% of TOTAL holdings (the gov-challenge template):
+        // locked 10 VIDI + balance 500 = 10,000,000,500; slash =
+        // 1,000,000,050; challenger reward = 100,000,005; remainder burns.
+        // The seizure takes locked first and the whole slash fits inside
+        // the locked 10 VIDI, so the balance keeps its 500 untouched.
+        assert_eq!(st.locked[&victim.addr], 9_000_000_000 - 50);
+        assert_eq!(st.balances[&victim.addr], 500);
+        assert_eq!(st.balances[&challenger.addr], 100_000_005);
+        // settle-at-h+1: the block's own settlement only RECORDS the two
+        // witnesses' work (their payment lands at 701)
+        assert_eq!(
+            st.pending_verifier_pay,
+            BTreeMap::from([(w1.addr, 1), (w2.addr, 1)])
+        );
+        assert_eq!(st.balances.get(&w1.addr), None);
+        assert_eq!(st.balances.get(&w2.addr), None);
+        // burn = the slash remainder (900,000,045) + the 700 settlement's
+        // own face: the pending map was empty before the pin, so the whole
+        // stake budget burns at the vote's own height (settle-at-h+1)
+        assert_eq!(st.burned, 900_000_045 + coinbase_for(PIN).1);
+        assert_eq!(
+            st.slashed_vote[&(victim.addr, [0x0E; 32])],
+            1_000_000_050,
+            "the conviction is recorded under (signer, agreed pow digest)"
+        );
+        st.escrow_conservation_v03()
+            .expect("escrow conservation holds");
+        st.htlc_conservation_v03().expect("htlc conservation holds");
+    }
+
+    #[test]
+    fn challenge_idempotent_second_is_refused() {
+        let victim = actor(0x0B);
+        let w1 = actor(0x15);
+        let w2 = actor(0x16);
+        let challenger = actor(0x1E);
+        let mut st = StateV03::default();
+        for a in [&victim, &w1, &w2] {
+            st.locked.insert(a.addr, VERIFIER_MIN_LOCK);
+        }
+        let mk_tx = |nonce: u64| crate::v03::TxV03 {
+            htlc: None,
+            challenge: Some(ChallengeFields {
+                verdict_a: seal_vote_sign(
+                    &victim.sk,
+                    &victim.pk,
+                    [0xAB; 32],
+                    77,
+                    690,
+                    vc_addr(0x33),
+                    true,
+                    [1, 2, 3, 4],
+                    [0x0D; 32],
+                    [0x0E; 32],
+                    [0x0C; 32],
+                    vec![],
+                    4_000,
+                )
+                .unwrap(),
+                verdict_b: seal_vote_sign(
+                    &victim.sk,
+                    &victim.pk,
+                    [0xAB; 32],
+                    77,
+                    690,
+                    vc_addr(0x33),
+                    false,
+                    [0, 0, 0, 0],
+                    [0; 32],
+                    [0; 32],
+                    [0; 32],
+                    vec![],
+                    4_100,
+                )
+                .unwrap(),
+                witnesses: vec![
+                    seal_vote_sign(
+                        &w1.sk,
+                        &w1.pk,
+                        [0xAB; 32],
+                        77,
+                        690,
+                        vc_addr(0x33),
+                        true,
+                        [1, 2, 3, 4],
+                        [0x0D; 32],
+                        [0x0E; 32],
+                        [0x0C; 32],
+                        vec![],
+                        5_000,
+                    )
+                    .unwrap(),
+                    seal_vote_sign(
+                        &w2.sk,
+                        &w2.pk,
+                        [0xAB; 32],
+                        77,
+                        690,
+                        vc_addr(0x33),
+                        true,
+                        [1, 2, 3, 4],
+                        [0x0D; 32],
+                        [0x0E; 32],
+                        [0x0C; 32],
+                        vec![],
+                        5_100,
+                    )
+                    .unwrap(),
+                ],
+            }),
+            kind: crate::v03::TX_KIND_CHALLENGE,
+            from: challenger.addr,
+            nonce,
+            fee: 0,
+            to: [0u8; 33],
+            amount: 0,
+            ops: vec![],
+            gov: None,
+            first_pk: Some(challenger.pk.clone()),
+            sig: Vec::new(),
+        };
+        let block_votes = vec![vote(&w1, PIN), vote(&w2, PIN)];
+        st.advance_block_v03_duty(
+            PIN,
+            vc_addr(0x44),
+            &[mk_tx(0)],
+            0,
+            &[],
+            &duty(h32(1), &block_votes),
+        )
+        .expect("first challenge applies");
+        assert_eq!(st.slashed_vote.len(), 1);
+        // the same (signer, pow) again: refused, state unchanged
+        let mut st2 = st.clone();
+        let block_votes_2 = vec![vote(&w1, PIN + 1), vote(&w2, PIN + 1)];
+        let e = st2
+            .advance_block_v03_duty(
+                PIN + 1,
+                vc_addr(0x44),
+                &[mk_tx(1)],
+                0,
+                &[],
+                &duty(h32(1), &block_votes_2),
+            )
+            .unwrap_err();
+        assert!(e.contains("duplicate"), "typed refusal: {e}");
+        assert_eq!(
+            st2.slashed_vote.len(),
+            1,
+            "the failed block changed nothing"
+        );
+    }
+
+    #[test]
+    fn challenge_below_pin_is_fail_closed() {
+        let victim = actor(0x0B);
+        let w1 = actor(0x15);
+        let w2 = actor(0x16);
+        let challenger = actor(0x1E);
+        let mut st = StateV03::default();
+        st.locked.insert(victim.addr, VERIFIER_MIN_LOCK);
+        let tx = crate::v03::TxV03 {
+            htlc: None,
+            challenge: Some(ChallengeFields {
+                verdict_a: vote(&victim, 690),
+                verdict_b: vote(&w1, 690),
+                witnesses: vec![vote(&w1, 690), vote(&w2, 690)],
+            }),
+            kind: crate::v03::TX_KIND_CHALLENGE,
+            from: challenger.addr,
+            nonce: 0,
+            fee: 0,
+            to: [0u8; 33],
+            amount: 0,
+            ops: vec![],
+            gov: None,
+            first_pk: Some(challenger.pk.clone()),
+            sig: Vec::new(),
+        };
+        let e = st
+            .advance_block_v03_duty(699, vc_addr(0x44), &[tx], 0, &[], &duty(h32(1), &[]))
+            .unwrap_err();
+        assert!(e.contains("fail-closed"), "typed refusal: {e}");
+        assert!(st.slashed_vote.is_empty());
+        assert!(st.pending_verifier_pay.is_empty());
+    }
+
+    #[test]
+    fn challenge_pure_evidence_rejections() {
+        let signer = actor(0x0B);
+        let w1 = actor(0x15);
+        let w2 = actor(0x16);
+        let unit = |a: &Actor, ok: bool, l: [u8; 32], p: [u8; 32]| {
+            seal_vote_sign(
+                &a.sk,
+                &a.pk,
+                [0xAB; 32],
+                77,
+                690,
+                vc_addr(0x33),
+                ok,
+                [1, 2, 3, 4],
+                l,
+                p,
+                [0x0C; 32],
+                vec![],
+                4_000,
+            )
+            .unwrap()
+        };
+        let honest = unit(&signer, true, [0x0D; 32], [0x0E; 32]);
+        // (1) different keys in the pair
+        let other_key = unit(&w1, false, [0; 32], [0; 32]);
+        let e = seal_challenge_falsified(
+            &honest,
+            &other_key,
+            &[
+                unit(&w1, true, [0x0D; 32], [0x0E; 32]),
+                unit(&w2, true, [0x0D; 32], [0x0E; 32]),
+            ],
+        )
+        .unwrap_err();
+        assert!(e.contains("one signer"), "{e}");
+        // (2) not a conflict (two identical honest faces)
+        let twin = unit(&signer, true, [0x0D; 32], [0x0E; 32]);
+        let e = seal_challenge_falsified(
+            &honest,
+            &twin,
+            &[
+                unit(&w1, true, [0x0D; 32], [0x0E; 32]),
+                unit(&w2, true, [0x0D; 32], [0x0E; 32]),
+            ],
+        )
+        .unwrap_err();
+        assert!(e.contains("does not conflict"), "{e}");
+        // (3) only one witness
+        let lie = unit(&signer, false, [0; 32], [0; 32]);
+        let e = seal_challenge_falsified(&honest, &lie, &[unit(&w1, true, [0x0D; 32], [0x0E; 32])])
+            .unwrap_err();
+        assert!(e.contains("witnesses"), "{e}");
+        // (4) witness split 1-1: no majority
+        let e = seal_challenge_falsified(
+            &honest,
+            &lie,
+            &[
+                unit(&w1, true, [0x0D; 32], [0x0E; 32]),
+                unit(&w2, false, [0; 32], [0; 32]),
+            ],
+        )
+        .unwrap_err();
+        assert!(e.contains("majority not met"), "{e}");
+        // (5) a witness agreeing with NEITHER side poisons the challenge
+        let stray = unit(&w2, true, [0xF0; 32], [0xF1; 32]);
+        let e = seal_challenge_falsified(
+            &honest,
+            &lie,
+            &[unit(&w1, true, [0x0D; 32], [0x0E; 32]), stray],
+        )
+        .unwrap_err();
+        assert!(e.contains("neither side"), "{e}");
+        // (6) witness key equals the challenged signer
+        let e = seal_challenge_falsified(
+            &honest,
+            &lie,
+            &[
+                unit(&signer, true, [0x0D; 32], [0x0E; 32]),
+                unit(&w2, true, [0x0D; 32], [0x0E; 32]),
+            ],
+        )
+        .unwrap_err();
+        assert!(e.contains("equals the challenged signer"), "{e}");
+        // (7) the honest majority convicts: agreed pow digest returned
+        let (addr, pow) = seal_challenge_falsified(
+            &honest,
+            &lie,
+            &[
+                unit(&w1, true, [0x0D; 32], [0x0E; 32]),
+                unit(&w2, true, [0x0D; 32], [0x0E; 32]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(addr, signer.addr);
+        assert_eq!(pow, [0x0E; 32]);
+        // (8) a rejection-affirming majority convicts too and names the
+        //     claimed face's pow digest for the idempotency key
+        let claimed = unit(&signer, true, [0x0D; 32], [0x0E; 32]);
+        let honest_reject = unit(&signer, false, [0; 32], [0; 32]);
+        let (addr, pow) = seal_challenge_falsified(
+            &claimed,
+            &honest_reject,
+            &[
+                unit(&w1, false, [0; 32], [0; 32]),
+                unit(&w2, false, [0; 32], [0; 32]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(addr, signer.addr);
+        assert_eq!(pow, [0x0E; 32], "the claimed face's pow names the unit");
+    }
+
+    #[test]
+    fn shipped_constant_and_seam_agree() {
+        assert_eq!(VERIFY_COMMITTEE_ACTIVATION_HEIGHT, Some(PIN));
+        assert!(!crate::v03::verify_committee_active_from(None, PIN));
+        assert!(!crate::v03::verify_committee_active_from(
+            Some(PIN + 1),
+            PIN
+        ));
+        assert!(crate::v03::verify_committee_active_from(Some(PIN), PIN));
+        assert_eq!(VERIFY_SEAL_QUORUM, 2);
+        assert!(!verify_committee_active_at(PIN - 1));
+        assert!(verify_committee_active_at(PIN));
+    }
+
+    #[test]
+    fn same_signer_duplicate_votes_dedup_to_one_work() {
+        let a = actor(1);
+        let b = actor(2);
+        let mut st = vc_state(&[&a, &b]);
+        let budget = 15_000_000_001u64;
+        // the segment cap worth of IDENTICAL valid votes from one key plus
+        // one honest vote from another: the duplicates collapse to work 1
+        // (anti vote-stuffing pin)
+        let v = vote(&a, PIN);
+        let mut votes = vec![v; crate::v03::MAX_SEAL_VOTES - 1];
+        votes.push(vote(&b, PIN));
+        assert_eq!(votes.len(), crate::v03::MAX_SEAL_VOTES);
+        settle_direct(&mut st, PIN, budget, &votes);
+        assert_eq!(
+            st.pending_verifier_pay,
+            BTreeMap::from([(a.addr, 1), (b.addr, 1)]),
+            "8 identical votes collapse to work 1"
+        );
+        let budget2 = 15_000_000_003u64;
+        settle_direct(&mut st, PIN + 1, budget2, &[]);
+        assert_eq!(st.balances[&a.addr], budget2 / 2);
+        assert_eq!(st.balances[&b.addr], budget2 / 2);
+        assert_eq!(st.burned, budget + (budget2 - 2 * (budget2 / 2)));
+    }
+
+    #[test]
+    fn forged_identity_votes_do_not_stuff_work() {
+        let a = actor(1);
+        let b = actor(2);
+        let mut st = vc_state(&[&a, &b]);
+        let budget = 15_000_000_001u64;
+        // THE FORGED-IDENTITY VECTOR (observer ruling #2): eight SELF-SIGNED
+        // ok=true votes over eight invented identities — each one
+        // well-formed, valid_at-passing for the settled height and mutually
+        // non-conflicting, so no challenge can ever fire on them. The
+        // per-signer cap collapses them to work 1 and the pending still
+        // reads {a:1, b:1} — the budget splits 50/50 with the honest voter.
+        let forged: Vec<SealVoteV03> = (0u8..8)
+            .map(|i| {
+                seal_vote_sign(
+                    &a.sk,
+                    &a.pk,
+                    [0xF0 + i; 32],
+                    1_000 + i as u64,
+                    PIN,
+                    vc_addr(0x40),
+                    true,
+                    [1, 2, 3, 4],
+                    [0xE0 + i; 32],
+                    [0xD0 + i; 32],
+                    [0xC0 + i; 32],
+                    vec![],
+                    3_000 + i as u64,
+                )
+                .expect("forged vote signs")
+            })
+            .collect();
+        assert_eq!(forged.len(), 8);
+        for v in &forged {
+            assert!(
+                seal_vote_valid_at(v, PIN),
+                "fixture guard: forged votes are valid_at-clean"
+            );
+        }
+        let mut votes = forged;
+        votes.push(vote(&b, PIN));
+        settle_direct(&mut st, PIN, budget, &votes);
+        assert_eq!(
+            st.pending_verifier_pay,
+            BTreeMap::from([(a.addr, 1), (b.addr, 1)]),
+            "eight invented identities still count as work 1"
+        );
+        let budget2 = 15_000_000_003u64;
+        settle_direct(&mut st, PIN + 1, budget2, &[]);
+        assert_eq!(st.balances[&a.addr], budget2 / 2);
+        assert_eq!(st.balances[&b.addr], budget2 / 2);
+        assert_eq!(st.burned, budget + (budget2 - 2 * (budget2 / 2)));
     }
 }

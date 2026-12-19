@@ -335,6 +335,15 @@ pub struct NodeMetrics {
     /// was unreachable while the quorum was short — the loud degraded mode.
     /// A non-zero reading means no independent vote could arrive.
     verify_liveness_degraded_total: u64,
+    /// Dynamic verify registry (pin-era selection): registered legs on
+    /// file (gauge — replace on every change).
+    verify_registry_size: u64,
+    /// Queue legs promoted into the active slate during the pinned
+    /// committee walk (timeout drops and fast-fail refills).
+    verify_promotions_total: u64,
+    /// Slate legs dropped for producing no verdict inside the promote
+    /// window (TN_VERIFY_PROMOTE_SECS).
+    verify_promote_timeouts_total: u64,
     /// sha256(sig)[:16] of the most recent received receipt, for
     /// the status face. None until the first receipt.
     verify_receipt_last_digest: Option<String>,
@@ -373,6 +382,9 @@ impl NodeMetrics {
             verify_receipt_received_total: 0,
             verify_receipt_missing_total: 0,
             verify_liveness_degraded_total: 0,
+            verify_registry_size: 0,
+            verify_promotions_total: 0,
+            verify_promote_timeouts_total: 0,
             verify_receipt_last_digest: None,
             verify: VerifyHistogram::new(),
             peer_count: 0,
@@ -469,6 +481,34 @@ impl NodeMetrics {
 
     pub fn verify_liveness_degraded_total(&self) -> u64 {
         self.verify_liveness_degraded_total
+    }
+
+    /// Current registered verify-leg count (gauge — replace on every
+    /// registry change).
+    pub fn set_verify_registry_size(&mut self, n: u64) {
+        self.verify_registry_size = n;
+    }
+
+    pub fn verify_registry_size(&self) -> u64 {
+        self.verify_registry_size
+    }
+
+    /// One queue leg promoted into the active slate.
+    pub fn verify_promotion(&mut self) {
+        bump(&mut self.verify_promotions_total);
+    }
+
+    /// One slate leg dropped for no verdict inside the promote window.
+    pub fn verify_promote_timeout(&mut self) {
+        bump(&mut self.verify_promote_timeouts_total);
+    }
+
+    pub fn verify_promotions_total(&self) -> u64 {
+        self.verify_promotions_total
+    }
+
+    pub fn verify_promote_timeouts_total(&self) -> u64 {
+        self.verify_promote_timeouts_total
     }
 
     // -- counters: reads ----------------------------------------------------
@@ -656,6 +696,10 @@ impl NodeMetrics {
                 "nominee_malformed_total": self.verify_nominee_malformed_total,
                 // Loud degraded mode — all configured verifiers dead.
                 "liveness_degraded_total": self.verify_liveness_degraded_total,
+                // Dynamic-registry selection (additive, pin-era face).
+                "registry_size": self.verify_registry_size,
+                "promotions_total": self.verify_promotions_total,
+                "promote_timeouts_total": self.verify_promote_timeouts_total,
             },
             // Recompute-receipt coverage. Additive, always present
             // (zero/None rendered, never omitted). Pure observation.

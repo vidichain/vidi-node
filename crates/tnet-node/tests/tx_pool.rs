@@ -333,6 +333,7 @@ fn tx_pool_rpc_submit_gossip_relay_and_dedupe() {
         gov: None,
         first_pk: Some(pk.clone()),
         sig: Vec::new(),
+        challenge: None,
     };
     tx1.fee = common::fee_for(tnet_core::v03::FEE_BASE_INITIAL, &tx1);
     signed_tx(&sk, &pk, &mut tx1);
@@ -348,6 +349,7 @@ fn tx_pool_rpc_submit_gossip_relay_and_dedupe() {
         gov: None,
         first_pk: None,
         sig: Vec::new(),
+        challenge: None,
     };
     tx2.fee = common::fee_for(tnet_core::v03::FEE_BASE_INITIAL, &tx2);
     signed_tx(&sk, &pk, &mut tx2);
@@ -555,6 +557,7 @@ fn duplicate_submit_sequence_never_mutates_the_pool() {
             gov: None,
             first_pk: Some(pk.clone()),
             sig: Vec::new(),
+            challenge: None,
         };
         // stamp the admission floor's exact charge (fresh node
         // -> the h=1 intake face) BEFORE signing — the fee is preimage input

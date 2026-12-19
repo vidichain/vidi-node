@@ -222,6 +222,7 @@ fn build_bv_fixture() -> BvFixture {
     for h in 1..=149u64 {
         st.advance_block_v03(h, miner, &[], 0, &[]).expect("fixture advance");
         let body = BodyV03 { service_vouches: vec![],
+            seal_votes: vec![],
             txs: vec![],
             seals: vec![],
             vouches: vec![],
@@ -281,6 +282,7 @@ fn build_bv_fixture() -> BvFixture {
         .map(|j| {
             let mut t = TxV03 {
                 htlc: None,
+                challenge: None,
                 kind: TX_KIND_SEND,
                 from: sender,
                 nonce: j,
@@ -331,6 +333,7 @@ fn build_bv_fixture() -> BvFixture {
     let sroot = state_root_v03(&proj);
 
     let body = BodyV03 { service_vouches: vec![],
+        seal_votes: vec![],
         txs,
         seals: vec![seal],
         vouches: vec![],
@@ -530,6 +533,7 @@ fn build_sync_fixture(n: u64) -> SyncFixture {
         let txs: Vec<TxV03> = (0..4u64)
             .map(|j| TxV03 {
                 htlc: None,
+                challenge: None,
                 kind: TX_KIND_SEND,
                 from: sender,
                 nonce: (h - 1) * 4 + j,
@@ -551,6 +555,7 @@ fn build_sync_fixture(n: u64) -> SyncFixture {
             None
         };
         let body = BodyV03 { service_vouches: vec![],
+            seal_votes: vec![],
             txs,
             seals: vec![],
             vouches: vec![],
@@ -765,6 +770,7 @@ fn sc_sig_verify_32() -> Stats {
         }
         let mut t = TxV03 {
             htlc: None,
+            challenge: None,
             kind: TX_KIND_SEND,
             from,
             nonce: 0,

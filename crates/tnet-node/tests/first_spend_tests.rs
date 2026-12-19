@@ -75,6 +75,7 @@ fn signed_send(k: &TestKey, nonce: u64, to: [u8; 33], amount: u64, first_pk: Opt
         gov: None,
         first_pk,
         sig: Vec::new(),
+        challenge: None,
     };
     let msg = tx_sign_msg(&t).expect("tx sign msg");
     t.sig = keys::sign(&k.sk, &msg).expect("sign");
@@ -203,6 +204,7 @@ fn mismatched_first_pk_registers_nothing() {
         gov: None,
         first_pk: Some(owner.pk.clone()),
         sig: Vec::new(),
+        challenge: None,
     };
     let msg = tx_sign_msg(&t).expect("tx sign msg");
     t.sig = keys::sign(&owner.sk, &msg).expect("sign by the pk owner");

@@ -23,7 +23,6 @@ mod common;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -183,6 +182,7 @@ fn mine_with_seals(
             txs: vec![],
             seals,
             vouches: vec![],
+            seal_votes: vec![],
         },
     )
     .expect("assemble");
@@ -324,6 +324,7 @@ fn cross_block_double_seal_is_logged_counted_and_restart_consistent() {
                 txs: vec![],
                 seals: vec![conflicting],
                 vouches: vec![],
+                seal_votes: vec![],
             },
         )
         .expect("assemble the double-seal block");

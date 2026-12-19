@@ -234,6 +234,7 @@ fn assemble_from_template(tpl: &Value, ts: u64) -> String {
             txs: vec![],
             seals: vec![],
             vouches: vec![],
+            seal_votes: vec![],
         },
     )
     .unwrap_or_else(|e| panic!("assemble template block h{height}: {e}"));
@@ -266,6 +267,7 @@ fn genesis_anchor_hex() -> String {
             txs: vec![],
             seals: vec![],
             vouches: vec![],
+            seal_votes: vec![],
         },
     };
     to_hex(&block_hash_v03(&block).expect("genesis anchor"))

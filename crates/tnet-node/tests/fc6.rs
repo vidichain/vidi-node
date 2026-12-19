@@ -536,6 +536,7 @@ fn fc6_replica_consistency_and_restart() {
             txs: Vec::new(),
             seals: Vec::new(),
             vouches: Vec::new(),
+            seal_votes: Vec::new(),
         };
         let mut block = assemble_block(&params, &body)
             .unwrap_or_else(|e| panic!("fc6: assemble h{height}: {e}"));

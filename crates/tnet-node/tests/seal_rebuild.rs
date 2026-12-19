@@ -18,7 +18,6 @@
 use serde_json::Value;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -160,6 +159,7 @@ fn build_block(height: u64, tip_hash: &str, miner: [u8; 33]) -> (String, String)
         txs: Vec::new(),
         seals: Vec::new(),
         vouches: Vec::new(),
+        seal_votes: Vec::new(),
     };
     let mut block =
         assemble_block(&params, &body).unwrap_or_else(|e| panic!("sreb: assemble: {e}"));

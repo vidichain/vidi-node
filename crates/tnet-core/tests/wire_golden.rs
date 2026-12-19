@@ -39,7 +39,10 @@ fn v03_wire_vectors_roundtrip_byte_for_byte() {
         let mut h = Sha256::new();
         h.update(&face);
         let got_sha: String = h.finalize().iter().map(|x| format!("{x:02x}")).collect();
-        assert_eq!(got_sha, want_sha, "{label}: face bytes changed under the hash");
+        assert_eq!(
+            got_sha, want_sha,
+            "{label}: face bytes changed under the hash"
+        );
 
         // The frozen rows are TESTNET-era faces. The decoder fail-closes
         // across network identities (wire replay rejection), so a build
@@ -116,7 +119,12 @@ fn ledger_tx_kind_census() {
                     format!("{}:{}", block.header.height, t.kind)
                 })
                 .collect();
-            println!("h={:<5} {} tx(s): {}", block.header.height, kinds.len(), kinds.join(" "));
+            println!(
+                "h={:<5} {} tx(s): {}",
+                block.header.height,
+                kinds.len(),
+                kinds.join(" ")
+            );
         }
     }
     println!("--- ledger {path}: {heights} records ---");
@@ -160,15 +168,17 @@ fn synthesize_wire_golden_rows() {
     use tnet_core::v03::{
         addr_bytes_of_pk, assemble_block, assemble_block_with_vouch_verdict, block_hash_v03,
         tx_sign_msg, AssembleParams, BodyV03, GovOp, TxV03, VouchEntryV03, VouchV03,
-        TX_KIND_GOV_CHALLENGE, TX_KIND_GOV_PROPOSE, TX_KIND_GOV_VOTE, TX_KIND_LOCK,
-        TX_KIND_UNLOCK,
+        TX_KIND_GOV_CHALLENGE, TX_KIND_GOV_PROPOSE, TX_KIND_GOV_VOTE, TX_KIND_LOCK, TX_KIND_UNLOCK,
     };
 
     let ledger =
         std::env::var("G8_CENSUS_LEDGER").expect("set G8_CENSUS_LEDGER to the replica .vldg");
     let out = std::env::var("G8_SYNTH_OUT").expect("set G8_SYNTH_OUT to a rows file path");
     let raw = std::fs::read(&ledger).unwrap_or_else(|e| panic!("read {ledger}: {e}"));
-    assert!(raw.starts_with(&tnet_core::ledger_vldg::LEDGER_MAGIC), "{ledger}: not VLDG");
+    assert!(
+        raw.starts_with(&tnet_core::ledger_vldg::LEDGER_MAGIC),
+        "{ledger}: not VLDG"
+    );
 
     // walk to the real tip: its hash anchors chain adjacency
     let mut off = 0usize;
@@ -201,6 +211,7 @@ fn synthesize_wire_golden_rows() {
     };
     let base = |kind: u8, amount: u64, nonce: u64| TxV03 {
         htlc: None,
+        challenge: None,
         kind,
         from: miner,
         nonce,
@@ -244,45 +255,124 @@ fn synthesize_wire_golden_rows() {
     // h+1 lock (kind 0)
     height += 1;
     let lock = signed(&sk, &pk, base(TX_KIND_LOCK, 7_000, 11));
-    let face = assemble(height, prev, &BodyV03 { service_vouches: vec![], txs: vec![lock], seals: vec![], vouches: vec![] }, false);
+    let face = assemble(
+        height,
+        prev,
+        &BodyV03 {
+            service_vouches: vec![],
+            seal_votes: vec![],
+            txs: vec![lock],
+            seals: vec![],
+            vouches: vec![],
+        },
+        false,
+    );
     prev = {
         let blk = decode_block_v03(&face).expect("decode");
         block_hash_v03(&blk).expect("hash")
     };
-    rows.push_str(&format!("synth-lock-{height}\t{height}\t1\t0\t0-synth\t{}\t{}\n", digest(&face), hexs(&face)));
+    rows.push_str(&format!(
+        "synth-lock-{height}\t{height}\t1\t0\t0-synth\t{}\t{}\n",
+        digest(&face),
+        hexs(&face)
+    ));
 
     // h+2 unlock (kind 1)
     height += 1;
     let unlock = signed(&sk, &pk, base(TX_KIND_UNLOCK, 2_000, 12));
-    let face = assemble(height, prev, &BodyV03 { service_vouches: vec![], txs: vec![unlock], seals: vec![], vouches: vec![] }, false);
+    let face = assemble(
+        height,
+        prev,
+        &BodyV03 {
+            service_vouches: vec![],
+            seal_votes: vec![],
+            txs: vec![unlock],
+            seals: vec![],
+            vouches: vec![],
+        },
+        false,
+    );
     prev = {
         let blk = decode_block_v03(&face).expect("decode");
         block_hash_v03(&blk).expect("hash")
     };
-    rows.push_str(&format!("synth-unlock-{height}\t{height}\t1\t0\t1-synth\t{}\t{}\n", digest(&face), hexs(&face)));
+    rows.push_str(&format!(
+        "synth-unlock-{height}\t{height}\t1\t0\t1-synth\t{}\t{}\n",
+        digest(&face),
+        hexs(&face)
+    ));
 
     // h+3 gov propose + vote (kinds 4,5 — both faces in one block)
     height += 1;
     let mut propose = base(TX_KIND_GOV_PROPOSE, 0, 13);
-    propose.gov = Some(GovOp::Propose { param_id: 2, new_value: 5000 });
+    propose.gov = Some(GovOp::Propose {
+        param_id: 2,
+        new_value: 5000,
+    });
     let propose = signed(&sk, &pk, propose);
     let mut vote = base(TX_KIND_GOV_VOTE, 0, 14);
-    vote.gov = Some(GovOp::Vote { proposal_id: [3u8; 32], yes: true });
+    vote.gov = Some(GovOp::Vote {
+        proposal_id: [3u8; 32],
+        yes: true,
+    });
     let vote = signed(&sk, &pk, vote);
-    let face = assemble(height, prev, &BodyV03 { service_vouches: vec![], txs: vec![propose, vote], seals: vec![], vouches: vec![] }, false);
+    let face = assemble(
+        height,
+        prev,
+        &BodyV03 {
+            service_vouches: vec![],
+            seal_votes: vec![],
+            txs: vec![propose, vote],
+            seals: vec![],
+            vouches: vec![],
+        },
+        false,
+    );
     prev = {
         let blk = decode_block_v03(&face).expect("decode");
         block_hash_v03(&blk).expect("hash")
     };
-    rows.push_str(&format!("synth-gov-pv-{height}\t{height}\t2\t0\t4,5-synth\t{}\t{}\n", digest(&face), hexs(&face)));
+    rows.push_str(&format!(
+        "synth-gov-pv-{height}\t{height}\t2\t0\t4,5-synth\t{}\t{}\n",
+        digest(&face),
+        hexs(&face)
+    ));
 
     // h+4 gov challenge (kind 6 — two assembled headers as evidence segments)
     height += 1;
-    let eh1 = assemble(tip_height + 100, prev, &BodyV03 { service_vouches: vec![], txs: vec![], seals: vec![], vouches: vec![] }, false);
+    let eh1 = assemble(
+        tip_height + 100,
+        prev,
+        &BodyV03 {
+            service_vouches: vec![],
+            seal_votes: vec![],
+            txs: vec![],
+            seals: vec![],
+            vouches: vec![],
+        },
+        false,
+    );
     let h1 = decode_block_v03(&eh1).expect("decode").header;
-    let eh2 = assemble(tip_height + 101, block_hash_v03(&decode_block_v03(&eh1).expect("decode")).expect("hash"), &BodyV03 { service_vouches: vec![], txs: vec![], seals: vec![], vouches: vec![] }, false);
+    let eh2 = assemble(
+        tip_height + 101,
+        block_hash_v03(&decode_block_v03(&eh1).expect("decode")).expect("hash"),
+        &BodyV03 {
+            service_vouches: vec![],
+            seal_votes: vec![],
+            txs: vec![],
+            seals: vec![],
+            vouches: vec![],
+        },
+        false,
+    );
     let h2 = decode_block_v03(&eh2).expect("decode").header;
-    let vouch = |bh: [u8; 32]| VouchV03 { signer: miner, block_hash: bh, work_nonce: [0u8; 32], work_logits: [0u8; 32], sig: vec![7u8; SIG_LEN] };
+    let vouch = |bh: [u8; 32]| VouchV03 {
+        signer: miner,
+        block_hash: bh,
+        work_nonce: [0u8; 32],
+        work_logits: [0u8; 32],
+        sig: vec![7u8; SIG_LEN],
+    };
     let mut challenge = base(TX_KIND_GOV_CHALLENGE, 0, 15);
     challenge.gov = Some(GovOp::Challenge {
         header_a: h1.clone(),
@@ -291,18 +381,48 @@ fn synthesize_wire_golden_rows() {
         vouch_b: vouch(block_hash_v03(&decode_block_v03(&eh2).expect("decode")).expect("hash")),
     });
     let challenge = signed(&sk, &pk, challenge);
-    let face = assemble(height, prev, &BodyV03 { service_vouches: vec![], txs: vec![challenge], seals: vec![], vouches: vec![] }, false);
+    let face = assemble(
+        height,
+        prev,
+        &BodyV03 {
+            service_vouches: vec![],
+            seal_votes: vec![],
+            txs: vec![challenge],
+            seals: vec![],
+            vouches: vec![],
+        },
+        false,
+    );
     prev = {
         let blk = decode_block_v03(&face).expect("decode");
         block_hash_v03(&blk).expect("hash")
     };
-    rows.push_str(&format!("synth-gov-ch-{height}\t{height}\t1\t0\t6-synth\t{}\t{}\n", digest(&face), hexs(&face)));
+    rows.push_str(&format!(
+        "synth-gov-ch-{height}\t{height}\t1\t0\t6-synth\t{}\t{}\n",
+        digest(&face),
+        hexs(&face)
+    ));
 
     // h+5 vouch-bearing block (empty txs + one vouch; vouch-verdict seam verdict=true)
     height += 1;
     let v = vouch(block_hash_v03(&decode_block_v03(&eh2).expect("decode")).expect("hash"));
-    let face = assemble(height, prev, &BodyV03 { service_vouches: vec![], txs: vec![], seals: vec![], vouches: vec![VouchEntryV03::Full(v)] }, true);
-    rows.push_str(&format!("synth-vouch-{height}\t{height}\t0\t0\tvouch-synth\t{}\t{}\n", digest(&face), hexs(&face)));
+    let face = assemble(
+        height,
+        prev,
+        &BodyV03 {
+            service_vouches: vec![],
+            seal_votes: vec![],
+            txs: vec![],
+            seals: vec![],
+            vouches: vec![VouchEntryV03::Full(v)],
+        },
+        true,
+    );
+    rows.push_str(&format!(
+        "synth-vouch-{height}\t{height}\t0\t0\tvouch-synth\t{}\t{}\n",
+        digest(&face),
+        hexs(&face)
+    ));
 
     std::fs::write(&out, &rows).unwrap_or_else(|e| panic!("write {out}: {e}"));
     println!("wrote {} synthesized rows -> {out}", rows.lines().count());
@@ -412,7 +532,10 @@ mod batch_rows {
         assert_eq!(verified.len(), 1);
 
         // mixed row: [Ref(a) verified, Full(b) first sighting]
-        let entries = vec![VouchEntryV03::Ref(ref_of(&a)), VouchEntryV03::Full(b.clone())];
+        let entries = vec![
+            VouchEntryV03::Ref(ref_of(&a)),
+            VouchEntryV03::Full(b.clone()),
+        ];
         let seg = encode_vouch_segment_bytes(&entries, true).expect("mixed encode");
         assert_eq!(seg[0], 2, "count byte counts both forms");
         assert_eq!(
@@ -444,7 +567,10 @@ mod batch_rows {
         .expect("mixed row accepted");
         assert_eq!(out.first_sightings.len(), 1, "only the Full is new");
         assert_eq!(out.first_sightings[0].body_index, 1);
-        assert_eq!(out.first_sightings[0].claim_digest, claim_digest_of_full(&b));
+        assert_eq!(
+            out.first_sightings[0].claim_digest,
+            claim_digest_of_full(&b)
+        );
         assert_eq!(out.duty_pairs, vec![(a.signer, 10), (b.signer, 9)]);
 
         // the root's leaves are domain-split: the ref leaf is sha256(0x02 ||
@@ -466,10 +592,7 @@ mod batch_rows {
         let only_ref = vec![VouchEntryV03::Ref(ref_of(&a))];
         let seg = encode_vouch_segment_bytes(&only_ref, true).expect("ref encode");
         assert_eq!(seg.len(), 1 + 1 + VOUCH_REF_WIRE_BYTES);
-        assert_eq!(
-            decode_vouch_segment_bytes(&seg, 1, true).unwrap(),
-            only_ref
-        );
+        assert_eq!(decode_vouch_segment_bytes(&seg, 1, true).unwrap(), only_ref);
 
         // the cap is form-agnostic: MAX_VOUCHES + 1 entries refuse
         let mut flood: Vec<VouchEntryV03> = (0..=MAX_VOUCHES)
@@ -575,7 +698,10 @@ mod batch_rows {
         let legacy = encode_vouch_segment_bytes(&entries, false).expect("legacy encode");
         assert_eq!(legacy.len(), 1 + VOUCH_WIRE_BYTES, "no varint prefix");
         assert_eq!(legacy[0], 1);
-        assert_eq!(&legacy[1..], &tnet_core::v03::vouch_face_bytes(&face).unwrap()[..]);
+        assert_eq!(
+            &legacy[1..],
+            &tnet_core::v03::vouch_face_bytes(&face).unwrap()[..]
+        );
         let back = decode_vouch_segment_bytes(&legacy, 1, false).expect("legacy decode");
         assert_eq!(back, entries);
 

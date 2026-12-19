@@ -63,6 +63,11 @@ mod dns_seed;
 mod vouch_buffer;
 #[path = "../limits.rs"]
 mod limits;
+// Verify-leg registry (verify-committee pin): node-local dynamic
+// selection state behind the `{"register"}` RPC verb and the pinned
+// committee draw. NEVER consensus state — see the module header.
+#[path = "../verify_registry.rs"]
+mod verify_registry;
 // Lane B (2026-11-18): the tx-signature precheck with same-block first-spend
 // registration — pure, shared with the integration tests via this wiring.
 #[path = "../first_spend.rs"]
@@ -306,7 +311,6 @@ use tnet_core::v03::{
     SealCtx, SealRelease, VouchClaimRecordV03, VouchClaimTableV03, VouchEntryV03,
     VouchFirstSightingV03,
     SealV03, SealVerdict, SealedRange, TxV03, CHAIN_ID_TESTNET, FEES_ACTIVE, MAX_SEALS, MAX_TXS,
-    MAX_VOUCHES,
     STATE_ROOT_EVERY, TX_KIND_GOV_CHALLENGE, TX_KIND_GOV_PROPOSE, TX_KIND_GOV_VOTE,
     vouches_active_at,
     vouch_batch_active_at, VouchV03, VOUCH_BATCH_K,
@@ -3362,6 +3366,10 @@ fn replay_row(
         &tnet_core::state_v03::BlockDuty { served: &[],
             prev_hash: block.header.prev,
             vouches: &duty_pairs,
+            // the boot replay reads the same chain data acceptance did: the
+            // body's carried sealing votes (quorum-enforced at/after the
+            // verify pin, ignored below it)
+            seal_votes: &block.body.seal_votes,
         },
     )
     .map_err(|e| format!("state advance failed: {e}"))?;
@@ -3761,6 +3769,11 @@ fn accept_phase1_with_batch_poison(
     // SERVICE entries fold into the same root at a credit-active height
     // (0x03-domain leaves, addr-key sort space); below the credit gate an
     // empty service list folds nothing and the root is bit-identical.
+    // SEAL VOTES NEVER FOLD INTO THIS ROOT (joint-gate ruling): they are
+    // body payload outside every header commitment — they exist only after
+    // the header (and its PoW) are fixed, so their integrity stands on
+    // per-vote ML-DSA-87 signatures + the unit binding + the sealing
+    // quorum in the transition, never on a root.
     let vouches_root = vouches_root_of_body(&b.body, b.header.height)?;
     if vouches_root != b.header.vouches_root {
         return Err("vouches_root mismatch (body vs header)".into());
@@ -4377,6 +4390,9 @@ fn state_transition(
         &tnet_core::state_v03::BlockDuty { served: &[],
             prev_hash: b.header.prev,
             vouches: vouch_pairs,
+            // the body's carried sealing votes — the exact chain data the
+            // quorum rule judges at/after the verify pin (ignored below it)
+            seal_votes: &b.body.seal_votes,
         },
     )?;
     // The header's fee_burned claim must equal the applied
@@ -4753,8 +4769,21 @@ fn accept_block(
     verify_map: &std::collections::HashMap<[u8; 33], VerifyMapEntry>,
     verify_committee: usize,
     metrics: &Arc<Mutex<metrics::NodeMetrics>>,
+    verify_registry: &Arc<Mutex<verify_registry::VerifyRegistry>>,
 ) -> Result<[u8; 32], String> {
     let skip_gpu = skip_gpu_env();
+    // The verify-committee pin reorders the acceptance pipeline: at/after
+    // the pin the hit face is a CANDIDATE — it cannot carry the sealing
+    // votes (they do not exist until the committee runs on this very
+    // unit), so the state transition (whose pin rule refuses a vote-less
+    // body — fail-closed by the core's own quorum check) must run AFTER
+    // the committee walk, on the SEALED face assembled by
+    // [`splice_seal_votes`]. Below the pin the order below is untouched
+    // byte-identical. Non-ordering families (follower relay) and
+    // skip_gpu faces never walk: they consume the votes ALREADY CARRIED
+    // in the relayed face — the ordering sealed them before broadcast —
+    // and a vote-less relayed face dies on the quorum rule (fail-closed).
+    let pin_active = verify_dynamic_active(b.header.height);
     let (mut proj, releases, offenders, vouch_face) = {
         let c = lock_ok(chain);
         let (releases, offenders, vouch_face) = accept_phase1(&c, b, !skip_gpu)?;
@@ -4763,13 +4792,19 @@ fn accept_block(
         check_fee_schedule(&c, b)?;
         (c.state.clone(), releases, offenders, vouch_face)
     };
-    state_transition(&mut proj, b, &releases, &offenders, &vouch_face.duty_pairs)?;
+    if !pin_active {
+        state_transition(&mut proj, b, &releases, &offenders, &vouch_face.duty_pairs)?;
+    }
     // Reserve the height across the expensive section (committee recompute +
     // commit). A second concurrent hit for the same height is refused here,
     // typed and free — it would otherwise burn a full committee window and be
     // dropped afterwards as "chain advanced during verification". The guard
     // releases the height on every exit path.
     let _height_reservation = reserve_height(b.header.height)?;
+    // The SEALED face: at/after the pin, the candidate's header + body with
+    // exactly one segment added — the sealing quorum. `None` below the pin
+    // and for every non-walk face.
+    let mut sealed: Option<BlockV03> = None;
     let gpu_flag = if !skip_gpu && mode.is_ordering_family() {
         let mut pack_obs: Vec<PackObservation> = Vec::new();
         // Side channel (mirrors pack_obs): verify legs that fail a body
@@ -4796,6 +4831,12 @@ fn accept_block(
             &mut vouch_evictions,
             &mut vouch_poisoned,
             metrics,
+            // the admission face reads the node's own chain state: at/after
+            // the pin this is the PRE-block state by design — admission must
+            // not depend on the block being judged (the transition has not
+            // run yet on the reordered pipeline)
+            &proj,
+            verify_registry,
         );
         // Attributable pack claims fold under the lock BEFORE the
         // verdict lands — a recorded claim survives a final GPU reject (the
@@ -4834,7 +4875,7 @@ fn accept_block(
                 c.claim_poisoned.insert(digest, b.header.height);
             }
         }
-        gpu_res.map_err(|o| match o {
+        let sealing_faces_res = gpu_res.map_err(|o| match o {
             // FinalReject carries the pinned attributable text
             // verbatim; Pending is the honest stall — a DISTINCT operator
             // face, same fail-closed hit verdict (the block is not judged).
@@ -4843,13 +4884,52 @@ fn accept_block(
                 "GPU verify unavailable (no attributable verdict — block left unjudged): {r}"
             ),
         })?;
+        if pin_active {
+            // SEALED-FACE ASSEMBLY (echo-splice, observer ruling ①②③):
+            // the two winning verdict faces go into the body face-for-face
+            // (canonical codec — byte-identity pinned by test); the
+            // assembly gate refuses anything short of the pin-fixed
+            // quorum, so a sealed face with fewer than 2 votes can never
+            // exist, let alone commit; and the splice binding-checks every
+            // vote against THIS block's own unit (height + seed + nonce +
+            // miner) before it rides. The header is untouched — the block
+            // hash is sha(header) alone and the header commits
+            // tx/seals/vouches roots but NOT the seal-votes segment — so
+            // the sealed face is the same block, same unit, same hash,
+            // same PoW, with the votes the quorum seated riding in the
+            // body. Producer latency delta: ZERO (single hit submission
+            // retained; the pipeline reorder moves only the ms-level state
+            // transition behind the walk).
+            let votes = sealing_votes_for_body(b, &sealing_faces_res);
+            let spliced = splice_seal_votes(b, votes)?;
+            state_transition(
+                &mut proj,
+                &spliced,
+                &releases,
+                &offenders,
+                &vouch_face.duty_pairs,
+            )?;
+            println!(
+                "verify committee (dynamic): sealed face assembled — {} sealing vote(s) carried, hash unchanged",
+                spliced.body.seal_votes.len()
+            );
+            sealed = Some(spliced);
+        }
         true
     } else {
+        if pin_active {
+            // Follower relay / skip_gpu: the relayed face carries the
+            // votes the ordering sealed before broadcast — the transition
+            // consumes them as-is. A vote-less relayed face fails the
+            // quorum rule here (fail-closed, typed).
+            state_transition(&mut proj, b, &releases, &offenders, &vouch_face.duty_pairs)?;
+        }
         false
     };
+    let effective: &BlockV03 = sealed.as_ref().map_or(b, |s| s);
     let hash = {
         let mut c = lock_ok(chain);
-        commit_row(&mut c, data, wal, b, proj, gpu_flag, &vouch_face)?
+        commit_row(&mut c, data, wal, effective, proj, gpu_flag, &vouch_face)?
     };
     Ok(hash)
 }
@@ -4962,7 +5042,9 @@ fn gpu_recompute(
     vouch_evictions: &mut Vec<([u8; 32], [u8; 33])>,
     vouch_poisoned: &mut Vec<[u8; 32]>,
     metrics: &Arc<Mutex<metrics::NodeMetrics>>,
-) -> Result<(), VerifyOutcome> {
+    st: &StateV03,
+    verify_registry: &Arc<Mutex<verify_registry::VerifyRegistry>>,
+) -> Result<Vec<serde_json::Value>, VerifyOutcome> {
     // Activation-gated additive section: the request carries one prompt seed
     // per FORWARDED first sighting ONLY (the cheap layer's capped subset —
     // empty at every pre-batch height, so pre-batch requests are
@@ -4995,6 +5077,31 @@ fn gpu_recompute(
     }
     let mut hit_miner = [0u8; 33];
     hit_miner.copy_from_slice(&b.header.miner);
+    // At/after the verify-committee pin the selection leaves the static
+    // map→miner-rpc→pool chain entirely: the per-block committee is drawn
+    // from the NODE-LOCAL dynamic registry (signed registrations, live
+    // admission re-check, latency-ordered slate with timeout promotion),
+    // sealing on the pin-fixed 2 distinct-key quorum. Below the pin the
+    // chain below runs untouched — byte-identical behavior, and
+    // --verify-committee keeps its legacy meaning there only.
+    if verify_dynamic_active(b.header.height) {
+        return dyn_committee_verify(
+            b,
+            &req,
+            st,
+            verify_registry,
+            metrics,
+            &extra_seeds,
+            &extra_indexes,
+            request_had_extra,
+            pack_sink,
+            vouch_evictions,
+            vouch_poisoned,
+            verify_map,
+            verify_promote_window(),
+            verify_walk_total_budget(),
+        );
+    }
     let endpoints = if verify_committee <= 1 {
         // Legacy chain (committee=1): unchanged, byte-identical.
         verify_endpoints_for(hit_verify_rpc, &hit_miner, verify_map, miner_rpc, verify_pool)
@@ -5070,7 +5177,9 @@ fn gpu_recompute(
             vouch_poisoned,
         )
         .map_err(VerifyOutcome::FinalReject)?;
-        return Ok(());
+        // Below the pin no sealing faces exist (the body carriage is a
+        // pin-era shape) — the legacy paths return an empty set.
+        return Ok(Vec::new());
     }
 
     // Committee path (N >= 2): signed PASS votes from DISTINCT SIGNING KEYS
@@ -5281,7 +5390,450 @@ fn gpu_recompute(
     // vote 0 was already compared against the header inside classify_vote's
     // caller below; here: cross-vote consistency (the divergence sentinel)
     cross_vote_consistency(&votes).map_err(VerifyOutcome::FinalReject)?;
-    Ok(())
+    // Below the pin no sealing faces exist (the body carriage is a pin-era
+    // shape) — the legacy committee path returns an empty set.
+    Ok(Vec::new())
+}
+
+// ---------------- dynamic verify committee (pin-era selection face) ----------------
+
+/// The verify-committee pin: at/after this height the 30% stake pool pays
+/// the per-block verify committee and selection leaves the static
+/// map→miner-rpc→pool chain for the node-local dynamic registry (legs
+/// self-register through the `{"register"}` RPC; admission is checked
+/// against this node's own chain state; the seal quorum is the pin-fixed
+/// 2 distinct keys). The constant lives in tnet-core v03 beside the other
+/// activation pins; `None` keeps this face dormant everywhere.
+fn verify_dynamic_active(height: u64) -> bool {
+    matches!(
+        tnet_core::v03::VERIFY_COMMITTEE_ACTIVATION_HEIGHT,
+        Some(a) if height >= a
+    )
+}
+
+/// Per-candidate promote window (env `TN_VERIFY_PROMOTE_SECS`, default
+/// 20s): a slate candidate that has not produced a verdict inside it is
+/// dropped for this round and the next queue entry is promoted. An
+/// unparsable or non-positive value falls back to the default (the shipped
+/// cadence, never zero).
+fn verify_promote_window() -> Duration {
+    const DEFAULT_SECS: u64 = 20;
+    match std::env::var("TN_VERIFY_PROMOTE_SECS") {
+        Ok(raw) => raw
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&s| s > 0)
+            .map(Duration::from_secs)
+            .unwrap_or_else(|| Duration::from_secs(DEFAULT_SECS)),
+        Err(_) => Duration::from_secs(DEFAULT_SECS),
+    }
+}
+
+/// Whole-walk budget for the dynamic committee (env `TN_VERIFY_TOTAL_SECS`,
+/// default = the shipped [`VERIFY_TOTAL_SECS`]). The promote window bounds
+/// ONE candidate; this bounds the whole walk across promotions, exactly
+/// like the legacy committee walk is bounded by the same global budgets.
+fn verify_walk_total_budget() -> Duration {
+    std::env::var("TN_VERIFY_TOTAL_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&s: &u64| s > 0)
+        .map(Duration::from_secs)
+        .unwrap_or_else(|| Duration::from_secs(VERIFY_TOTAL_SECS))
+}
+
+/// The pin-fixed sealing quorum: 2 DISTINCT signing keys (owner ruling at
+/// the pin). `--verify-committee` keeps its legacy meaning BELOW the pin
+/// only — at/after it this constant governs the seal.
+const VERIFY_SEAL_QUORUM: usize = 2;
+
+/// The pinned dynamic committee walk. Selection re-checks EVERY registry
+/// entry's live admission against the state this block builds on, orders
+/// the survivors by per-leg EWMA latency (address bytes as the stable
+/// tie-break), seats the first [`verify_registry::VERIFY_SLATE_SIZE`] as
+/// the active slate and keeps the ordered remainder as the promotion
+/// queue. Each slate candidate gets one [`promote`] window to produce a
+/// verdict; a candidate that produces none (transport failure, timeout, or
+/// an unsigned answer — all "no verdict inside the window") is dropped for
+/// this round and the next queue entry is promoted. A SIGNED reject is
+/// still the final attributable veto; unsigned answers carry no vote; the
+/// seal is [`VERIFY_SEAL_QUORUM`] DISTINCT signing keys and the sealed
+/// faces are returned so the producer can carry them in the body (pin-era
+/// carriage). The whole walk stays bounded by the shipped global budgets
+/// (the promote window per candidate, [`total`] across the walk).
+// the committee face's full input surface; regrouping would churn the verify
+// call sites for no behavioral gain
+#[allow(clippy::too_many_arguments)]
+fn dyn_committee_verify(
+    b: &BlockV03,
+    req: &serde_json::Value,
+    st: &StateV03,
+    registry: &Arc<Mutex<verify_registry::VerifyRegistry>>,
+    metrics: &Arc<Mutex<metrics::NodeMetrics>>,
+    extra_seeds: &[[u8; 32]],
+    extra_indexes: &[u32],
+    request_had_extra: bool,
+    pack_sink: &mut Vec<PackObservation>,
+    vouch_evictions: &mut Vec<([u8; 32], [u8; 33])>,
+    vouch_poisoned: &mut Vec<[u8; 32]>,
+    verify_map: &std::collections::HashMap<[u8; 33], VerifyMapEntry>,
+    promote: Duration,
+    total: Duration,
+) -> Result<Vec<serde_json::Value>, VerifyOutcome> {
+    let height = b.header.height;
+    let candidates = lock_ok(registry).admitted_legs(st);
+    let registry_size = lock_ok(registry).size() as u64;
+    lock_ok(metrics).set_verify_registry_size(registry_size);
+    let (mut slate, queue_vec) = verify_registry::VerifyRegistry::split_slate(candidates);
+    let mut queue: std::collections::VecDeque<verify_registry::RegistryLeg> =
+        queue_vec.into_iter().collect();
+    if slate.is_empty() {
+        println!(
+            "VERIFY LIVENESS DEGRADED: no admitted verify leg in the dynamic registry (quorum 0/{VERIFY_SEAL_QUORUM})"
+        );
+        lock_ok(metrics).verify_liveness_degraded();
+        return Err(VerifyOutcome::Pending(format!(
+            "verify committee incomplete: no admitted leg in the dynamic registry (quorum 0/{VERIFY_SEAL_QUORUM})"
+        )));
+    }
+    println!(
+        "verify committee (dynamic): h={height} slate={} queue={} promote={}ms total={}ms quorum={VERIFY_SEAL_QUORUM}",
+        slate.len(),
+        queue.len(),
+        promote.as_millis(),
+        total.as_millis()
+    );
+    let walk_started = Instant::now();
+    let mut votes: Vec<serde_json::Value> = Vec::new();
+    let mut vote_pks: Vec<Vec<u8>> = Vec::new();
+    let mut last_err = String::new();
+    let mut any_answered = false;
+    loop {
+        if votes.len() >= VERIFY_SEAL_QUORUM {
+            break;
+        }
+        if walk_started.elapsed() > total {
+            return Err(VerifyOutcome::Pending(format!(
+                "verify committee incomplete: {}/{} quorum — the whole-walk budget ({:?}) expired; last: {}",
+                votes.len(),
+                VERIFY_SEAL_QUORUM,
+                total,
+                last_err
+            )));
+        }
+        if slate.is_empty() {
+            // The slate died without sealing and the queue is exhausted:
+            // the honest stall. All-dead-and-no-answer stays the loud
+            // degraded mode, same as the legacy committee face.
+            if !any_answered {
+                println!(
+                    "VERIFY LIVENESS DEGRADED: every registered verify leg failed inside its promote window (quorum {}/{})",
+                    votes.len(),
+                    VERIFY_SEAL_QUORUM
+                );
+                lock_ok(metrics).verify_liveness_degraded();
+            }
+            return Err(VerifyOutcome::Pending(format!(
+                "verify committee incomplete: {}/{} quorum ({} distinct signing key(s)); last: {}",
+                votes.len(),
+                VERIFY_SEAL_QUORUM,
+                vote_pks.len(),
+                last_err
+            )));
+        }
+        // One parallel sweep over the ACTIVE slate, one promote window
+        // each: the recompute cost is max(slate), not sum(slate).
+        type SweepOutcome = ([u8; 33], Vec<u8>, String, Duration, Result<serde_json::Value, String>);
+        let round: Vec<verify_registry::RegistryLeg> = slate.clone();
+        let results: Vec<SweepOutcome> =
+            std::thread::scope(|s| {
+                let handles: Vec<_> = round
+                    .iter()
+                    .map(|leg| {
+                        let addr = leg.addr;
+                        let pk = leg.pk.clone();
+                        let ep = leg.endpoint.clone();
+                        let req = req.clone();
+                        s.spawn(move || {
+                            let t0 = Instant::now();
+                            let r = rpc_call_verify_budget(&ep, &req, promote, promote);
+                            (addr, pk, ep, t0.elapsed(), r)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("verify delegate thread"))
+                    .collect()
+            });
+        let mut dropped: Vec<[u8; 33]> = Vec::new();
+        for (addr, leg_pk, ep, elapsed, r) in results {
+            match r {
+                Err(e) => {
+                    // No verdict inside the window. The round-trip still
+                    // sharpened the leg's ranking: the EWMA sinks it so the
+                    // next selection orders it behind its peers.
+                    let sample_ms = elapsed.as_millis().max(promote.as_millis()) as f64;
+                    lock_ok(registry).note_latency(&addr, sample_ms, false);
+                    if elapsed >= promote {
+                        lock_ok(metrics).verify_promote_timeout();
+                    }
+                    last_err = e;
+                    println!(
+                        "verify delegate: {ep} no verdict inside the promote window — dropped for this round ({last_err})"
+                    );
+                    dropped.push(addr);
+                }
+                Ok(resp) => {
+                    any_answered = true;
+                    // Attribution binds the answer to the leg's REGISTERED
+                    // key (the registry is the endpoint↔key pairing for the
+                    // dynamic slate — no legacy self-bind here).
+                    let expected_pk: Option<&[u8]> = Some(leg_pk.as_slice());
+                    let delivered = match classify_vote(&resp, b, expected_pk, request_had_extra)
+                    {
+                        Ok(Vote::Pass(v)) => {
+                            // The unit comparison ran inside classify_vote;
+                            // the activation-gated vouch answers ride the
+                            // same signed round-trip and face the same
+                            // fail-closed channel — checked BEFORE the
+                            // distinct-key dedupe, exactly like the legacy
+                            // committee walk (a wrong vouch answer is
+                            // evidence about the BLOCK even from an
+                            // endpoint whose key was already counted).
+                            check_extra_vouch_answers(
+                                &resp,
+                                b,
+                                extra_seeds,
+                                extra_indexes,
+                                vouch_evictions,
+                                vouch_poisoned,
+                            )
+                            .map_err(VerifyOutcome::FinalReject)?;
+                            // Quorum already seated inside this sweep? A
+                            // parallel round can return MORE distinct-key
+                            // PASS votes than the seal needs — extras are
+                            // honest delivered verdicts (the leg's EWMA
+                            // credits them) but NOT sealing votes: the body
+                            // carries exactly the quorum the pin fixes.
+                            if votes.len() >= VERIFY_SEAL_QUORUM {
+                                println!(
+                                    "verify delegate: {ep} SIGNED PASS after the quorum was seated — not a sealing vote"
+                                );
+                            } else if !note_vote_signer(&mut vote_pks, &resp) {
+                                println!(
+                                    "verify delegate: {ep} SIGNED PASS from an already-counted signer key — not a new vote (distinct-key quorum)"
+                                );
+                                // A spent voice can never produce a NEW
+                                // vote: drop the leg so the slate cannot
+                                // spin on it (the legacy walk terminates by
+                                // advancing past the endpoint; the dynamic
+                                // slate terminates by dropping spent legs).
+                                dropped.push(addr);
+                            } else {
+                                println!(
+                                    "verify delegate: {ep} SIGNED PASS vote ({}/{})",
+                                    votes.len() + 1,
+                                    VERIFY_SEAL_QUORUM
+                                );
+                                // Attribution passed inside classify_vote —
+                                // lift the pack claim and the receipt
+                                // coverage too (verdict-independent facts).
+                                record_pack_claim(pack_sink, &resp, b, &ep, verify_map);
+                                record_receipt_metric(metrics, &resp);
+                                votes.push(v);
+                            }
+                            true
+                        }
+                        Ok(Vote::Reject(err)) => {
+                            // A SIGNED rejection is final AND attributable —
+                            // the 1-reject veto survives the pin. The pack
+                            // claim rides it as well (the claim is about the
+                            // pack, not the verdict), exactly like the
+                            // legacy walk.
+                            record_pack_claim(pack_sink, &resp, b, &ep, verify_map);
+                            lock_ok(registry).note_latency(&addr, elapsed.as_millis() as f64, true);
+                            println!("verify delegate: {ep} SIGNED reject vote — final: {err}");
+                            return Err(VerifyOutcome::FinalReject(err));
+                        }
+                        Ok(Vote::Unsigned) => {
+                            println!(
+                                "verify delegate: {ep} returned an UNSIGNED response — no vote (dynamic committee)"
+                            );
+                            false
+                        }
+                        Err(e) => {
+                            // Attribution failure: a typed FINAL reject — an
+                            // endpoint that claims a key must stand behind
+                            // its verdict.
+                            lock_ok(registry).note_latency(&addr, elapsed.as_millis() as f64, false);
+                            println!("verify delegate: {ep} attribution failure — final: {e}");
+                            return Err(VerifyOutcome::FinalReject(e));
+                        }
+                    };
+                    lock_ok(registry).note_latency(&addr, elapsed.as_millis() as f64, delivered);
+                    if !delivered {
+                        // An unsigned answer is "no verdict inside the
+                        // window" — same drop-and-promote as a timeout.
+                        dropped.push(addr);
+                    }
+                }
+            }
+        }
+        // Drop the dead candidates and promote the queue in order.
+        slate.retain(|leg| !dropped.contains(&leg.addr));
+        while slate.len() < verify_registry::VERIFY_SLATE_SIZE {
+            match queue.pop_front() {
+                Some(leg) => {
+                    lock_ok(metrics).verify_promotion();
+                    println!(
+                        "verify delegate: promoting queued leg {} (addr {}..)",
+                        leg.endpoint,
+                        hexs(&leg.addr[..4])
+                    );
+                    slate.push(leg);
+                }
+                None => break,
+            }
+        }
+    }
+    cross_vote_consistency(&votes).map_err(VerifyOutcome::FinalReject)?;
+    // The two sealing faces stay intact for the producer-side body
+    // carriage (pin-era shape — see [`sealing_votes_body_faces`]).
+    Ok(votes)
+}
+
+/// Insertion-ready sealing votes for the pin-era body carriage: the two
+/// winning verdict faces, converted into the landed core field shape
+/// (`BodyV03.seal_votes: Vec<SealVoteV03>` — the state transition enforces
+/// the distinct-key quorum on them at/after the pin). The conversion is
+/// exact: every field the v2 preimage bound rides from the verified
+/// response face (the walk already attributed each vote), with the
+/// request-bound fields (seed/nonce/height/miner) taken from the block
+/// itself. A face that cannot convert is a loud internal-invariant break
+/// (an attributed verdict always decodes); the face is skipped rather than
+/// guessed — fail-closed. CONSUMED by [`splice_seal_votes`] on the
+/// acceptance path (the ordering seals the committed face itself); the
+/// converted votes never leave this node as producer output.
+fn sealing_votes_for_body(
+    b: &BlockV03,
+    sealing_faces: &[serde_json::Value],
+) -> Vec<tnet_core::v03::SealVoteV03> {
+    let mut votes = Vec::with_capacity(sealing_faces.len());
+    for (i, face) in sealing_faces.iter().enumerate() {
+        let vr = &face["vr"];
+        let hex32 = |s: &str| -> Option<[u8; 32]> {
+            let raw = unhex(s).ok()?;
+            <[u8; 32]>::try_from(raw).ok()
+        };
+        let toks: Vec<i64> = vr["toks"]
+            .as_array()
+            .map(|a| a.iter().filter_map(serde_json::Value::as_i64).collect())
+            .unwrap_or_default();
+        let extras: Vec<([u8; 32], [u8; 32])> = vr["extra"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|e| {
+                        let seed = hex32(e["seed"].as_str()?)?;
+                        let logits = hex32(e["logits_digest"].as_str()?)?;
+                        Some((seed, logits))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let vote = tnet_core::v03::SealVoteV03 {
+            pk: match unhex(vr["pk"].as_str().unwrap_or("")) {
+                Ok(p) => p,
+                Err(e) => {
+                    println!("seal-vote carriage: face {i} pk undecodable ({e}) — skipped");
+                    continue;
+                }
+            },
+            seed: b.header.unit.seed,
+            nonce: b.header.unit.nonce,
+            height: b.header.height,
+            miner: b.header.miner,
+            ok: vr["ok"].as_bool().unwrap_or(false),
+            toks: <[i64; 4]>::try_from(toks.as_slice()).unwrap_or([0; 4]),
+            logits_digest: hex32(vr["logits_digest"].as_str().unwrap_or("")).unwrap_or([0; 32]),
+            pow_digest: hex32(vr["pow_digest"].as_str().unwrap_or("")).unwrap_or([0; 32]),
+            prompt_sha: hex32(vr["prompt_sha"].as_str().unwrap_or("")).unwrap_or([0; 32]),
+            extras,
+            duration_ms: vr["duration_ms"].as_u64().unwrap_or(0),
+            sig: match unhex(vr["sig"].as_str().unwrap_or("")) {
+                Ok(s) => s,
+                Err(e) => {
+                    println!("seal-vote carriage: face {i} sig undecodable ({e}) — skipped");
+                    continue;
+                }
+            },
+        };
+        if !vote.ok {
+            println!("seal-vote carriage: face {i} is not a PASS vote — skipped");
+            continue;
+        }
+        if let Err(e) = tnet_core::v03::seal_vote_well_formed(&vote) {
+            println!("seal-vote carriage: face {i} malformed ({e}) — skipped");
+            continue;
+        }
+        votes.push(vote);
+    }
+    votes
+}
+
+/// The SEALED face: the candidate's header + body with exactly one segment
+/// added — the sealing votes the committee just seated, face-for-face
+/// (observer ruling ①: the canonical codec is fixed-layout, so decoding the
+/// verified faces into [`SealVoteV03`] and letting [`encode_body`] write the
+/// segment reproduces the same bytes; round-trip byte-identity is pinned by
+/// seal_vote_canonical_roundtrip). Fail-closed at every step:
+/// - the assembly gate refuses anything short of [`VERIFY_SEAL_QUORUM`] — a
+///   sealed body with fewer votes cannot exist, let alone commit (ruling ②;
+///   the walk's Ok already guarantees the quorum, this is the belt to the
+///   suspenders);
+/// - every vote must BIND this block's own unit — height, seed, nonce and
+///   miner all equal the header's (ruling ③): a verdict minted for any
+///   other request can never ride this body.
+///
+/// The header is untouched BY CONSTRUCTION: the block hash is sha(header)
+/// alone and the header commits the tx/seals/vouches roots but NOT the
+/// seal-votes segment, so the splice cannot move the hash or the PoW — the
+/// sealed face is the same block, same unit, same hash, with the quorum's
+/// votes riding in the body.
+fn splice_seal_votes(
+    b: &BlockV03,
+    votes: Vec<tnet_core::v03::SealVoteV03>,
+) -> Result<BlockV03, String> {
+    if votes.len() < VERIFY_SEAL_QUORUM {
+        return Err(format!(
+            "seal-vote assembly gate: {} carried face(s), {} required — a sealed body is never emitted short of the quorum (fail-closed)",
+            votes.len(),
+            VERIFY_SEAL_QUORUM
+        ));
+    }
+    for v in &votes {
+        if v.height != b.header.height
+            || v.seed != b.header.unit.seed
+            || v.nonce != b.header.unit.nonce
+            || v.miner != b.header.miner
+        {
+            return Err(
+                "seal-vote assembly gate: a carried verdict does not bind this block's own unit (height/seed/nonce/miner mismatch) — refused".into(),
+            );
+        }
+    }
+    Ok(BlockV03 {
+        header: b.header.clone(),
+        body: tnet_core::v03::BodyV03 {
+            service_vouches: b.body.service_vouches.clone(),
+            txs: b.body.txs.clone(),
+            seals: b.body.seals.clone(),
+            vouches: b.body.vouches.clone(),
+            seal_votes: votes,
+        },
+    })
 }
 
 /// Cross-vote consistency (the divergence sentinel): every quorum PASS
@@ -5439,7 +5991,22 @@ fn check_vr_signature(
             extra: &extra_pairs,
         }
     };
-    if !tnet_core::keys::vr_sig_verify(&pk, &fields, &sig) {
+    // The verdict version follows the request height: below the
+    // verify-committee pin the shipped v1 preimage verifies byte-identical;
+    // at/after the pin a leg signs the v2 preimage ([0x02]-prefixed v1
+    // field sequence plus the u64-LE recompute duration) and the response
+    // must carry the duration it attested. The dispatch is the core's ONE
+    // version-splitting entry point: a v2-labelled face verifies ONLY
+    // against the v2 preimage, `None` verifies the legacy bytes exactly —
+    // an ambiguous try-both is deliberately absent. A version skew is an
+    // attribution failure — the claimed signature cannot cover the verdict
+    // either way.
+    let duration_ms = if verify_dynamic_active(b.header.height) {
+        Some(resp["vr"]["duration_ms"].as_u64().unwrap_or(0))
+    } else {
+        None
+    };
+    if !tnet_core::keys::vr_sig_verify_dispatch(&pk, &fields, duration_ms, &sig) {
         return Err(
             "vr signature invalid: the verdict is not attributable to the claimed key".into(),
         );
@@ -6152,6 +6719,22 @@ fn rpc_call_verify(addr: &str, req: &serde_json::Value) -> Result<serde_json::Va
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(VERIFY_TOTAL_SECS);
+    rpc_call_verify_budget(addr, req, Duration::from_secs(quiet), Duration::from_secs(total))
+}
+
+/// The same verify round-trip under EXPLICIT budgets — the dynamic
+/// committee walk passes the per-candidate promote window as both quiet
+/// and total, so a candidate that has not answered inside its window
+/// returns whatever its heartbeat cadence does to the quiet deadline (a
+/// heartbeat re-arms the per-read quiet window forever; the total budget
+/// is the wall that actually fires). Every other caller rides the env-
+/// overridden shipped defaults through [`rpc_call_verify`], byte-identical.
+fn rpc_call_verify_budget(
+    addr: &str,
+    req: &serde_json::Value,
+    quiet: Duration,
+    total: Duration,
+) -> Result<serde_json::Value, String> {
     // total budget: heartbeats re-arm the per-read quiet deadline forever, so
     // the loop needs its own wall clock (the slow-drip liveness hole)
     let started = std::time::Instant::now();
@@ -6163,7 +6746,7 @@ fn rpc_call_verify(addr: &str, req: &serde_json::Value) -> Result<serde_json::Va
         auth_req["auth"] = serde_json::Value::String(tok);
     }
     let s = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
-    s.set_read_timeout(Some(Duration::from_secs(quiet)))
+    s.set_read_timeout(Some(quiet))
         .map_err(|e| format!("rpc {addr}: set read timeout: {e}"))?;
     let line = serde_json::to_string(&auth_req).unwrap_or_else(|e| {
         eprintln!("vidid-genesis: verify rpc: serialize request: internal invariant ({e})");
@@ -6173,10 +6756,11 @@ fn rpc_call_verify(addr: &str, req: &serde_json::Value) -> Result<serde_json::Va
     writeln!(w, "{line}").map_err(|e| format!("rpc send: {e}"))?;
     let mut r = BufReader::new(s);
     loop {
-        if started.elapsed() > Duration::from_secs(total) {
+        if started.elapsed() > total {
             return Err(format!(
-                "rpc read: {addr} exceeded the {total}s total verify budget \
-                 (heartbeats kept the quiet deadline armed — slow-drip liveness hole, fail-closed)"
+                "rpc read: {addr} exceeded the {}s total verify budget \
+                 (heartbeats kept the quiet deadline armed — slow-drip liveness hole, fail-closed)",
+                total.as_secs()
             ));
         }
         let mut resp = String::new();
@@ -6208,7 +6792,7 @@ fn rpc_call_verify(addr: &str, req: &serde_json::Value) -> Result<serde_json::Va
         if v.get("vrb").is_some() {
             println!("verify heartbeat: {addr} {}", resp.trim());
             r.get_ref()
-                .set_read_timeout(Some(Duration::from_secs(quiet)))
+                .set_read_timeout(Some(quiet))
                 .map_err(|e| format!("rpc {addr}: re-arm read timeout: {e}"))?;
             continue;
         }
@@ -6262,6 +6846,14 @@ struct GossipCtx {
     /// typed refusal there). Committee mode requires SIGNED votes from
     /// DISTINCT keys; unsigned responses carry no vote.
     verify_committee: usize,
+    /// Node-local verify-leg registry behind the pin-era dynamic
+    /// committee draw: legs self-register through the `{"register"}` RPC,
+    /// admission is re-checked against this node's own chain state at
+    /// every selection, and the per-leg EWMA ranks the slate. NEVER
+    /// consensus state — never enters StateV03/state_root, not rebuilt by
+    /// ledger replay; losing it only costs re-registrations. Persisted at
+    /// `data/verify_registry.json` (atomic temp+rename on every change).
+    verify_registry: Arc<Mutex<verify_registry::VerifyRegistry>>,
     /// S2 mempool WAL: every pool mutation fsyncs a record before memory;
     /// startup replay restores the pool (see MempoolWal).
     wal: Arc<MempoolWal>,
@@ -6840,16 +7432,36 @@ fn tip_payload(c: &Chain) -> Vec<u8> {
 /// Ordering-side: push a freshly accepted block to every live follower; dead
 /// writers are dropped as a side effect of the broadcast (throttled peers
 /// are skipped by push_to_accept_peers).
-fn broadcast_block(ctx: &GossipCtx, b: &BlockV03) {
-    let face = match encode_block_v03(b) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("gossip: broadcast encode failed: {e}");
-            return;
-        }
+/// Ordering-side: broadcast the COMMITTED face for `hash` — at/after the
+/// verify pin the committed face is the SEALED one (the splice added the
+/// body's seal-votes segment before commit), and broadcasting the caller's
+/// original hit face would strip the votes: every replaying peer would
+/// refuse the block on the quorum rule. Below the pin the committed face
+/// equals the hit face byte-for-byte (the codec omits the segment), so the
+/// helper is a no-op difference there. Replaces [`broadcast_block`] on every
+/// accept path (the raw-face variant would strip the sealed votes).
+fn broadcast_committed(ctx: &GossipCtx, hash: [u8; 32]) {
+    let face = {
+        let c = lock_ok(&ctx.chain);
+        c.hash_to_height
+            .get(&hash)
+            .copied()
+            .map(|h| face_of_height(&ctx.data, &c, h))
     };
-    let f = frame(MSG_BLOCK, &face);
-    push_to_accept_peers(ctx, &f);
+    match face {
+        Some(Ok(face)) => {
+            let f = frame(MSG_BLOCK, &face);
+            push_to_accept_peers(ctx, &f);
+        }
+        Some(Err(e)) => eprintln!(
+            "gossip: committed face fetch failed for {}: {e} — broadcast skipped",
+            hexs(&hash)
+        ),
+        None => eprintln!(
+            "gossip: no committed row for {} — broadcast skipped",
+            hexs(&hash)
+        ),
+    }
 }
 
 /// Ordering-side: push one tx (standalone canonical wire form) to every live
@@ -7257,6 +7869,41 @@ fn template_placeholder_miner() -> [u8; 33] {
     m[0] = 0x01;
     m
 }
+/// Two well-formed PREVIEW seal votes for `h`, minted under TWO DISTINCT
+/// fixed ephemeral node-local keys (template policy face — see the draft
+/// site in [`template_transition`] for the boundary and the checkpoint
+/// caveat). Deterministic bytes: fixed-seed keypairs, fixed unit fields.
+/// The quorum gate counts DISTINCT signing keys, so minting both preview
+/// votes under one key seats only 1 distinct key and every template at/after
+/// the pin is refused (the 2026-12-19 h=750 template stall — the journal's
+/// "1 distinct valid votes" was the preview face counting itself).
+fn preview_seal_votes(h: u64) -> Vec<tnet_core::v03::SealVoteV03> {
+    let (sk_a, pk_a) = tnet_core::keys::keypair_from_seed(&[0x77u8; 32]);
+    let (sk_b, pk_b) = tnet_core::keys::keypair_from_seed(&[0x78u8; 32]);
+    let keys = [(&sk_a, &pk_a), (&sk_b, &pk_b)];
+    let mut votes = Vec::with_capacity(VERIFY_SEAL_QUORUM);
+    for (i, (sk, pk)) in keys.iter().enumerate().take(VERIFY_SEAL_QUORUM) {
+        let v = tnet_core::v03::seal_vote_sign(
+            sk,
+            pk,
+            [0u8; 32],
+            i as u64,
+            h,
+            template_placeholder_miner(),
+            true,
+            [1, 2, 3, 4],
+            [0xAA; 32],
+            [0xBB; 32],
+            [0xCC; 32],
+            Vec::new(),
+            0,
+        )
+        .expect("preview seal vote signs");
+        votes.push(v);
+    }
+    votes
+}
+
 
 /// The acceptance transition over a DRAFT block (same assemble_block +
 /// validate_body_seals + state_transition chain the live acceptance path uses
@@ -7311,12 +7958,31 @@ fn template_transition(
         base_fee: draft_base_fee,
         fee_burned: draft_fee_burned,
     };
+    // Template PREVIEW duty face (policy face, never consensus input):
+    // at/after the verify pin the block-validity quorum gate stays on h's
+    // OWN carried votes — a vote-less draft body is refused by the
+    // transition — so the preview draft carries a PREVIEW quorum: two
+    // well-formed votes minted under a fixed ephemeral node-local key.
+    // They satisfy the gate (signature, height, cap) so the projection
+    // runs; they ride nothing, commit nothing, broadcast nothing (the
+    // template is an offer; acceptance seals the real committee votes
+    // itself). SETTLE-AT-h+1 keeps the projection EXACT: the settlement
+    // reads the tip state's pending verifier-pay map (h-1's carried votes,
+    // on chain before h is mined), never this draft — so the preview root
+    // (checkpoint heights included) matches the sealed transition's, and
+    // the preview votes touch neither the payment nor any root.
+    let preview_votes = if verify_dynamic_active(h) {
+        preview_seal_votes(h)
+    } else {
+        Vec::new()
+    };
     let draft = assemble_block(
         &params,
         &BodyV03 { service_vouches: vec![],
             txs: txs.to_vec(),
             seals: seals.to_vec(),
             vouches: vouches.to_vec(),
+            seal_votes: preview_votes,
         },
     )?;
     // The duty face rides the same entries — the (signer, anchor_height)
@@ -7585,6 +8251,13 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
     // slashes included (the coinbase at h is credited to `miner` — see
     // template_placeholder_miner)
     let state_root_hex = if h.is_multiple_of(STATE_ROOT_EVERY) {
+        // SETTLE-AT-h+1 (core joint-gate ruling, state_v03 pending carrier):
+        // block h's settlement pays the PENDING map — h-1's carried vote
+        // work, already on chain when h is mined — so the projected root
+        // here is exact at verify-era checkpoints too, and the checkpoint
+        // header's claim binds. The preview votes in the draft satisfy the
+        // block-validity quorum gate only (that gate stays on h's OWN
+        // carried votes); they touch neither the settlement nor any root.
         pinned_proj.map(|p| hexs(&state_root_v03(&p)))
     } else {
         None
@@ -7798,8 +8471,10 @@ fn ordering_conn_loop(
                 // is face-only, so this path keeps the configured fallback
                 {
                     match accept_and_measure(&ctx, None, &b) {
-                        Ok(_) => {
-                            broadcast_block(&ctx, &b);
+                        Ok(h) => {
+                            // the COMMITTED face — at/after the pin it is the
+                            // sealed face (votes spliced pre-commit)
+                            broadcast_committed(&ctx, h);
                             // A relayed hit that survives the full
                             // acceptance chain is a verified contribution.
                             score_event(&ctx, peer, peer_score::ScoreEvent::GoodBlock);
@@ -8294,6 +8969,7 @@ fn accept_and_measure(
         &ctx.verify_map,
         ctx.verify_committee,
         &ctx.metrics,
+        &ctx.verify_registry,
     );
     {
         let mut m = lock_ok(&ctx.metrics);
@@ -9850,11 +10526,103 @@ fn status_snapshot(i: &StatusInputs<'_>) -> serde_json::Value {
     })
 }
 
+/// Register-verb rate limiter, per peer IP (120/min — the same backstop
+/// class as submit). The verb is free (no nonce, no fee) but each call
+/// costs an ML-DSA-87 verify, a chain-lock read and an atomic persist on
+/// success, so the raw flood must stop at the door.
+static REGISTER_RATE: std::sync::OnceLock<Mutex<limits::RateLimiter>> = std::sync::OnceLock::new();
+
+/// The `{"register":{"pk":"<5184hex>","endpoint":"host:port",
+/// "sig":"<4627hex>"}}` verb: a verify leg self-registers into the
+/// node-local dynamic registry. Fail-closed at every step — ML-DSA-87
+/// over `vidi/mainnet/v0.3/register/v1 || pk || endpoint_utf8`, the addr
+/// DERIVED from the pk (never carried on the wire), then LIVE admission
+/// under the chain lock (verifier-minimum lock + the trailing-window
+/// attendance bar) — before an idempotent registry upsert with an atomic
+/// persist. Success answers `{"register":{"ok":true,"addr":"<66hex>"}}`;
+/// every failure answers ok:false with the typed reason and mutates
+/// nothing. The face is always-on and harmless below the verify pin: the
+/// registry is only CONSULTED by selection at/after the pin.
+fn handle_register(
+    ctx: &GossipCtx,
+    req: &serde_json::Value,
+    peer_ip: Option<IpAddr>,
+) -> serde_json::Value {
+    let fail = |e: String| serde_json::json!({"register": {"ok": false, "err": e}});
+    {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let key = peer_ip
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        let admit = REGISTER_RATE
+            .get_or_init(|| Mutex::new(limits::RateLimiter::new(120, 60)))
+            .lock()
+            .expect("register rate limiter")
+            .admit(now, key.as_bytes());
+        if !admit {
+            return fail("rate limited (per-ip, 120/min)".into());
+        }
+    }
+    let pk_hex = req["register"]["pk"].as_str().unwrap_or("");
+    let endpoint = req["register"]["endpoint"].as_str().unwrap_or("");
+    let sig_hex = req["register"]["sig"].as_str().unwrap_or("");
+    if pk_hex.is_empty() || endpoint.is_empty() || sig_hex.is_empty() {
+        return fail("missing pk/endpoint/sig".into());
+    }
+    let pk = match unhex(pk_hex) {
+        Ok(p) => p,
+        Err(e) => return fail(format!("bad pk hex: {e}")),
+    };
+    let sig = match unhex(sig_hex) {
+        Ok(s) => s,
+        Err(e) => return fail(format!("bad sig hex: {e}")),
+    };
+    let addr = match verify_registry::validate_registration(&pk, endpoint, &sig) {
+        Ok(a) => a,
+        Err(e) => return fail(e),
+    };
+    // Live admission against THIS node's own chain state, read under the
+    // chain lock (a short key+window read; no expensive work holds it).
+    {
+        let c = lock_ok(&ctx.chain);
+        // Bootstrap entry policy: the first N registered legs skip the
+        // attendance gate (the locked gate below stays strict for every
+        // leg). N is the count of legs ALREADY registered, so this
+        // registration joins ranks 1..=N under the exemption.
+        let attendance_exempt = lock_ok(&ctx.verify_registry).size()
+            < verify_registry::BOOTSTRAP_ATTENDANCE_EXEMPT_LEGS;
+        if let Err(e) =
+            verify_registry::registration_admission_entry(&c.state, &addr, attendance_exempt)
+        {
+            return fail(format!("admission refused: {e}"));
+        }
+    }
+    lock_ok(&ctx.verify_registry).register(
+        addr,
+        pk,
+        endpoint.to_string(),
+        unix_now_s(),
+    );
+    let size = lock_ok(&ctx.verify_registry).size() as u64;
+    lock_ok(&ctx.metrics).set_verify_registry_size(size);
+    println!(
+        "verify registry: leg {endpoint} registered for {} (registry {size})",
+        hexs(&addr)
+    );
+    serde_json::json!({"register": {"ok": true, "addr": hexs(&addr)}})
+}
+
 /// Node RPC (contract §3): {"tip"} | {"hit"} | {"acct"} | {"pool"} |
 /// {"submit":{"tx":"<hex>"}} (T1-node tx entry) | {"template":{"seals":[...],
 /// "miner":"<hex66>"}} (T1-node miner template; seals/miner optional) |
 /// {"vouch":{"face":"<hex vouch face>"}} (receive face; fail-closed
-/// until the activation height) | {"status":null} (read-only snapshot). Hit
+/// until the activation height) | {"register":{"pk","endpoint","sig"}}
+/// (verify-leg self-registration into the node-local dynamic registry;
+/// always-on, harmless below the verify pin) | {"status":null} (read-only
+/// snapshot). Hit
 /// handling: ordering-family accepts through the choke point (then
 /// broadcasts); a follower forwards to its ordering peer when connected, and
 /// only degrades to a local acceptance when the uplink is dead.
@@ -10193,7 +10961,10 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                             &b,
                                         ) {
                                             Ok(h) => {
-                                                broadcast_block(&ctx, &b);
+                                                // the COMMITTED face — at/after
+                                                // the pin it is the sealed face
+                                                // (votes spliced pre-commit)
+                                                broadcast_committed(&ctx, h);
                                                 serde_json::json!({"hitr": {"ok": true, "hash": hexs(&h), "height": b.header.height}})
                                             }
                                             Err(e) => {
@@ -10357,6 +11128,13 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                 resp
                             }
                         }
+                    }
+                    Some(k) if k == "register" => {
+                        // Verify-leg self-registration (the pin-era dynamic
+                        // committee face; harmless at every height — the
+                        // registry is only consulted by selection at/after
+                        // the pin). Fail-closed; one written reply either way.
+                        handle_register(&ctx, &req, peer_ip)
                     }
                     Some(k) if k == "template" => {
                         // Miner block template (T1-node; C1: seals supported).
@@ -10918,6 +11696,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                                 txs: vec![],
                                                 seals: vec![],
                                                 vouches: vec![],
+                                                seal_votes: vec![],
                                             },
                                         };
                                         let face = encode_block_v03(&carrier).map_err(|e| {
@@ -11243,6 +12022,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                                 txs: vec![],
                                                 seals: vec![],
                                                 vouches: vec![],
+                                                seal_votes: vec![],
                                             },
                                         };
                                         let face = encode_block_v03(&carrier).map_err(|e| {
@@ -12613,6 +13393,11 @@ fn main() {
     } else {
         (None, None, None)
     };
+    // The node-local verify registry loads before any face can serve a
+    // register verb or draw a pinned committee: `data/verify_registry.json`,
+    // atomic temp+rename persistence, loud-empty on a corrupt file.
+    let verify_registry = Arc::new(Mutex::new(verify_registry::VerifyRegistry::load(&data)));
+    let verify_registry_size = lock_ok(&verify_registry).size() as u64;
     let mut ctx = GossipCtx {
         chain: chain.clone(),
         data: data.clone(),
@@ -12622,6 +13407,7 @@ fn main() {
         verify_allow_hosts,
         verify_map,
         verify_committee,
+        verify_registry,
         wal,
         uplink: Arc::new(Mutex::new(None)),
         fans: Arc::new(Mutex::new(Vec::new())),
@@ -12634,6 +13420,8 @@ fn main() {
         gossip_conns: Arc::new(AtomicUsize::new(0)),
         gossip_conns_per_addr: Arc::new(Mutex::new(HashMap::new())),
     };
+    lock_ok(&ctx.metrics).set_verify_registry_size(verify_registry_size);
+    println!("verify registry: {verify_registry_size} leg(s) registered");
     // gossip threads per mode (contract §1 binding rules)
     if mode.binds_gossip() {
         // Fail-fast bind on the MAIN thread. The old shape bound
@@ -12887,6 +13675,7 @@ mod s2_wal_tests {
             gov: None,
             first_pk: Some(pk.clone()),
             sig: vec![],
+            challenge: None,
         };
         t.fee = fee_at(tnet_core::v03::FEE_BASE_INITIAL, &t);
         let msg = tx_sign_msg(&t).expect("tx sign msg");
@@ -13198,6 +13987,7 @@ mod s2_wal_tests {
                 txs,
                 seals,
                 vouches: vec![],
+                seal_votes: vec![],
             },
         )
         .expect("assemble drill block");
@@ -13290,6 +14080,7 @@ mod s2_wal_tests {
                 amount: 0,
                 ops: vec![],
                 gov: None,
+                challenge: None,
                 first_pk: Some(s_pk.clone()),
                 sig: vec![],
             };
@@ -14183,6 +14974,7 @@ mod n1_unit_binding_tests {
                 txs: vec![],
                 seals: vec![],
                 vouches: vec![],
+                seal_votes: vec![],
             },
         )
         .expect("assemble");
@@ -14380,6 +15172,7 @@ mod n1_unit_binding_tests {
                 txs: vec![],
                 seals: vec![],
                 vouches: vec![],
+                seal_votes: vec![],
             },
         )
         .expect("assemble block");
@@ -14574,6 +15367,7 @@ mod binding_fleet_tests {
                 txs: vec![],
                 seals: vec![],
                 vouches: vec![],
+                seal_votes: vec![],
             },
         )
         .expect("assemble block")
@@ -15114,6 +15908,7 @@ mod mempool_wal_idempotency_tests {
             amount,
             ops: vec![],
             gov: None,
+            challenge: None,
             first_pk: Some(pk.clone()),
             sig: Vec::new(),
         };
@@ -15598,6 +16393,7 @@ mod mempool_wal_group_tests {
             amount,
             ops: vec![],
             gov: None,
+            challenge: None,
             first_pk: Some(pk.clone()),
             sig: Vec::new(),
         };
@@ -15832,6 +16628,7 @@ mod fee_schedule_tests {
                 txs: txs.to_vec(),
                 seals: vec![],
                 vouches: vec![],
+                seal_votes: vec![],
             },
         )
         .expect("assemble schedule block");
@@ -15986,6 +16783,7 @@ mod mempool_fee_floor_tests {
                 txs: vec![],
                 seals: vec![],
                 vouches: vec![],
+                seal_votes: vec![],
             },
         )
         .expect("assemble risen-floor block");
@@ -16024,6 +16822,7 @@ mod mempool_fee_floor_tests {
             gov: None,
             first_pk: Some(pk.clone()),
             sig: Vec::new(),
+            challenge: None,
         };
         let msg = tx_sign_msg(&t).expect("tx sign msg");
         t.sig = keys::sign_checked(&sk, &pk, &msg).expect("sign tx");
@@ -16368,6 +17167,7 @@ mod mempool_fee_floor_tests {
             gov: None,
             first_pk: Some(pk.clone()),
             sig: Vec::new(),
+            challenge: None,
         };
         t.fee = fee_at(tnet_core::v03::FEE_BASE_INITIAL, 0x55, 0);
         let msg = tx_sign_msg(&t).expect("preimage");
@@ -16484,6 +17284,7 @@ mod block_index_tests {
                     txs: vec![],
                     seals: vec![],
                     vouches: vec![],
+                    seal_votes: vec![],
                 },
             )
             .expect("assemble index block");
@@ -16716,6 +17517,7 @@ mod vouch_gossip_tests {
             verify_allow_hosts: vec![],
             verify_map: Default::default(),
             verify_committee: 1,
+            verify_registry: Arc::new(Mutex::new(verify_registry::VerifyRegistry::in_memory())),
             wal: Arc::new(MempoolWal::new(dir.join("wal.jsonl"))),
             uplink: Arc::new(Mutex::new(None)),
             fans: Arc::new(Mutex::new(vec![(
@@ -16843,6 +17645,7 @@ mod vouch_acceptance_tests {
                     txs: vec![],
                     seals: vec![],
                     vouches: vec![],
+                    seal_votes: vec![],
                 },
             )
             .expect("assemble replay block");
@@ -16892,6 +17695,7 @@ mod vouch_acceptance_tests {
             txs: vec![],
             seals: vec![],
             vouches: vouches.into_iter().map(VouchEntryV03::Full).collect(),
+            seal_votes: vec![],
         };
         let mut blk = assemble_block_with_vouch_verdict(
             &params_for_carrying(c),
@@ -17021,6 +17825,7 @@ mod vouch_acceptance_tests {
             txs: vec![],
             seals: vec![],
             vouches: vec![VouchEntryV03::Full(v.clone())],
+            seal_votes: vec![],
         };
         assert_eq!(
             assemble_block(&params_for_carrying(&c), &body).unwrap_err(),
@@ -17140,6 +17945,7 @@ mod vouch_participation_tests {
                 txs: vec![],
                 seals: vec![],
                 vouches: vouches.into_iter().map(VouchEntryV03::Full).collect(),
+                seal_votes: vec![],
             },
             true,
         )
@@ -17393,7 +18199,7 @@ mod vouch_participation_tests {
 mod batch_vouch_acceptance_tests {
     use super::*;
     // test-seam only: the production build must not carry this import
-    use tnet_core::v03::{assemble_block_with_vouch_verdict, VouchRefV03};
+    use tnet_core::v03::{assemble_block_with_vouch_verdict, VouchRefV03, MAX_VOUCHES};
     use tnet_core::{keys, START_BITS};
 
     fn batch_chain_empty() -> Chain {
@@ -17487,6 +18293,7 @@ mod batch_vouch_acceptance_tests {
             txs: vec![],
             seals: vec![],
             vouches: entries,
+            seal_votes: vec![],
         };
         let mut blk = assemble_block_with_vouch_verdict(&params, &body, true)
             .expect("assemble batch carrying block");
@@ -18230,6 +19037,7 @@ mod batch_vouch_acceptance_tests {
                     txs: vec![],
                     seals: vec![],
                     vouches: vec![],
+                    seal_votes: vec![],
                 },
             )
             .expect("assemble replay block");
@@ -18307,6 +19115,7 @@ mod gov_tx_tests {
                     txs: vec![],
                     seals: vec![],
                     vouches: vec![],
+                    seal_votes: vec![],
                 },
             )
             .expect("assemble replay block");
@@ -18350,6 +19159,7 @@ mod gov_tx_tests {
                 txs,
                 seals: vec![],
                 vouches: vec![],
+                seal_votes: vec![],
             },
         )
         .expect("assemble tx-carrying block");
@@ -18377,6 +19187,7 @@ mod gov_tx_tests {
             amount: 0,
             ops: vec![],
             gov: Some(gov),
+            challenge: None,
             first_pk: Some(pk.clone()),
             sig: Vec::new(),
         };
@@ -18479,6 +19290,7 @@ mod gov_tx_tests {
             }),
             first_pk: Some(pk.clone()),
             sig: Vec::new(),
+            challenge: None,
         };
         let msg = tnet_core::v03::tx_sign_msg(&t).expect("htlc tx sign msg");
         t.sig = keys::sign_checked(&sk, &pk, &msg).expect("sign htlc tx");
@@ -18702,6 +19514,7 @@ mod vldg_ledger_tests {
                 txs: vec![],
                 seals: vec![],
                 vouches: vec![],
+                seal_votes: vec![],
             },
         )
         .expect("assemble");
@@ -18913,6 +19726,7 @@ mod vldg_tail_window_tests {
                 txs: vec![],
                 seals: vec![],
                 vouches: vec![],
+                seal_votes: vec![],
             },
         )
         .expect("assemble");
@@ -19086,6 +19900,7 @@ mod pruned_node_tests {
                         txs: vec![],
                         seals: vec![],
                         vouches: vec![],
+                        seal_votes: vec![],
                     },
                 )
                 .expect("assemble")
@@ -19813,6 +20628,7 @@ mod pruned_node_tests {
                         txs: vec![],
                         seals: vec![],
                         vouches: vec![],
+                        seal_votes: vec![],
                     },
                 )
                 .expect("assemble")
@@ -20060,6 +20876,7 @@ mod pruned_node_tests {
                             txs: vec![],
                             seals,
                             vouches: vec![],
+                            seal_votes: vec![],
                         },
                     )
                     .expect("assemble")
@@ -20215,6 +21032,7 @@ mod pruned_node_tests {
                         amount: 1,
                         ops: vec![],
                         gov: None,
+                        challenge: None,
                         // the FIRST tx carries the inline pk (SPEC-3 first
                         // spend registers the sender); the rest ride the
                         // registry — 44 inline pks would blow the 320KB
@@ -20267,6 +21085,7 @@ mod pruned_node_tests {
                         txs,
                         seals,
                         vouches: vec![],
+                        seal_votes: vec![],
                     },
                 )
                 .expect("assemble")
@@ -20449,7 +21268,7 @@ mod pack_report_tests {
                 base_fee: 0,
                 fee_burned: 0,
             },
-            &BodyV03 { service_vouches: vec![], txs: vec![], seals: vec![], vouches: vec![] },
+            &BodyV03 { service_vouches: vec![], txs: vec![], seals: vec![], vouches: vec![], seal_votes: vec![] },
         )
         .expect("assemble block");
         blk.header.miner = miner_addr;
@@ -20752,7 +21571,7 @@ mod verify_committee_sig_tests {
                 base_fee: 0,
                 fee_burned: 0,
             },
-            &BodyV03 { service_vouches: vec![], txs: vec![], seals: vec![], vouches: vec![] },
+            &BodyV03 { service_vouches: vec![], txs: vec![], seals: vec![], vouches: vec![], seal_votes: vec![] },
         )
         .expect("assemble block");
         blk.header.miner = miner_addr;
@@ -21268,5 +22087,1148 @@ mod inflight_height_tests {
             classify_block_reject("duplicate height in flight: 651"),
             R::HeightMismatch
         );
+    }
+}
+
+/// The pin-era dynamic committee walk: real sockets, real signed verdicts,
+/// the node-local registry and its latency-ordered promotion queue. The
+/// listeners are in-test TCP servers answering one `{"vr":...}` line per
+/// session (the chaos-fixture shape: delayed endpoints, honest endpoints,
+/// fail-closed verdicts — everything the walk can meet in the wild).
+#[cfg(test)]
+mod verify_committee_dynamic_tests {
+    use super::*;
+    use tnet_core::keys;
+    use tnet_core::v03::addr_bytes_of_pk;
+    use tnet_core::START_BITS;
+
+    fn pin() -> u64 {
+        tnet_core::v03::VERIFY_COMMITTEE_ACTIVATION_HEIGHT
+            .expect("verify-committee pin must be pinned in this tree")
+    }
+
+    /// A test block AT the pin height whose miner is the test key's address.
+    fn dyn_block(miner_addr: [u8; 33]) -> BlockV03 {
+        dyn_block_at(pin(), miner_addr)
+    }
+
+    /// Height-parameterized variant (the e2e runs at an at-pin,
+    /// non-checkpoint height; the splice machinery is height-generic).
+    fn dyn_block_at(height: u64, miner_addr: [u8; 33]) -> BlockV03 {
+        let mut blk = assemble_block(
+            &AssembleParams {
+                height,
+                prev: genesis_anchor().expect("genesis anchor"),
+                ts: now_s(),
+                bits: START_BITS as u8,
+                miner: miner_addr,
+                state_root: None,
+                base_fee: 0,
+                fee_burned: 0,
+            },
+            &BodyV03 {
+                service_vouches: vec![],
+                txs: vec![],
+                seals: vec![],
+                vouches: vec![],
+                seal_votes: vec![],
+            },
+        )
+        .expect("assemble block");
+        blk.header.miner = miner_addr;
+        blk.header.unit.toks = vec![7, 100, 200, 151_935];
+        blk.header.unit.logits_digest = [0x11u8; 32];
+        blk.header.unit.prompt_sha = [0x22u8; 32];
+        blk.header.unit.pow_digest = [0x33u8; 32];
+        blk.header.unit.nonce = 4242;
+        blk.header.unit.seed = pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
+        blk
+    }
+
+    /// A v2-signed verdict face over the block's header facts, carrying the
+    /// measured duration the node's v2 verifier expects at/after the pin.
+    fn dyn_signed_response(
+        sk: &[u8],
+        pk_bytes: &[u8],
+        blk: &BlockV03,
+        ok: bool,
+        duration_ms: u64,
+    ) -> serde_json::Value {
+        let seed = blk.header.unit.seed;
+        let nonce = blk.header.unit.nonce;
+        let height = blk.header.height;
+        let miner = blk.header.miner;
+        let lg = hexs(&blk.header.unit.logits_digest);
+        let pd = hexs(&blk.header.unit.pow_digest);
+        let ps = hexs(&blk.header.unit.prompt_sha);
+        let fields = if ok {
+            keys::VrSignFields {
+                seed: &seed,
+                nonce,
+                height,
+                miner: &miner,
+                ok: true,
+                toks: &blk.header.unit.toks,
+                logits_digest_hex: &lg,
+                pow_digest_hex: &pd,
+                prompt_sha_hex: &ps,
+                extra: &[],
+            }
+        } else {
+            keys::VrSignFields {
+                seed: &seed,
+                nonce,
+                height,
+                miner: &miner,
+                ok: false,
+                toks: &[],
+                logits_digest_hex: "",
+                pow_digest_hex: "",
+                prompt_sha_hex: "",
+                extra: &[],
+            }
+        };
+        let sig = keys::vr_sig_sign_v2(sk, &fields, duration_ms).expect("v2 sign");
+        let err_face = if ok {
+            serde_json::Value::Null
+        } else {
+            serde_json::Value::String("simulated rejection".to_string())
+        };
+        let mut vr = serde_json::json!({
+            "ok": ok, "err": err_face,
+            "toks": blk.header.unit.toks, "logits_digest": lg, "pow_digest": pd, "prompt_sha": ps,
+            "pk": hexs(pk_bytes), "sig": hexs(&sig),
+            "duration_ms": duration_ms,
+        });
+        if !ok {
+            vr["toks"] = serde_json::Value::Null;
+        }
+        serde_json::json!({ "vr": vr })
+    }
+
+    /// An in-test verify endpoint: answers every session with one line
+    /// after `delay`. Returns the endpoint string.
+    fn verify_listener(resp: &serde_json::Value, delay: Duration) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        let line = format!("{}\n", serde_json::to_string(resp).expect("serialize"));
+        std::thread::spawn(move || {
+            for _ in 0..8 {
+                let Ok((s, _)) = listener.accept() else { break };
+                let mut s = s;
+                let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+                let mut r = BufReader::new(s.try_clone().expect("clone"));
+                let mut line_in = String::new();
+                let _ = r.read_line(&mut line_in);
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                let _ = s.write_all(line.as_bytes());
+            }
+        });
+        addr
+    }
+
+    fn leg_key(seed: u8) -> (Vec<u8>, Vec<u8>, [u8; 33]) {
+        let (sk, pk) = keys::keypair_from_seed(&[seed; 32]);
+        let addr = addr_bytes_of_pk(&pk);
+        (sk, pk, addr)
+    }
+
+    /// State admitting every addr at the verifier floor (no duty history:
+    /// every leg is a d==0 provisional entrant).
+    fn state_admitting(addrs: &[[u8; 33]]) -> StateV03 {
+        let mut st = StateV03::default();
+        for a in addrs {
+            st.locked.insert(*a, tnet_core::v03::VERIFIER_MIN_LOCK);
+        }
+        st
+    }
+
+    fn registry_with(entries: Vec<([u8; 33], Vec<u8>, String)>) -> Arc<Mutex<verify_registry::VerifyRegistry>> {
+        let mut reg = verify_registry::VerifyRegistry::in_memory();
+        for (addr, pk, ep) in entries {
+            reg.register(addr, pk, ep, 1);
+        }
+        Arc::new(Mutex::new(reg))
+    }
+
+    /// A request face shaped like the one gpu_recompute builds (the
+    /// listeners answer on shape, the walk answers on verdicts).
+    fn walk_req(blk: &BlockV03) -> serde_json::Value {
+        serde_json::json!({
+            "verify": {
+                "seed": hexs(&blk.header.unit.seed),
+                "nonce": blk.header.unit.nonce,
+                "height": blk.header.height,
+                "miner": hexs(&blk.header.miner),
+            }
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_walk(
+        blk: &BlockV03,
+        st: &StateV03,
+        registry: &Arc<Mutex<verify_registry::VerifyRegistry>>,
+        metrics: &Arc<Mutex<metrics::NodeMetrics>>,
+        promote: Duration,
+        total: Duration,
+    ) -> Result<Vec<serde_json::Value>, VerifyOutcome> {
+        let mut pack_sink: Vec<PackObservation> = Vec::new();
+        let mut evictions: Vec<([u8; 32], [u8; 33])> = Vec::new();
+        let mut poisoned: Vec<[u8; 32]> = Vec::new();
+        let empty_map: std::collections::HashMap<[u8; 33], VerifyMapEntry> = Default::default();
+        dyn_committee_verify(
+            blk,
+            &walk_req(blk),
+            st,
+            registry,
+            metrics,
+            &[],
+            &[],
+            false,
+            &mut pack_sink,
+            &mut evictions,
+            &mut poisoned,
+            &empty_map,
+            promote,
+            total,
+        )
+    }
+
+    #[test]
+    fn dynamic_walk_seals_two_distinct_keys_from_three_legs() {
+        let (_, _pk_a, addr_hit) = leg_key(0xD1);
+        let (sk_b, pk_b, addr_b) = leg_key(0xD2);
+        let (sk_c, pk_c, addr_c) = leg_key(0xD3);
+        let (sk_d, pk_d, addr_d) = leg_key(0xD4);
+        let blk = dyn_block(addr_hit);
+        let ep_b = verify_listener(&dyn_signed_response(&sk_b, &pk_b, &blk, true, 61_000), Duration::ZERO);
+        let ep_c = verify_listener(&dyn_signed_response(&sk_c, &pk_c, &blk, true, 62_000), Duration::ZERO);
+        let ep_d = verify_listener(&dyn_signed_response(&sk_d, &pk_d, &blk, true, 63_000), Duration::ZERO);
+        let st = state_admitting(&[addr_b, addr_c, addr_d]);
+        let reg = registry_with(vec![
+            (addr_b, pk_b.clone(), ep_b),
+            (addr_c, pk_c.clone(), ep_c),
+            (addr_d, pk_d.clone(), ep_d),
+        ]);
+        let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+        let faces = run_walk(&blk, &st, &reg, &metrics, Duration::from_secs(2), Duration::from_secs(30))
+            .expect("the walk seals");
+        assert_eq!(faces.len(), VERIFY_SEAL_QUORUM, "exactly the 2 sealing faces");
+        let pk0 = faces[0]["vr"]["pk"].as_str().expect("pk face");
+        let pk1 = faces[1]["vr"]["pk"].as_str().expect("pk face");
+        assert_ne!(pk0, pk1, "the seal is two DISTINCT signing keys");
+        let m = lock_ok(&metrics);
+        assert_eq!(m.verify_promotions_total(), 0, "no promotion needed on a healthy slate");
+        assert_eq!(m.verify_promote_timeouts_total(), 0);
+        assert_eq!(m.verify_registry_size(), 3);
+    }
+
+    /// Two slow slate legs burn their promote windows and are dropped; the
+    /// queued leg is promoted and seals with the surviving fast leg — all
+    /// inside the walk budget. Slate membership is forced by seeded EWMA:
+    /// the two slow legs hold the fastest two slots, a fast leg holds the
+    /// third slot, and the queued fast leg sits behind them.
+    #[test]
+    fn promotion_on_candidate_timeout_within_budgets() {
+        let (_, _pk_a, addr_hit) = leg_key(0xD5);
+        let (sk_b, pk_b, addr_b) = leg_key(0xD6);
+        let (sk_c, pk_c, addr_c) = leg_key(0xD7);
+        let (sk_d, pk_d, addr_d) = leg_key(0xD8);
+        let (sk_e, pk_e, addr_e) = leg_key(0xD9);
+        let blk = dyn_block(addr_hit);
+        let slow = Duration::from_secs(4);
+        // each endpoint answers with ITS OWN registered key (attribution
+        // binds the vote to the registry's endpoint↔key pair)
+        let ep_b = verify_listener(&dyn_signed_response(&sk_b, &pk_b, &blk, true, 1), slow);
+        let ep_c = verify_listener(&dyn_signed_response(&sk_c, &pk_c, &blk, true, 2), slow);
+        let ep_d = verify_listener(&dyn_signed_response(&sk_d, &pk_d, &blk, true, 3), Duration::ZERO);
+        let ep_e = verify_listener(&dyn_signed_response(&sk_e, &pk_e, &blk, true, 4), Duration::ZERO);
+        let st = state_admitting(&[addr_b, addr_c, addr_d, addr_e]);
+        let reg = registry_with(vec![
+            (addr_b, pk_b.clone(), ep_b),
+            (addr_c, pk_c.clone(), ep_c),
+            (addr_d, pk_d.clone(), ep_d),
+            (addr_e, pk_e.clone(), ep_e),
+        ]);
+        {
+            let mut r = lock_ok(&reg);
+            // latency seeding fixes the slate: B and C (slow) hold the two
+            // fastest slots, D (fast) the third, E (fast) is queued behind
+            r.note_latency(&addr_b, 100.0, true);
+            r.note_latency(&addr_c, 200.0, true);
+            r.note_latency(&addr_d, 300.0, true);
+            r.note_latency(&addr_e, 400.0, true);
+        }
+        let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+        let faces = run_walk(&blk, &st, &reg, &metrics, Duration::from_secs(1), Duration::from_secs(30))
+            .expect("promotion seals the block");
+        assert_eq!(faces.len(), VERIFY_SEAL_QUORUM);
+        let m = lock_ok(&metrics);
+        assert!(m.verify_promote_timeouts_total() >= 2, "both slow legs timed out");
+        assert!(m.verify_promotions_total() >= 1, "the queued leg was promoted");
+    }
+
+    /// A SIGNED rejection from a slate leg is still the final attributable
+    /// veto — the walk dies with FinalReject, never with a partial seal.
+    #[test]
+    fn signed_reject_still_vetoes() {
+        let (_, _pk_a, addr_hit) = leg_key(0xDA);
+        let (sk_b, pk_b, addr_b) = leg_key(0xDB);
+        let (sk_c, pk_c, addr_c) = leg_key(0xDC);
+        let (sk_d, pk_d, addr_d) = leg_key(0xDD);
+        let blk = dyn_block(addr_hit);
+        let ep_b = verify_listener(&dyn_signed_response(&sk_b, &pk_b, &blk, false, 1), Duration::ZERO);
+        let ep_c = verify_listener(&dyn_signed_response(&sk_c, &pk_c, &blk, true, 61_000), Duration::ZERO);
+        let ep_d = verify_listener(&dyn_signed_response(&sk_d, &pk_d, &blk, true, 62_000), Duration::ZERO);
+        let st = state_admitting(&[addr_b, addr_c, addr_d]);
+        let reg = registry_with(vec![
+            (addr_b, pk_b.clone(), ep_b),
+            (addr_c, pk_c.clone(), ep_c),
+            (addr_d, pk_d.clone(), ep_d),
+        ]);
+        lock_ok(&reg).note_latency(&addr_b, 100.0, true); // the reject leg goes FIRST
+        let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+        let err = run_walk(&blk, &st, &reg, &metrics, Duration::from_secs(2), Duration::from_secs(30))
+            .expect_err("the signed reject vetoes");
+        match err {
+            VerifyOutcome::FinalReject(e) => assert!(e.contains("simulated rejection"), "got: {e}"),
+            VerifyOutcome::Pending(e) => panic!("a signed reject must be final, not pending: {e}"),
+        }
+    }
+
+    /// One distinct key cannot seal: the only fast leg is a duplicate
+    /// voice after its first vote, the other two legs time out inside
+    /// their promote windows, and the walk stalls honestly (1/2 quorum,
+    /// typed Pending — never a fabricated seal, never a reject).
+    #[test]
+    fn quorum_short_with_one_distinct_key_stalls_honestly() {
+        let (_, _pk_a, addr_hit) = leg_key(0xDE);
+        let (sk_b, pk_b, addr_b) = leg_key(0xDF);
+        let (sk_c, pk_c, addr_c) = leg_key(0xE0);
+        let (sk_d, pk_d, addr_d) = leg_key(0xE1);
+        let blk = dyn_block(addr_hit);
+        let slow = Duration::from_secs(4);
+        let ep_b = verify_listener(&dyn_signed_response(&sk_b, &pk_b, &blk, true, 61_000), Duration::ZERO);
+        let ep_c = verify_listener(&dyn_signed_response(&sk_c, &pk_c, &blk, true, 62_000), slow);
+        let ep_d = verify_listener(&dyn_signed_response(&sk_d, &pk_d, &blk, true, 63_000), slow);
+        let st = state_admitting(&[addr_b, addr_c, addr_d]);
+        let reg = registry_with(vec![
+            (addr_b, pk_b.clone(), ep_b),
+            (addr_c, pk_c.clone(), ep_c),
+            (addr_d, pk_d.clone(), ep_d),
+        ]);
+        let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+        let err = run_walk(&blk, &st, &reg, &metrics, Duration::from_secs(1), Duration::from_secs(30))
+            .expect_err("one distinct key cannot seal");
+        match err {
+            VerifyOutcome::Pending(e) => {
+                assert!(e.contains("1/2 quorum"), "the honest stall names the count: {e}");
+            }
+            VerifyOutcome::FinalReject(e) => panic!("timeouts must not kill the block: {e}"),
+        }
+        let m = lock_ok(&metrics);
+        assert!(m.verify_promote_timeouts_total() >= 2, "both slow legs timed out");
+    }
+
+    /// The branch decision itself: below the pin the legacy selection
+    /// chain runs (pinned elsewhere); at/after the pin the dynamic slate
+    /// governs. The stale-check keeper for the byte-identity boundary.
+    #[test]
+    fn below_pin_branch_decision_is_exact() {
+        assert!(!verify_dynamic_active(pin() - 1), "below the pin is legacy");
+        assert!(verify_dynamic_active(pin()), "the pin height itself is dynamic");
+        assert!(verify_dynamic_active(pin() + 1), "after the pin stays dynamic");
+    }
+
+    /// The carriage conversion is exact: a winning verdict face becomes a
+    /// well-formed `SealVoteV03` valid at the block's own height, and a
+    /// garbage face is skipped (fail-closed, never guessed).
+    #[test]
+    fn sealing_faces_convert_to_landed_body_shape() {
+        let (_, _pk_a, addr_hit) = leg_key(0xE2);
+        let (sk_b, pk_b, _addr_b) = leg_key(0xE3);
+        let blk = dyn_block(addr_hit);
+        let face = dyn_signed_response(&sk_b, &pk_b, &blk, true, 61_500);
+        let votes = sealing_votes_for_body(&blk, &[face]);
+        assert_eq!(votes.len(), 1, "the attributed PASS face converts");
+        let v = &votes[0];
+        assert_eq!(v.pk, pk_b, "the riding pk is the leg's key");
+        assert_eq!(v.seed, blk.header.unit.seed);
+        assert_eq!(v.nonce, blk.header.unit.nonce);
+        assert_eq!(v.height, blk.header.height);
+        assert_eq!(v.miner, blk.header.miner);
+        assert!(v.ok);
+        assert_eq!(v.duration_ms, 61_500);
+        assert!(
+            tnet_core::v03::seal_vote_well_formed(v).is_ok(),
+            "the converted vote is well-formed"
+        );
+        assert!(
+            tnet_core::v03::seal_vote_valid_at(v, blk.header.height),
+            "the converted vote validates at its own height"
+        );
+        // garbage faces never convert into guesses
+        let junk = serde_json::json!({"vr": {"ok": true}});
+        assert!(sealing_votes_for_body(&blk, &[junk]).is_empty());
+        // a non-PASS face is skipped
+        let (_, pk_c, _addr_c) = leg_key(0xE4);
+        let (sk_c, _skc_dummy, _) = leg_key(0xE4);
+        let _ = pk_c;
+        let reject = dyn_signed_response(&sk_c, &pk_c, &blk, false, 5);
+        assert!(sealing_votes_for_body(&blk, &[reject]).is_empty());
+    }
+
+    /// E2E one-shot (observer ruling ③): candidate at an at-pin
+    /// NON-checkpoint height → the committee walk seats two REAL v2 votes
+    /// on this very unit → the splice seals the face (hash unchanged,
+    /// binding enforced, faces carried verbatim) → the transition ACCEPTS
+    /// the sealed face and CONSTRUCTIVELY REJECTS the vote-free candidate.
+    #[test]
+    fn sealed_face_e2e_verify_splice_transition_accepts_and_rejects_vote_free() {
+        let h = pin() + 1; // at-pin, non-checkpoint: no state_root claim rides
+        let (_, _pk_a, addr_hit) = leg_key(0xF0);
+        let blk = dyn_block_at(h, addr_hit);
+        let (sk_b, pk_b, addr_b) = leg_key(0xF1);
+        let (sk_c, pk_c, addr_c) = leg_key(0xF2);
+        let ep_b = verify_listener(
+            &dyn_signed_response(&sk_b, &pk_b, &blk, true, 61_000),
+            Duration::ZERO,
+        );
+        let ep_c = verify_listener(
+            &dyn_signed_response(&sk_c, &pk_c, &blk, true, 62_000),
+            Duration::ZERO,
+        );
+        let st = state_admitting(&[addr_b, addr_c]);
+        let reg = registry_with(vec![
+            (addr_b, pk_b.clone(), ep_b),
+            (addr_c, pk_c.clone(), ep_c),
+        ]);
+        let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+        let faces = run_walk(&blk, &st, &reg, &metrics, Duration::from_secs(2), Duration::from_secs(30))
+            .expect("the walk seals");
+        // ruling ③, explicit: every carried vote binds THIS block's unit
+        let votes = sealing_votes_for_body(&blk, &faces);
+        assert_eq!(votes.len(), VERIFY_SEAL_QUORUM);
+        for v in &votes {
+            assert_eq!(v.height, blk.header.height);
+            assert_eq!(v.seed, blk.header.unit.seed);
+            assert_eq!(v.nonce, blk.header.unit.nonce);
+            assert_eq!(v.miner, blk.header.miner);
+        }
+        // the splice cannot move the block hash: sha(header) alone, and the
+        // seal-votes segment is header-uncommitted
+        let sealed = splice_seal_votes(&blk, votes).expect("assembly gate passes");
+        assert_eq!(
+            block_hash_v03(&sealed).expect("hash"),
+            block_hash_v03(&blk).expect("hash"),
+            "the splice cannot move the block hash or the PoW"
+        );
+        // ruling ①: the wire face carries the canonical vote faces VERBATIM
+        let face = encode_block_v03(&sealed).expect("encode");
+        for v in &sealed.body.seal_votes {
+            let fb = tnet_core::v03::seal_vote_face_bytes(v).expect("canonical face");
+            assert!(
+                face.windows(fb.len()).any(|w| w == fb),
+                "the wire face carries the vote face bytes verbatim"
+            );
+        }
+        let decoded = decode_block_v03(&face).expect("decode");
+        assert_eq!(decoded.body.seal_votes.len(), VERIFY_SEAL_QUORUM);
+        // POSITIVE: the transition accepts the sealed face
+        let mut proj_ok = StateV03::default();
+        state_transition(&mut proj_ok, &sealed, &[], &[], &[])
+            .expect("the sealed transition accepts");
+        // NEGATIVE: the vote-free candidate is constructively rejected —
+        // a vote-less body at/after the pin can never pass (this is exactly
+        // the check the follower relay path runs on the faces it is served)
+        let mut proj_no = StateV03::default();
+        let err = state_transition(&mut proj_no, &blk, &[], &[], &[])
+            .expect_err("a vote-free body at/after the pin must be refused");
+        assert!(
+            err.contains("seal-vote quorum not met"),
+            "the typed quorum refusal: {err}"
+        );
+    }
+
+    /// The assembly gate (observer ruling ②): a face set short of the
+    /// pin-fixed quorum is refused at the splice — a sealed body with
+    /// fewer than two votes cannot exist, whatever the caller holds.
+    #[test]
+    fn splice_assembly_gate_refuses_short_quorum() {
+        let (_, _pk_a, addr_hit) = leg_key(0xF3);
+        let (sk_b, pk_b, _addr_b) = leg_key(0xF4);
+        let blk = dyn_block_at(pin() + 1, addr_hit);
+        let one = sealing_votes_for_body(
+            &blk,
+            &[dyn_signed_response(&sk_b, &pk_b, &blk, true, 61_000)],
+        );
+        assert_eq!(one.len(), 1);
+        let err = splice_seal_votes(&blk, one).expect_err("short quorum refused");
+        assert!(err.contains("assembly gate"), "got: {err}");
+    }
+
+    /// The binding gate (observer ruling ③): a verdict minted over a
+    /// FOREIGN unit (different seed) never rides this block's body — even
+    /// well-formed, height-matching and quorum-counted. (The conversion
+    /// path cannot produce this face: it restates the block's own binding
+    /// fields from a signature the walk already verified over exactly
+    /// those fields — the gate exists so no other producer of the vote
+    /// list can sneak a foreign verdict through.)
+    #[test]
+    fn splice_binding_gate_refuses_foreign_unit() {
+        let (_, _pk_a, addr_hit) = leg_key(0xF5);
+        let blk = dyn_block_at(pin() + 1, addr_hit);
+        let (sk_x, pk_x, _addr_x) = leg_key(0xF6);
+        let foreign = tnet_core::v03::seal_vote_sign(
+            &sk_x,
+            &pk_x,
+            [0x5Au8; 32], // a seed that is NOT this block's unit seed
+            999_999,
+            pin() + 1,
+            blk.header.miner,
+            true,
+            [1, 2, 3, 4],
+            [0xAA; 32],
+            [0xBB; 32],
+            [0xCC; 32],
+            Vec::new(),
+            0,
+        )
+        .expect("foreign vote signs");
+        let votes = vec![foreign.clone(), foreign];
+        let err = splice_seal_votes(&blk, votes).expect_err("foreign unit refused");
+        assert!(err.contains("does not bind this block"), "got: {err}");
+    }
+
+    /// Below-pin byte-identity (coordinator ruling): the body codec omits
+    /// the seal-votes segment below the pin, so a below-pin face decodes
+    /// with zero votes and carries no vote bytes — the splice machinery is
+    /// structurally unreachable there (the accept path gates on
+    /// verify_dynamic_active before assembly).
+    #[test]
+    fn below_pin_face_carries_no_seal_segment() {
+        let (_, _pk_a, addr_hit) = leg_key(0xF7);
+        let blk = dyn_block_at(pin() - 1, addr_hit);
+        let face = encode_block_v03(&blk).expect("encode");
+        let decoded = decode_block_v03(&face).expect("decode");
+        assert!(
+            decoded.body.seal_votes.is_empty(),
+            "below the pin the segment is absent on the wire"
+        );
+        // and the canonical vote faces are nowhere in the wire bytes
+        let (sk_x, pk_x, _addr_x) = leg_key(0xF8);
+        let v = tnet_core::v03::seal_vote_sign(
+            &sk_x,
+            &pk_x,
+            [0x5Bu8; 32],
+            1,
+            pin() - 1,
+            blk.header.miner,
+            true,
+            [1, 2, 3, 4],
+            [0xAA; 32],
+            [0xBB; 32],
+            [0xCC; 32],
+            Vec::new(),
+            0,
+        )
+        .expect("sign");
+        let fb = tnet_core::v03::seal_vote_face_bytes(&v).expect("canonical face");
+        assert!(
+            !face.windows(fb.len()).any(|w| w == fb),
+            "no vote face bytes below the pin"
+        );
+    }
+
+    /// A replay-built chain at tip 700 (the first verify-era checkpoint) —
+    /// honest linkage, schedule bits, ts+1, and at every checkpoint a
+    /// state_root computed through the same transition the acceptance runs
+    /// (with test-minted votes carried in the body at verify-era heights).
+    /// SETTLE-AT-h+1 makes h's checkpoint root independent of h's own vote
+    /// VALUES (the settlement pays h-1's pending work), so the fixture's
+    /// root is exact for whatever votes the block ends up carrying.
+    fn chain_at_700() -> Chain {
+        let mut c = Chain {
+            rows: vec![],
+            hashes: vec![],
+            body_cache: Default::default(),
+            state: StateV03::default(),
+            mempool: vec![],
+            mempool_ids: HashSet::new(),
+            snapshot_at: None,
+            snapshot_anchor: None,
+            pruned: false,
+            pruned_before: 0,
+            prunable_body_bytes: 0,
+            prunable_pending: None,
+            vouch_buffer: Default::default(),
+            claim_verified: Default::default(),
+            claim_poisoned: Default::default(),
+            fee_prev_base: 0,
+            fee_prev_weight: 0,
+            expected_committees: BTreeMap::new(),
+            vouch_participation: BTreeMap::new(),
+            pack_reports: BTreeMap::new(),
+            hash_to_height: HashMap::new(),
+            catchup: Default::default(),
+        };
+        // the fixture walks the clock from 700s AGO so a candidate mined at
+        // test time fits both walls (ts > prev_ts, ts <= now + future skew)
+        let mut ts = now_s().saturating_sub(700);
+        let mut prev_base = 0u64;
+        let mut prev_weight = 0u64;
+        for h in 1..=700u64 {
+            let prev = c.hashes.last().copied().unwrap_or_else(|| {
+                genesis_anchor().expect("genesis anchor")
+            });
+            ts += 1;
+            let bits = bits_for_height_v03(h, |hh| {
+                row_at(&c, hh).map(|r| r.header.ts).unwrap_or(0)
+            }) as u8;
+            let base_fee = expected_base_fee(h, prev_base, prev_weight);
+            let is_checkpoint = h.is_multiple_of(STATE_ROOT_EVERY);
+            // scratch advance for the checkpoint root: the transition reads
+            // the block's own prev (never its own header), so one pass with
+            // a placeholder header computes the true root for the final
+            // assembly
+            let scratch_root = if is_checkpoint {
+                let params = AssembleParams {
+                    height: h,
+                    prev,
+                    ts,
+                    bits,
+                    miner: [0x71u8; 33],
+                    state_root: None,
+                    base_fee,
+                    fee_burned: 0,
+                };
+                let mut blk = assemble_block(
+                    &params,
+                    &BodyV03 {
+                        service_vouches: vec![],
+                        txs: vec![],
+                        seals: vec![],
+                        vouches: vec![],
+                        seal_votes: vec![],
+                    },
+                )
+                .expect("scratch assemble");
+                blk.header.miner = [0x71u8; 33];
+                blk.header.unit.toks = vec![7, 100, 200, 151_935];
+                blk.header.unit.logits_digest = [0x11u8; 32];
+                blk.header.unit.prompt_sha = [0x22u8; 32];
+                blk.header.unit.pow_digest = [0x33u8; 32];
+                blk.header.unit.nonce = h;
+                blk.header.unit.seed =
+                    pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
+                let votes: Vec<tnet_core::v03::SealVoteV03> =
+                    if verify_dynamic_active(h) {
+                        let (sk_v, pk_v) = tnet_core::keys::keypair_from_seed(&[0x99u8; 32]);
+                        (0..VERIFY_SEAL_QUORUM as u64)
+                            .map(|n| {
+                                tnet_core::v03::seal_vote_sign(
+                                    &sk_v,
+                                    &pk_v,
+                                    blk.header.unit.seed,
+                                    blk.header.unit.nonce + n,
+                                    h,
+                                    blk.header.miner,
+                                    true,
+                                    [1, 2, 3, 4],
+                                    [0xAA; 32],
+                                    [0xBB; 32],
+                                    [0xCC; 32],
+                                    Vec::new(),
+                                    0,
+                                )
+                                .expect("fixture vote signs")
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                let mut proj = StateV03::default();
+                state_transition(&mut proj, &blk, &[], &[], &[]).ok();
+                let _ = votes;
+                state_root_v03(&proj)
+            } else {
+                [0u8; 32]
+            };
+            let params = AssembleParams {
+                height: h,
+                prev,
+                ts,
+                bits,
+                miner: [0x71u8; 33],
+                state_root: if is_checkpoint {
+                    Some(scratch_root)
+                } else {
+                    None
+                },
+                base_fee,
+                fee_burned: 0,
+            };
+            let mut blk = assemble_block(
+                &params,
+                &BodyV03 {
+                    service_vouches: vec![],
+                    txs: vec![],
+                    seals: vec![],
+                    vouches: vec![],
+                    seal_votes: vec![],
+                },
+            )
+            .expect("fixture assemble");
+            blk.header.miner = [0x71u8; 33];
+            blk.header.unit.toks = vec![7, 100, 200, 151_935];
+            blk.header.unit.logits_digest = [0x11u8; 32];
+            blk.header.unit.prompt_sha = [0x22u8; 32];
+            blk.header.unit.pow_digest = [0x33u8; 32];
+            blk.header.unit.nonce = h;
+            blk.header.unit.seed =
+                pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
+            // at the verify-era checkpoint the fixture carries REAL
+            // well-formed votes binding THIS unit (the splice path; the
+            // replay reads them from the body exactly like acceptance)
+            if verify_dynamic_active(h) {
+                let votes: Vec<tnet_core::v03::SealVoteV03> = (0..VERIFY_SEAL_QUORUM as u64)
+                    .map(|n| {
+                        let (sk_v, pk_v) =
+                            tnet_core::keys::keypair_from_seed(&[0x9Au8 + n as u8; 32]);
+                        tnet_core::v03::seal_vote_sign(
+                            &sk_v,
+                            &pk_v,
+                            blk.header.unit.seed,
+                            blk.header.unit.nonce,
+                            h,
+                            blk.header.miner,
+                            true,
+                            [1, 2, 3, 4],
+                            [0xAA; 32],
+                            [0xBB; 32],
+                            [0xCC; 32],
+                            Vec::new(),
+                            0,
+                        )
+                        .expect("fixture vote signs")
+                    })
+                    .collect();
+                blk = splice_seal_votes(&blk, votes).expect("fixture splice");
+            }
+            let hash = block_hash_v03(&blk).expect("fixture hash");
+            let face = encode_block_v03(&blk).expect("fixture encode");
+            replay_row(&mut c, blk, hash, false, 0, &face).expect("fixture replay");
+            prev_base = base_fee;
+            prev_weight = 0; // empty body
+        }
+        assert_eq!(c.tip_height(), 700);
+        c
+    }
+
+    /// FULL acceptance-chain e2e over a REAL chain (observer ③, coordinator
+    /// follow-up): the 3772 vouches_root check (and every other phase1 gate
+    /// — bits, ts, counts, state-root rule) runs on BOTH faces — the
+    /// vote-free candidate passes phase1 (phase1 is quorum-blind; the
+    /// transition owns the quorum), and the SEALED face passes phase1 with
+    /// its votes riding (the root is fold-free by the joint-gate ruling: a
+    /// reintroduced seal-vote fold fails exactly here — the regression
+    /// guard this test exists for).
+    #[test]
+    fn sealed_face_passes_full_acceptance_chain_roots() {
+        let c = chain_at_700();
+        let (_, _pk_a, addr_hit) = leg_key(0xFA);
+        let h = 701;
+        let prev = c.tip_hash();
+        let bits = bits_for_height_v03(h, |hh| {
+            row_at(&c, hh).map(|r| r.header.ts).unwrap_or(0)
+        }) as u8;
+        let ts = c.rows.last().map(|r| r.header.ts).unwrap_or(now_s()) + 1;
+        let cand = assemble_block(
+            &AssembleParams {
+                height: h,
+                prev,
+                ts,
+                bits,
+                miner: addr_hit,
+                state_root: None,
+                base_fee: expected_base_fee(h, c.rows.last().map(|r| r.header.base_fee).unwrap_or(0), c.rows.last().map(|r| r.body_weight).unwrap_or(0)),
+                fee_burned: 0,
+            },
+            &BodyV03 {
+                service_vouches: vec![],
+                txs: vec![],
+                seals: vec![],
+                vouches: vec![],
+                seal_votes: vec![],
+            },
+        )
+        .expect("candidate assemble");
+        let mut cand = cand;
+        cand.header.miner = addr_hit;
+        cand.header.unit.toks = vec![7, 100, 200, 151_935];
+        cand.header.unit.logits_digest = [0x11u8; 32];
+        cand.header.unit.prompt_sha = [0x22u8; 32];
+        cand.header.unit.pow_digest = [0x33u8; 32];
+        cand.header.unit.nonce = 4242;
+        cand.header.unit.seed = pow_seed_v03(&cand.header, cand.header.unit.nonce).expect("seed");
+        // phase1 on the CANDIDATE: every root (tx/seals/vouches) recomputed
+        // vs header passes on the vote-free body
+        accept_phase1_with(&c, &cand, false, vouches_active_at(h)).expect("candidate phase1");
+        // the walk seals two REAL votes on this very unit
+        let (sk_b, pk_b, addr_b) = leg_key(0xFB);
+        let (sk_c, pk_c, addr_c) = leg_key(0xFC);
+        let ep_b = verify_listener(
+            &dyn_signed_response(&sk_b, &pk_b, &cand, true, 61_000),
+            Duration::ZERO,
+        );
+        let ep_c = verify_listener(
+            &dyn_signed_response(&sk_c, &pk_c, &cand, true, 62_000),
+            Duration::ZERO,
+        );
+        let st = state_admitting(&[addr_b, addr_c]);
+        let reg = registry_with(vec![
+            (addr_b, pk_b.clone(), ep_b),
+            (addr_c, pk_c.clone(), ep_c),
+        ]);
+        let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+        let faces = run_walk(&cand, &st, &reg, &metrics, Duration::from_secs(2), Duration::from_secs(30))
+            .expect("the walk seals");
+        let votes = sealing_votes_for_body(&cand, &faces);
+        let sealed = splice_seal_votes(&cand, votes).expect("assembly gate passes");
+        assert_eq!(
+            block_hash_v03(&sealed).expect("hash"),
+            block_hash_v03(&cand).expect("hash"),
+            "same header, same hash"
+        );
+        // phase1 on the SEALED face: the 3772 vouches_root check (and the
+        // whole gate set) recomputes over the spliced body — pass proves
+        // the fold-free root; a reintroduced seal-vote fold breaks here
+        accept_phase1_with(&c, &sealed, false, vouches_active_at(h))
+            .expect("sealed face passes the full acceptance gates (fold-free root)");
+        // and the transition still accepts the sealed face / rejects the
+        // vote-free candidate (the quorum half of the chain)
+        let mut proj_ok = StateV03::default();
+        state_transition(&mut proj_ok, &sealed, &[], &[], &[])
+            .expect("sealed transition accepts");
+        let mut proj_no = StateV03::default();
+        let err = state_transition(&mut proj_no, &cand, &[], &[], &[])
+            .expect_err("vote-free body constructively refused");
+        assert!(err.contains("seal-vote quorum not met"), "got: {err}");
+    }
+}
+
+/// The `{"register"}` RPC face over a REAL GossipCtx: fail-closed signature
+/// and shape checks, live admission against the chain state the ctx holds,
+/// idempotent registry upsert with atomic persistence.
+#[cfg(test)]
+mod verify_register_face_tests {
+    use super::*;
+    use tnet_core::keys;
+    use tnet_core::v03::addr_bytes_of_pk;
+
+    fn ctx_for(state: StateV03, dir: &Path) -> GossipCtx {
+        GossipCtx {
+            chain: Arc::new(Mutex::new(Chain {
+                rows: vec![],
+                hashes: vec![],
+                body_cache: Default::default(),
+                state,
+                mempool: vec![],
+                mempool_ids: HashSet::new(),
+                snapshot_at: None,
+                snapshot_anchor: None,
+                pruned: false,
+                pruned_before: 0,
+                prunable_body_bytes: 0,
+                prunable_pending: None,
+                vouch_buffer: Default::default(),
+                claim_verified: Default::default(),
+                claim_poisoned: Default::default(),
+                fee_prev_base: 0,
+                fee_prev_weight: 0,
+                expected_committees: BTreeMap::new(),
+                vouch_participation: BTreeMap::new(),
+                pack_reports: BTreeMap::new(),
+                hash_to_height: HashMap::new(),
+                catchup: Default::default(),
+            })),
+            data: dir.to_path_buf(),
+            mode: Mode::Ordering,
+            miner_rpc: "127.0.0.1:1".to_string(),
+            verify_pool: vec![],
+            verify_allow_hosts: vec![],
+            verify_map: Default::default(),
+            verify_committee: 2,
+            verify_registry: Arc::new(Mutex::new(verify_registry::VerifyRegistry::load(dir))),
+            wal: Arc::new(MempoolWal::new(dir.join("wal.jsonl"))),
+            uplink: Arc::new(Mutex::new(None)),
+            fans: Arc::new(Mutex::new(Vec::new())),
+            tls_server: None,
+            tls_client: None,
+            gossip_addr: None,
+            scores: Arc::new(Mutex::new(peer_score::PeerScore::new())),
+            metrics: Arc::new(Mutex::new(metrics::NodeMetrics::new())),
+            uplink_peer: Arc::new(Mutex::new(None)),
+            gossip_conns: Arc::new(AtomicUsize::new(0)),
+            gossip_conns_per_addr: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn key(seed: u8) -> (Vec<u8>, Vec<u8>, [u8; 33]) {
+        let (sk, pk) = keys::keypair_from_seed(&[seed; 32]);
+        let addr = addr_bytes_of_pk(&pk);
+        (sk, pk, addr)
+    }
+
+    fn signed_register(sk: &[u8], pk: &[u8], endpoint: &str) -> String {
+        let mut msg = Vec::new();
+        msg.extend_from_slice(verify_registry::DOM_REGISTER_V1);
+        msg.extend_from_slice(pk);
+        msg.extend_from_slice(endpoint.as_bytes());
+        hexs(&keys::sign(sk, &msg).expect("sign"))
+    }
+
+    fn register_face(pk_hex: &str, endpoint: &str, sig_hex: &str) -> serde_json::Value {
+        serde_json::json!({"register": {"pk": pk_hex, "endpoint": endpoint, "sig": sig_hex}})
+    }
+
+    /// State admitting `addr`: locked at the verifier floor, no duty
+    /// history (d==0 provisional entrant).
+    fn admitting_state(addr: &[u8; 33]) -> StateV03 {
+        let mut st = StateV03::default();
+        st.locked.insert(*addr, tnet_core::v03::VERIFIER_MIN_LOCK);
+        st
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "vregface_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn good_sig_admits_registers_and_persists() {
+        let dir = temp_dir("good");
+        let (sk, pk, addr) = key(0xE2);
+        let ctx = ctx_for(admitting_state(&addr), &dir);
+        let sig = signed_register(&sk, &pk, "10.0.0.7:9221");
+        let resp = handle_register(
+            &ctx,
+            &register_face(&hexs(&pk), "10.0.0.7:9221", &sig),
+            Some("127.0.0.1".parse().expect("ip")),
+        );
+        assert_eq!(resp["register"]["ok"].as_bool(), Some(true), "resp: {resp}");
+        assert_eq!(resp["register"]["addr"].as_str(), Some(hexs(&addr).as_str()));
+        assert_eq!(lock_ok(&ctx.verify_registry).size(), 1);
+        assert_eq!(
+            lock_ok(&ctx.metrics).verify_registry_size(),
+            1,
+            "the gauge follows the registry"
+        );
+        assert!(
+            dir.join("verify_registry.json").exists(),
+            "the success path persists atomically"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bad_sig_fails_closed() {
+        let dir = temp_dir("badsig");
+        let (sk, pk, addr) = key(0xE3);
+        let ctx = ctx_for(admitting_state(&addr), &dir);
+        let mut sig = signed_register(&sk, &pk, "10.0.0.7:9221");
+        sig.replace_range(..2, if sig.starts_with("00") { "11" } else { "00" });
+        let resp = handle_register(
+            &ctx,
+            &register_face(&hexs(&pk), "10.0.0.7:9221", &sig),
+            Some("127.0.0.1".parse().expect("ip")),
+        );
+        assert_eq!(resp["register"]["ok"].as_bool(), Some(false));
+        assert!(lock_ok(&ctx.verify_registry).size() == 0, "nothing registered");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn short_pk_fails_closed() {
+        let dir = temp_dir("shortpk");
+        let (sk, pk, addr) = key(0xE4);
+        let ctx = ctx_for(admitting_state(&addr), &dir);
+        let short = &pk[..tnet_core::keys::PK_LEN - 2];
+        let sig = signed_register(&sk, short, "10.0.0.7:9221");
+        let resp = handle_register(
+            &ctx,
+            &register_face(&hexs(short), "10.0.0.7:9221", &sig),
+            Some("127.0.0.1".parse().expect("ip")),
+        );
+        assert_eq!(resp["register"]["ok"].as_bool(), Some(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The pk sent does not bind the key that signed: the derived addr
+    /// would disagree with the signing identity — fail-closed.
+    #[test]
+    fn wrong_key_pair_fails_closed() {
+        let dir = temp_dir("wrongkey");
+        let (_sk1, pk1, addr1) = key(0xE5);
+        let (sk2, _pk2, _addr2) = key(0xE6);
+        let ctx = ctx_for(admitting_state(&addr1), &dir);
+        let sig = signed_register(&sk2, &pk1, "10.0.0.7:9221");
+        let resp = handle_register(
+            &ctx,
+            &register_face(&hexs(&pk1), "10.0.0.7:9221", &sig),
+            Some("127.0.0.1".parse().expect("ip")),
+        );
+        assert_eq!(resp["register"]["ok"].as_bool(), Some(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn endpoint_without_colon_fails_closed() {
+        let dir = temp_dir("noport");
+        let (sk, pk, addr) = key(0xE7);
+        let ctx = ctx_for(admitting_state(&addr), &dir);
+        let sig = signed_register(&sk, &pk, "10.0.0.7");
+        let resp = handle_register(
+            &ctx,
+            &register_face(&hexs(&pk), "10.0.0.7", &sig),
+            Some("127.0.0.1".parse().expect("ip")),
+        );
+        assert_eq!(resp["register"]["ok"].as_bool(), Some(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn locked_below_floor_refused() {
+        let dir = temp_dir("lowlock");
+        let (sk, pk, addr) = key(0xE8);
+        let mut st = StateV03::default();
+        st.locked.insert(addr, tnet_core::v03::VERIFIER_MIN_LOCK - 1);
+        let ctx = ctx_for(st, &dir);
+        let sig = signed_register(&sk, &pk, "10.0.0.7:9221");
+        let resp = handle_register(
+            &ctx,
+            &register_face(&hexs(&pk), "10.0.0.7:9221", &sig),
+            Some("127.0.0.1".parse().expect("ip")),
+        );
+        assert_eq!(resp["register"]["ok"].as_bool(), Some(false));
+        assert!(
+            resp["register"]["err"]
+                .as_str()
+                .unwrap_or("")
+                .contains("below the verifier minimum"),
+            "the typed reason names the floor: {resp}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A drawn leg below the 3-in-4 attendance bar is refused even at the
+    /// floor (d=4, w=2: 2*4 < 4*3).
+    #[test]
+    fn slacker_refused() {
+        let dir = temp_dir("slacker");
+        let (sk, pk, addr) = key(0xE9);
+        let mut st = admitting_state(&addr);
+        for h in 0..4u64 {
+            let mut duty = tnet_core::state_v03::DutyBlock::default();
+            duty.drawn.insert(addr);
+            if h < 2 {
+                duty.vouched.insert(addr);
+            }
+            st.duty_log.insert(100 + h, duty);
+        }
+        let ctx = ctx_for(st, &dir);
+        let sig = signed_register(&sk, &pk, "10.0.0.7:9221");
+        let resp = handle_register(
+            &ctx,
+            &register_face(&hexs(&pk), "10.0.0.7:9221", &sig),
+            Some("127.0.0.1".parse().expect("ip")),
+        );
+        assert_eq!(resp["register"]["ok"].as_bool(), Some(false));
+        assert!(
+            resp["register"]["err"].as_str().unwrap_or("").contains("3-in-4"),
+            "got: {resp}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A fresh entrant never drawn (d==0) is admitted provisionally —
+    /// the derived decision the owner may tighten.
+    #[test]
+    fn fresh_entrant_admitted_provisionally() {
+        let dir = temp_dir("fresh");
+        let (sk, pk, addr) = key(0xEA);
+        let mut st = admitting_state(&addr);
+        for h in 0..4u64 {
+            let mut duty = tnet_core::state_v03::DutyBlock::default();
+            // drawn others, never this leg: d==0 for the registrant
+            duty.drawn.insert([9u8; 33]);
+            st.duty_log.insert(100 + h, duty);
+        }
+        let ctx = ctx_for(st, &dir);
+        let sig = signed_register(&sk, &pk, "10.0.0.7:9221");
+        let resp = handle_register(
+            &ctx,
+            &register_face(&hexs(&pk), "10.0.0.7:9221", &sig),
+            Some("127.0.0.1".parse().expect("ip")),
+        );
+        assert_eq!(resp["register"]["ok"].as_bool(), Some(true), "resp: {resp}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn idempotent_re_register_updates_endpoint() {
+        let dir = temp_dir("idem");
+        let (sk, pk, addr) = key(0xEB);
+        let ctx = ctx_for(admitting_state(&addr), &dir);
+        let sig1 = signed_register(&sk, &pk, "10.0.0.7:9221");
+        let r1 = handle_register(
+            &ctx,
+            &register_face(&hexs(&pk), "10.0.0.7:9221", &sig1),
+            Some("127.0.0.1".parse().expect("ip")),
+        );
+        assert_eq!(r1["register"]["ok"].as_bool(), Some(true));
+        let sig2 = signed_register(&sk, &pk, "10.0.0.9:9221");
+        let r2 = handle_register(
+            &ctx,
+            &register_face(&hexs(&pk), "10.0.0.9:9221", &sig2),
+            Some("127.0.0.1".parse().expect("ip")),
+        );
+        assert_eq!(r2["register"]["ok"].as_bool(), Some(true));
+        assert_eq!(lock_ok(&ctx.verify_registry).size(), 1, "one leg, updated");
+        let legs = lock_ok(&ctx.verify_registry).legs_snapshot();
+        assert_eq!(legs[0].endpoint, "10.0.0.9:9221");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persistence_survives_a_ctx_rebuild() {
+        let dir = temp_dir("persist");
+        let (sk, pk, addr) = key(0xEC);
+        let ctx = ctx_for(admitting_state(&addr), &dir);
+        let sig = signed_register(&sk, &pk, "10.0.0.7:9221");
+        let resp = handle_register(
+            &ctx,
+            &register_face(&hexs(&pk), "10.0.0.7:9221", &sig),
+            Some("127.0.0.1".parse().expect("ip")),
+        );
+        assert_eq!(resp["register"]["ok"].as_bool(), Some(true));
+        // a fresh ctx (the boot shape) loads the persisted registry
+        let ctx2 = ctx_for(admitting_state(&addr), &dir);
+        assert_eq!(lock_ok(&ctx2.verify_registry).size(), 1);
+        let legs = lock_ok(&ctx2.verify_registry).legs_snapshot();
+        assert_eq!(legs[0].addr, addr);
+        assert_eq!(legs[0].endpoint, "10.0.0.7:9221");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

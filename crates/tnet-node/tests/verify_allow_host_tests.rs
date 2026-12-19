@@ -344,6 +344,7 @@ fn build_hit_block(
         txs: Vec::new(),
         seals: Vec::new(),
         vouches: Vec::new(),
+        seal_votes: Vec::new(),
     };
     let mut block =
         assemble_block(&params, &body).unwrap_or_else(|e| panic!("vah: assemble h{height}: {e}"));

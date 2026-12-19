@@ -91,6 +91,7 @@ fn zero_send(from: [u8; 33], nonce: u64, to: [u8; 33], first_pk: Option<Vec<u8>>
         gov: None,
         first_pk,
         sig: vec![0u8; keys::SIG_LEN],
+        challenge: None,
     }
 }
 
@@ -253,6 +254,7 @@ fn policy_reject_zero_amount_sends() {
         gov: None,
         first_pk: Some(pk_p.clone()),
         sig: vec![0u8; keys::SIG_LEN],
+        challenge: None,
     };
     let boutcome = st.advance_block_v03(2, miner, &[btx], 0, &[]);
     assert!(

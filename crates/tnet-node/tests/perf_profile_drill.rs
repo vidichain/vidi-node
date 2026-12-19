@@ -195,6 +195,7 @@ fn mine_one(rpc: &str, miner_hex: &str, prev: &mut [u8; 32], prev_ts: &mut u64, 
             txs: vec![],
             seals: vec![],
             vouches: vec![],
+            seal_votes: vec![],
         },
     )
     .expect("assemble");

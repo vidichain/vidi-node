@@ -268,6 +268,7 @@ pub fn header_hash(h: &HeaderV03) -> Result<[u8; 32], String> {
             txs: Vec::new(),
             seals: Vec::new(),
             vouches: Vec::new(),
+            seal_votes: Vec::new(),
         },
     })
 }

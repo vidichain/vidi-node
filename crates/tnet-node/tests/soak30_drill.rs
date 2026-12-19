@@ -272,6 +272,7 @@ fn mine_one(
             txs: body_txs,
             seals,
             vouches: vec![],
+            seal_votes: vec![],
         },
     )
     .expect("assemble");
@@ -332,6 +333,7 @@ fn signed_send(
         gov: None,
         first_pk: if first { Some(pk.to_vec()) } else { None },
         sig: Vec::new(),
+        challenge: None,
     };
     common::stamp_drill_fee(landing_h, &mut t);
     let msg = tx_sign_msg(&t).expect("msg");
@@ -482,6 +484,7 @@ fn soak(role_rotation: u32) {
                 txs: vec![],
                 seals: vec![],
                 vouches: vec![],
+                seal_votes: vec![],
             },
         )
         .expect("assemble");
@@ -536,6 +539,7 @@ fn soak(role_rotation: u32) {
             txs: vec![],
             seals: vec![],
             vouches: vec![],
+            seal_votes: vec![],
         },
     )
     .expect("assemble o1");

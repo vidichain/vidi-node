@@ -205,6 +205,7 @@ fn mine_from_template(
             txs: body_txs,
             seals,
             vouches: vec![],
+            seal_votes: vec![],
         },
     )
     .unwrap_or_else(|e| panic!("{label}: assemble h{height}: {e}"));

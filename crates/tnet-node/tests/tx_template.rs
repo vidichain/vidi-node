@@ -232,6 +232,7 @@ fn signed_send(sk: &[u8], pk: &[u8]) -> TxV03 {
         gov: None,
         first_pk: Some(pk.to_vec()),
         sig: Vec::new(),
+        challenge: None,
     };
     // the admission fee floor refuses fee=0 txs — stamp the
     // exact charge off the h=1 intake face (a fresh node) BEFORE signing;
@@ -288,6 +289,7 @@ fn assemble_from_template(tpl: &Value, seals: Vec<SealV03>, ts: u64) -> String {
             txs: vec![],
             seals,
             vouches: vec![],
+            seal_votes: vec![],
         },
     )
     .expect("assemble template block");
@@ -368,6 +370,7 @@ fn genesis_anchor_hex() -> String {
             txs: vec![],
             seals: vec![],
             vouches: vec![],
+            seal_votes: vec![],
         },
     };
     to_hex(&block_hash_v03(&block).expect("genesis anchor"))

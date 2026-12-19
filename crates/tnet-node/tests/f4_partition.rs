@@ -330,6 +330,7 @@ fn build_empty_face(height: u64, prev_hex: &str, ts: u64) -> String {
         txs: Vec::new(),
         seals: Vec::new(),
         vouches: Vec::new(),
+        seal_votes: Vec::new(),
     };
     let mut block = assemble_block(&params, &body).expect("f4pt: assemble empty v0.3 block");
     block.header.unit.seed =
@@ -363,6 +364,7 @@ fn signed_send(seed_byte: u8, nonce: u64) -> (TxV03, String, String) {
         gov: None,
         first_pk: Some(pk.clone()),
         sig: Vec::new(),
+        challenge: None,
     };
     t.fee = common::fee_for(tnet_core::v03::FEE_BASE_INITIAL, &t);
     let msg = tx_sign_msg(&t).expect("f4pt: tx sign msg");

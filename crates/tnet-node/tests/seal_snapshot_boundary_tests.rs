@@ -326,6 +326,7 @@ fn template_to_face(tpl: &Value, seals: Vec<SealV03>, ts: u64) -> (String, [u8; 
             txs: vec![],
             seals,
             vouches: vec![],
+            seal_votes: vec![],
         },
     )
     .unwrap_or_else(|e| panic!("assemble template block h{height}: {e}"));

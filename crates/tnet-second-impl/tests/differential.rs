@@ -60,6 +60,7 @@ fn send(from: &Kp, to: [u8; 33], amount: u64, nonce: u64, first: bool) -> TxV03 
     signed(
         TxV03 {
             htlc: None,
+            challenge: None,
             kind: TX_KIND_SEND,
             from: from.addr,
             nonce,
@@ -86,6 +87,7 @@ fn lock(acct: &Kp, amount: u64, nonce: u64, first: bool) -> TxV03 {
     signed(
         TxV03 {
             htlc: None,
+            challenge: None,
             kind: TX_KIND_LOCK,
             from: acct.addr,
             nonce,
@@ -105,6 +107,7 @@ fn unlock(acct: &Kp, amount: u64, nonce: u64, first: bool) -> TxV03 {
     signed(
         TxV03 {
             htlc: None,
+            challenge: None,
             kind: TX_KIND_UNLOCK,
             from: acct.addr,
             nonce,
@@ -124,6 +127,7 @@ fn batch(from: &Kp, ops: Vec<BatchOp>, nonce: u64) -> TxV03 {
     signed(
         TxV03 {
             htlc: None,
+            challenge: None,
             kind: TX_KIND_BATCH,
             from: from.addr,
             nonce,
@@ -402,6 +406,7 @@ fn mixed_sequence_projection_parity() {
             label: "B27 zero-recipient send (bad body)",
             txs: vec![dummy_sig(TxV03 {
                 htlc: None,
+                challenge: None,
                 kind: TX_KIND_SEND,
                 from: alice.addr,
                 nonce: 10,
@@ -426,6 +431,7 @@ fn mixed_sequence_projection_parity() {
             label: "B29 unlock with recipient (bad body)",
             txs: vec![dummy_sig(TxV03 {
                 htlc: None,
+                challenge: None,
                 kind: TX_KIND_UNLOCK,
                 from: alice.addr,
                 nonce: 11,
@@ -461,6 +467,7 @@ fn send_first_pk_of(from: &Kp, to: [u8; 33], amount: u64, nonce: u64, pk_owner: 
     signed(
         TxV03 {
             htlc: None,
+            challenge: None,
             kind: TX_KIND_SEND,
             from: from.addr,
             nonce,

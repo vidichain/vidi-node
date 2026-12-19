@@ -238,6 +238,7 @@ fn build_empty_face(height: u64, prev: [u8; 32], ts: u64, miner: [u8; 33]) -> St
         txs: Vec::new(),
         seals: Vec::new(),
         vouches: Vec::new(),
+        seal_votes: Vec::new(),
     };
     let mut block = assemble_empty(&params, &body);
     // honest envelope->seed binding (the node recomputes it from the header)

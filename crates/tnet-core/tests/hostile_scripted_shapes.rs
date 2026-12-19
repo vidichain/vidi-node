@@ -78,7 +78,11 @@ fn send_body() -> Vec<u8> {
 #[test]
 fn decoder_hostile_shapes_are_typed() {
     // ---- decode_tx_v03 ----
-    pin_err("tx empty buf", decode_tx_v03(&[]), "truncated tx body_len: need 1B at 0, have 0");
+    pin_err(
+        "tx empty buf",
+        decode_tx_v03(&[]),
+        "truncated tx body_len: need 1B at 0, have 0",
+    );
 
     pin_err(
         "tx 1B body_len=0 truncated kind",
@@ -374,7 +378,9 @@ fn decoder_hostile_shapes_are_typed() {
             base_fee: 0,
             fee_burned: 0,
         },
-        &BodyV03 { service_vouches: vec![],
+        &BodyV03 {
+            service_vouches: vec![],
+            seal_votes: vec![],
             txs: vec![],
             seals: vec![],
             vouches: vec![],
@@ -648,7 +654,9 @@ fn wire_hostile_shapes_are_typed() {
     );
     pin_err(
         "hello chain_id too long",
-        hf(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00]),
+        hf(&[
+            0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00,
+        ]),
         "varint hello chain_id: exceeds u64",
     );
     // u64::MAX chain_id is canonical (10B); the NEXT field is then missing
@@ -694,9 +702,7 @@ fn fake_hash(h: u64) -> [u8; 32] {
 /// Fixed scripted topology: anchor 5, range 10..=13 fully mined by our miner,
 /// current height 16. Escrow basis is a per-case literal.
 fn verdict(horizon: u64, escrow: &[u64], s: &SealV03) -> SealVerdict {
-    let hash_of = |hh: u64| -> Option<[u8; 32]> {
-        (1..CUR).contains(&hh).then(|| fake_hash(hh))
-    };
+    let hash_of = |hh: u64| -> Option<[u8; 32]> { (1..CUR).contains(&hh).then(|| fake_hash(hh)) };
     let miner = s.miner;
     let mined_by = |hh: u64, m: &[u8; 33]| -> Option<[u8; 32]> {
         if *m == miner && (1..CUR).contains(&hh) && MINED.contains(&hh) {
@@ -765,21 +771,21 @@ fn seal_horizon_scripted_cases() {
         verdict(0, &[FIRST + 999, LAST + 1_000], &honest),
     );
     // horizon BELOW the range: the held-row recount covers the whole range
-    expect_valid("horizon below range recount valid", verdict(8, &[], &honest));
-    expect_valid("horizon first-1 recount valid", verdict(FIRST - 1, &[], &honest));
-    // horizon AT/INSIDE/AT-END the range: escrow basis carries the claim
     expect_valid(
-        "horizon first escrow valid",
-        verdict(FIRST, &[10], &honest),
+        "horizon below range recount valid",
+        verdict(8, &[], &honest),
     );
+    expect_valid(
+        "horizon first-1 recount valid",
+        verdict(FIRST - 1, &[], &honest),
+    );
+    // horizon AT/INSIDE/AT-END the range: escrow basis carries the claim
+    expect_valid("horizon first escrow valid", verdict(FIRST, &[10], &honest));
     expect_valid(
         "horizon inside escrow valid",
         verdict(11, &[10, 11], &honest),
     );
-    expect_valid(
-        "horizon last escrow valid",
-        verdict(LAST, &MINED, &honest),
-    );
+    expect_valid("horizon last escrow valid", verdict(LAST, &MINED, &honest));
     expect_valid(
         "horizon cur-1 escrow valid",
         verdict(CUR - 1, &MINED, &honest),

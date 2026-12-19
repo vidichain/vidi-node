@@ -129,6 +129,9 @@ fn wait_for_line(path: &Path, needle: &str, cap_secs: u64, what: &str) -> String
     }
 }
 
+/// Retained negative-probe helper (kept for follow-up drills; no current
+/// caller).
+#[allow(dead_code)]
 fn wait_absent(path: &Path, needle: &str, quiet_secs: u64, what: &str) {
     std::thread::sleep(Duration::from_secs(quiet_secs));
     if let Ok(text) = fs::read_to_string(path) {

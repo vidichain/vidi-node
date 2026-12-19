@@ -251,6 +251,7 @@ fn make_send(
         gov: None,
         first_pk: if first { Some(pk.to_vec()) } else { None },
         sig: Vec::new(),
+        challenge: None,
     };
     common::stamp_drill_fee(landing_h, &mut t);
     let msg = tx_sign_msg(&t).expect("tx sign message builds");
@@ -287,6 +288,7 @@ fn build_block(
         txs,
         seals,
         vouches: Vec::new(),
+        seal_votes: Vec::new(),
     };
     let mut block = assemble_block(&params, &body).expect("block assembles");
     // honest envelope->seed binding (the node recomputes it from the header)

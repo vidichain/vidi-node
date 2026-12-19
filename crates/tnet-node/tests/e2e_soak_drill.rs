@@ -375,6 +375,7 @@ fn signed_send(
         gov: None,
         first_pk: if first { Some(pk.to_vec()) } else { None },
         sig: Vec::new(),
+        challenge: None,
     };
     common::stamp_drill_fee(landing_h, &mut t);
     let msg = tx_sign_msg(&t).expect("tx sign msg");
@@ -460,6 +461,7 @@ fn template_to_face(
             txs,
             seals,
             vouches: vec![],
+            seal_votes: vec![],
         },
     )
     .unwrap_or_else(|e| panic!("assemble template block h{height}: {e}"));

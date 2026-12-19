@@ -67,6 +67,7 @@ fn empty_body() -> BodyV03 {
         txs: Vec::new(),
         seals: Vec::new(),
         vouches: Vec::new(),
+        seal_votes: Vec::new(),
     }
 }
 

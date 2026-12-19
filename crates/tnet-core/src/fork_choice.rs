@@ -269,7 +269,9 @@ mod tests {
                 base_fee: 0,
                 fee_burned: 0,
             },
-            &BodyV03 { service_vouches: vec![],
+            &BodyV03 {
+                service_vouches: vec![],
+                seal_votes: vec![],
                 txs: vec![],
                 seals: vec![],
                 vouches: vec![],
@@ -401,6 +403,7 @@ mod tests {
         let b = fixed_addr(0x0B);
         let tx = |from: [u8; 33], nonce: u64| crate::v03::TxV03 {
             htlc: None,
+            challenge: None,
             kind: crate::v03::TX_KIND_SEND,
             from,
             nonce,

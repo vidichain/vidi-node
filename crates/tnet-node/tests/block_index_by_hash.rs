@@ -208,6 +208,7 @@ fn assemble_from_template(tpl: &Value, ts: u64) -> String {
             txs: vec![],
             seals: vec![],
             vouches: vec![],
+            seal_votes: vec![],
         },
     )
     .expect("assemble template block");
