@@ -32,10 +32,10 @@
 // SPDX-License-Identifier: Apache-2.0
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 // Chunked-snapshot staging hashes parts against the transfer
 // manifest (transport layer only — consensus bytes stay in tnet-core).
@@ -367,6 +367,32 @@ const VERIFY_QUIET_SECS: u64 = 90;
 /// 300s+ observed with both miners saturating their cards) must fit here.
 /// The old 300s cap cut healthy votes at the wire.
 const VERIFY_TOTAL_SECS: u64 = 600;
+/// Connect timeout per verify endpoint dial (env `TN_VERIFY_CONNECT_SECS`):
+/// eliminates Linux's ~127s SYN retransmit blackhole when a verify peer's host
+/// drops packets instead of replying RST.
+const VERIFY_CONNECT_SECS: u64 = 5;
+/// Write timeout for sending a single small verify request JSON line.
+const VERIFY_WRITE_SECS: u64 = 10;
+/// Bounded socket read slice for cancellable verify calls: lets a worker exit
+/// promptly when committee quorum or a final reject cancels it, while
+/// preserving partial line bytes across poll ticks.
+const VERIFY_POLL_SLICE_MS: u64 = 500;
+/// Committee standby-hedge delay (env `TN_VERIFY_HEDGE_SECS`; `0` disables):
+/// if a verify leg is still pending after this window and an untried configured
+/// endpoint exists, launch a standby worker without waiting the full 90-600s
+/// quiet/total timeout.
+const VERIFY_HEDGE_SECS: u64 = 10;
+/// Bounded per-endpoint failure cooldown ladder: 15s -> 30s -> 60s -> 120s.
+const VERIFY_COOLDOWN_BASE_SECS: u64 = 15;
+const VERIFY_COOLDOWN_MAX_SECS: u64 = 120;
+/// Short TLS read poll window so shared-session fan/uplink writers never stall
+/// behind an idle reader loop (paired with `pending_writes` writer-priority
+/// yield in both `ordering_conn_loop` and `follower_conn_loop`).
+const TLS_GOSSIP_POLL_MS: u64 = 5;
+/// Bounded per-peer outbound frame queue for non-blocking gossip fan-out.
+const FAN_OUTBOUND_CAP: usize = 64;
+/// Bounded concurrency for off-thread gossip `MSG_HIT` acceptance workers.
+const MAX_GOSSIP_HIT_WORKERS: usize = 8;
 const GOSSIP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Fan-out write timeout (2026-12-12 audit): broadcast writers share the
 /// global fans mutex, so one zero-window reader blocking in write_all would
@@ -4717,6 +4743,19 @@ impl Drop for HeightReservation {
     }
 }
 
+/// Fast check whether a verification for `height` is already in flight.
+/// Used before acquiring `Mutex<Chain>` in `accept_block` and inline on
+/// gossip `MSG_HIT` so duplicate heights fail with zero chain-lock contention.
+/// Does NOT reserve `height`: reservation remains after `accept_phase1` +
+/// `state_transition` so invalid blocks can never pin a height.
+fn is_height_in_flight(height: u64) -> bool {
+    let set = match inflight_heights().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    set.contains(&height)
+}
+
 /// Reserve `height` for the expensive section (committee recompute + commit).
 /// Typed rejection when a verification for the same height is already in
 /// flight: the caller must not spend a committee window on it.
@@ -4754,6 +4793,9 @@ fn accept_block(
     verify_committee: usize,
     metrics: &Arc<Mutex<metrics::NodeMetrics>>,
 ) -> Result<[u8; 32], String> {
+    if is_height_in_flight(b.header.height) {
+        return Err(format!("duplicate height in flight: {}", b.header.height));
+    }
     let skip_gpu = skip_gpu_env();
     let (mut proj, releases, offenders, vouch_face) = {
         let c = lock_ok(chain);
@@ -4797,39 +4839,26 @@ fn accept_block(
             &mut vouch_poisoned,
             metrics,
         );
-        // Attributable pack claims fold under the lock BEFORE the
-        // verdict lands — a recorded claim survives a final GPU reject (the
-        // claim is about the pack, not the verdict). The stamp height is the
-        // candidate's own height, the exact value the verify request carried.
-        if !pack_obs.is_empty() {
+        // Fold attributable pack claims, vouch evictions, and deterministic
+        // claim poisons under ONE lock hold BEFORE the verdict lands so a
+        // recorded claim/eviction/poison survives a final GPU reject without
+        // three back-to-back chain lock acquisitions.
+        if !pack_obs.is_empty() || !vouch_evictions.is_empty() || !vouch_poisoned.is_empty() {
             let mut c = lock_ok(chain);
-            fold_pack_reports(&mut c, pack_obs, b.header.height);
-        }
-        // Vouch faces a verify leg rejected at the work claim die in the
-        // receive buffer too (same under-the-lock, pre-verdict window). The
-        // buffer keys entries on (anchor_height, anchor_hash, signer); the
-        // eviction matches the face-identifying (anchor_hash, signer) pair —
-        // the claim's ANCHOR hash, which for a FULL face is its block_hash
-        // field.
-        if !vouch_evictions.is_empty() {
-            let mut c = lock_ok(chain);
-            let Chain { vouch_buffer, .. } = &mut *c;
-            for (bh, signer) in vouch_evictions.iter() {
-                let removed = vouch_buffer.evict_vouch(bh, signer);
-                println!(
-                    "verify vouch reject: evicted {removed} buffered face(s) for signer {} on block {}",
-                    hexs(signer),
-                    hexs(bh)
-                );
+            if !pack_obs.is_empty() {
+                fold_pack_reports(&mut c, pack_obs, b.header.height);
             }
-        }
-        // Poison fold: ONLY the deterministic, attributable semantic
-        // failures reach this list (see [`check_extra_vouch_answers`]) — a
-        // logits divergence (the sm_89/86-class leg-side disagreement) and
-        // every transport Pending leave it empty, per the ruled narrowing.
-        // Same under-the-lock pre-verdict window as the eviction fold.
-        if !vouch_poisoned.is_empty() {
-            let mut c = lock_ok(chain);
+            if !vouch_evictions.is_empty() {
+                let Chain { vouch_buffer, .. } = &mut *c;
+                for (bh, signer) in vouch_evictions.iter() {
+                    let removed = vouch_buffer.evict_vouch(bh, signer);
+                    println!(
+                        "verify vouch reject: evicted {removed} buffered face(s) for signer {} on block {}",
+                        hexs(signer),
+                        hexs(bh)
+                    );
+                }
+            }
             for digest in vouch_poisoned.drain(..) {
                 c.claim_poisoned.insert(digest, b.header.height);
             }
@@ -4995,7 +5024,7 @@ fn gpu_recompute(
     }
     let mut hit_miner = [0u8; 33];
     hit_miner.copy_from_slice(&b.header.miner);
-    let endpoints = if verify_committee <= 1 {
+    let mut endpoints = if verify_committee <= 1 {
         // Legacy chain (committee=1): unchanged, byte-identical.
         verify_endpoints_for(hit_verify_rpc, &hit_miner, verify_map, miner_rpc, verify_pool)
     } else {
@@ -5076,181 +5105,339 @@ fn gpu_recompute(
     // Committee path (N >= 2): signed PASS votes from DISTINCT SIGNING KEYS
     // (keys, not endpoints — one key behind two endpoints is one
     // voice; two votes from one key can never make a quorum). The chain is
-    // configured-verifier-first ([`verify_endpoints_committee`]); the hit's
-    // self-nomination is last.
+    // configured-verifier-first ([`verify_endpoints_committee`]) ordered by
+    // integer-ms EWMA health; the hit's self-nomination is strictly LAST.
+    let configured_len = if hit_verify_rpc.is_some() {
+        endpoints.len().saturating_sub(1)
+    } else {
+        endpoints.len()
+    };
+    order_committee_endpoints_by_health(&mut endpoints, configured_len);
+
+    struct CancelOnDrop(Arc<AtomicBool>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    struct WorkerMsg {
+        ep: String,
+        elapsed_ms: u64,
+        result: Result<serde_json::Value, VerifyRpcError>,
+    }
+    struct WorkerPanicGuard {
+        ep: String,
+        started: Instant,
+        tx: Option<std::sync::mpsc::Sender<WorkerMsg>>,
+    }
+    impl Drop for WorkerPanicGuard {
+        fn drop(&mut self) {
+            if let Some(tx) = self.tx.take() {
+                let elapsed_ms =
+                    u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let _ = tx.send(WorkerMsg {
+                    ep: self.ep.clone(),
+                    elapsed_ms,
+                    result: Err(VerifyRpcError::Transport(
+                        "verify delegate worker panicked".to_string(),
+                    )),
+                });
+            }
+        }
+    }
+    struct RetryEntry {
+        ep: String,
+        ready_at: Instant,
+        reason: &'static str,
+        left: u8,
+    }
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
+    let (tx, rx) = std::sync::mpsc::channel::<WorkerMsg>();
+
+    let spawn_worker = |ep: String,
+                        req: serde_json::Value,
+                        cancel: Arc<AtomicBool>,
+                        tx: std::sync::mpsc::Sender<WorkerMsg>| {
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let mut guard = WorkerPanicGuard {
+                ep: ep.clone(),
+                started,
+                tx: Some(tx),
+            };
+            let result = rpc_call_verify_cancellable(&ep, &req, Some(cancel.as_ref()));
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if let Some(tx) = guard.tx.take() {
+                let _ = tx.send(WorkerMsg {
+                    ep,
+                    elapsed_ms,
+                    result,
+                });
+            }
+        });
+    };
+
     let mut votes: Vec<serde_json::Value> = Vec::new();
     let mut vote_pks: Vec<Vec<u8>> = Vec::new();
-    let mut next = 0usize;
+    let mut next_untried = 0usize;
     let mut last_err = String::new();
-    // Liveness bookkeeping: the CONFIGURED set is everything
-    // except the hit's self-nomination. Every member dead = a loud degraded
-    // mode, never a silent stall.
-    let configured: Vec<String> =
-        verify_endpoints_committee(None, verify_map, miner_rpc, verify_pool);
-    let mut configured_failed: Vec<String> = Vec::new();
-    let mut configured_answered: Vec<String> = Vec::new();
-    // A FAST failure is retried inside the same attempt: a transport reset or
-    // a busy reply consumes the endpoint for the whole attempt otherwise, so
-    // one last-mile flap forced a 1/2 NAK while the peer was healthy a second
-    // later. A SLOW failure (quiet timeout) is never retried — that would
-    // just multiply the quiet window and the attempt's total budget.
+    // Liveness bookkeeping: the CONFIGURED set is everything except the hit's
+    // self-nomination. Track failed/answered configured endpoints as sets so a
+    // single endpoint failing multiple retries can never falsely trigger
+    // VERIFY LIVENESS DEGRADED while other configured endpoints remain healthy.
+    let configured: HashSet<String> =
+        verify_endpoints_committee(None, verify_map, miner_rpc, verify_pool)
+            .into_iter()
+            .collect();
+    let mut configured_failed: HashSet<String> = HashSet::new();
+    let mut configured_answered: HashSet<String> = HashSet::new();
+    // Failover-first retries: fast transport errors / busy unsigned replies get
+    // up to RETRY_BUDGET=2 retries; slow quiet/total timeouts get <= 1 retry;
+    // retries are dispatched ONLY after all untried endpoints have been tried.
     const RETRY_BUDGET: u8 = 2;
-    let mut retry_budget: std::collections::BTreeMap<String, u8> =
-        std::collections::BTreeMap::new();
-    while votes.len() < verify_committee && next < endpoints.len() {
+    const SLOW_RETRY_BUDGET: u8 = 1;
+    let mut retries_used: HashMap<String, u8> = HashMap::new();
+    let mut retry_queue: Vec<RetryEntry> = Vec::new();
+    let mut in_flight: HashMap<String, Instant> = HashMap::new();
+    let mut hedged: HashSet<String> = HashSet::new();
+    let hedge_dur = verify_hedge_duration();
+
+    loop {
+        if votes.len() >= verify_committee {
+            break;
+        }
         let want = verify_committee - votes.len();
-        let batch: Vec<String> =
-            endpoints[next..(next + want).min(endpoints.len())].to_vec();
-        let mut round: Vec<String> = batch.clone();
-        loop {
-            let mut retry_next: Vec<String> = Vec::new();
-            let mut any_unsigned = false;
-            // parallel sweep over the round: independent endpoints, one quiet
-            // window each (the recompute cost is max(round), not sum(round))
-            let results: Vec<(String, Result<serde_json::Value, String>)> =
-                std::thread::scope(|s| {
-                    let handles: Vec<_> = round
-                        .iter()
-                        .map(|ep| {
-                            let ep = ep.clone();
-                            let req = req.clone();
-                            s.spawn(move || { let r = rpc_call_verify(&ep, &req); (ep, r) })
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().expect("verify delegate thread"))
-                        .collect()
-                });
-            for (ep, r) in results {
-                match r {
-                    Err(e) => {
-                        // Every transport failure burns the same per-endpoint
-                        // budget (fresh connection = fresh tunnel channel; the
-                        // quiet/read-timeout family included). The h=518 stall
-                        // (2026-12-13) showed why the old
-                        // slow-failures-never-retry rule starves judgments:
-                        // one EAGAIN read dropped a verdict that cost the
-                        // miner a full 228s recompute, the wedge survived every
-                        // re-delegation, and the chain froze for 39 minutes
-                        // until a node restart. A budgeted retry with a fresh
-                        // dial is bounded (RETRY_BUDGET x VERIFY_TOTAL_SECS per
-                        // endpoint) and cheaper than a dead block; a wedge that
-                        // survives fresh dials is a tunnel/transport fault and
-                        // belongs to the ops runbook, not to this loop.
-                        let retryable = true;
-                        last_err = e;
-                        println!("verify delegate: {ep} transport failure ({last_err})");
-                        if configured.contains(&ep) && !configured_answered.contains(&ep) {
-                            configured_failed.push(ep.clone());
-                        }
-                        if retryable && votes.len() < verify_committee {
-                            let left = retry_budget.entry(ep.clone()).or_insert(RETRY_BUDGET);
-                            if *left > 0 {
-                                *left -= 1;
-                                println!(
-                                    "verify delegate: {ep} transport failure — retrying ({} retr{} left)",
-                                    *left,
-                                    if *left == 1 { "y" } else { "ies" }
-                                );
-                                retry_next.push(ep);
-                            }
+        let now = Instant::now();
+
+        // 1. Dispatch phase: failover-first onto untried endpoints; only after
+        //    all untried endpoints are exhausted do we dispatch ready retries.
+        while in_flight.len() < want {
+            if next_untried < endpoints.len() {
+                let ep = endpoints[next_untried].clone();
+                next_untried += 1;
+                if !in_flight.contains_key(&ep) {
+                    in_flight.insert(ep.clone(), Instant::now());
+                    spawn_worker(ep, req.clone(), Arc::clone(&cancel), tx.clone());
+                }
+            } else {
+                let ready_idx = retry_queue
+                    .iter()
+                    .position(|r| r.ready_at <= now && !in_flight.contains_key(&r.ep));
+                let Some(idx) = ready_idx else {
+                    break;
+                };
+                let entry = retry_queue.remove(idx);
+                println!(
+                    "verify delegate: {} {} — retrying ({} retr{} left)",
+                    entry.ep,
+                    entry.reason,
+                    entry.left,
+                    if entry.left == 1 { "y" } else { "ies" }
+                );
+                in_flight.insert(entry.ep.clone(), Instant::now());
+                spawn_worker(entry.ep, req.clone(), Arc::clone(&cancel), tx.clone());
+            }
+        }
+
+        // 2. Hedge phase: if an unhedged in-flight leg has exceeded hedge_dur
+        //    and an untried CONFIGURED endpoint exists (never hedging onto
+        //    self-nomination), launch a standby worker without waiting 90-600s.
+        if let Some(hedge) = hedge_dur {
+            if next_untried < configured_len {
+                let slow_legs: Vec<String> = in_flight
+                    .iter()
+                    .filter(|(ep, started)| !hedged.contains(*ep) && started.elapsed() >= hedge)
+                    .map(|(ep, _)| ep.clone())
+                    .collect();
+                for slow_ep in slow_legs {
+                    while next_untried < configured_len {
+                        let standby = endpoints[next_untried].clone();
+                        next_untried += 1;
+                        if !in_flight.contains_key(&standby) {
+                            println!(
+                                "verify delegate: {slow_ep} still pending after {}s — hedging to standby {standby}",
+                                hedge.as_secs()
+                            );
+                            hedged.insert(slow_ep.clone());
+                            in_flight.insert(standby.clone(), Instant::now());
+                            spawn_worker(standby, req.clone(), Arc::clone(&cancel), tx.clone());
+                            break;
                         }
                     }
-                    Ok(resp) => {
-                        if configured.contains(&ep) && !configured_answered.contains(&ep) {
-                            configured_answered.push(ep.clone());
+                }
+            }
+        }
+
+        // 3. Termination: nothing in flight, nothing untried, nothing to retry.
+        if in_flight.is_empty() && next_untried >= endpoints.len() && retry_queue.is_empty() {
+            break;
+        }
+
+        // 4. Compute earliest timer wakeup (retry backoff or hedge deadline).
+        let mut next_wake: Option<Instant> = None;
+        if in_flight.len() < want && next_untried >= endpoints.len() {
+            for r in &retry_queue {
+                if !in_flight.contains_key(&r.ep) {
+                    next_wake = Some(match next_wake {
+                        Some(cur) => cur.min(r.ready_at),
+                        None => r.ready_at,
+                    });
+                }
+            }
+        }
+        if let Some(hedge) = hedge_dur {
+            if next_untried < configured_len {
+                for (ep, started) in &in_flight {
+                    if !hedged.contains(ep) {
+                        let due = *started + hedge;
+                        next_wake = Some(match next_wake {
+                            Some(cur) => cur.min(due),
+                            None => due,
+                        });
+                    }
+                }
+            }
+        }
+
+        let msg = match next_wake {
+            Some(wake) => {
+                let wait = wake.saturating_duration_since(Instant::now());
+                match rx.recv_timeout(wait) {
+                    Ok(m) => m,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            None => match rx.recv() {
+                Ok(m) => m,
+                Err(_) => break,
+            },
+        };
+
+        let ep = msg.ep;
+        in_flight.remove(&ep);
+        hedged.remove(&ep);
+
+        match msg.result {
+            Err(VerifyRpcError::Cancelled) => continue,
+            Err(e) => {
+                let is_slow = matches!(e, VerifyRpcError::SlowTimeout(_));
+                verify_health_record_failure(&ep);
+                last_err = e.into_message();
+                println!("verify delegate: {ep} transport failure ({last_err})");
+                if configured.contains(&ep) && !configured_answered.contains(&ep) {
+                    configured_failed.insert(ep.clone());
+                }
+                if votes.len() < verify_committee {
+                    let cap = if is_slow {
+                        SLOW_RETRY_BUDGET
+                    } else {
+                        RETRY_BUDGET
+                    };
+                    let used = retries_used.entry(ep.clone()).or_insert(0);
+                    if *used < cap {
+                        *used += 1;
+                        let left = cap - *used;
+                        retry_queue.push(RetryEntry {
+                            ep,
+                            ready_at: Instant::now() + Duration::from_secs(1),
+                            reason: "transport failure",
+                            left,
+                        });
+                    }
+                }
+            }
+            Ok(resp) => {
+                if configured.contains(&ep) {
+                    configured_answered.insert(ep.clone());
+                    configured_failed.remove(&ep);
+                }
+                match classify_vote(
+                    &resp,
+                    b,
+                    expected_pk_for(&ep, verify_map),
+                    request_had_extra,
+                )
+                .map_err(VerifyOutcome::FinalReject)?
+                {
+                    Vote::Pass(v) => {
+                        verify_health_record_success(&ep, msg.elapsed_ms);
+                        // The unit comparison ran inside classify_vote; the
+                        // activation-gated vouch answers ride the same signed
+                        // round-trip and face the same fail-closed channel —
+                        // checked BEFORE distinct-key dedupe.
+                        check_extra_vouch_answers(
+                            &resp,
+                            b,
+                            &extra_seeds,
+                            &extra_indexes,
+                            vouch_evictions,
+                            vouch_poisoned,
+                        )
+                        .map_err(VerifyOutcome::FinalReject)?;
+                        // Count DISTINCT SIGNING KEYS. A second endpoint
+                        // answering with an already-counted key is a duplicate
+                        // voice — observed, not a vote; loop immediately fails
+                        // over to the next untried endpoint.
+                        if !note_vote_signer(&mut vote_pks, &resp) {
+                            println!(
+                                "verify delegate: {ep} SIGNED PASS from an already-counted signer key — not a new vote (distinct-key quorum)"
+                            );
+                            record_pack_claim(pack_sink, &resp, b, &ep, verify_map);
+                            record_receipt_metric(metrics, &resp);
+                            continue;
                         }
-                        match classify_vote(&resp, b, expected_pk_for(&ep, verify_map), request_had_extra)
-                            .map_err(VerifyOutcome::FinalReject)?
-                        {
-                            Vote::Pass(v) => {
-                                // The unit comparison ran inside
-                                // classify_vote; the activation-gated vouch
-                                // answers ride the same signed round-trip and
-                                // face the same fail-closed channel — checked
-                                // BEFORE the distinct-key dedupe, because a
-                                // wrong vouch answer is evidence about the
-                                // BLOCK even from an endpoint whose key was
-                                // already counted.
-                                check_extra_vouch_answers(
-                                    &resp,
-                                    b,
-                                    &extra_seeds,
-                                    &extra_indexes,
-                                    vouch_evictions,
-                                    vouch_poisoned,
-                                )
-                                .map_err(VerifyOutcome::FinalReject)?;
-                                // Count DISTINCT SIGNING KEYS. A second
-                                // endpoint answering with an already-counted key is
-                                // a duplicate voice — observed, but not a vote.
-                                if !note_vote_signer(&mut vote_pks, &resp) {
-                                    println!(
-                                        "verify delegate: {ep} SIGNED PASS from an already-counted signer key — not a new vote (distinct-key quorum)"
-                                    );
-                                    record_pack_claim(pack_sink, &resp, b, &ep, verify_map);
-                                    record_receipt_metric(metrics, &resp);
-                                    continue;
-                                }
-                                println!(
-                                    "verify delegate: {ep} SIGNED PASS vote ({}/{}; distinct keys={})",
-                                    votes.len() + 1,
-                                    verify_committee,
-                                    vote_pks.len()
-                                );
-                                // Attribution passed inside classify_vote —
-                                // lift the pack claim too (verdict-independent fact)
-                                record_pack_claim(pack_sink, &resp, b, &ep, verify_map);
-                                // Receipt coverage (attributed recompute)
-                                record_receipt_metric(metrics, &resp);
-                                votes.push(v);
-                            }
-                            Vote::Reject(err) => {
-                                // a SIGNED rejection is final AND attributable — the
-                                // pack claim rides it as well: the claim is about the
-                                // pack, not about the verdict, and it was recorded
-                                // BEFORE the final reject propagates
-                                record_pack_claim(pack_sink, &resp, b, &ep, verify_map);
-                                println!("verify delegate: {ep} SIGNED reject vote — final: {err}");
-                                return Err(VerifyOutcome::FinalReject(err));
-                            }
-                            Vote::Unsigned => {
-                                println!(
-                                    "verify delegate: {ep} returned an UNSIGNED response — no vote (committee mode)"
-                                );
-                                any_unsigned = true;
-                                if votes.len() < verify_committee {
-                                    let left = retry_budget.entry(ep.clone()).or_insert(RETRY_BUDGET);
-                                    if *left > 0 {
-                                        *left -= 1;
-                                        println!(
-                                            "verify delegate: {ep} busy/unsigned — retrying ({} retr{} left)",
-                                            *left,
-                                            if *left == 1 { "y" } else { "ies" }
-                                        );
-                                        retry_next.push(ep);
-                                    }
-                                }
+                        println!(
+                            "verify delegate: {ep} SIGNED PASS vote ({}/{}; distinct keys={})",
+                            votes.len() + 1,
+                            verify_committee,
+                            vote_pks.len()
+                        );
+                        record_pack_claim(pack_sink, &resp, b, &ep, verify_map);
+                        record_receipt_metric(metrics, &resp);
+                        votes.push(v);
+                        if votes.len() >= verify_committee {
+                            cancel.store(true, Ordering::Release);
+                            cross_vote_consistency(&votes).map_err(VerifyOutcome::FinalReject)?;
+                            return Ok(());
+                        }
+                    }
+                    Vote::Reject(err) => {
+                        verify_health_record_success(&ep, msg.elapsed_ms);
+                        record_pack_claim(pack_sink, &resp, b, &ep, verify_map);
+                        println!("verify delegate: {ep} SIGNED reject vote — final: {err}");
+                        cancel.store(true, Ordering::Release);
+                        return Err(VerifyOutcome::FinalReject(err));
+                    }
+                    Vote::Unsigned => {
+                        println!(
+                            "verify delegate: {ep} returned an UNSIGNED response — no vote (committee mode)"
+                        );
+                        if votes.len() < verify_committee {
+                            let used = retries_used.entry(ep.clone()).or_insert(0);
+                            if *used < RETRY_BUDGET {
+                                *used += 1;
+                                let left = RETRY_BUDGET - *used;
+                                retry_queue.push(RetryEntry {
+                                    ep,
+                                    ready_at: Instant::now() + Duration::from_secs(5),
+                                    reason: "busy/unsigned",
+                                    left,
+                                });
                             }
                         }
                     }
                 }
             }
-            if votes.len() >= verify_committee || retry_next.is_empty() {
-                break;
-            }
-            // a fast transport failure gets a short beat; a busy reply is a
-            // queue condition and gets a longer one
-            std::thread::sleep(Duration::from_secs(if any_unsigned { 5 } else { 1 }));
-            round = retry_next;
         }
-        next += batch.len();
     }
+
     if votes.len() < verify_committee {
-        // Fail loud. If every configured verifier endpoint is
-        // dead, the committee cannot exist — say so in the log AND in the
-        // error, and flag it on the metrics face. Never a silent stall.
+        // Fail loud. If every configured verifier endpoint is dead, the
+        // committee cannot exist — say so in the log AND in the error, and
+        // flag it on the metrics face. Never a silent stall.
         if !configured.is_empty()
             && configured_answered.is_empty()
             && configured_failed.len() == configured.len()
@@ -5278,8 +5465,6 @@ fn gpu_recompute(
             last_err
         )));
     }
-    // vote 0 was already compared against the header inside classify_vote's
-    // caller below; here: cross-vote consistency (the divergence sentinel)
     cross_vote_consistency(&votes).map_err(VerifyOutcome::FinalReject)?;
     Ok(())
 }
@@ -6143,7 +6328,129 @@ mod verify_auth_token_tests {
     }
 }
 
+/// Integer-ms health state for one verify endpoint (zero floats).
+#[derive(Debug, Default, Clone)]
+struct VerifyEndpointHealth {
+    ewma_ms: Option<u64>,
+    consecutive_failures: u32,
+    cooldown_until: Option<Instant>,
+}
+
+/// Process-wide health tracker for committee verify endpoint ordering.
+#[derive(Debug, Default)]
+struct VerifyHealth {
+    entries: HashMap<String, VerifyEndpointHealth>,
+}
+
+impl VerifyHealth {
+    fn record_success(&mut self, ep: &str, sample_ms: u64) {
+        let e = self.entries.entry(ep.to_string()).or_default();
+        e.ewma_ms = Some(match e.ewma_ms {
+            Some(prev) => (prev.saturating_mul(3).saturating_add(sample_ms)) / 4,
+            None => sample_ms,
+        });
+        e.consecutive_failures = 0;
+        e.cooldown_until = None;
+    }
+
+    fn record_failure(&mut self, ep: &str, now: Instant) {
+        let e = self.entries.entry(ep.to_string()).or_default();
+        e.consecutive_failures = e.consecutive_failures.saturating_add(1);
+        let shift = (e.consecutive_failures - 1).min(3);
+        let secs = (VERIFY_COOLDOWN_BASE_SECS << shift).min(VERIFY_COOLDOWN_MAX_SECS);
+        e.cooldown_until = Some(now + Duration::from_secs(secs));
+    }
+
+    /// Sort `endpoints[..configured_len]` healthy fastest-first, demoting
+    /// cooled-down configured endpoints behind healthy ones while keeping
+    /// self-nomination (`endpoints[configured_len..]`) strictly last.
+    fn order_endpoints(&self, endpoints: &mut [String], configured_len: usize, now: Instant) {
+        let bound = configured_len.min(endpoints.len());
+        let prefix = &mut endpoints[..bound];
+        prefix.sort_by(|a, b| {
+            let key = |ep: &str| -> (u8, u32, Option<Instant>, u64) {
+                match self.entries.get(ep) {
+                    None => (0, 0, None, u64::MAX),
+                    Some(e) => {
+                        let cooled = e.cooldown_until.is_some_and(|until| until > now);
+                        if cooled {
+                            (
+                                1,
+                                e.consecutive_failures,
+                                e.cooldown_until,
+                                e.ewma_ms.unwrap_or(u64::MAX),
+                            )
+                        } else {
+                            (0, e.consecutive_failures, None, e.ewma_ms.unwrap_or(u64::MAX))
+                        }
+                    }
+                }
+            };
+            key(a).cmp(&key(b))
+        });
+    }
+}
+
+static VERIFY_HEALTH: std::sync::OnceLock<Mutex<VerifyHealth>> = std::sync::OnceLock::new();
+
+fn verify_health() -> &'static Mutex<VerifyHealth> {
+    VERIFY_HEALTH.get_or_init(|| Mutex::new(VerifyHealth::default()))
+}
+
+fn verify_health_record_success(ep: &str, sample_ms: u64) {
+    lock_ok(verify_health()).record_success(ep, sample_ms);
+}
+
+fn verify_health_record_failure(ep: &str) {
+    lock_ok(verify_health()).record_failure(ep, Instant::now());
+}
+
+fn order_committee_endpoints_by_health(endpoints: &mut [String], configured_len: usize) {
+    lock_ok(verify_health()).order_endpoints(endpoints, configured_len, Instant::now());
+}
+
+fn verify_hedge_duration() -> Option<Duration> {
+    match std::env::var("TN_VERIFY_HEDGE_SECS") {
+        Ok(raw) => match raw.trim().parse::<u64>() {
+            Ok(0) => None,
+            Ok(s) => Some(Duration::from_secs(s)),
+            Err(_) => Some(Duration::from_secs(VERIFY_HEDGE_SECS)),
+        },
+        Err(_) => Some(Duration::from_secs(VERIFY_HEDGE_SECS)),
+    }
+}
+
+/// Typed verify RPC transport error boundary (never string-matched downstream).
+#[derive(Debug, Clone)]
+enum VerifyRpcError {
+    Cancelled,
+    SlowTimeout(String),
+    Transport(String),
+}
+
+impl VerifyRpcError {
+    fn into_message(self) -> String {
+        match self {
+            VerifyRpcError::Cancelled => "rpc read: verify call cancelled".to_string(),
+            VerifyRpcError::SlowTimeout(s) | VerifyRpcError::Transport(s) => s,
+        }
+    }
+}
+
 fn rpc_call_verify(addr: &str, req: &serde_json::Value) -> Result<serde_json::Value, String> {
+    rpc_call_verify_cancellable(addr, req, None).map_err(VerifyRpcError::into_message)
+}
+
+fn rpc_call_verify_cancellable(
+    addr: &str,
+    req: &serde_json::Value,
+    cancel: Option<&AtomicBool>,
+) -> Result<serde_json::Value, VerifyRpcError> {
+    let connect_secs: u64 = std::env::var("TN_VERIFY_CONNECT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(VERIFY_CONNECT_SECS);
     let quiet: u64 = std::env::var("TN_VERIFY_QUIET_SECS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -6152,9 +6459,25 @@ fn rpc_call_verify(addr: &str, req: &serde_json::Value) -> Result<serde_json::Va
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(VERIFY_TOTAL_SECS);
+    rpc_call_verify_with_budgets(addr, req, connect_secs, quiet, total, cancel)
+}
+
+fn rpc_call_verify_with_budgets(
+    addr: &str,
+    req: &serde_json::Value,
+    connect_secs: u64,
+    quiet: u64,
+    total: u64,
+    cancel: Option<&AtomicBool>,
+) -> Result<serde_json::Value, VerifyRpcError> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(VerifyRpcError::Cancelled);
+    }
     // total budget: heartbeats re-arm the per-read quiet deadline forever, so
     // the loop needs its own wall clock (the slow-drip liveness hole)
     let started = std::time::Instant::now();
+    let total_budget = Duration::from_secs(total);
+    let quiet_budget = Duration::from_secs(quiet);
     // A6 close: attach the shared token when one is configured - a face
     // that refuses unauthenticated lines answers the typed auth error,
     // which surfaces as a normal transport-class failure.
@@ -6162,42 +6485,133 @@ fn rpc_call_verify(addr: &str, req: &serde_json::Value) -> Result<serde_json::Va
     if let Some(tok) = verify_auth_token() {
         auth_req["auth"] = serde_json::Value::String(tok);
     }
-    let s = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
-    s.set_read_timeout(Some(Duration::from_secs(quiet)))
-        .map_err(|e| format!("rpc {addr}: set read timeout: {e}"))?;
+    let addrs: Vec<SocketAddr> = addr
+        .to_socket_addrs()
+        .map_err(|e| VerifyRpcError::Transport(format!("connect {addr}: {e}")))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(VerifyRpcError::Transport(format!(
+            "connect {addr}: resolved to no socket addresses"
+        )));
+    }
+    let connect_timeout = Duration::from_secs(connect_secs);
+    let mut last_conn_err: Option<std::io::Error> = None;
+    let mut connected: Option<TcpStream> = None;
+    for sa in addrs {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(VerifyRpcError::Cancelled);
+        }
+        match TcpStream::connect_timeout(&sa, connect_timeout) {
+            Ok(s) => {
+                connected = Some(s);
+                break;
+            }
+            Err(e) => last_conn_err = Some(e),
+        }
+    }
+    let s = match connected {
+        Some(s) => s,
+        None => {
+            let e = last_conn_err.unwrap_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "no socket addresses")
+            });
+            return Err(VerifyRpcError::Transport(format!("connect {addr}: {e}")));
+        }
+    };
+    s.set_write_timeout(Some(Duration::from_secs(VERIFY_WRITE_SECS)))
+        .map_err(|e| VerifyRpcError::Transport(format!("rpc {addr}: set write timeout: {e}")))?;
+    let _ = s.set_nodelay(true);
     let line = serde_json::to_string(&auth_req).unwrap_or_else(|e| {
         eprintln!("vidid-genesis: verify rpc: serialize request: internal invariant ({e})");
         std::process::exit(2);
     });
     let mut w = &s;
-    writeln!(w, "{line}").map_err(|e| format!("rpc send: {e}"))?;
+    writeln!(w, "{line}").map_err(|e| VerifyRpcError::Transport(format!("rpc send: {e}")))?;
     let mut r = BufReader::new(s);
+    let mut quiet_deadline = Instant::now() + quiet_budget;
+    let cap = VERIFY_LINE_CAP as usize;
+    let poll_slice = Duration::from_millis(VERIFY_POLL_SLICE_MS);
     loop {
-        if started.elapsed() > Duration::from_secs(total) {
-            return Err(format!(
-                "rpc read: {addr} exceeded the {total}s total verify budget \
-                 (heartbeats kept the quiet deadline armed — slow-drip liveness hole, fail-closed)"
-            ));
+        let mut line_buf: Vec<u8> = Vec::new();
+        loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(VerifyRpcError::Cancelled);
+            }
+            let now = Instant::now();
+            let elapsed_total = now.saturating_duration_since(started);
+            if elapsed_total >= total_budget {
+                return Err(VerifyRpcError::SlowTimeout(format!(
+                    "rpc read: {addr} exceeded the {total}s total verify budget \
+                     (heartbeats kept the quiet deadline armed — slow-drip liveness hole, fail-closed)"
+                )));
+            }
+            if now >= quiet_deadline {
+                return Err(VerifyRpcError::SlowTimeout(format!(
+                    "rpc read: {addr} quiet timeout after {quiet}s (no verify progress)"
+                )));
+            }
+            if r.buffer().is_empty() {
+                let rem_total = total_budget.saturating_sub(elapsed_total);
+                let rem_quiet = quiet_deadline.saturating_duration_since(now);
+                let slice = poll_slice
+                    .min(rem_total)
+                    .min(rem_quiet)
+                    .max(Duration::from_millis(1));
+                r.get_ref()
+                    .set_read_timeout(Some(slice))
+                    .map_err(|e| {
+                        VerifyRpcError::Transport(format!("rpc {addr}: set read timeout: {e}"))
+                    })?;
+            }
+            let avail = match r.fill_buf() {
+                Ok(b) => b,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(VerifyRpcError::Transport(format!("rpc read: {e}"))),
+            };
+            if avail.is_empty() {
+                if line_buf.is_empty() {
+                    return Err(VerifyRpcError::Transport(format!(
+                        "rpc read: {addr} closed the connection"
+                    )));
+                }
+                break;
+            }
+            quiet_deadline = Instant::now() + quiet_budget;
+            let remaining_cap = cap.saturating_sub(line_buf.len());
+            let check_len = avail.len().min(remaining_cap);
+            if let Some(nl_pos) = avail[..check_len].iter().position(|&b| b == b'\n') {
+                let take = nl_pos + 1;
+                line_buf.extend_from_slice(&avail[..take]);
+                r.consume(take);
+                if line_buf.len() >= cap {
+                    return Err(VerifyRpcError::Transport(format!(
+                        "rpc read: {addr} sent a line beyond the {} MiB verify wire cap (fail-closed)",
+                        VERIFY_LINE_CAP / (1024 * 1024)
+                    )));
+                }
+                break;
+            }
+            line_buf.extend_from_slice(&avail[..check_len]);
+            r.consume(check_len);
+            if line_buf.len() >= cap {
+                return Err(VerifyRpcError::Transport(format!(
+                    "rpc read: {addr} sent a line beyond the {} MiB verify wire cap (fail-closed)",
+                    VERIFY_LINE_CAP / (1024 * 1024)
+                )));
+            }
         }
-        let mut resp = String::new();
-        // per-line bound: a fresh take per read — one peer line may not hold
-        // more than VERIFY_LINE_CAP of our memory
-        let mut bounded = (&mut r).take(VERIFY_LINE_CAP);
-        let n = bounded
-            .read_line(&mut resp)
-            .map_err(|e| format!("rpc read: {e}"))?;
-        let hit_cap = bounded.limit() == 0;
-        if n == 0 {
-            return Err(format!("rpc read: {addr} closed the connection"));
-        }
-        if hit_cap {
-            // typed rejection reason: a peer-controlled endpoint must not be
-            // able to balloon our buffer past the wire cap
-            return Err(format!(
-                "rpc read: {addr} sent a line beyond the {} MiB verify wire cap (fail-closed)",
-                VERIFY_LINE_CAP / (1024 * 1024)
-            ));
-        }
+        let resp = String::from_utf8(line_buf).map_err(|e| {
+            VerifyRpcError::Transport(format!("rpc read: stream did not contain valid UTF-8: {e}"))
+        })?;
         let v: serde_json::Value = match serde_json::from_str(resp.trim()) {
             Ok(v) => v,
             Err(_) => continue,
@@ -6207,9 +6621,7 @@ fn rpc_call_verify(addr: &str, req: &serde_json::Value) -> Result<serde_json::Va
         }
         if v.get("vrb").is_some() {
             println!("verify heartbeat: {addr} {}", resp.trim());
-            r.get_ref()
-                .set_read_timeout(Some(Duration::from_secs(quiet)))
-                .map_err(|e| format!("rpc {addr}: re-arm read timeout: {e}"))?;
+            quiet_deadline = Instant::now() + quiet_budget;
             continue;
         }
     }
@@ -6217,10 +6629,139 @@ fn rpc_call_verify(addr: &str, req: &serde_json::Value) -> Result<serde_json::Va
 
 // ---------------- gossip transport (framed) ----------------
 
-/// Ordering-side fan table: (peer addr, writer) for every live gossip
-/// connection — shared by [`GossipCtx`] and [`FanGuard`].
-type FanWriter = Arc<Mutex<transport_tls::GossipWriter>>;
-type FanTable = Arc<Mutex<Vec<(SocketAddr, FanWriter)>>>;
+/// Writer-priority gate shared between a TLS gossip reader loop and its
+/// outbound writer(s). Fast path when idle is a single `Acquire` atomic load;
+/// when a writer is pending, the reader yields and waits on the condvar
+/// (bounded by `TLS_GOSSIP_POLL_MS`) so non-fair OS mutexes cannot lock-barge
+/// and starve outbound frames.
+struct PendingWriteGate {
+    pending: AtomicUsize,
+    mu: Mutex<()>,
+    cv: Condvar,
+}
+
+impl PendingWriteGate {
+    fn new() -> Self {
+        Self {
+            pending: AtomicUsize::new(0),
+            mu: Mutex::new(()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn yield_to_writers(&self) {
+        if self.pending.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        std::thread::yield_now();
+        if self.pending.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut g = match self.mu.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let deadline = Instant::now() + Duration::from_millis(TLS_GOSSIP_POLL_MS);
+        while self.pending.load(Ordering::Acquire) > 0 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            g = match self.cv.wait_timeout(g, rem) {
+                Ok((g, _)) => g,
+                Err(p) => p.into_inner().0,
+            };
+        }
+    }
+}
+
+/// RAII writer-priority guard paired with [`PendingWriteGate`].
+struct PendingWriteGuard(Arc<PendingWriteGate>);
+
+impl PendingWriteGuard {
+    fn enter(gate: &Arc<PendingWriteGate>) -> Self {
+        gate.pending.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(gate))
+    }
+}
+
+impl Drop for PendingWriteGuard {
+    fn drop(&mut self) {
+        if self.0.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _g = match self.0.mu.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            self.0.cv.notify_all();
+        }
+    }
+}
+
+/// Bounded worker-slot guard for off-thread gossip `MSG_HIT` acceptance.
+struct HitWorkerGuard(Arc<AtomicUsize>);
+
+impl HitWorkerGuard {
+    fn try_acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_GOSSIP_HIT_WORKERS {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(Arc::clone(counter))),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for HitWorkerGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Ordering-side handle to one live gossip peer's bounded outbound queue.
+/// Broadcasts and direct replies both push complete framed bytes into the
+/// peer's FIFO `SyncSender` so frames never tear and a stalled peer can never
+/// hold `ctx.fans` or delay any healthy peer.
+#[derive(Clone)]
+struct FanPeer {
+    addr: SocketAddr,
+    tx: std::sync::mpsc::SyncSender<Arc<Vec<u8>>>,
+    pending_writes: Arc<PendingWriteGate>,
+}
+
+impl FanPeer {
+    fn try_send_raw(&self, frame_bytes: Arc<Vec<u8>>) -> bool {
+        self.tx.try_send(frame_bytes).is_ok()
+    }
+
+    fn send_frame(
+        &self,
+        mtype: u8,
+        payload: &[u8],
+    ) -> Result<(), std::sync::mpsc::TrySendError<Arc<Vec<u8>>>> {
+        self.tx.try_send(Arc::new(frame(mtype, payload)))
+    }
+}
+
+/// Ordering-side fan table: per-peer bounded outbound queues for every live
+/// gossip connection — shared by [`GossipCtx`] and [`FanGuard`].
+type FanTable = Arc<Mutex<Vec<FanPeer>>>;
+
+/// Follower-side uplink handle pairing the shared writer with its
+/// writer-priority counter for `follower_conn_loop`.
+#[derive(Clone)]
+struct UplinkHandle {
+    writer: Arc<Mutex<transport_tls::GossipWriter>>,
+    pending_writes: Arc<PendingWriteGate>,
+}
 
 /// Shared node context for the rpc surface and both gossip sides. Writes are
 /// always serialized through the per-connection writer mutexes so frames can
@@ -6265,8 +6806,8 @@ struct GossipCtx {
     /// S2 mempool WAL: every pool mutation fsyncs a record before memory;
     /// startup replay restores the pool (see MempoolWal).
     wal: Arc<MempoolWal>,
-    /// follower side: the single ordering uplink writer
-    uplink: Arc<Mutex<Option<Arc<Mutex<transport_tls::GossipWriter>>>>>,
+    /// follower side: the single ordering uplink writer + writer-priority flag
+    uplink: Arc<Mutex<Option<UplinkHandle>>>,
     /// Gossip-plane TLS server face (None = plaintext mode, the
     /// testnet default until --tls / the mainnet flip)
     tls_server: Option<Arc<rustls::ServerConfig>>,
@@ -6295,32 +6836,60 @@ struct GossipCtx {
     gossip_conns: Arc<AtomicUsize>,
     /// The same count broken out per peer IP (the per-address cap).
     gossip_conns_per_addr: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    /// Live off-thread gossip `MSG_HIT` acceptance workers (capped at MAX_GOSSIP_HIT_WORKERS).
+    gossip_hit_workers: Arc<AtomicUsize>,
 }
 
-/// RAII fan registration: the slot exists exactly as long as the
-/// connection thread — clean exit and panic unwind both release it.
+/// RAII fan registration: spawns the peer's bounded outbound writer thread
+/// (bounded overall by `MAX_CONNECTIONS = 16`) and owns the fan table slot for
+/// the exact lifetime of the connection thread (clean exit or panic unwind).
 struct FanGuard {
     fans: FanTable,
-    peer: SocketAddr,
+    pending_writes: Arc<PendingWriteGate>,
 }
 
 impl FanGuard {
     fn register(
         ctx: &GossipCtx,
         peer: SocketAddr,
-        writer: Arc<Mutex<transport_tls::GossipWriter>>,
-    ) -> Self {
-        lock_ok(&ctx.fans).push((peer, writer));
-        Self {
-            fans: ctx.fans.clone(),
-            peer,
-        }
+        mut writer: transport_tls::GossipWriter,
+    ) -> (Self, FanPeer) {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Arc<Vec<u8>>>(FAN_OUTBOUND_CAP);
+        let pending_writes = Arc::new(PendingWriteGate::new());
+        let fan_peer = FanPeer {
+            addr: peer,
+            tx,
+            pending_writes: Arc::clone(&pending_writes),
+        };
+        lock_ok(&ctx.fans).push(fan_peer.clone());
+        let fans_for_writer = ctx.fans.clone();
+        let pending_for_writer = Arc::clone(&pending_writes);
+        std::thread::spawn(move || {
+            while let Ok(frame_bytes) = rx.recv() {
+                let res = {
+                    let _pw = PendingWriteGuard::enter(&pending_for_writer);
+                    writer.write_all(&frame_bytes).and_then(|()| writer.flush())
+                };
+                if res.is_err() {
+                    lock_ok(&fans_for_writer)
+                        .retain(|p| !Arc::ptr_eq(&p.pending_writes, &pending_for_writer));
+                    break;
+                }
+            }
+        });
+        (
+            Self {
+                fans: ctx.fans.clone(),
+                pending_writes,
+            },
+            fan_peer,
+        )
     }
 }
 
 impl Drop for FanGuard {
     fn drop(&mut self) {
-        lock_ok(&self.fans).retain(|(a, _)| *a != self.peer);
+        lock_ok(&self.fans).retain(|p| !Arc::ptr_eq(&p.pending_writes, &self.pending_writes));
     }
 }
 
@@ -6717,7 +7286,9 @@ fn block_face_response(data: &Path, c: &Chain, h: u64) -> serde_json::Value {
 
 fn send_frame<W: Write>(w: &mut W, mtype: u8, payload: &[u8]) -> Result<(), String> {
     let f = frame(mtype, payload);
-    w.write_all(&f).map_err(|e| format!("frame send: {e}"))
+    w.write_all(&f)
+        .and_then(|()| w.flush())
+        .map_err(|e| format!("frame send: {e}"))
 }
 
 /// Read exactly one frame. `Ok(None)` = read timeout (idle), not an error.
@@ -6875,19 +7446,19 @@ fn broadcast_vouch(ctx: &GossipCtx, face: &[u8], except: Option<SocketAddr>) {
 /// echo a frame back to the peer it arrived from.
 fn push_to_accept_peers_except(ctx: &GossipCtx, f: &[u8], except: Option<SocketAddr>) {
     let now = unix_now_s();
+    let frame_bytes = Arc::new(f.to_vec());
     let mut fans = lock_ok(&ctx.fans);
-    fans.retain(|(a, w)| {
-        if Some(*a) == except {
+    fans.retain(|peer| {
+        if Some(peer.addr) == except {
             return true;
         }
         if !matches!(
-            lock_ok(&ctx.scores).verdict_at(peer_id_of(*a), now),
+            lock_ok(&ctx.scores).verdict_at(peer_id_of(peer.addr), now),
             peer_score::Verdict::Accept
         ) {
             return true;
         }
-        let mut w = lock_ok(w);
-        w.write_all(f).is_ok()
+        peer.try_send_raw(Arc::clone(&frame_bytes))
     });
 }
 
@@ -7656,32 +8227,28 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
 fn ordering_conn_loop(
     mut r: BufReader<transport_tls::GossipLink>,
     peer: SocketAddr,
+    my_peer: FanPeer,
     ctx: GossipCtx,
 ) {
     // The reader arrives from gossip_handshake (handshake-pipelining fix: it may
     // already hold frames sent inside the handshake's TCP segment). The idle
     // timeout lives on the socket both faces share.
     //
-    // On the TLS face the reader shares the session mutex with the fan
-    // writers, so holding it across the full 60s idle read parked every
-    // broadcast behind a silent peer (2026-12-15 chaos drill). Poll with a
-    // short read timeout instead — `recv_frame` treats a tick as idle and
-    // tolerates ticks mid-frame — so writers acquire the mutex between
-    // polls. Plain sockets keep the historical bound (no shared lock).
-    let idle = match r.get_ref() {
-        transport_tls::GossipLink::Plain(_) => GOSSIP_IDLE_TIMEOUT,
-        _ => Duration::from_millis(200),
+    // On the TLS face the reader shares the session mutex with the peer's
+    // outbound writer, so poll with a short 5ms read timeout and yield when
+    // `pending_writes > 0` so outbound blocks/replies never stall behind an
+    // idle read. Plain sockets keep the historical bound (no shared lock).
+    let is_tls = !matches!(r.get_ref(), transport_tls::GossipLink::Plain(_));
+    let idle = if is_tls {
+        Duration::from_millis(TLS_GOSSIP_POLL_MS)
+    } else {
+        GOSSIP_IDLE_TIMEOUT
     };
     let _ = r.get_ref().set_read_timeout(Some(idle));
-    // replies go through the shared fan writer so they cannot tear with broadcasts
-    let my_writer = {
-        let fans = lock_ok(&ctx.fans);
-        fans.iter()
-            .find(|(a, _)| *a == peer)
-            .map(|(_, w)| w.clone())
-    };
-    let Some(my_writer) = my_writer else { return };
     loop {
+        if is_tls {
+            my_peer.pending_writes.yield_to_writers();
+        }
         let (mtype, payload) = match recv_frame(&mut r) {
             Ok(Some(x)) => x,
             Ok(None) => continue,
@@ -7693,8 +8260,7 @@ fn ordering_conn_loop(
                     let c = lock_ok(&ctx.chain);
                     tip_payload(&c)
                 };
-                let mut w = lock_ok(&my_writer);
-                let _ = send_frame(&mut *w, MSG_TIP, &p);
+                let _ = my_peer.send_frame(MSG_TIP, &p);
             }
             MSG_GET if gossip_get_rate_admit(peer) => {
                 let from = read_varint(&payload, &mut 0usize, "GET height").unwrap_or(0);
@@ -7778,14 +8344,12 @@ fn ordering_conn_loop(
                         }
                     }
                 };
-                let mut w = lock_ok(&my_writer);
                 match answer {
                     Some(p) => {
-                        let _ = send_frame(&mut *w, MSG_BLKS, &p);
+                        let _ = my_peer.send_frame(MSG_BLKS, &p);
                     }
                     None => {
-                        let _ = send_frame(
-                            &mut *w,
+                        let _ = my_peer.send_frame(
                             MSG_NAK,
                             nak_reason.unwrap_or(b"height beyond tip"),
                         );
@@ -7793,26 +8357,60 @@ fn ordering_conn_loop(
                 }
             }
             MSG_HIT if gossip_hit_rate_admit(peer) => match decode_block_v03(&payload) {
-                Ok(b) =>
-                // gossip-relayed hits carry no verifier address; the frame
-                // is face-only, so this path keeps the configured fallback
-                {
-                    match accept_and_measure(&ctx, None, &b) {
-                        Ok(_) => {
-                            broadcast_block(&ctx, &b);
-                            // A relayed hit that survives the full
-                            // acceptance chain is a verified contribution.
-                            score_event(&ctx, peer, peer_score::ScoreEvent::GoodBlock);
+                Ok(b) => {
+                    // Fast-path duplicate-height rejection inline (zero chain
+                    // lock, zero worker thread) before dispatching off-thread
+                    // verification so the gossip reader stays alive for
+                    // MSG_TIP / MSG_GET / MSG_TXS / MSG_VOUCH.
+                    if is_height_in_flight(b.header.height) {
+                        let err = format!("duplicate height in flight: {}", b.header.height);
+                        println!("hit relay rejected h={} err={err}", b.header.height);
+                        {
+                            let mut m = lock_ok(&ctx.metrics);
+                            m.block_reject(classify_block_reject(&err));
                         }
-                        Err(e) => {
-                            println!("hit relay rejected h={} err={e}", b.header.height);
-                            let mut w = lock_ok(&my_writer);
-                            let _ = send_frame(
-                                &mut *w,
-                                MSG_NAK,
-                                format!("accept failed: {e}").as_bytes(),
-                            );
-                        }
+                        let _ = my_peer.send_frame(
+                            MSG_NAK,
+                            format!("accept failed: {err}").as_bytes(),
+                        );
+                    } else if let Some(worker_guard) =
+                        HitWorkerGuard::try_acquire(&ctx.gossip_hit_workers)
+                    {
+                        let ctx_w = ctx.clone();
+                        let peer_w = my_peer.clone();
+                        std::thread::spawn(move || {
+                            let _guard = worker_guard;
+                            // gossip-relayed hits carry no verifier address; the
+                            // frame is face-only, so this path keeps the
+                            // configured fallback
+                            match accept_and_measure(&ctx_w, None, &b) {
+                                Ok(_) => {
+                                    broadcast_block(&ctx_w, &b);
+                                    // A relayed hit that survives the full
+                                    // acceptance chain is a verified contribution.
+                                    score_event(&ctx_w, peer, peer_score::ScoreEvent::GoodBlock);
+                                }
+                                Err(e) => {
+                                    println!("hit relay rejected h={} err={e}", b.header.height);
+                                    let _ = peer_w.send_frame(
+                                        MSG_NAK,
+                                        format!("accept failed: {e}").as_bytes(),
+                                    );
+                                }
+                            }
+                        });
+                    } else {
+                        println!(
+                            "hit relay rejected h={} err=gossip hit workers busy (cap {MAX_GOSSIP_HIT_WORKERS})",
+                            b.header.height
+                        );
+                        let _ = my_peer.send_frame(
+                            MSG_NAK,
+                            format!(
+                                "accept failed: gossip hit workers busy (cap {MAX_GOSSIP_HIT_WORKERS})"
+                            )
+                            .as_bytes(),
+                        );
                     }
                 }
                 Err(e) => {
@@ -7830,8 +8428,7 @@ fn ordering_conn_loop(
                             reason: peer_score::BadBlockReason::MalformedHeader,
                         },
                     );
-                    let mut w = lock_ok(&my_writer);
-                    let _ = send_frame(&mut *w, MSG_NAK, format!("decode failed: {e}").as_bytes());
+                    let _ = my_peer.send_frame(MSG_NAK, format!("decode failed: {e}").as_bytes());
                 }
             },
             MSG_BLOCK => {
@@ -7850,14 +8447,10 @@ fn ordering_conn_loop(
                 // over-cap frame draws a typed NAK plus a score event and
                 // never reaches the admission gate.
                 if !gossip_txs_rate_admit(peer) {
-                    {
-                        let mut w = lock_ok(&my_writer);
-                        let _ = send_frame(
-                            &mut *w,
-                            MSG_NAK,
-                            b"tx rate limited: over 120 MSG_TXS/min per peer ip",
-                        );
-                    }
+                    let _ = my_peer.send_frame(
+                        MSG_NAK,
+                        b"tx rate limited: over 120 MSG_TXS/min per peer ip",
+                    );
                     score_event(&ctx, peer, peer_score::ScoreEvent::TxRateExcess);
                 } else {
                     let outcome = {
@@ -7884,14 +8477,10 @@ fn ordering_conn_loop(
                 // mutually-fanned orderings). Inactive heights drop silently
                 // (counted; no NAK, no parse).
                 if !gossip_vouch_rate_admit(peer) {
-                    {
-                        let mut w = lock_ok(&my_writer);
-                        let _ = send_frame(
-                            &mut *w,
-                            MSG_NAK,
-                            b"vouch rate limited: over 120 MSG_VOUCH/min per peer ip",
-                        );
-                    }
+                    let _ = my_peer.send_frame(
+                        MSG_NAK,
+                        b"vouch rate limited: over 120 MSG_VOUCH/min per peer ip",
+                    );
                     score_event(&ctx, peer, peer_score::ScoreEvent::VouchRateExcess);
                 } else {
                     let outcome = {
@@ -7920,17 +8509,13 @@ fn ordering_conn_loop(
             // over-cap fallthroughs: the guarded arms above skip here when
             // the per-ip window is exhausted — one typed NAK, no chain lock
             MSG_GET => {
-                let mut w = lock_ok(&my_writer);
-                let _ = send_frame(
-                    &mut *w,
+                let _ = my_peer.send_frame(
                     MSG_NAK,
                     b"get rate limited: over 120 MSG_GET/min per peer ip",
                 );
             }
             MSG_HIT => {
-                let mut w = lock_ok(&my_writer);
-                let _ = send_frame(
-                    &mut *w,
+                let _ = my_peer.send_frame(
                     MSG_NAK,
                     b"hit rate limited: over 60 MSG_HIT/min per peer ip",
                 );
@@ -7940,7 +8525,7 @@ fn ordering_conn_loop(
             }
         }
     }
-    lock_ok(&ctx.fans).retain(|(a, _)| *a != peer);
+    lock_ok(&ctx.fans).retain(|p| !Arc::ptr_eq(&p.pending_writes, &my_peer.pending_writes));
     println!("gossip: peer {peer} disconnected");
 }
 
@@ -7960,7 +8545,7 @@ fn run_gossip_listener(ctx: GossipCtx, listener: TcpListener) {
             Ok(a) => a,
             Err(_) => continue,
         };
-        let sock = sock;
+        let _ = sock.set_nodelay(true);
         // the write side of this socket becomes a shared fan writer; bound
         // it so a zero-window reader cannot weld the broadcast (FAN_WRITE_TIMEOUT)
         let _ = sock.set_write_timeout(Some(FAN_WRITE_TIMEOUT));
@@ -8019,54 +8604,42 @@ fn run_gossip_listener(ctx: GossipCtx, listener: TcpListener) {
             ip: Some(ip),
         };
         let ctx = ctx.clone();
-        // TLS mode wraps the accepted socket BEFORE the hello
-        // handshake (transport first, protocol gate unchanged). A TLS
-        // failure drops the connection — there is no plaintext fallback;
-        // the conn_guard below returns the slot on either path.
-        let link = match ctx.tls_server.as_ref() {
-            Some(cfg) => match transport_tls::server_handshake(sock, cfg) {
-                Ok(s) => transport_tls::GossipLink::Server(Arc::new(Mutex::new(s))),
+        // Run TLS + HELLO handshakes and fan registration off the accept thread
+        // (matching `run_node_rpc`) after admission so one slow peer can never
+        // stall the gossip accept loop for up to 70s. `conn_guard` bounds total
+        // and per-IP concurrency and returns the slot on every exit path.
+        std::thread::spawn(move || {
+            let _conn = conn_guard;
+            let link = match ctx.tls_server.as_ref() {
+                Some(cfg) => match transport_tls::server_handshake(sock, cfg) {
+                    Ok(s) => transport_tls::GossipLink::Server(Arc::new(Mutex::new(s))),
+                    Err(e) => {
+                        eprintln!("gossip: {e}");
+                        return;
+                    }
+                },
+                None => transport_tls::GossipLink::Plain(sock),
+            };
+            let writer = match link.writer_handle() {
+                Ok(w) => w,
+                Err(e) => {
+                    eprintln!("gossip: peer {peer} dropped: fan writer handle failed: {e}");
+                    return;
+                }
+            };
+            match gossip_handshake(link, ctx.mode.role()) {
                 Err(e) => {
                     eprintln!("gossip: {e}");
-                    continue;
                 }
-            },
-            None => transport_tls::GossipLink::Plain(sock),
-        };
-        // the fan writer rides the same session (TLS cannot try_clone — the
-        // handle shares the Arc<Mutex> with the reader loop)
-        let writer = match link.writer_handle() {
-            Ok(w) => Arc::new(Mutex::new(w)),
-            Err(e) => {
-                eprintln!("gossip: peer {peer} dropped: fan writer handle failed: {e}");
-                continue;
-            }
-        };
-        match gossip_handshake(link, ctx.mode.role()) {
-            Err(e) => {
-                eprintln!("gossip: {e}");
-                continue; // conn_guard drops here — the slot is returned
-            }
-            Ok((r, _, _, peer_role)) => {
-                println!("gossip: peer {peer} connected role={peer_role}");
-                // A failed writer handle must not take
-                // the listener down — the handle is extracted BEFORE the
-                // handshake above and a failure `continue`s there, so this
-                // arm only runs with a live writer in hand.
-                // Registration rides a RAII guard owned by the
-                // connection thread — a panic in the loop (or anywhere below)
-                // unwinds through the guard and the fan slot is released.
-                // Without it, every panic permanently leaks a slot and 16
-                // dead peers weld the gossip listener shut.
-                let fan_guard = FanGuard::register(&ctx, peer, writer.clone());
-                refresh_gauges(&ctx);
-                std::thread::spawn(move || {
+                Ok((r, _, _, peer_role)) => {
+                    let (fan_guard, my_peer) = FanGuard::register(&ctx, peer, writer);
                     let _fan = fan_guard;
-                    let _conn = conn_guard; // slot returns at thread end
-                    ordering_conn_loop(r, peer, ctx);
-                });
+                    refresh_gauges(&ctx);
+                    println!("gossip: peer {peer} connected role={peer_role}");
+                    ordering_conn_loop(r, peer, my_peer, ctx);
+                }
             }
-        }
+        });
     }
 }
 
@@ -8079,6 +8652,7 @@ fn probe_candidate_tip(
     tls: Option<&Arc<transport_tls::TlsClientFace>>,
 ) -> Result<(u64, String), String> {
     let sock = TcpStream::connect(addr).map_err(|e| format!("connect: {e}"))?;
+    let _ = sock.set_nodelay(true);
     let _ = sock.set_write_timeout(Some(FAN_WRITE_TIMEOUT));
     let link = match tls {
         Some(face) => {
@@ -8120,8 +8694,9 @@ fn probe_candidate_tip(
 fn uplink_send(ctx: &GossipCtx, mtype: u8, payload: &[u8]) -> bool {
     let up = lock_ok(&ctx.uplink).clone();
     match up {
-        Some(w) => {
-            let mut w = lock_ok(&w);
+        Some(u) => {
+            let _pw = PendingWriteGuard::enter(&u.pending_writes);
+            let mut w = lock_ok(&u.writer);
             send_frame(&mut *w, mtype, payload).is_ok()
         }
         None => false,
@@ -8243,18 +8818,7 @@ fn relay_error_event(e: &header_relay::RelayError) -> Option<peer_score::ScoreEv
 /// push bandwidth; banned peers can never be in the list (refused at accept).
 /// The write doubles as the liveness probe: write failures drop the fan.
 fn push_to_accept_peers(ctx: &GossipCtx, f: &[u8]) {
-    let now = unix_now_s();
-    let mut fans = lock_ok(&ctx.fans);
-    fans.retain(|(a, w)| {
-        if !matches!(
-            lock_ok(&ctx.scores).verdict_at(peer_id_of(*a), now),
-            peer_score::Verdict::Accept
-        ) {
-            return true;
-        }
-        let mut w = lock_ok(w);
-        w.write_all(f).is_ok()
-    });
+    push_to_accept_peers_except(ctx, f, None);
 }
 
 /// E5 gauges, pulled at their natural mutation points: live gossip fans and
@@ -9235,21 +9799,40 @@ fn execute_reorg(
 
 /// Follower gossip read loop: immediate TIP after handshake, then TIP on every
 /// idle timeout (cadence + keepalive), plus frame handling per contract §4.1.
-fn follower_conn_loop(mut r: BufReader<transport_tls::GossipLink>, ctx: GossipCtx) -> String {
-    // Same handshake-carried reader as the ordering loop (pipelining fix);
-    // the TIP cadence timeout lives on the shared socket.
-    let _ = r
-        .get_ref()
-        .set_read_timeout(Some(Duration::from_secs(TIP_CADENCE_S)));
+fn follower_conn_loop(
+    mut r: BufReader<transport_tls::GossipLink>,
+    pending_writes: Arc<PendingWriteGate>,
+    ctx: GossipCtx,
+) -> String {
+    // Same handshake-carried reader as the ordering loop (pipelining fix).
+    // On TLS, reader and uplink writers share the session mutex, so poll with
+    // 5ms ticks + writer-priority yield and drive the TIP cadence on a wall
+    // clock instead of parking outbound hits/txs/vouches for up to 10s.
+    let is_tls = !matches!(r.get_ref(), transport_tls::GossipLink::Plain(_));
+    let poll = if is_tls {
+        Duration::from_millis(TLS_GOSSIP_POLL_MS)
+    } else {
+        Duration::from_secs(TIP_CADENCE_S)
+    };
+    let _ = r.get_ref().set_read_timeout(Some(poll));
     send_tip(&ctx);
+    let mut last_tip = Instant::now();
     loop {
+        if is_tls {
+            pending_writes.yield_to_writers();
+        }
         match recv_frame(&mut r) {
             Err(e) => return e,
             Ok(None) => {
-                send_tip(&ctx);
+                if !is_tls || last_tip.elapsed() >= Duration::from_secs(TIP_CADENCE_S) {
+                    send_tip(&ctx);
+                    last_tip = Instant::now();
+                }
                 continue;
             }
-            Ok(Some((mtype, payload))) => match mtype {
+            Ok(Some((mtype, payload))) => {
+                last_tip = Instant::now();
+                match mtype {
                 MSG_TIP => {
                     let mut pos = 0usize;
                     match read_varint(&payload, &mut pos, "TIP height") {
@@ -9427,7 +10010,8 @@ fn follower_conn_loop(mut r: BufReader<transport_tls::GossipLink>, ctx: GossipCt
                     eprintln!("gossip: mtype {mtype} to a follower ignored (Hit/Blk separation)");
                 }
                 other => eprintln!("gossip: unexpected mtype {other} ignored"),
-            },
+                }
+            }
         }
     }
 }
@@ -9481,6 +10065,7 @@ fn run_follower_connector(ctx: GossipCtx, peer: String) {
                     continue;
                 }
                 Ok(sock) => {
+                    let _ = sock.set_nodelay(true);
                     let _ = sock.set_write_timeout(Some(FAN_WRITE_TIMEOUT));
                     match crate::transport_tls::client_handshake(sock, &face.config) {
                         Err(e) => {
@@ -9499,14 +10084,19 @@ fn run_follower_connector(ctx: GossipCtx, peer: String) {
                     continue;
                 }
                 Ok(sock) => {
+                    let _ = sock.set_nodelay(true);
                     let _ = sock.set_write_timeout(Some(FAN_WRITE_TIMEOUT));
                     transport_tls::GossipLink::Plain(sock)
                 }
             }
         };
         // the uplink writer rides the same session (TLS has no try_clone)
-        let writer = match link.writer_handle() {
-            Ok(w) => Some(Arc::new(Mutex::new(w))),
+        let uplink_pending = Arc::new(PendingWriteGate::new());
+        let uplink_handle = match link.writer_handle() {
+            Ok(w) => Some(UplinkHandle {
+                writer: Arc::new(Mutex::new(w)),
+                pending_writes: Arc::clone(&uplink_pending),
+            }),
             Err(e) => {
                 eprintln!("gossip: uplink writer handle failed: {e}");
                 std::thread::sleep(Duration::from_secs(RECONNECT_BACKOFF_S));
@@ -9521,8 +10111,8 @@ fn run_follower_connector(ctx: GossipCtx, peer: String) {
             Ok((r, _, _, role)) => {
                 println!("gossip: connected to ordering {peer} role={role}");
                 *lock_ok(&ctx.uplink_peer) = uplink_id;
-                *lock_ok(&ctx.uplink) = writer.clone();
-                let err = follower_conn_loop(r, ctx.clone());
+                *lock_ok(&ctx.uplink) = uplink_handle.clone();
+                let err = follower_conn_loop(r, uplink_pending, ctx.clone());
                 *lock_ok(&ctx.uplink) = None;
                 *lock_ok(&ctx.uplink_peer) = None;
                 eprintln!("gossip: ordering link lost ({err}); retrying in {RECONNECT_BACKOFF_S}s");
@@ -9955,6 +10545,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                 }
             }
             let _g = G(conns, peer_ip, per_conns);
+            let _ = s.set_nodelay(true);
             let _ = s.set_read_timeout(Some(CONN_READ_TIMEOUT));
             // The TLS face handshakes HERE, per
             // connection, fail-closed — a refused handshake drops the conn
@@ -10057,15 +10648,33 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                         // a decode failure (same-window deploy turns it on).
                         // The thread stops (joined) before the final hitr line
                         // is written by the loop below — no write interleave.
-                        let hb_done = Arc::new(AtomicBool::new(false));
+                        let hb_state = Arc::new((Mutex::new(false), Condvar::new()));
                         let hb_thread = if std::env::var("TN_HIT_HEARTBEAT").is_ok() {
                             w.try_clone().ok().map(|mut hw| {
-                                let done = hb_done.clone();
+                                let state = Arc::clone(&hb_state);
                                 std::thread::spawn(move || {
-                                    while !done.load(Ordering::SeqCst) {
-                                        std::thread::sleep(HIT_HEARTBEAT_SECS);
-                                        if done.load(Ordering::SeqCst) {
-                                            break;
+                                    let (lock, cvar) = &*state;
+                                    let mut next_tick = Instant::now() + HIT_HEARTBEAT_SECS;
+                                    loop {
+                                        {
+                                            let mut done = match lock.lock() {
+                                                Ok(g) => g,
+                                                Err(p) => p.into_inner(),
+                                            };
+                                            while !*done {
+                                                let now = Instant::now();
+                                                if now >= next_tick {
+                                                    break;
+                                                }
+                                                let rem = next_tick.saturating_duration_since(now);
+                                                done = match cvar.wait_timeout(done, rem) {
+                                                    Ok((g, _)) => g,
+                                                    Err(p) => p.into_inner().0,
+                                                };
+                                            }
+                                            if *done {
+                                                break;
+                                            }
                                         }
                                         if writeln!(
                                             hw,
@@ -10075,6 +10684,8 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                         {
                                             break;
                                         }
+                                        let _ = hw.flush();
+                                        next_tick = Instant::now() + HIT_HEARTBEAT_SECS;
                                     }
                                 })
                             })
@@ -10207,9 +10818,10 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                     } else {
                                         let up = lock_ok(&ctx.uplink).clone();
                                         match up {
-                                            Some(w) => {
+                                            Some(u) => {
                                                 let sent = {
-                                                    let mut w = lock_ok(&w);
+                                                    let _pw = PendingWriteGuard::enter(&u.pending_writes);
+                                                    let mut w = lock_ok(&u.writer);
                                                     send_frame(&mut *w, MSG_HIT, &face).is_ok()
                                                 };
                                                 if sent {
@@ -10243,7 +10855,15 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                             }
                         }
                         };
-                        hb_done.store(true, Ordering::SeqCst);
+                        {
+                            let (lock, cvar) = &*hb_state;
+                            let mut done = match lock.lock() {
+                                Ok(g) => g,
+                                Err(p) => p.into_inner(),
+                            };
+                            *done = true;
+                            cvar.notify_one();
+                        }
                         if let Some(t) = hb_thread {
                             let _ = t.join();
                         }
@@ -12633,6 +13253,7 @@ fn main() {
         uplink_peer: Arc::new(Mutex::new(None)),
         gossip_conns: Arc::new(AtomicUsize::new(0)),
         gossip_conns_per_addr: Arc::new(Mutex::new(HashMap::new())),
+        gossip_hit_workers: Arc::new(AtomicUsize::new(0)),
     };
     // gossip threads per mode (contract §1 binding rules)
     if mode.binds_gossip() {
@@ -16718,10 +17339,7 @@ mod vouch_gossip_tests {
             verify_committee: 1,
             wal: Arc::new(MempoolWal::new(dir.join("wal.jsonl"))),
             uplink: Arc::new(Mutex::new(None)),
-            fans: Arc::new(Mutex::new(vec![(
-                fan_addr,
-                Arc::new(Mutex::new(transport_tls::GossipWriter::Plain(server))),
-            )])),
+            fans: Arc::new(Mutex::new(Vec::new())),
             tls_server: None,
             tls_client: None,
             gossip_addr: None,
@@ -16730,7 +17348,10 @@ mod vouch_gossip_tests {
             uplink_peer: Arc::new(Mutex::new(None)),
             gossip_conns: Arc::new(AtomicUsize::new(0)),
             gossip_conns_per_addr: Arc::new(Mutex::new(HashMap::new())),
+            gossip_hit_workers: Arc::new(AtomicUsize::new(0)),
         };
+        let (_fan_guard, _fan_peer) =
+            FanGuard::register(&ctx, fan_addr, transport_tls::GossipWriter::Plain(server));
         let face = vec![0xAAu8; 16]; // payload content is irrelevant to relay
 
         // NOT the source: the fan receives the MSG_VOUCH frame
@@ -21268,5 +21889,423 @@ mod inflight_height_tests {
             classify_block_reject("duplicate height in flight: 651"),
             R::HeightMismatch
         );
+    }
+
+    /// Fast-path duplicate-height check at the top of `accept_block` must
+    /// reject BEFORE acquiring `Mutex<Chain>` — proven by holding the chain
+    /// mutex across the entire `accept_block` call.
+    #[test]
+    fn duplicate_height_fastpath_rejects_without_locking_chain() {
+        let dir = std::env::temp_dir().join(format!(
+            "inflight_fastpath_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let chain = Arc::new(Mutex::new(Chain {
+            rows: vec![],
+            hashes: vec![],
+            body_cache: Default::default(),
+            state: StateV03::default(),
+            mempool: vec![],
+            mempool_ids: HashSet::new(),
+            snapshot_at: None,
+            snapshot_anchor: None,
+            pruned: false,
+            pruned_before: 0,
+            prunable_body_bytes: 0,
+            prunable_pending: None,
+            vouch_buffer: Default::default(),
+            claim_verified: Default::default(),
+            claim_poisoned: Default::default(),
+            fee_prev_base: 0,
+            fee_prev_weight: 0,
+            expected_committees: BTreeMap::new(),
+            vouch_participation: BTreeMap::new(),
+            pack_reports: BTreeMap::new(),
+            hash_to_height: HashMap::new(),
+            catchup: Default::default(),
+        }));
+        let wal = MempoolWal::new(dir.join("wal.jsonl"));
+        let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+        let blk = assemble_block(
+            &AssembleParams {
+                height: 888,
+                prev: genesis_anchor().expect("genesis anchor"),
+                ts: now_s(),
+                bits: tnet_core::START_BITS as u8,
+                miner: [0x11u8; 33],
+                state_root: None,
+                base_fee: 0,
+                fee_burned: 0,
+            },
+            &BodyV03 {
+                service_vouches: vec![],
+                txs: vec![],
+                seals: vec![],
+                vouches: vec![],
+            },
+        )
+        .expect("assemble");
+
+        assert!(!is_height_in_flight(888));
+        let reservation = reserve_height(888).expect("reserve 888");
+        assert!(is_height_in_flight(888));
+
+        // Hold Mutex<Chain> continuously on the main thread while another
+        // thread calls accept_block for h=888. If accept_block attempted to
+        // lock `chain` first, it would block past the 500ms timeout.
+        let _chain_held = chain.lock().expect("hold chain lock");
+        let chain_t = Arc::clone(&chain);
+        let dir_t = dir.clone();
+        let metrics_t = Arc::clone(&metrics);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let res = accept_block(
+                &blk,
+                &chain_t,
+                &dir_t,
+                &wal,
+                "127.0.0.1:1",
+                None,
+                &[],
+                Mode::Ordering,
+                &HashMap::new(),
+                2,
+                &metrics_t,
+            );
+            let _ = tx.send(res);
+        });
+        let res = rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("accept_block must fast-reject without waiting on Mutex<Chain>");
+        let err = res.expect_err("duplicate height must be rejected");
+        assert!(
+            err.contains("duplicate height in flight: 888"),
+            "unexpected error: {err}"
+        );
+        drop(_chain_held);
+        drop(reservation);
+        assert!(!is_height_in_flight(888));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod verify_fastpath_unit_tests {
+    use super::*;
+
+    #[test]
+    fn verify_health_ewma_cooldown_and_self_nomination_last() {
+        let mut h = VerifyHealth::default();
+        let t0 = Instant::now();
+        // Integer-ms EWMA: first sample seeds directly; subsequent samples use (3*prev + sample)/4.
+        h.record_success("ep-slow:1", 200);
+        h.record_success("ep-fast:1", 100);
+        h.record_success("ep-fast:1", 20); // (100*3 + 20) / 4 = 80
+        assert_eq!(h.entries["ep-fast:1"].ewma_ms, Some(80));
+        assert_eq!(h.entries["ep-slow:1"].ewma_ms, Some(200));
+
+        // Bounded cooldown ladder: 15s -> 30s -> 60s -> 120s -> 120s.
+        h.record_failure("ep-dead:1", t0);
+        assert_eq!(
+            h.entries["ep-dead:1"].cooldown_until,
+            Some(t0 + Duration::from_secs(15))
+        );
+        h.record_failure("ep-dead:1", t0);
+        assert_eq!(
+            h.entries["ep-dead:1"].cooldown_until,
+            Some(t0 + Duration::from_secs(30))
+        );
+        h.record_failure("ep-dead:1", t0);
+        assert_eq!(
+            h.entries["ep-dead:1"].cooldown_until,
+            Some(t0 + Duration::from_secs(60))
+        );
+        h.record_failure("ep-dead:1", t0);
+        assert_eq!(
+            h.entries["ep-dead:1"].cooldown_until,
+            Some(t0 + Duration::from_secs(120))
+        );
+        h.record_failure("ep-dead:1", t0);
+        assert_eq!(
+            h.entries["ep-dead:1"].cooldown_until,
+            Some(t0 + Duration::from_secs(120))
+        );
+
+        // Even if the self-nomination has ultra-low EWMA, it stays strictly last.
+        h.record_success("ep-self:1", 1);
+        let mut eps = vec![
+            "ep-dead:1".to_string(),
+            "ep-unknown:1".to_string(),
+            "ep-slow:1".to_string(),
+            "ep-fast:1".to_string(),
+            "ep-self:1".to_string(),
+        ];
+        h.order_endpoints(&mut eps, 4, t0 + Duration::from_secs(5));
+        assert_eq!(
+            eps,
+            vec![
+                "ep-fast:1".to_string(),
+                "ep-slow:1".to_string(),
+                "ep-unknown:1".to_string(),
+                "ep-dead:1".to_string(),
+                "ep-self:1".to_string(),
+            ]
+        );
+
+        // Once ep-dead recovers with a fast success, it returns to the healthy tier.
+        h.record_success("ep-dead:1", 40);
+        h.order_endpoints(&mut eps, 4, t0 + Duration::from_secs(6));
+        assert_eq!(eps[0], "ep-dead:1");
+        assert_eq!(eps[4], "ep-self:1");
+    }
+
+    #[test]
+    fn rpc_call_verify_cancellable_aborts_promptly_and_preserves_partial_lines() {
+        // 1. Cancellation aborts a silent peer promptly (< 1.5s vs 90s quiet timeout).
+        let silent_listener = TcpListener::bind("127.0.0.1:0").expect("bind silent");
+        let silent_addr = silent_listener.local_addr().expect("addr").to_string();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            if let Ok((sock, _)) = silent_listener.accept() {
+                let mut r = BufReader::new(sock);
+                let mut line = String::new();
+                let _ = r.read_line(&mut line);
+                let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            }
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_flip = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            cancel_flip.store(true, Ordering::Release);
+        });
+        let t0 = Instant::now();
+        let res = rpc_call_verify_with_budgets(
+            &silent_addr,
+            &serde_json::json!({"verify": {"nonce": 1}}),
+            5,
+            90,
+            600,
+            Some(cancel.as_ref()),
+        );
+        let elapsed = t0.elapsed();
+        let _ = done_tx.send(());
+        assert!(
+            matches!(res, Err(VerifyRpcError::Cancelled)),
+            "expected Cancelled, got {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "cancel took too long: {elapsed:?}"
+        );
+
+        // 2. Partial line bytes survive across 500ms poll slices.
+        let split_listener = TcpListener::bind("127.0.0.1:0").expect("bind split");
+        let split_addr = split_listener.local_addr().expect("addr").to_string();
+        std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = split_listener.accept() {
+                let mut r = BufReader::new(sock.try_clone().expect("clone"));
+                let mut line = String::new();
+                let _ = r.read_line(&mut line);
+                let _ = sock.write_all(br#"{"vr":"#);
+                let _ = sock.flush();
+                std::thread::sleep(Duration::from_millis(700));
+                let _ = sock.write_all(b"{\"ok\":true}}\n");
+                let _ = sock.flush();
+            }
+        });
+        let val = rpc_call_verify_with_budgets(
+            &split_addr,
+            &serde_json::json!({"verify": {"nonce": 2}}),
+            5,
+            10,
+            30,
+            None,
+        )
+        .expect("partial line across poll slice must succeed");
+        assert_eq!(val["vr"]["ok"].as_bool(), Some(true));
+
+        // 3. total == 0 expires immediately with SlowTimeout.
+        let zero_listener = TcpListener::bind("127.0.0.1:0").expect("bind zero");
+        let zero_addr = zero_listener.local_addr().expect("addr").to_string();
+        std::thread::spawn(move || {
+            if let Ok((sock, _)) = zero_listener.accept() {
+                let mut r = BufReader::new(sock);
+                let mut line = String::new();
+                let _ = r.read_line(&mut line);
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        });
+        let err = rpc_call_verify_with_budgets(
+            &zero_addr,
+            &serde_json::json!({"verify": {"nonce": 3}}),
+            5,
+            10,
+            0,
+            None,
+        )
+        .expect_err("total=0 must expire immediately");
+        assert!(
+            matches!(err, VerifyRpcError::SlowTimeout(ref s) if s.contains("0s total verify budget")),
+            "expected 0s total budget SlowTimeout, got {err:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod gossip_fastpath_tests {
+    use super::*;
+
+    /// Non-blocking `broadcast_block` must deliver to a healthy peer in < 100ms
+    /// even when an earlier-registered peer's TCP send buffer is completely
+    /// full (stalled writer blocked in kernel write).
+    #[test]
+    fn broadcast_block_delivers_to_healthy_peer_when_stalled_peer_blocks() {
+        let dir = std::env::temp_dir().join(format!(
+            "bcast_fastpath_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        // Pair 1: stalled peer — saturate kernel send/recv buffers so the very
+        // next blocking write_all parks in the kernel for FAN_WRITE_TIMEOUT.
+        let stalled_l = TcpListener::bind("127.0.0.1:0").expect("bind stalled");
+        let stalled_addr = stalled_l.local_addr().expect("stalled addr");
+        let _stalled_client = TcpStream::connect(stalled_addr).expect("connect stalled");
+        let (mut stalled_server, stalled_peer_addr) = stalled_l.accept().expect("accept stalled");
+        stalled_server.set_nonblocking(true).expect("nonblocking");
+        let filler = vec![0x5Au8; 64 * 1024];
+        loop {
+            match stalled_server.write(&filler) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("unexpected fill error: {e}"),
+            }
+        }
+        stalled_server.set_nonblocking(false).expect("blocking");
+        stalled_server
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .expect("stalled write timeout");
+
+        // Pair 2: healthy peer registered AFTER the stalled peer.
+        let healthy_l = TcpListener::bind("127.0.0.1:0").expect("bind healthy");
+        let healthy_addr = healthy_l.local_addr().expect("healthy addr");
+        let healthy_client = TcpStream::connect(healthy_addr).expect("connect healthy");
+        healthy_client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("healthy read timeout");
+        let (healthy_server, healthy_peer_addr) = healthy_l.accept().expect("accept healthy");
+        let _ = healthy_server.set_nodelay(true);
+
+        let ctx = GossipCtx {
+            chain: Arc::new(Mutex::new(Chain {
+                rows: vec![],
+                hashes: vec![],
+                body_cache: Default::default(),
+                state: StateV03::default(),
+                mempool: vec![],
+                mempool_ids: HashSet::new(),
+                snapshot_at: None,
+                snapshot_anchor: None,
+                pruned: false,
+                pruned_before: 0,
+                prunable_body_bytes: 0,
+                prunable_pending: None,
+                vouch_buffer: Default::default(),
+                claim_verified: Default::default(),
+                claim_poisoned: Default::default(),
+                fee_prev_base: 0,
+                fee_prev_weight: 0,
+                expected_committees: BTreeMap::new(),
+                vouch_participation: BTreeMap::new(),
+                pack_reports: BTreeMap::new(),
+                hash_to_height: HashMap::new(),
+                catchup: Default::default(),
+            })),
+            data: dir.clone(),
+            mode: Mode::Ordering,
+            miner_rpc: "127.0.0.1:1".to_string(),
+            verify_pool: vec![],
+            verify_allow_hosts: vec![],
+            verify_map: Default::default(),
+            verify_committee: 1,
+            wal: Arc::new(MempoolWal::new(dir.join("wal.jsonl"))),
+            uplink: Arc::new(Mutex::new(None)),
+            fans: Arc::new(Mutex::new(Vec::new())),
+            tls_server: None,
+            tls_client: None,
+            gossip_addr: None,
+            scores: Arc::new(Mutex::new(peer_score::PeerScore::new())),
+            metrics: Arc::new(Mutex::new(metrics::NodeMetrics::new())),
+            uplink_peer: Arc::new(Mutex::new(None)),
+            gossip_conns: Arc::new(AtomicUsize::new(0)),
+            gossip_conns_per_addr: Arc::new(Mutex::new(HashMap::new())),
+            gossip_hit_workers: Arc::new(AtomicUsize::new(0)),
+        };
+
+        // Register STALLED peer first, HEALTHY peer second.
+        let (_g_stalled, _p_stalled) = FanGuard::register(
+            &ctx,
+            stalled_peer_addr,
+            transport_tls::GossipWriter::Plain(stalled_server),
+        );
+        let (_g_healthy, _p_healthy) = FanGuard::register(
+            &ctx,
+            healthy_peer_addr,
+            transport_tls::GossipWriter::Plain(healthy_server),
+        );
+
+        let blk = assemble_block(
+            &AssembleParams {
+                height: 1,
+                prev: genesis_anchor().expect("genesis anchor"),
+                ts: now_s(),
+                bits: tnet_core::START_BITS as u8,
+                miner: { let mut m = [0x22u8; 33]; m[0] = 0x01; m },
+                state_root: None,
+                base_fee: 0,
+                fee_burned: 0,
+            },
+            &BodyV03 {
+                service_vouches: vec![],
+                txs: vec![],
+                seals: vec![],
+                vouches: vec![],
+            },
+        )
+        .expect("assemble block");
+
+        let t0 = Instant::now();
+        broadcast_block(&ctx, &blk);
+        let bcast_call_ms = t0.elapsed();
+        assert!(
+            bcast_call_ms < Duration::from_millis(50),
+            "broadcast_block must not block on stalled peer: {bcast_call_ms:?}"
+        );
+
+        let mut reader = BufReader::new(healthy_client);
+        let (mtype, payload) = recv_frame(&mut reader)
+            .expect("recv frame")
+            .expect("frame arrives");
+        let delivered = t0.elapsed();
+        assert_eq!(mtype, MSG_BLOCK);
+        let decoded = decode_block_v03(&payload).expect("decode broadcasted block");
+        assert_eq!(decoded.header.height, 1);
+        assert!(
+            delivered < Duration::from_millis(100),
+            "healthy peer must receive broadcast in < 100ms despite stalled peer: {delivered:?}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

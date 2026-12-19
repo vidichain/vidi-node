@@ -707,6 +707,10 @@ struct ProxyShared {
     events: Mutex<Vec<String>>,
     /// Upstream (ordering gossip) address to dial on peer connect.
     upstream: Mutex<Option<String>>,
+    /// Set by `proxy_pump_peer_to_node` while waiting to lock the shared TLS
+    /// session mutex so `proxy_pump_node_to_peer` yields instead of lock-barging
+    /// on non-fair Linux futexes.
+    writer_waiting: AtomicBool,
 }
 
 impl ProxyShared {
@@ -717,6 +721,7 @@ impl ProxyShared {
             drop_next_block: AtomicBool::new(false),
             events: Mutex::new(Vec::new()),
             upstream: Mutex::new(None),
+            writer_waiting: AtomicBool::new(false),
         })
     }
 
@@ -795,6 +800,9 @@ fn proxy_pump_node_to_peer(
     let mut buf: Vec<u8> = Vec::new();
     let mut tmp = [0u8; 8192];
     loop {
+        while sh.writer_waiting.load(AtomicOrdering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         {
             let mut g = tls.lock().unwrap_or_else(|p| p.into_inner());
             match g.read(&mut tmp) {
@@ -877,26 +885,32 @@ fn proxy_pump_peer_to_node(
             if sh.chaos_on.load(AtomicOrdering::SeqCst) {
                 std::thread::sleep(PROXY_DELAY);
             }
-            {
+            sh.writer_waiting.store(true, AtomicOrdering::SeqCst);
+            let write_ok = {
                 let mut g = tls.lock().unwrap_or_else(|p| p.into_inner());
-                if g.write_all(&raw2).and_then(|_| g.flush()).is_err() {
-                    sh.log(format!("eof {dir} swap-write"));
-                    return;
-                }
-                if g.write_all(&raw).and_then(|_| g.flush()).is_err() {
-                    sh.log(format!("eof {dir} swap-write"));
-                    return;
-                }
+                g.write_all(&raw2)
+                    .and_then(|_| g.flush())
+                    .and_then(|_| g.write_all(&raw))
+                    .and_then(|_| g.flush())
+                    .is_ok()
+            };
+            sh.writer_waiting.store(false, AtomicOrdering::SeqCst);
+            if !write_ok {
+                sh.log(format!("eof {dir} swap-write"));
+                return;
             }
             sh.log(format!("swap mtype{mtype2} before mtype{mtype}"));
             continue;
         }
-        {
+        sh.writer_waiting.store(true, AtomicOrdering::SeqCst);
+        let write_ok = {
             let mut g = tls.lock().unwrap_or_else(|p| p.into_inner());
-            if g.write_all(&raw).and_then(|_| g.flush()).is_err() {
-                sh.log(format!("eof {dir} write"));
-                return;
-            }
+            g.write_all(&raw).and_then(|_| g.flush()).is_ok()
+        };
+        sh.writer_waiting.store(false, AtomicOrdering::SeqCst);
+        if !write_ok {
+            sh.log(format!("eof {dir} write"));
+            return;
         }
         sh.log(format!("fwd {dir} mtype{mtype}"));
     }
