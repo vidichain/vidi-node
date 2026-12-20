@@ -194,6 +194,14 @@ standalone: `cargo test -p f1-diff` and, from its own directory,
 
 Testnet tokens have no value.
 
+## Built in the open
+
+Development of VIDI is heavily AI-assisted and human-directed. Every commit is
+authored, reviewed and owned by the vidichain team; every design decision is
+written down; and every block the chain produces can be replayed bit-exactly
+by anyone, anywhere. We mine with AI, we build with AI — and a human signs
+every release. Mine on the level.
+
 ## License
 
 Apache-2.0 — see [`LICENSE`](LICENSE).
