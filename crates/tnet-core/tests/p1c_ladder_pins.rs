@@ -218,18 +218,15 @@ fn lifetime_count_never_resets_across_intervening_heights() {
 /// The fifth leaf folds into the CANONICAL root from the draw pin on
 /// (the migration gate, observer ruling 2026-12-20) and the LEGACY face
 /// excludes it at every height: below the pin mutating a `trigger_count`
-/// entry leaves the root byte-identical (the gate is closed — the
-/// existing ledger's roots never moved), at/after the pin it moves
-/// (value-binding, not presence-only), and `state_root_v03_legacy` —
-/// which historical replay faces bind — stays byte-identical under the
-/// same mutation in both regimes. The heightless `state_root_v03` face
-/// rides the shipped pin's tip posture (evaluated at u64::MAX): armed
-/// now that the pin ships, so its row is an armed row; the pre-pin rows
-/// drive the shipped pin at pin-1 through the injectable core.
+/// entry leaves `state_root_v03` byte-identical (the gate is closed — the
+/// existing ledger's roots never moved), at/after the injected pin it
+/// moves (value-binding, not presence-only), and `state_root_v03_legacy`
+/// — which historical replay faces bind — stays byte-identical under the
+/// same mutation in both regimes.
 #[test]
 fn trigger_count_leaf_folds_into_canonical_root_and_legacy_excludes_it() {
-    // The exact hex the canonical face derives for the pristine empty-map
-    // genesis `StateV03::default()` BELOW the shipped draw pin: the
+    // The exact hex `state_root_v03` derives for the pristine empty-map
+    // genesis `StateV03::default()` in the shipped-None world: the
     // old-canonical capture (the value the existing ledger and the
     // genesis anchor pin; identical at every pre-pin height).
     const PRISTINE_GENESIS_ROOT_HEX: &str =
@@ -238,24 +235,18 @@ fn trigger_count_leaf_folds_into_canonical_root_and_legacy_excludes_it() {
     // component scalar folded in (the A-case capture)
     const ARMED_GENESIS_ROOT_HEX: &str =
         "6bdadf808673d8043e14a587b97fca79717b0ccfd1209b3bf1206372198d9520";
-    // the shipped pin, unwrapped once for the boundary rows (the pin
-    // ships Some — a retarget is a value edit on the same Some, and the
-    // rows below re-derive from the constant)
-    let pin = VERIFY_DRAW_HEIGHT.expect("the draw pin ships armed");
+    const PIN: u64 = 1_000;
 
     let mut st = StateV03::default();
+    let root_before = state_root_v03(&st);
     let legacy_before = state_root_v03_legacy(&st);
-    // pre-pin (h = pin - 1): the gate keeps the fifth leaf out — the
-    // old-canonical pristine hex
     assert_eq!(
-        to_hex(&state_root_v03_from(&st, VERIFY_DRAW_HEIGHT, pin - 1)),
+        to_hex(&root_before),
         PRISTINE_GENESIS_ROOT_HEX,
-        "genesis empty-map root equals the pristine hex below the pin"
+        "genesis empty-map root equals the pristine hex"
     );
-    // the heightless face rides the tip posture: armed now that the pin
-    // ships
     assert_eq!(
-        to_hex(&state_root_v03(&st)),
+        to_hex(&state_root_v03_from(&st, Some(PIN), PIN)),
         ARMED_GENESIS_ROOT_HEX,
         "armed: the empty map folds the fifth-leaf component scalar"
     );
@@ -263,18 +254,12 @@ fn trigger_count_leaf_folds_into_canonical_root_and_legacy_excludes_it() {
     // mutate the fifth leaf: one entry, then a different value
     let key = fx_addr(0xAA);
     st.trigger_count.insert(key, 1);
-    // pre-pin the root stays byte-identical under the mutation (the gate
-    // is closed below the pin — the existing ledger's roots never moved)
+    let root_one = state_root_v03(&st);
     assert_eq!(
-        state_root_v03_from(&st, VERIFY_DRAW_HEIGHT, pin - 1),
-        state_root_v03_from(
-            &StateV03::default(),
-            VERIFY_DRAW_HEIGHT,
-            pin - 1
-        ),
+        root_one, root_before,
         "pre-pin: the gate keeps the fifth leaf inert (the root never moves)"
     );
-    let armed_one = state_root_v03_from(&st, VERIFY_DRAW_HEIGHT, pin);
+    let armed_one = state_root_v03_from(&st, Some(PIN), PIN);
     assert_ne!(
         to_hex(&armed_one),
         ARMED_GENESIS_ROOT_HEX,
@@ -282,7 +267,7 @@ fn trigger_count_leaf_folds_into_canonical_root_and_legacy_excludes_it() {
     );
     st.trigger_count.insert(key, 7);
     assert_ne!(
-        state_root_v03_from(&st, VERIFY_DRAW_HEIGHT, pin),
+        state_root_v03_from(&st, Some(PIN), PIN),
         armed_one,
         "armed: the fold binds the VALUE, not just the entry's presence"
     );

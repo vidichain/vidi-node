@@ -920,10 +920,7 @@ mod tests {
         let enc = encode_snapshot(50, &st, &Default::default(), &[]).expect("encode");
         let dec = decode_snapshot(&enc, None).expect("decode");
         assert_eq!(dec.height, 50);
-        // the envelope root rides the height-aware face at the envelope's
-        // own height (the face encode_snapshot derives with — the
-        // heightless tip posture turned with the draw pin)
-        assert_eq!(dec.state_root, state_root_v03_at(&st, 50));
+        assert_eq!(dec.state_root, state_root_v03(&st));
         assert_eq!(dec.state, st, "all 22 fields must survive the roundtrip");
         // deterministic: a second encode is byte-identical
         assert_eq!(encode_snapshot(50, &st, &Default::default(), &[]).expect("encode 2"), enc);
@@ -977,9 +974,9 @@ mod tests {
         hit.vouched.insert(addr(2));
         st.duty_log.insert(250, hit);
         let enc = encode_snapshot(250, &st, &Default::default(), &[]).expect("encode");
-        let dec = decode_snapshot(&enc, Some(&state_root_v03_at(&st, 250))).expect("decode");
+        let dec = decode_snapshot(&enc, Some(&state_root_v03(&st))).expect("decode");
         assert_eq!(dec.height, 250);
-        assert_eq!(dec.state_root, state_root_v03_at(&st, 250), "root re-verifies");
+        assert_eq!(dec.state_root, state_root_v03(&st), "root re-verifies");
         assert_eq!(dec.state.duty_log, st.duty_log, "duty_log equality");
         assert_eq!(dec.state, st, "full state equality incl. duty_log");
         // deterministic: a second encode is byte-identical
@@ -1011,7 +1008,7 @@ mod tests {
         );
         // the full envelope round-trips with the pinned root
         let enc = encode_snapshot(50, &st, &Default::default(), &[]).expect("encode");
-        let dec = decode_snapshot(&enc, Some(&state_root_v03_at(&st, 50))).expect("decode");
+        let dec = decode_snapshot(&enc, Some(&state_root_v03(&st))).expect("decode");
         assert_eq!(
             dec.state, st,
             "pre-duty payload decodes under the extended wire"
@@ -1022,7 +1019,7 @@ mod tests {
             "{},\"duty_log\":[]}}",
             &pre_duty_payload[..pre_duty_payload.len() - 1]
         );
-        let raw = assemble_envelope(50, state_root_v03_at(&st, 50), patched.as_bytes());
+        let raw = assemble_envelope(50, state_root_v03(&st), patched.as_bytes());
         let err = decode_snapshot(&raw, None).unwrap_err();
         assert!(
             err.contains("canonical"),
@@ -1040,7 +1037,7 @@ mod tests {
         let mut duty = DutyBlock::default();
         duty.drawn.insert(addr(1));
         st.duty_log.insert(250, duty);
-        let root = state_root_v03_at(&st, 250);
+        let root = state_root_v03(&st);
         // duplicate height
         let mut wire = state_to_wire(&st, 50, &Default::default(), &[]);
         let dup = wire.duty_log[0].clone();
@@ -1121,8 +1118,8 @@ mod tests {
     fn expected_root_pin_is_enforced() {
         let st = rich_state();
         let enc = encode_snapshot(100, &st, &Default::default(), &[]).expect("encode");
-        decode_snapshot(&enc, Some(&state_root_v03_at(&st, 100))).expect("pinned ok");
-        let mut wrong = state_root_v03_at(&st, 100);
+        decode_snapshot(&enc, Some(&state_root_v03(&st))).expect("pinned ok");
+        let mut wrong = state_root_v03(&st);
         wrong[0] ^= 0xff;
         let err = decode_snapshot(&enc, Some(&wrong)).unwrap_err();
         assert!(err.contains("pinned header root"), "got: {err}");
@@ -1162,7 +1159,7 @@ mod tests {
         );
         let height = 250;
         let enc = encode_snapshot(height, &st, &table, &[]).expect("encode");
-        let dec = decode_snapshot(&enc, Some(&state_root_v03_at(&st, height))).expect("decode");
+        let dec = decode_snapshot(&enc, Some(&state_root_v03(&st))).expect("decode");
         assert_eq!(dec.claim_table.len(), 1, "only the carriable record rides");
         let (digest, rec) = &dec.claim_table[0];
         assert_eq!(*digest, live_digest);
@@ -1170,7 +1167,7 @@ mod tests {
         assert_eq!(rec.anchor_height, 249);
         assert_eq!(rec.first_seen_height, 250);
         // root face untouched by the increment
-        assert_eq!(dec.state_root, state_root_v03_at(&st, height));
+        assert_eq!(dec.state_root, state_root_v03(&st));
         // the payload names the key exactly once (canonical JSON, presence-gated)
         let payload = String::from_utf8(enc[54..enc.len() - 32].to_vec()).expect("utf8");
         assert_eq!(payload.matches("claim_table").count(), 1);
@@ -1220,7 +1217,7 @@ mod tests {
         let enc = encode_snapshot(height, &st, &Default::default(), &pins).expect("encode");
         let payload = String::from_utf8(enc[54..enc.len() - 32].to_vec()).expect("utf8");
         assert_eq!(payload.matches("pre_anchor_hashes").count(), 1);
-        let dec = decode_snapshot(&enc, Some(&state_root_v03_at(&st, height))).expect("decode");
+        let dec = decode_snapshot(&enc, Some(&state_root_v03(&st))).expect("decode");
         assert_eq!(dec.pre_anchor_hashes, pins, "descending order preserved");
         // determinism
         let enc2 = encode_snapshot(height, &st, &Default::default(), &pins).expect("encode 2");
@@ -1245,7 +1242,7 @@ mod tests {
             .map(|i| hex_encode(&[i as u8; 32]))
             .collect();
         let err = decode_snapshot(
-            &assemble_envelope(height, state_root_v03_at(&st, height), &mk(too_many)),
+            &assemble_envelope(height, state_root_v03(&st), &mk(too_many)),
             None,
         )
         .unwrap_err();

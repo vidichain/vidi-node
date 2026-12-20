@@ -7,11 +7,9 @@
 //!
 //! tnet-node has no lib target (`autobins = false`), so the module under test
 //! is included by path — the standard module-first compile surface. The total
-//! bit-consistency gate is `merkle_root(&state_leaves_at(st, h)) ==
-//! state_root_v03_at(st, h)` at the boundary heights (below the shipped draw
-//! pin the plain mirror is the whole face; at/after it the A-case fifth leaf
-//! folds in) on the empty state and on a synthetic state touching all
-//! fifteen components; proof/verify exercise ONLY the tnet-core merkle
+//! bit-consistency gate is `merkle_root(&state_leaves(st)) ==
+//! state_root_v03(st)` on the empty state and on a synthetic state touching
+//! all fifteen components; proof/verify exercise ONLY the tnet-core merkle
 //! (`merkle_proof`/`merkle_verify`) through the stateproof wrappers.
 
 #[path = "../src/stateproof.rs"]
@@ -21,22 +19,14 @@ use sha2::{Digest, Sha256};
 use stateproof::{
     account_leaf, account_leaf_index, account_proof, balance_leaf, burned_leaf, escrow_leaf,
     escrow_leaf_index, fee_pool_leaf, gov_param_leaf, gov_proposal_leaf, gov_scheduled_leaf,
-    locked_leaf, locked_since_leaf, nonce_leaf, pool_leaf, prove_account, prove_account_at,
-    prove_escrow_entry, prove_escrow_entry_at, prove_unlocking_entry, prove_unlocking_entry_at,
-    pubkey_leaf, sealed_leaf, slashed_leaf, slashed_vouch_leaf, state_leaves, state_leaves_at,
-    state_leaves_legacy, unlocking_leaf, unlocking_leaf_index, verify_account_proof,
-    verify_proof, AccountField, GOV_PARAM_KEYS,
+    locked_leaf, locked_since_leaf, nonce_leaf, pool_leaf, prove_account, prove_escrow_entry,
+    prove_unlocking_entry, pubkey_leaf, sealed_leaf, slashed_leaf, slashed_vouch_leaf,
+    state_leaves, state_leaves_legacy, unlocking_leaf, unlocking_leaf_index,
+    verify_account_proof, verify_proof, AccountField, GOV_PARAM_KEYS,
 };
 use tnet_core::keys;
-use tnet_core::state_v03::{state_root_v03_at, state_root_v03_legacy, StateLeafComp, StateV03};
-use tnet_core::v03::{merkle_root, SealedRange, VERIFY_DRAW_HEIGHT};
-
-/// The shipped draw pin, unwrapped once: the armed rows drive the boundary
-/// at/after it (a retarget is a value edit on the same Some — the rows
-/// re-derive from the constant).
-fn armed_pin() -> u64 {
-    VERIFY_DRAW_HEIGHT.expect("the draw pin ships armed")
-}
+use tnet_core::state_v03::{state_root_v03, state_root_v03_legacy, StateLeafComp, StateV03};
+use tnet_core::v03::{merkle_root, SealedRange};
 
 fn fixed_addr(tag: u8) -> [u8; 33] {
     let mut a = [0u8; 33];
@@ -147,7 +137,7 @@ fn synthetic_state() -> StateV03 {
 
 /// Empty state: exactly six leaves (pool/burned/fee_pool at 0 + the three
 /// GovParams leaves at the genesis values), root equals
-/// `state_root_v03_at(default, 0)`, and the scalar leaves are individually pinned.
+/// `state_root_v03(default)`, and the scalar leaves are individually pinned.
 #[test]
 fn empty_state_minimal_tree_and_root_bit_identical() {
     let st = StateV03::default();
@@ -166,27 +156,13 @@ fn empty_state_minimal_tree_and_root_bit_identical() {
     assert_eq!(leaves[5], gov_param_leaf(GOV_PARAM_KEYS[2], 0));
     assert_eq!(
         merkle_root(&leaves),
-        state_root_v03_at(&st, 0),
-        "bit-consistency on the empty state (the pre-pin face — the plain mirror is the whole tree below the pin)"
-    );
-    // the armed face: the fifth committed leaf folds its component scalar
-    // even on the empty map (the empty map is itself committed) — the
-    // mirror and the canonical root upgrade at the same single pin
-    let pin = armed_pin();
-    let armed = state_leaves_at(&st, pin);
-    assert_eq!(armed.len(), 7, "the armed fold adds exactly the scalar leaf");
-    assert_eq!(
-        merkle_root(&armed),
-        state_root_v03_at(&st, pin),
-        "armed bit-consistency on the empty state"
+        state_root_v03(&st),
+        "bit-consistency on the empty state"
     );
     // the scalars are provable too (idx 0..=5); beyond that fails closed
     let proof = prove_account(&st, AccountField::Balance, &fixed_addr(0xEE));
     assert!(proof.is_err(), "no accounts in the empty state");
-    assert!(verify_proof(
-        &state_root_v03_at(&st, 0),
-        &account_proof(&leaves, 0).unwrap()
-    ));
+    assert!(verify_proof(&state_root_v03(&st), &account_proof(&leaves, 0).unwrap()));
     let err = account_proof(&leaves, 6).unwrap_err();
     assert!(err.contains("out of range"), "{err}");
 }
@@ -206,19 +182,8 @@ fn synthetic_state_root_bit_identical_and_leaves_match_encodings() {
     assert_eq!(leaves.len(), 29);
     assert_eq!(
         merkle_root(&leaves),
-        state_root_v03_at(&st, 0),
-        "TOTAL GATE: state_leaves folds to the pre-pin canonical root bitwise"
-    );
-    // the armed face: the fifth committed leaf folds its component scalar
-    // (the synthetic state carries no trigger entries, so exactly one leaf
-    // joins) — mirror and root agree at the pin too
-    let pin = armed_pin();
-    let armed = state_leaves_at(&st, pin);
-    assert_eq!(armed.len(), 30, "the armed fold adds exactly the scalar leaf");
-    assert_eq!(
-        merkle_root(&armed),
-        state_root_v03_at(&st, pin),
-        "armed TOTAL GATE at the shipped pin"
+        state_root_v03(&st),
+        "TOTAL GATE: state_leaves folds to state_root_v03 bitwise"
     );
     // determinism of the mirror
     assert_eq!(leaves, state_leaves(&st));
@@ -240,9 +205,8 @@ fn synthetic_state_root_bit_identical_and_leaves_match_encodings() {
         None,
         "a zero balance is not a holding"
     );
-    // and the two faces genuinely differ on this state (explicit P2 pin —
-    // the pre-pin live face vs the legacy face)
-    assert_ne!(state_root_v03_at(&st, 0), state_root_v03_legacy(&st));
+    // and the two faces genuinely differ on this state (explicit P2 pin)
+    assert_ne!(state_root_v03(&st), state_root_v03_legacy(&st));
     assert_eq!(
         merkle_root(&state_leaves_legacy(&st)),
         state_root_v03_legacy(&st),
@@ -322,10 +286,10 @@ fn synthetic_state_root_bit_identical_and_leaves_match_encodings() {
 #[test]
 fn counters_are_not_in_the_root() {
     let mut st = synthetic_state();
-    let r = state_root_v03_at(&st, 0);
+    let r = state_root_v03(&st);
     st.fee_burned_total += 999;
     assert_eq!(
-        state_root_v03_at(&st, 0),
+        state_root_v03(&st),
         r,
         "fee_burned_total is a counter, not a leaf"
     );
@@ -341,13 +305,13 @@ fn escrow_stored_order_is_canonical() {
     let entries = st2.escrow.get_mut(&a1).unwrap();
     entries.reverse(); // [(2,222), (5,111)]
     assert_ne!(
-        state_root_v03_at(&st2, 0),
-        state_root_v03_at(&st, 0),
+        state_root_v03(&st2),
+        state_root_v03(&st),
         "stored order participates in the root"
     );
     assert_eq!(
         merkle_root(&state_leaves(&st2)),
-        state_root_v03_at(&st2, 0),
+        state_root_v03(&st2),
         "bit-consistency holds under the other stored order too"
     );
     assert_eq!(escrow_leaf_index(&st2, &a1, 2), Some(11), "h=2 now first");
@@ -367,8 +331,8 @@ fn unlocking_insertion_order_irrelevant() {
     s2.unlocking.push((a3, 100, 50));
     s2.unlocking.push((a1, 200, 30));
     s2.unlocking.push((a1, 50, 99));
-    assert_eq!(state_root_v03_at(&s1, 0), state_root_v03_at(&s2, 0));
-    assert_eq!(merkle_root(&state_leaves(&s1)), state_root_v03_at(&s1, 0));
+    assert_eq!(state_root_v03(&s1), state_root_v03(&s2));
+    assert_eq!(merkle_root(&state_leaves(&s1)), state_root_v03(&s1));
 }
 
 /// Every account field and entry of the synthetic state: index -> leaf ==
@@ -376,8 +340,7 @@ fn unlocking_insertion_order_irrelevant() {
 #[test]
 fn every_account_proof_roundtrips() {
     let st = synthetic_state();
-    // the proofs below ride the plain mirror — the pre-pin face
-    let root = state_root_v03_at(&st, 0);
+    let root = state_root_v03(&st);
     let a1 = fixed_addr(0xA1);
     let a2 = fixed_addr(0xB2);
     let a3 = fixed_addr(0xC3);
@@ -436,20 +399,6 @@ fn every_account_proof_roundtrips() {
     // proofs are deterministic
     let p = prove_account(&st, AccountField::Balance, &a1).unwrap();
     assert_eq!(p, prove_account(&st, AccountField::Balance, &a1).unwrap());
-
-    // the armed world: the height-aware prover emits the SAME index (the
-    // account fields are prefix-stable) and verifies against the armed
-    // root — the pair upgrades at the same single pin
-    let pin = armed_pin();
-    let armed_root = state_root_v03_at(&st, pin);
-    let armed_proof =
-        prove_account_at(&st, AccountField::Balance, &a1, pin).unwrap();
-    assert_eq!(armed_proof.index, p.index, "prefix-stable index");
-    assert!(verify_proof(&armed_root, &armed_proof), "armed verify true");
-    let armed_escrow = prove_escrow_entry_at(&st, &a1, 5, pin).unwrap();
-    assert!(verify_proof(&armed_root, &armed_escrow), "armed escrow");
-    let armed_unlock = prove_unlocking_entry_at(&st, &a1, 99, pin).unwrap();
-    assert!(verify_proof(&armed_root, &armed_unlock), "armed unlocking");
 }
 
 /// Any single-byte tamper of leaf / path / root, and any index perturbation,
@@ -457,7 +406,7 @@ fn every_account_proof_roundtrips() {
 #[test]
 fn tampering_leaf_path_index_or_root_is_rejected() {
     let st = synthetic_state();
-    let root = state_root_v03_at(&st, 0);
+    let root = state_root_v03(&st);
     let a2 = fixed_addr(0xB2);
     let proof = prove_account(&st, AccountField::Balance, &a2).unwrap();
     assert_eq!(proof.path.len(), 5, "28 leaves -> 5 sibling levels (padded to 32)");
@@ -549,7 +498,7 @@ fn minimal_state_shape_and_path_length() {
     assert_eq!(leaves.len(), 7);
     assert_eq!(account_leaf_index(&st, AccountField::Balance, &a1), Some(0));
     assert_eq!(leaves[0], balance_leaf(&a1, 777));
-    let root = state_root_v03_at(&st, 0);
+    let root = state_root_v03(&st);
     assert_eq!(merkle_root(&leaves), root);
     let proof = prove_account(&st, AccountField::Balance, &a1).unwrap();
     assert_eq!(proof.path.len(), 3, "7 leaves -> three sibling levels (padded to 8)");

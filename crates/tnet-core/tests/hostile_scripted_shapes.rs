@@ -25,7 +25,7 @@ use tnet_core::v03::{
     encode_block_v03, merkle_root, seal_leaf, sign_seal, validate_seal, AssembleParams, BodyV03,
     SealCtx, SealV03, SealVerdict, TX_KIND_BATCH, TX_KIND_SEND, TX_MAX_BYTES,
 };
-use tnet_core::wire_bin::{frame, hello_decode, unframe, PROTOCOL_VERSION};
+use tnet_core::wire_bin::{frame, hello_decode, unframe};
 
 // ---------------- helpers ----------------
 
@@ -603,37 +603,34 @@ fn wire_hostile_shapes_are_typed() {
     pin_err(
         "unframe version byte 0 fail-closed",
         wf(&[2, 0, 0, 0, 0x00, 5]),
-        // the pinned vintage rides the shipped constant (the wire stepped
-        // to the draw vintage in the pin commit), so a future fire moves
-        // the needle automatically
-        &format!("protocol version 0 != {PROTOCOL_VERSION}"),
+        "protocol version 0 != 2",
     );
     pin_err(
         "unframe version byte 0xFF fail-closed",
         wf(&[2, 0, 0, 0, 0xFF, 5]),
-        &format!("protocol version 255 != {PROTOCOL_VERSION}"),
+        "protocol version 255 != 2",
     );
 
     // honest pins: the parser accepts exactly what it should (the frame
-    // protocol version rides the shipped PROTOCOL_VERSION constant)
-    let (ver, mtype, payload) = wf(&[2, 0, 0, 0, PROTOCOL_VERSION, 5]).expect("minimal frame");
+    // protocol version stepped to 2 with the batch-vouch fire)
+    let (ver, mtype, payload) = wf(&[2, 0, 0, 0, 2, 5]).expect("minimal frame");
     assert_eq!(
         (ver, mtype, payload),
-        (PROTOCOL_VERSION, 5, &[][..]),
+        (2, 5, &[][..]),
         "unframe minimal valid frame empty payload"
     );
     let f42 = frame(42, &[0xAA]);
     let (ver, mtype, payload) = wf(&f42).expect("unknown mtype frame");
     assert_eq!(
         (ver, mtype, payload),
-        (PROTOCOL_VERSION, 42, &[0xAA][..]),
+        (2, 42, &[0xAA][..]),
         "unframe unknown mtype passes wire layer (session drops it, R-SESSION-IGNORE)"
     );
     let f8 = frame(8, &[1, 2, 3]);
     let (ver, mtype, payload) = wf(&f8).expect("BLKS frame");
     assert_eq!(
         (ver, mtype, payload),
-        (PROTOCOL_VERSION, 8, &[1, 2, 3][..]),
+        (2, 8, &[1, 2, 3][..]),
         "unframe honest BLKS frame"
     );
 

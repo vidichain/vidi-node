@@ -303,7 +303,7 @@ use tnet_core::fork_choice::{
     chain_work, plan_reorg, plan_rollback, requeue_txs, PlanError, MAX_REORG_DEPTH,
 };
 use tnet_core::gov::gov_active_at;
-use tnet_core::state_v03::{state_root_v03_at, StateV03};
+use tnet_core::state_v03::{state_root_v03, state_root_v03_at, StateV03};
 use tnet_core::v03::{
     assemble_block, bits_for_height_v03, block_hash_v03, check_header_fee_burned,
     check_vouch_entry_batch_gated, check_vouch_set, claim_digest_of_full,
@@ -11880,16 +11880,10 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                 serde_json::json!({"stateproof": {"ok": false, "err": e}})
                             })?;
                             let c = lock_ok(&ctx.chain);
-                            // the served height: the snapshot posture or the
-                            // tip — the same height the root and the proofs
-                            // below ride (one height, one world)
-                            let served_h = c
-                                .snapshot_at
-                                .map_or(c.tip_height(), |h| h.max(c.tip_height()));
                             let proof = if let Some(mature) = sp["entry"]["mature"].as_u64() {
-                                stateproof::prove_unlocking_entry_at(&c.state, &a, mature, served_h)
+                                stateproof::prove_unlocking_entry(&c.state, &a, mature)
                             } else if let Some(credited) = sp["entry"]["credited"].as_u64() {
-                                stateproof::prove_escrow_entry_at(&c.state, &a, credited, served_h)
+                                stateproof::prove_escrow_entry(&c.state, &a, credited)
                             } else {
                                 let field = match field_s {
                                     "balance" => stateproof::AccountField::Balance,
@@ -11901,22 +11895,20 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                             "err": format!("unknown field {other:?} (want balance|locked|nonce|pubkey)")}}));
                                     }
                                 };
-                                stateproof::prove_account_at(&c.state, field, &a, served_h)
+                                stateproof::prove_account(&c.state, field, &a)
                             };
                             match proof {
                                 Ok(p) => Ok(serde_json::json!({"stateproof": {
                                     "ok": true,
-                                    "height": served_h,
-                                    // the HEIGHT-AWARE face at the served height,
-                                    // bitwise-consistent with the height-aware leaf
-                                    // mirror the proofs build from — the pair rides
-                                    // the same pin at the same height (the
-                                    // pin-window rebuild obligation, observer ruling
-                                    // 2026-12-20: below the draw pin both stay
-                                    // old-canonical, at/after it both fold the fifth
-                                    // leaf, so the root also matches the header that
-                                    // committed it at that height)
-                                    "state_root": hexs(&state_root_v03_at(&c.state, served_h)),
+                                    "height": c
+                                        .snapshot_at
+                                        .map_or(c.tip_height(), |h| h.max(c.tip_height())),
+                                    // the SHIPPED-CONSTANT heightless face, deliberately:
+                                    // this echo must agree BITWISE with the leaf mirror
+                                    // stateproof::state_leaves builds the proofs from —
+                                    // the pair upgrades to the armed fold together at
+                                    // the draw pin, never one side alone
+                                    "state_root": hexs(&state_root_v03(&c.state)),
                                     "leaf": hexs(&p.leaf),
                                     "index": p.index,
                                     "path": p.path.iter().map(|x| hexs(x)).collect::<Vec<_>>(),
@@ -13228,16 +13220,13 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                             serde_json::json!({"cone": {"ok": false,
                                                 "err": format!("query: {e}")}})
                                         })?;
-                                    // the HEIGHT-AWARE face at the served height,
-                                    // bitwise-consistent with the height-aware leaf
-                                    // mirror prove_cone_batch_at builds the proofs
-                                    // from — the pair rides the same pin at the same
-                                    // height (the pin-window rebuild obligation,
-                                    // observer ruling 2026-12-20), so the root also
-                                    // matches the header that committed it at that
-                                    // height
-                                    let root = state_root_v03_at(&st, h);
-                                    let proofs = cone::prove_cone_batch_at(&st, &queries, h)
+                                    // the SHIPPED-CONSTANT heightless face, deliberately:
+                                    // this echo must agree BITWISE with the leaf mirror
+                                    // prove_cone_batch builds the proofs from — the pair
+                                    // upgrades to the armed fold together at the draw
+                                    // pin, never one side alone
+                                    let root = state_root_v03(&st);
+                                    let proofs = cone::prove_cone_batch(&st, &queries)
                                         .map_err(|e| {
                                             serde_json::json!({"cone": {"ok": false,
                                                 "err": format!("{e:?}")}})
@@ -20319,10 +20308,7 @@ mod pruned_node_tests {
                 let probe = mk(None);
                 let ph = block_hash_v03(&probe).expect("probe hash");
                 replay_row(&mut scratch, probe, ph, true, 0, &[]).expect("probe replay");
-                mk(Some(tnet_core::state_v03::state_root_v03_at(
-                    &scratch.state,
-                    h,
-                )))
+                mk(Some(tnet_core::state_v03::state_root_v03(&scratch.state)))
             } else {
                 mk(None)
             };
@@ -21049,7 +21035,7 @@ mod pruned_node_tests {
                 let probe = mk(None);
                 let ph = block_hash_v03(&probe).expect("probe hash");
                 replay_row(&mut scratch, probe, ph, true, 0, &[]).expect("probe replay");
-                mk(Some(state_root_v03_at(&scratch.state, h)))
+                mk(Some(state_root_v03(&scratch.state)))
             } else {
                 mk(None)
             };
@@ -21297,13 +21283,7 @@ mod pruned_node_tests {
                     let probe = mk(None, Vec::new());
                     let ph = block_hash_v03(&probe).expect("probe hash");
                     replay_row(&mut scratch, probe, ph, true, 0, &[]).expect("probe replay");
-                    mk(
-                        Some(tnet_core::state_v03::state_root_v03_at(
-                            &scratch.state,
-                            h,
-                        )),
-                        seals,
-                    )
+                    mk(Some(tnet_core::state_v03::state_root_v03(&scratch.state)), seals)
                 } else {
                     mk(None, seals)
                 };
@@ -21515,10 +21495,7 @@ mod pruned_node_tests {
                 let ph = block_hash_v03(&probe).expect("probe hash");
                 replay_row(&mut scratch, probe, ph, true, 0, &[]).expect("probe replay");
                 mk(
-                    Some(tnet_core::state_v03::state_root_v03_at(
-                        &scratch.state,
-                        h,
-                    )),
+                    Some(tnet_core::state_v03::state_root_v03(&scratch.state)),
                     seals,
                     txs,
                 )
@@ -23173,11 +23150,7 @@ mod verify_committee_dynamic_tests {
                 let mut proj = StateV03::default();
                 state_transition(&mut proj, &blk, &[], &[], &[]).ok();
                 let _ = votes;
-                // the checkpoint echo rides the height-aware face — the same
-                // gate the replay validates the header claim with (the
-                // heightless tip posture turns with the pin; these fixture
-                // heights sit below it)
-                state_root_v03_at(&proj, h)
+                state_root_v03(&proj)
             } else {
                 [0u8; 32]
             };
