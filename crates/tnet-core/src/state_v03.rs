@@ -951,8 +951,8 @@ pub fn draw_adjudicators_from(
 }
 
 /// The shipped-constant face of [`draw_adjudicators_from`] — reads
-/// [`crate::v03::VERIFY_DISPUTE_HEIGHT`] (None tonight: always empty,
-/// wholesale).
+/// [`crate::v03::VERIFY_DISPUTE_HEIGHT`] (below the armed dispute pin:
+/// always empty, wholesale).
 pub fn draw_adjudicators(
     st: &StateV03,
     prev_hash: &[u8; 32],
@@ -1260,8 +1260,8 @@ pub fn run_expanded_adjudication_from(
 }
 
 /// The shipped-constant face of [`run_expanded_adjudication_from`] — reads
-/// [`crate::v03::VERIFY_DISPUTE_HEIGHT`] (None tonight: always the empty
-/// zero-op outcome, wholesale).
+/// [`crate::v03::VERIFY_DISPUTE_HEIGHT`] (below the armed dispute pin:
+/// always the empty zero-op outcome, wholesale).
 pub fn run_expanded_adjudication(
     st: &mut StateV03,
     prev_hash: &[u8; 32],
@@ -5173,7 +5173,11 @@ mod tests {
                 pk: Some(vec![2u8; 2592]),
             }],
         );
-        let root = state_root_v03(&st);
+        // the freeze rides the PRE-pin face explicitly now that the pin
+        // ships armed: the heightless face turned with the pin (the tip
+        // posture), so the old-canonical capture re-derives at a pre-pin
+        // height — h=0 is below every pin and retarget-proof
+        let root = state_root_v03_at(&st, 0);
         {
             let r = &mut st.sealed_ranges.get_mut(&miner).unwrap()[0];
             r.count = 99;
@@ -5181,7 +5185,7 @@ mod tests {
             r.pk = None;
         }
         assert_eq!(
-            state_root_v03(&st),
+            state_root_v03_at(&st, 0),
             root,
             "count/sig/pk must stay out of the state leaf"
         );
@@ -5245,10 +5249,12 @@ mod tests {
         );
         st.slashed_vote.insert((a, fake_hash(1)), 123);
         st.pending_verifier_pay.insert(a, 2);
-        // PRE-pin row (the shipped-None world): the old-canonical derivation,
-        // frozen — the empty trigger_count map mints NOTHING below the pin
-        // (this is the value the live chain's checkpoints carry).
-        let legacy = state_root_v03(&st);
+        // PRE-pin row: the old-canonical derivation, frozen — the empty
+        // trigger_count map mints NOTHING below the pin (this is the value
+        // the live chain's checkpoints carry). The heightless face turned
+        // with the pin, so the row re-derives at the explicit pre-pin
+        // height 0 — below every pin, retarget-proof.
+        let legacy = state_root_v03_at(&st, 0);
         assert_eq!(
             hexs(&legacy),
             "2e31dadb34b90054edc7c6db3bc6d7e983f7d0109b947661ad9aa697352606c6",
@@ -5271,16 +5277,16 @@ mod tests {
         // each filled map moves the root off the legacy face
         let mut probe = st.clone();
         probe.suspended_until.insert(a, 1_000);
-        assert_ne!(state_root_v03(&probe), legacy, "suspension witnessed");
+        assert_ne!(state_root_v03_at(&probe, 0), legacy, "suspension witnessed");
         let mut probe = st.clone();
         probe.strikes.insert(a, 1);
-        assert_ne!(state_root_v03(&probe), legacy, "strike witnessed");
+        assert_ne!(state_root_v03_at(&probe, 0), legacy, "strike witnessed");
         let mut probe = st.clone();
         probe.blacklist.insert(b);
-        assert_ne!(state_root_v03(&probe), legacy, "blacklist witnessed");
+        assert_ne!(state_root_v03_at(&probe, 0), legacy, "blacklist witnessed");
         let mut probe = st.clone();
         probe.miss_log.insert(a, vec![990, 992]);
-        assert_ne!(state_root_v03(&probe), legacy, "miss log witnessed");
+        assert_ne!(state_root_v03_at(&probe, 0), legacy, "miss log witnessed");
         // the fifth leaf is COMMITTED (A-case) — in the ARMED world: an
         // entry moves the armed root and the count value is load-bearing;
         // below the pin the gate keeps the fifth leaf INERT (the same
@@ -5289,7 +5295,7 @@ mod tests {
         let mut probe = st.clone();
         probe.trigger_count.insert(a, 1);
         assert_eq!(
-            state_root_v03(&probe), legacy,
+            state_root_v03_at(&probe, 0), legacy,
             "pre-pin: the fifth leaf is inert (the gate is closed)"
         );
         assert_ne!(
@@ -5836,7 +5842,11 @@ mod gov_state_tests {
     /// decision 2026-12-20) beside it.)
     #[test]
     fn default_state_root_is_pinned() {
-        let root = state_root_v03(&StateV03::default());
+        // the height-aware face at h=0 — the EXACT face genesis_header
+        // feeds the anchor with (genesis is h=0, below every pin; the
+        // heightless face turned with the pin, so the pre-pin capture
+        // names its height explicitly)
+        let root = state_root_v03_at(&StateV03::default(), 0);
         assert_eq!(
             hexs(&root),
             "3241af1dbd0649f9f0db525cb57bfb6fb1a46d357398b70ee5d110dc8a28020b",
@@ -7912,15 +7922,22 @@ mod stake_gate_tests {
     }
 
     /// The below-pin replay bit-identity under the pairs interface: at a
-    /// height far below the pinned activation (7 vs 501), a duty face
-    /// carrying (signer, anchor) pairs must leave the state bit-identical
-    /// to the legacy wrapper that never saw it — the duty branch is dead
-    /// below the pin, the pairs are never consumed, and no duty_log leaf
-    /// exists.
+    /// height far below the armed activation window (7 vs the shipped
+    /// pins), a duty face carrying (signer, anchor) pairs must leave the
+    /// state bit-identical to the legacy wrapper that never saw it — the
+    /// duty branch is dead below the pin, the pairs are never consumed,
+    /// and no duty_log leaf exists.
     /// This pins the struct-shape change itself (the old pin proved the
     /// branch dead; this one proves the new interface did not wake it).
+    /// The shipped threading and the None-injected core coincide below
+    /// the armed window, so the twins hold under any retarget that keeps
+    /// the pin above these heights — the guard makes a downward retarget
+    /// land here loudly instead of silently flipping the face.
     #[test]
-    fn shipped_none_pairs_face_is_bit_identical_to_the_legacy_replay() {
+    fn below_pin_pairs_face_is_bit_identical_to_the_legacy_replay() {
+        let pin = crate::v03::VERIFIER_MIN_LOCK_HEIGHT
+            .expect("the ladder pin is armed");
+        assert!(7 < pin, "fixture heights stay below the armed pin");
         let mut s1 = gate_state(&[(1, 10 * STAKE_GATE_MIN_STAKE)]);
         let mut s2 = s1.clone();
         let pairs = vec![(addr(1), 1), (addr(2), 2), (addr(9), 0)];
@@ -7942,7 +7959,7 @@ mod stake_gate_tests {
         assert_eq!(
             state_root_v03(&s1),
             state_root_v03(&s2),
-            "shipped-None: the pairs duty face is inert bit-for-bit"
+            "below the armed pin: the pairs duty face is inert bit-for-bit"
         );
         assert_eq!(s1.pool, s2.pool);
         assert_eq!(s1.balances, s2.balances);
@@ -9568,9 +9585,9 @@ mod stake_gate_tests {
     /// Credit-gate interaction: served counts in (v + s) ONLY when the
     /// credit gate is on — the two gates are independent constants until
     /// the merged pin. With the participant-only face INJECTED and the
-    /// credit gate at its shipped None, a served claim never enters the
+    /// credit gate injected OFF (None), a served claim never enters the
     /// duty face (s stays 0) and the served-only member fails the
-    /// formula; with the credit gate also injected, the same script
+    /// formula; with the credit gate also injected on, the same script
     /// records the roster-intersected service and s alone carries the
     /// member through the formula. The d == 0 member is excluded on BOTH
     /// credit faces — the participant-only face works standalone.
@@ -9646,17 +9663,24 @@ mod stake_gate_tests {
     /// The consumer-level below-pin face: a full-advance replay through
     /// advance_block_v03_duty — the production path that threads the
     /// shipped (pinned, Some(501)) STAKE_GATE_PARTICIPANT_ONLY_HEIGHT —
-    /// must land byte-identical state at every height (300..=316 here, all
-    /// below the pin) against a replica that
+    /// must land byte-identical state at every height (300..=316 here,
+    /// all below the armed verifier pins) against a replica that
     /// drives the settlement core with the participant face explicitly
-    /// None: the exact pre-T7 semantics. The replica hand-rolls the
+    /// None: the exact pre-T7 semantics. Below the armed window the
+    /// shipped threading and the None-injected core coincide, so the
+    /// twins hold under any retarget that keeps the pins above these
+    /// heights — the guard makes a downward retarget land here loudly.
+    /// The replica hand-rolls the
     /// advance's non-settlement mutations for these fixtures (no txs, no
     /// seals, no htlc, no unlock claims, governance dead): the coinbase
     /// escrow push and the two coinbase totals, then the same settle
     /// call. A future threading bug (a swapped or altered constant at
     /// the production call site) splits the twins and fails this pin.
     #[test]
-    fn participant_gate_shipped_none_full_advance_replay_is_bit_identical() {
+    fn participant_gate_below_pin_full_advance_replay_is_bit_identical() {
+        let pin = crate::v03::VERIFIER_MIN_LOCK_HEIGHT
+            .expect("the ladder pin is armed");
+        assert!(316 < pin, "fixture heights stay below the armed pin");
         let build = |replica: bool| -> Vec<StateV03> {
             let mut st = participant_fixture();
             let mut snaps = Vec::new();
@@ -9721,7 +9745,7 @@ mod stake_gate_tests {
         assert_eq!(rep, build(true), "the replica replay is deterministic");
         assert_eq!(
             prod, rep,
-            "the shipped-None threading must equal the pre-T7 core face at every height"
+            "the below-pin shipped threading must equal the pre-T7 core face at every height"
         );
         // and the below-gate face is alive in the production replay: the
         // whole-window undrawn member keeps earning its grace slice
@@ -9844,13 +9868,20 @@ mod verify_committee_tests {
     /// The below-pin face: a full-advance production replay through
     /// advance_block_v03_duty — the production path threading the shipped
     /// (Some(750)) VERIFY_COMMITTEE_ACTIVATION_HEIGHT — must land
-    /// byte-identical state at every height (300..=316 here, all below the
-    /// pin) against a replica driving the settlement core with the verify
-    /// face explicitly None. A future threading bug (a swapped or altered
+    /// byte-identical state at every height (300..=316 here, all below
+    /// the armed verifier pins) against a replica driving the settlement
+    /// core with the verify face explicitly None. Below the armed window
+    /// the shipped threading and the None-injected core coincide, so the
+    /// twins hold under any retarget that keeps the pins above these
+    /// heights — the guard makes a downward retarget land here loudly.
+    /// A future threading bug (a swapped or altered
     /// constant at the production call site) splits the twins and fails
     /// this pin.
     #[test]
-    fn verify_committee_shipped_none_full_advance_replay_is_bit_identical() {
+    fn verify_committee_below_pin_full_advance_replay_is_bit_identical() {
+        let pin = crate::v03::VERIFIER_MIN_LOCK_HEIGHT
+            .expect("the ladder pin is armed");
+        assert!(316 < pin, "fixture heights stay below the armed pin");
         let twin_fixture = || {
             let mut st = StateV03::default();
             for t in 1..=18u8 {
@@ -9949,7 +9980,7 @@ mod verify_committee_tests {
         assert_eq!(rep, build(true), "the replica replay is deterministic");
         assert_eq!(
             prod, rep,
-            "the shipped-None verify threading must equal the pre-pin core face at every height"
+            "the below-pin verify threading must equal the pre-pin core face at every height"
         );
         // the below-pin face is alive in the production replay: the
         // whole-window undrawn member keeps earning its grace slice
@@ -10235,15 +10266,21 @@ mod verify_committee_tests {
         assert_eq!(st.balances[&b.addr], budget701 / 2);
     }
 
-    /// The draw-pin lock-age gate is dormant until VERIFY_DRAW_HEIGHT is
-    /// pinned: through the PRODUCTION transition at the verify pin (750),
-    /// quorum votes from signers whose locked_since table is EMPTY still
-    /// count, and the settlement records their work exactly as before.
-    /// When the owner pins the draw height this exact face flips wholesale
-    /// (an empty locked_since fails each vote closed and the block misses
-    /// the quorum) — this test then red-lines as the activation marker.
+    /// The draw-pin lock-age gate below the armed draw window: through the
+    /// PRODUCTION transition at the verify pin (750, far under the armed
+    /// VERIFY_DRAW_HEIGHT), quorum votes from signers whose locked_since
+    /// table is EMPTY still count, and the settlement records their work
+    /// exactly as before. At/after the armed draw pin the face flips
+    /// wholesale (an empty locked_since fails each vote closed and the
+    /// block misses the quorum); a downward retarget under this fixture's
+    /// heights re-lands here loudly.
     #[test]
     fn draw_gate_dormant_at_verify_pin_empty_locked_since() {
+        let pin = crate::v03::VERIFY_DRAW_HEIGHT.expect("the draw pin is armed");
+        assert!(
+            PIN < pin,
+            "fixture heights stay below the armed draw pin (retarget guard)"
+        );
         let a = actor(1);
         let b = actor(2);
         let mut st = vc_state(&[&a, &b]);
@@ -10889,9 +10926,11 @@ mod verify_committee_tests {
     }
     // ---- doc 61 unit B2: the weighted draw, drawn-only admission, Q
     // scaling and the 8.2#1 fallback. The shipped VERIFY_DRAW_HEIGHT is
-    // None, so every draw-regime face below drives the injected-pins
-    // seams (verifier_draw_plan_from / advance_block_v03_duty_with_pins)
-    // with Some(PIN) — the owner pins the real heights later. ----
+    // armed ABOVE the heights these fixtures drive, so every draw-regime
+    // face below drives the injected-pins seams (verifier_draw_plan_from /
+    // advance_block_v03_duty_with_pins) with Some(PIN) — the drawn world
+    // stays unit-testable at injected heights independent of the shipped
+    // value. ----
 
     fn plan_for(
         st: &StateV03,
@@ -11576,8 +11615,9 @@ mod verify_committee_tests {
     // w_i = min(floor(locked / UNIT), CAP) read at the pending-build
     // locked-table read, and the budget splits by weight with the floor
     // dust burned; legacy and fallback blocks keep the unit work face
-    // bit-identical. The shipped VERIFY_DRAW_HEIGHT is None, so the
-    // weighted faces below drive the injected seams
+    // bit-identical. The shipped VERIFY_DRAW_HEIGHT is armed ABOVE the
+    // heights these fixtures drive, so the weighted faces below drive the
+    // injected seams
     // (settle_stake_share's weighted flag / advance_block_v03_duty_with_pins
     // with Some(PIN)). ----
 
@@ -11943,15 +11983,17 @@ mod verifier_dynamics_tests {
     /// doc 61 8.2 ruling 7: the four status leaves mint ZERO leaves while
     /// empty. Both regime rows pinned (the migration gate, observer ruling
     /// 2026-12-20): PRE-pin the root is the old-canonical capture (the
-    /// shipped-None world; the fifth leaf mints nothing, 13 leaves), ARMED
+    /// pre-pin face at h=0; the fifth leaf mints nothing, 13 leaves), ARMED
     /// (the draw pin injected through the `_from` core) it moves by the
     /// A-case fifth leaf's single component scalar (owner decision
     /// 2026-12-20; 14 leaves with the scalar in it).
     #[test]
     fn legacy_state_root_pins_with_the_fifth_leaf_marker() {
         let st = legacy_fixture();
+        // the explicit pre-pin face (h=0, below every pin — the heightless
+        // face turned with the pin)
         assert_eq!(
-            hexs(&state_root_v03(&st)),
+            hexs(&state_root_v03_at(&st, 0)),
             "625f11b9e05ae25ced58803a6cc909232a937ed57967799caa83f69a621ef7dc",
             "pre-pin: the old-canonical legacy-fixture root (13 leaves)"
         );
@@ -11998,9 +12040,11 @@ mod verifier_dynamics_tests {
         st.trigger_count.insert(fx_addr(0xA1), 2);
         // the migration gate: below the draw pin the fifth leaf is INERT
         // (the pre-pin root stays byte-identical), armed it is witnessed
-        // like the four status maps
+        // like the four status maps — the inertness row drives the
+        // explicit pre-pin face (h=0, below every pin; the heightless face
+        // turned with the pin)
         assert_eq!(
-            state_root_v03(&st), root,
+            state_root_v03_at(&st, 0), state_root_v03_at(&base, 0),
             "pre-pin: trigger_count is inert (the gate is closed)"
         );
         assert_ne!(
@@ -12010,19 +12054,41 @@ mod verifier_dynamics_tests {
         );
     }
 
-    /// shipped pins are None: the ladder is the legacy floor at every
-    /// height whatever the locked table holds; a carry stepped at a
+    /// shipped pins: the ladder is the legacy floor at every height below
+    /// the armed window whatever the locked table holds (retarget-safe:
+    /// the boundary row reads the constant), the `None`-injected core
+    /// keeps the pre-pin face at every height, and a carry stepped at a
     /// pre-pin height resets to the floor wholesale.
     #[test]
-    fn min_lock_at_is_the_legacy_floor_while_the_pin_is_none() {
+    fn min_lock_at_is_the_legacy_floor_below_the_pin() {
         let mut st = legacy_fixture();
         spread_locked(&mut st, 0x40, 500, 1_000 * BASE);
         for h in [0u64, 1, 99, 100, 5_000, u64::MAX] {
-            assert_eq!(crate::v03::min_lock_at(&st, h), LEGACY, "h={h}");
+            assert_eq!(
+                crate::v03::min_lock_at_from(None, &st, h),
+                LEGACY,
+                "h={h}"
+            );
         }
+        let pin = crate::v03::VERIFIER_MIN_LOCK_HEIGHT
+            .expect("the ladder pin is armed");
+        for h in [0u64, 1, 99, 100] {
+            assert_eq!(
+                crate::v03::min_lock_at(&st, h),
+                LEGACY,
+                "h={h}"
+            );
+        }
+        assert_eq!(
+            crate::v03::min_lock_at(&st, pin - 1),
+            LEGACY,
+            "one below the armed pin is still the legacy face"
+        );
         let mut carry = crate::v03::MinLockCarry { value: 512 * BASE };
-        carry.step(&st, 7);
+        carry.step_from(None, &st, 7);
         assert_eq!(carry.value, LEGACY, "pre-pin step resets wholesale");
+        carry.step(&st, pin - 1);
+        assert_eq!(carry.value, LEGACY);
     }
 
     /// ladder semantics under Some(pin): doubles per STEP of eligible,
@@ -12112,11 +12178,17 @@ mod verifier_dynamics_tests {
         );
     }
 
-    /// shipped pins: eligible_count counts the legacy floor PURE; the
-    /// explicit-threshold helper takes u128 thresholds without loss.
+    /// the shipped pins below the armed window: eligible_count counts the
+    /// legacy floor PURE (the fixture heights sit under the pin — the
+    /// guard pins that invariant so a downward retarget re-lands here,
+    /// never silently); the explicit-threshold helper takes u128
+    /// thresholds without loss.
     #[test]
-    fn eligible_count_faces_under_shipped_pins() {
+    fn eligible_count_faces_below_the_armed_pins() {
         let st = legacy_fixture(); // locked: 10G + 16G
+        let pin = crate::v03::VERIFIER_MIN_LOCK_HEIGHT
+            .expect("the ladder pin is armed");
+        assert!(900 < pin, "fixture heights stay below the armed pin");
         assert_eq!(
             crate::v03::eligible_count(&st, 900),
             2,
@@ -12137,10 +12209,29 @@ mod verifier_dynamics_tests {
     /// block's OWN admission floor counts below the committee floor of 3.
     #[test]
     fn verifier_fallback_faces() {
-        // shipped (None ladder pin): governs is false at every height,
+        // dormant (None-injected): governs is false at every height,
         // wholesale — even while the raw predicate fires
-        assert!(crate::v03::verifier_fallback_active(&legacy_fixture(), 100_000));
-        assert!(!crate::v03::verifier_fallback_governs(&legacy_fixture(), 100_000));
+        assert!(crate::v03::verifier_fallback_active_from(
+            None,
+            None,
+            &legacy_fixture(),
+            100_000
+        ));
+        assert!(!crate::v03::verifier_fallback_governs_from(
+            None,
+            None,
+            &legacy_fixture(),
+            100_000
+        ));
+        // the shipped pins: below the armed window the fallback is still
+        // vacuous (the admission face IS the pre-pin face there), on both
+        // shipped wrappers (retarget-safe — the boundary row reads the
+        // constant)
+        let pin = crate::v03::VERIFIER_MIN_LOCK_HEIGHT
+            .expect("the ladder pin is armed");
+        let wide = legacy_fixture();
+        assert!(!crate::v03::verifier_fallback_governs(&wide, 0));
+        assert!(!crate::v03::verifier_fallback_governs(&wide, pin - 1));
 
         let mut small = StateV03::default();
         spread_locked(&mut small, 0xD1, 2, BASE);
@@ -12276,10 +12367,12 @@ mod verifier_dynamics_tests {
 
 // ---- doc 61 unit B4: the attendance miss ladder, the suspension and the
 // fixed penalty burn (face 5, 8.1 ruling 3, 8.2 ruling 7). The shipped
-// VERIFY_DRAW_HEIGHT is None, so the draw-regime faces below drive the
-// injected-pins seams (settle_verifier_attendance directly, and
+// VERIFY_DRAW_HEIGHT is armed ABOVE the heights these fixtures drive, so
+// the draw-regime faces below drive the injected-pins seams
+// (settle_verifier_attendance directly, and
 // advance_block_v03_duty_with_pins with Some(PIN) for the wiring) — the
-// owner pins the real heights later. ----
+// drawn world stays unit-testable at injected heights independent of the
+// shipped value. ----
 #[cfg(test)]
 mod verifier_attendance_tests {
     use super::*;
@@ -12776,9 +12869,9 @@ mod verifier_attendance_tests {
             "pre-pin: no lifetime count writes (and the fifth leaf's scalar is gate-excluded below the pin)"
         );
         assert_eq!(
-            hexs(&state_root_v03(&leg)),
+            hexs(&state_root_v03_from(&leg, None, PIN)),
             LEGACY_ADVANCE_ROOT,
-            "the pre-pin root stays byte-identical (regression pin)"
+            "the pre-pin root stays byte-identical (regression pin; the None-injected world the block advanced in — the heightless face turned with the shipped pin)"
         );
 
         // (c) a quorum-refused draw-regime block writes nothing — the
@@ -12931,9 +13024,12 @@ mod verifier_redesign_prelude {
             "6bdadf808673d8043e14a587b97fca79717b0ccfd1209b3bf1206372198d9520";
         const ARMED_LEGACY_ROOT: &str =
             "cd7cb31d0049d6ab7bd8c43ea68daa02237765ceae2630d8a651b2beadf1f20a";
-        let d = hexs(&state_root_v03(&StateV03::default()));
+        // the explicit pre-pin face (h=0, below every pin — the heightless
+        // face turned with the shipped pin, so the old-canonical captures
+        // name their height)
+        let d = hexs(&state_root_v03_at(&StateV03::default(), 0));
         assert_eq!(d, PRISTINE_DEFAULT_ROOT, "pre-pin default-state root drifted");
-        let f = hexs(&state_root_v03(&legacy_root_fixture()));
+        let f = hexs(&state_root_v03_at(&legacy_root_fixture(), 0));
         assert_eq!(f, PRISTINE_LEGACY_ROOT, "pre-pin legacy-fixture root drifted");
         assert_eq!(
             hexs(&state_root_v03_from(&StateV03::default(), Some(1_000), 1_000)),
@@ -12989,9 +13085,18 @@ mod verifier_redesign_prelude {
         let with_count = hexs(&state_root_v03(&st));
         // the migration gate: below the pin the fifth leaf is inert (the
         // pre-pin root does not move), armed it is witnessed like the four
-        // status maps
+        // status maps — the inertness row drives the explicit pre-pin face
+        // (h=0, below every pin; the heightless face turned with the pin)
         assert_eq!(
-            with_count, with_miss,
+            hexs(&state_root_v03_at(&st, 0)),
+            hexs(&state_root_v03_at(
+                &{
+                    let mut m = st.clone();
+                    m.trigger_count.clear();
+                    m
+                },
+                0
+            )),
             "pre-pin: trigger_count is inert (the gate is closed)"
         );
         assert_ne!(
@@ -13149,9 +13254,12 @@ mod verifier_redesign_prelude {
     }
 
     /// The floor ladder (the [`crate::v03::min_lock_at_from`] reference
-    /// walk): pre-pin flat 10G wholesale; post-pin the ladder over the
-    /// eligible set one height back, judged at the floor the previous
-    /// block ran; the STEP band and the STEP_MAX cap bind exactly.
+    /// walk): pre-pin flat 10G wholesale (the shipped face below the
+    /// armed window, retarget-safe — the boundary row reads the
+    /// constant); post-pin the ladder over the eligible set one height
+    /// back, judged at the floor the previous block ran; the STEP band
+    /// and the STEP_MAX cap bind exactly. The shipped wrapper and the
+    /// injected core agree at the armed boundary.
     #[test]
     fn min_lock_at_switches_wholesale_from_legacy_to_the_ladder() {
         let mut st = StateV03::default();
@@ -13159,8 +13267,19 @@ mod verifier_redesign_prelude {
             st.locked
                 .insert(fixed_addr(0xB0 + t), (VERIFIER_MIN_LOCK_BASE as u64) + t as u64);
         }
-        let h = 2_000;
-        assert_eq!(min_lock_at(&st, h), VERIFIER_MIN_LOCK as u128);
+        let pin = crate::v03::VERIFIER_MIN_LOCK_HEIGHT
+            .expect("the ladder pin is armed");
+        let h = pin;
+        assert_eq!(
+            min_lock_at(&st, pin - 1),
+            VERIFIER_MIN_LOCK as u128,
+            "below the armed pin the floor is flat legacy"
+        );
+        assert_eq!(
+            min_lock_at(&st, h),
+            min_lock_at_from(Some(h), &st, h),
+            "the shipped walk agrees with the injected core at the armed boundary"
+        );
         // 51 members sit at/above BASE -> eligible(h-1) >= 50 -> one band up
         assert_eq!(
             min_lock_at_from(Some(h), &st, h),
@@ -13298,20 +13417,42 @@ mod verifier_redesign_prelude {
             st.locked.insert(fixed_addr(0xF0 + t), VERIFIER_MIN_LOCK);
         }
         let h = 3_000;
-        assert_eq!(eligible_count(&st, h), 3);
-        assert!(!verifier_fallback_active(&st, h + 1), "3 eligible: no fallback");
+        // the None-injected core keeps the legacy-threshold scenario the
+        // fixture was built for
+        assert_eq!(crate::v03::eligible_count_from(None, None, &st, h), 3);
+        assert!(
+            !crate::v03::verifier_fallback_active_from(None, None, &st, h + 1),
+            "3 eligible: no fallback"
+        );
         // h's own machinery asks about h-1 — two eligible at h means the
         // h+1 block falls back
         st.locked.remove(&fixed_addr(0xF0));
         st.locked.remove(&fixed_addr(0xF1));
-        assert_eq!(eligible_count(&st, h), 1);
+        assert_eq!(crate::v03::eligible_count_from(None, None, &st, h), 1);
         assert!(
-            verifier_fallback_active(&st, h + 1),
+            crate::v03::verifier_fallback_active_from(None, None, &st, h + 1),
             "1 eligible at the h-1 read point: the h+1 block falls back"
         );
-        assert!(verifier_fallback_active(&st, h), "h itself reads h-1 = empty");
+        assert!(
+            crate::v03::verifier_fallback_active_from(None, None, &st, h),
+            "h itself reads h-1 = empty"
+        );
         // empty state falls back too
-        assert!(verifier_fallback_active(&StateV03::default(), h));
+        assert!(crate::v03::verifier_fallback_active_from(
+            None,
+            None,
+            &StateV03::default(),
+            h
+        ));
+        // the armed shipped face: the threshold folds to the ladder floor
+        // (16G), so the same 3 x 10G table counts ZERO at the floor and
+        // the raw predicate fires at every height above the pin
+        assert_eq!(
+            eligible_count(&st, h),
+            0,
+            "3 x 10G sits below the ladder floor 16G"
+        );
+        assert!(verifier_fallback_active(&st, h));
     }
 }
 
@@ -13860,8 +14001,9 @@ mod expanded_adjudication {
     }
 
     /// The pre-pin wholesale zero-op: a full split sitting in the votes
-    /// with the shipped None pin (and with an injected pin the height sits
-    /// below) runs nothing — an empty outcome and a byte-identical state.
+    /// below the armed dispute pin (and with an injected pin the height
+    /// sits below it too) runs nothing — an empty outcome and a
+    /// byte-identical state.
     #[test]
     fn pre_pin_round_is_a_wholesale_zero_op() {
         let (mut st, actors) = table_state();
@@ -13879,7 +14021,8 @@ mod expanded_adjudication {
             standing_set.iter().map(|a| find(&actors, a)).collect();
         let votes = standing_votes(&standing_refs, H, &[0x61]);
         let before = st.clone();
-        // the shipped face (None constant) — empty outcome, state intact
+        // the shipped face below the armed dispute pin — empty outcome,
+        // state intact
         let outcome = run_expanded_adjudication(
             &mut st,
             &PREV,

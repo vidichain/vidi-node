@@ -55,8 +55,8 @@
 // variants are not all reachable from tests.)
 
 use crate::stateproof::{
-    account_leaf_index, account_proof, escrow_leaf_index, state_leaves, unlocking_leaf_index,
-    verify_account_proof, AccountField,
+    account_leaf_index, account_proof, escrow_leaf_index, state_leaves, state_leaves_at,
+    unlocking_leaf_index, verify_account_proof, AccountField,
 };
 use crate::stateproof::{
     balance_leaf, escrow_leaf, locked_leaf, nonce_leaf, pubkey_leaf, unlocking_leaf,
@@ -331,6 +331,39 @@ pub fn prove_cone_batch(
     queries: &[ConeQuery],
 ) -> Result<Vec<ConeProof>, ConeError> {
     queries.iter().map(|q| prove_cone(st, q)).collect()
+}
+
+/// Height-aware [`prove_cone`]: the proof rides the leaf sequence
+/// `state_root_v03_at(st, height)` derives from, so it verifies against the
+/// checkpoint root the header committed at that height — below the draw pin
+/// the A-case fifth leaf stays out, from the pin on it folds (the
+/// pin-window rebuild obligation, the migration gate observer ruling
+/// 2026-12-20: the pair upgrades at the SAME single pin, never one side
+/// alone). The account indices are prefix-stable, so the resolved index is
+/// identical in both worlds.
+pub fn prove_cone_at(
+    st: &StateV03,
+    query: &ConeQuery,
+    height: u64,
+) -> Result<ConeProof, ConeError> {
+    let (idx, claim) = resolve_entry(st, query)?;
+    let leaf = claim_leaf(&query.addr, &query.field, &claim)
+        .ok_or(ConeError::LeafMismatch { index: idx })?;
+    let leaves = state_leaves_at(st, height);
+    if leaves[idx] != leaf {
+        return Err(ConeError::LeafMismatch { index: idx });
+    }
+    let ap = account_proof(&leaves, idx).map_err(ConeError::ProofBuild)?;
+    Ok(ConeProof { claim, leaf, index: ap.index, path: ap.path })
+}
+
+/// Height-aware [`prove_cone_batch`].
+pub fn prove_cone_batch_at(
+    st: &StateV03,
+    queries: &[ConeQuery],
+    height: u64,
+) -> Result<Vec<ConeProof>, ConeError> {
+    queries.iter().map(|q| prove_cone_at(st, q, height)).collect()
 }
 
 /// Verify a batch against the checkpoint. Every member must verify against

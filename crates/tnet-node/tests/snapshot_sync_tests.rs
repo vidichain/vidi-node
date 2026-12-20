@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tnet_core::state_v03::{state_root_v03, StateV03};
+use tnet_core::state_v03::{state_root_v03_at, StateV03};
 use tnet_core::tx;
 use tnet_core::v03::{
     assemble_block, block_hash_v03, decode_block_v03, encode_block_v03, genesis_header,
@@ -644,7 +644,7 @@ fn snapshot_sync_replica_drill() {
         .unwrap_or_else(|e| panic!("tail advance h{h}: {e}"));
     }
     assert_eq!(
-        state_root_v03(&st),
+        state_root_v03_at(&st, 100),
         sr100,
         "snapshot + tail replay must land exactly on the h=100 header root"
     );
@@ -977,7 +977,10 @@ type ChunkMaterial = (Vec<u8>, [u8; 32], Vec<Vec<u8>>, Vec<[u8; 32]>, [u8; 32], 
 fn chunk_material(height: u64, addrs: usize) -> ChunkMaterial {
     let st = synthetic_big_state(addrs);
     let env = snapshot::encode_snapshot(height, &st, &Default::default(), &[]).expect("encode synthetic envelope");
-    let root = state_root_v03(&st);
+    // the pinned root rides the height-aware face at the checkpoint height
+    // (the face encode_snapshot and the node's apply face derive with —
+    // the heightless tip posture turned with the draw pin)
+    let root = state_root_v03_at(&st, height);
     let (chunks, manifest) =
         snapshot::chunk_envelope(&env, limits::SNAPSHOT_CHUNK_MAX_BYTES).expect("chunk envelope");
     assert!(
@@ -1583,7 +1586,7 @@ fn marker_atomicity_drill() {
     // honest single-shot install of a small synthetic checkpoint
     let st = synthetic_big_state(10);
     let env = snapshot::encode_snapshot(50, &st, &Default::default(), &[]).expect("encode");
-    let root = state_root_v03(&st);
+    let root = state_root_v03_at(&st, 50);
     let anchor = synthetic_anchor(50, root);
     let apply = rpc_raw(
         &addr,

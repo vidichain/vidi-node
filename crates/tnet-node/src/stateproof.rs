@@ -20,9 +20,12 @@
 //!
 //! - `account_leaf` reproduces the canonical leaf hash byte-for-byte
 //!   (domain string taken from `v03::DOMAIN_STATE_LEAF`, never hardcoded);
-//! - `state_leaves` reproduces the canonical leaf sequence of a state, so
-//!   `merkle_root(&state_leaves(st)) == state_root_v03(st)` holds bitwise —
-//!   this equality is the total bit-consistency gate and is pinned by tests;
+//! - `state_leaves` reproduces the canonical PRE-pin leaf sequence of a
+//!   state, and `state_leaves_at` the height-aware one (the A-case fifth
+//!   leaf folds from the draw pin on), so
+//!   `merkle_root(&state_leaves_at(st, h)) == state_root_v03_at(st, h)`
+//!   holds bitwise at every height — this equality is the total
+//!   bit-consistency gate and is pinned by tests;
 //! - `account_proof` / `verify_account_proof` are thin fail-closed wrappers over
 //!   `v03::merkle_proof` / `v03::merkle_verify` (no second Merkle implementation);
 //! - `prove_account` / `prove_unlocking_entry` / `prove_escrow_entry` map an
@@ -230,6 +233,13 @@ pub const GOV_PARAM_KEYS: [&[u8]; 3] = [
 /// sequence — matching the live root. The pre-amendment sequence (zero
 /// balances included) is [`state_leaves_legacy`], the auditor's face for
 /// pre-activation chains.
+///
+/// Migration gate (observer ruling 2026-12-20): with the draw pin armed
+/// this is the PRE-pin face — the fifth committed verifier leaf is absent
+/// below the pin, so the bitwise equality reads
+/// `merkle_root(&state_leaves(st)) == state_root_v03_at(st, h)` at every
+/// pre-pin height. At/after the pin the armed fold rides
+/// [`state_leaves_at`].
 pub fn state_leaves(st: &StateV03) -> Vec<[u8; 32]> {
     let mut leaves: Vec<[u8; 32]> = Vec::new();
     for (addr, bal) in &st.balances {
@@ -364,6 +374,31 @@ pub fn state_leaves_legacy(st: &StateV03) -> Vec<[u8; 32]> {
     // tag 16: vouch-equivocation confiscations
     for ((signer, height), amount) in &st.slashed_vouch {
         leaves.push(slashed_vouch_leaf(signer, *height, *amount));
+    }
+    leaves
+}
+
+/// The HEIGHT-AWARE leaf sequence: [`state_leaves`] plus the A-case fifth
+/// committed verifier leaf (the TriggerCount component scalar + one leaf per
+/// address) whenever the draw pin is active at `height` — the byte-exact
+/// mirror of `state_v03::collect_state_leaves`' migration-gated tail, so
+/// `merkle_root(&state_leaves_at(st, h)) == state_root_v03_at(st, h)` holds
+/// bitwise at every height. The pin-window rebuild obligation (the migration
+/// gate, observer ruling 2026-12-20): the proof surface and the canonical
+/// root upgrade at the SAME single pin, never one side alone.
+pub fn state_leaves_at(st: &StateV03, height: u64) -> Vec<[u8; 32]> {
+    let mut leaves = state_leaves(st);
+    if tnet_core::v03::verify_draw_active_at(height) {
+        // the fixed-key scalar commits the entry count, then one leaf per
+        // address — identical preimage shape to the consensus fold
+        leaves.push(account_leaf(
+            StateLeafComp::TriggerCount,
+            b"trigger_count",
+            st.trigger_count.len() as u64,
+        ));
+        for (addr, c) in &st.trigger_count {
+            leaves.push(account_leaf(StateLeafComp::TriggerCount, addr, *c));
+        }
     }
     leaves
 }
@@ -621,6 +656,125 @@ pub fn prove_unlocking_entry(st: &StateV03, addr: &[u8; 33], mature: u64) -> Res
 /// Prove an escrow entry identified by `(addr, credited_height)`. Missing -> `Err`.
 pub fn prove_escrow_entry(st: &StateV03, addr: &[u8; 33], credited_h: u64) -> Result<AccountProof, String> {
     let leaves = state_leaves(st);
+    let idx = escrow_leaf_index(st, addr, credited_h).ok_or_else(|| {
+        format!(
+            "stateproof: missing entry — no escrow entry for {} at credited_height={credited_h}",
+            hexs(addr)
+        )
+    })?;
+    let amount = st
+        .escrow
+        .get(addr)
+        .and_then(|v| v.iter().find(|(eh, _)| *eh == credited_h).map(|(_, amt)| *amt))
+        .ok_or_else(|| {
+            format!(
+                "stateproof: missing escrow amount for {} at credited_height={credited_h}",
+                hexs(addr)
+            )
+        })?;
+    let mut p = account_proof(&leaves, idx)?;
+    p.comp = StateLeafComp::Escrow as u8;
+    p.key = addr.iter().copied().chain(credited_h.to_le_bytes()).collect();
+    p.value = amount;
+    Ok(p)
+}
+
+// ---------------- height-aware proofs (the armed faces) ----------------
+//
+// The account-field leaf INDICES all sit inside the prefix the trigger tail
+// appends to, so the height-aware provers below re-emit the SAME proof over
+// the leaf sequence the height-aware root derives from — the proof verifies
+// against the served root at every height (the pin-window rebuild
+// obligation: the pairs upgrade at the same single pin, observer ruling
+// 2026-12-20). The no-height faces above keep the pre-pin sequence.
+
+/// Height-aware [`prove_account`]: the proof rides the leaf sequence
+/// `state_root_v03_at(st, height)` derives from.
+pub fn prove_account_at(
+    st: &StateV03,
+    field: AccountField,
+    addr: &[u8; 33],
+    height: u64,
+) -> Result<AccountProof, String> {
+    let leaves = state_leaves_at(st, height);
+    let idx = account_leaf_index(st, field, addr).ok_or_else(|| {
+        format!(
+            "stateproof: missing account — no {:?} entry for {}",
+            field,
+            hexs(addr)
+        )
+    })?;
+    let mut p = account_proof(&leaves, idx)?;
+    p.comp = match field {
+        AccountField::Balance => StateLeafComp::Balances,
+        AccountField::Locked => StateLeafComp::Locked,
+        AccountField::Nonce => StateLeafComp::Nonces,
+        AccountField::Pubkey => StateLeafComp::Pubkeys,
+    } as u8;
+    p.key = addr.to_vec();
+    p.value = match field {
+        AccountField::Balance => *st.balances.get(addr).ok_or_else(|| {
+            format!("stateproof: missing balance entry for {}", hexs(addr))
+        })?,
+        AccountField::Locked => *st.locked.get(addr).ok_or_else(|| {
+            format!("stateproof: missing locked entry for {}", hexs(addr))
+        })?,
+        AccountField::Nonce => *st.nonces.get(addr).ok_or_else(|| {
+            format!("stateproof: missing nonce entry for {}", hexs(addr))
+        })?,
+        AccountField::Pubkey => {
+            let pk = st.pubkeys.get(addr).ok_or_else(|| {
+                format!("stateproof: missing pubkey entry for {}", hexs(addr))
+            })?;
+            let d = sha(pk);
+            let mut v = [0u8; 8];
+            v.copy_from_slice(&d[..8]);
+            u64::from_le_bytes(v)
+        }
+    };
+    Ok(p)
+}
+
+/// Height-aware [`prove_unlocking_entry`].
+pub fn prove_unlocking_entry_at(
+    st: &StateV03,
+    addr: &[u8; 33],
+    mature: u64,
+    height: u64,
+) -> Result<AccountProof, String> {
+    let leaves = state_leaves_at(st, height);
+    let idx = unlocking_leaf_index(st, addr, mature).ok_or_else(|| {
+        format!(
+            "stateproof: missing entry — no unlocking entry for {} at mature={mature}",
+            hexs(addr)
+        )
+    })?;
+    let amount = st
+        .unlocking
+        .iter()
+        .find(|(a, _, m)| a == addr && *m == mature)
+        .map(|(_, amt, _)| *amt)
+        .ok_or_else(|| {
+            format!(
+                "stateproof: missing unlocking amount for {} at mature={mature}",
+                hexs(addr)
+            )
+        })?;
+    let mut p = account_proof(&leaves, idx)?;
+    p.comp = StateLeafComp::Unlocking as u8;
+    p.key = addr.iter().copied().chain(mature.to_le_bytes()).collect();
+    p.value = amount;
+    Ok(p)
+}
+
+/// Height-aware [`prove_escrow_entry`].
+pub fn prove_escrow_entry_at(
+    st: &StateV03,
+    addr: &[u8; 33],
+    credited_h: u64,
+    height: u64,
+) -> Result<AccountProof, String> {
+    let leaves = state_leaves_at(st, height);
     let idx = escrow_leaf_index(st, addr, credited_h).ok_or_else(|| {
         format!(
             "stateproof: missing entry — no escrow entry for {} at credited_height={credited_h}",
