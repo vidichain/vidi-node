@@ -4,6 +4,30 @@ Notable milestones of the vidi node lineage. Releases carry full
 notes on the releases page; this file records the line's activation
 history and durable behavior changes in one place.
 
+## 2026-12-20 — v0.4.3: the verifier draw arm
+
+- Ships the verifier-draw redesign armed at block 2400: the producer
+  walk polls the full drawn roster
+  seat-by-seat against registry endpoints at the drawn quota (walk
+  stop condition and splice gate consume sealing_quota from the one
+  canonical verifier_draw_plan face), the template draft projects
+  through the deferred seal gate while the accept path stays strict
+  byte-identical (zero valid drawn votes is the exact pre-arm
+  refusal), and the committee draws only from duty-active locks.
+- The genesis header state root is kept pin-invariant: the header
+  roots through the height-aware face at height 0, so the genesis
+  anchor and replay are unchanged by the arm.
+- The stateproof and cone proof faces ride the same height-aware
+  fold: pre-pin proofs and echoes stay byte-identical.
+- The gossip protocol version steps to 3 with the draw pin (the wire
+  guard requires the step). From v0.4.3 the gossip protocol steps to
+  v3: v0.4.2 full nodes stop syncing once the official seeds swap
+  (upgrade); miners and delegates are unaffected — they ride the RPC
+  face, not gossip.
+- Crate manifests move to 0.4.3 so the binary reports the release
+  version at startup. The readiness gate passed on the live chain:
+  50/50 sampled heights reachable, every drawn seat resolved.
+
 ## 2026-12-20 — v0.4.2: the activation pins revert
 
 - Reverts the h2150 activation pin: the activation stalled the chain
