@@ -1,0 +1,35 @@
+# Changelog
+
+Notable milestones of the vidi node lineage. Releases carry full
+notes on the releases page; this file records the line's activation
+history and durable behavior changes in one place.
+
+## 2026-12-20 — v0.4.1: activation pin for h2150
+
+- Arms the verifier redesign (minimum-lock ladder, drawn committee,
+  dispute machinery) at block 2150 and steps the gossip protocol
+  version to 3 in the same commit (the h300 one-commit doctrine).
+  Every node must run v0.4.1 before block 2150: an armed node speaks
+  v3 on the wire at every height. Constants-section sha256 fingerprint
+  recorded in the pin commit body for auditors.
+- Deployment posture: the whole fleet ran the armed binaries before
+  the height, coordinated in one swap window (the two-window
+  discipline: dormant first, armed second).
+
+## 2026-12-20 — v0.4.0: dormant verifier redesign + migration gate
+
+- Ships the full verifier redesign dormant: drawn-committee world,
+  weighted payment, miss ladder, lock-age gate, dynamic admission
+  ladder, dispute faces. A fifth state leaf (trigger_count) joins the
+  canonical state under a height-aware gate (state_root_v03_at):
+  every pre-pin height keeps the old-canonical roots, so the existing
+  ledger replays bit-identically (real-chain replay binding audit,
+  0 violations). Do not pair this build or newer with a ledger last
+  written by pre-v0.4.0 nodes without a resync.
+
+## 2026-12-19 — verifier committee live at h750 (T8)
+
+- The verifier share flow went live at block 750: dynamic committee
+  delegation, per-work verifier shares paid from the stake share,
+  attendance-gated admission. Fleet posture: three CUDA verify legs
+  (home 4090 + two cloud boxes).
