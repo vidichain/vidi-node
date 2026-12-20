@@ -29,7 +29,11 @@ history and durable behavior changes in one place.
 
 ## 2026-12-19 — verifier committee live at h750 (T8)
 
-- The verifier share flow went live at block 750: dynamic committee
-  delegation, per-work verifier shares paid from the stake share,
-  attendance-gated admission. Fleet posture: three CUDA verify legs
-  (home 4090 + two cloud boxes).
+- The verifier share flow went live at block 750: the sealing quorum is
+  required (signed ok verdicts from distinct verifier keys holding at
+  least 10 VIDI locked; 2 distinct keys), with per-work verifier shares
+  paid from the stake share. Admission is open — any qualifying locked
+  key registers as a verify leg in the node-local registry and the
+  producer pulls verdicts from its latency-ordered slate — not a fixed
+  operator fleet. From h2150 (the v0.4.1 pin) the seats themselves are
+  drawn per block from the eligible locked stake.
