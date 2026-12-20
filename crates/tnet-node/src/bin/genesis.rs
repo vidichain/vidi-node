@@ -61,6 +61,11 @@ mod transport_tls;
 mod dns_seed;
 #[path = "../vouch_buffer.rs"]
 mod vouch_buffer;
+
+// The bounded seal receive pool behind the {"seal"} RPC (v0.4.0 escrow
+// auto-claim, transport face). Same pattern as vouch_buffer above.
+#[path = "../seal_pool.rs"]
+mod seal_pool;
 #[path = "../limits.rs"]
 mod limits;
 // Verify-leg registry (verify-committee pin): node-local dynamic
@@ -303,15 +308,16 @@ use tnet_core::v03::{
     assemble_block, bits_for_height_v03, block_hash_v03, check_header_fee_burned,
     check_vouch_entry_batch_gated, check_vouch_set, claim_digest_of_full,
     decode_block_v03, decode_seal_v03, decode_tx_v03, encode_block_v03, encode_seal_v03,
-    encode_tx_v03, genesis_anchor, merkle_root, pow_seed_v03, seal_id_v03, tx_id_v03,
-    tx_root_of_body, tx_weight, validate_seal, validate_state_root_rule, validate_ts_v03,
-    vouch_entry_face_bytes, vouch_target_bits_at, vouch_window_at,
+    encode_tx_v03, genesis_anchor, merkle_root, pow_seed_v03, seal_id_v03, seal_msg_bytes,
+    tx_id_v03, tx_root_of_body, tx_weight, validate_seal, validate_state_root_rule,
+    validate_ts_v03, vouch_entry_face_bytes, vouch_target_bits_at, vouch_window_at,
     check_service_vouches, stake_gate_credit_active_at, vouches_root_of_body,
     decode_vouch_v03, expected_base_fee, AssembleParams, BlockV03, HeaderV03, BodyV03,
     SealCtx, SealRelease, VouchClaimRecordV03, VouchClaimTableV03, VouchEntryV03,
     VouchFirstSightingV03,
-    SealV03, SealVerdict, SealedRange, TxV03, CHAIN_ID_TESTNET, FEES_ACTIVE, MAX_SEALS, MAX_TXS,
-    STATE_ROOT_EVERY, TX_KIND_GOV_CHALLENGE, TX_KIND_GOV_PROPOSE, TX_KIND_GOV_VOTE,
+    SealV03, SealVerdict, SealedRange, TxV03, CHAIN_ID_TESTNET, ESCROW_WINDOW, FEES_ACTIVE,
+    MAX_SEALS, MAX_TXS, SEAL_RUN_MAX, STATE_ROOT_EVERY, TX_KIND_GOV_CHALLENGE,
+    TX_KIND_GOV_PROPOSE, TX_KIND_GOV_VOTE,
     vouches_active_at,
     vouch_batch_active_at, VouchV03, VOUCH_BATCH_K,
     VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST, vouch_batch_snapshot_pins_needed_from,
@@ -635,6 +641,17 @@ struct Chain {
     /// Pure cache — the pool vec stays authoritative; the index is exact at
     /// every point any read path touches it.
     mempool_ids: HashSet<[u8; 32]>,
+    /// The bounded seal receive pool behind the `{"seal"}` RPC (v0.4.0
+    /// escrow auto-claim, transport face; dormant composition). TRANSPORT
+    /// pool — NOT consensus state: never enters StateV03/state_root, never
+    /// persisted (a restart and a reorg rebuild start it empty; miners
+    /// re-submit), and the authoritative seal validation stays
+    /// validate_body_seals at block acceptance — the pool only pre-stages
+    /// admission-checked faces so a template can carry a rescue seal
+    /// another miner produced. Checked-before-stored (decode, shapes,
+    /// tip-sanity, window, ML-DSA-87 sig), deduped by seal_id,
+    /// window-swept, hard-capped with oldest-dropped (seal_pool module).
+    seal_pool: seal_pool::SealPool,
     /// Some(h) once a state snapshot was installed at checkpoint h
     /// (fast-sync) or a pruned boot joined through its marker. This flag no
     /// longer blanket-refuses continuing blocks: acceptance is
@@ -1378,6 +1395,7 @@ fn fresh_replay_chain() -> Chain {
         state: StateV03::default(),
         mempool: vec![],
         mempool_ids: HashSet::new(),
+        seal_pool: Default::default(),
         snapshot_at: None,
         snapshot_anchor: None,
         pruned: false,
@@ -2586,6 +2604,7 @@ fn install_snapshot_marker(data: &Path) -> Chain {
         state: dec.state,
         mempool: vec![],
         mempool_ids: HashSet::new(),
+        seal_pool: Default::default(),
         snapshot_at: Some(dec.height),
         vouch_buffer: Default::default(),
         claim_verified,
@@ -7661,6 +7680,130 @@ fn vouch_rx_core(c: &mut Chain, active: bool, payload: &[u8]) -> VouchRxOutcome 
     }
 }
 
+/// Seal admission outcome (the `{"seal"}` transport face, v0.4.0 escrow
+/// auto-claim — dormant composition: pooling only, the template merge
+/// consumes it). Mirrors the hit/hitr outcome vocabulary.
+#[derive(Debug)]
+enum SealAdmitOutcome {
+    /// fresh insert into the pool (id hex)
+    Fresh(String),
+    /// already pooled — idempotent success, nothing mutated (id hex)
+    Duplicate(String),
+    /// rejected with the typed reason; the id rides when it was
+    /// computable (post-decode checks), None for undecodable faces
+    Rejected(String, Option<String>),
+}
+
+/// One inbound seal face, node-side (`{"seal"}` RPC transport admission).
+/// TRANSPORT-LEVEL PRE-CHECK ONLY: a pass here never bypasses the
+/// authoritative validation — every seal a block carries is re-validated
+/// by validate_body_seals at acceptance exactly as before (zero
+/// acceptance-face changes); admission merely keeps junk out of the
+/// bounded pool. Checks, each fail-closed, in cost order (cheap integer
+/// shape arithmetic first, the ML-DSA-87 verify last): decode
+/// (SEAL_MAX_BYTES-capped), 1 <= first <= last, count in 1..=SEAL_RUN_MAX,
+/// span <= ESCROW_WINDOW, last_height sane vs the tip (far-future guard:
+/// escrow entries at unmined heights cannot exist), window still
+/// producible (the covered entries are not yet burn-swept), then the pk
+/// resolution + addr binding + signature verify through the SAME core
+/// faces acceptance uses (seal_msg_bytes + keys::verify_with_ctx with
+/// CTX_V03 — the recount/overlap arms of validate_seal stay
+/// acceptance-only). Caller holds the chain lock.
+fn seal_admit_locked(c: &mut Chain, face: &[u8]) -> SealAdmitOutcome {
+    let s = match decode_seal_v03(face) {
+        Ok(s) => s,
+        Err(e) => return SealAdmitOutcome::Rejected(format!("bad seal face: {e}"), None),
+    };
+    let id_opt = seal_id_v03(&s).ok().map(|v| hexs(&v));
+    let rej = |m: String| SealAdmitOutcome::Rejected(m, id_opt.clone());
+    // shape checks mirror the core acceptance table (validate_seal) so
+    // junk dies at the door; acceptance re-runs all of them.
+    if s.first_height == 0 || s.first_height > s.last_height {
+        return rej("seal range invalid (need 1 <= first <= last)".into());
+    }
+    if s.count == 0 || s.count as u64 > SEAL_RUN_MAX {
+        return rej(format!(
+            "seal count {} outside 1..=B={SEAL_RUN_MAX}",
+            s.count
+        ));
+    }
+    // first >= 1 above bounds the subtraction: no overflow
+    let span = s.last_height - s.first_height + 1;
+    if span > ESCROW_WINDOW {
+        return rej(format!(
+            "seal span {span} blocks exceeds the escrow window {ESCROW_WINDOW} (bounded recount)"
+        ));
+    }
+    let tip = c.tip_height();
+    if s.last_height > tip {
+        return rej(format!(
+            "seal covers heights not yet mined (last {} > tip {tip}; far-future guard)",
+            s.last_height
+        ));
+    }
+    // Window (pool item b): the earliest height any future block could
+    // release this seal at is tip + 1, and the covered escrow entries burn
+    // at h when h - eh > ESCROW_WINDOW (state_v03 burn sweep) — so the
+    // seal is producible iff last_height + ESCROW_WINDOW >= tip + 1.
+    // Older: every covered entry is burned (or burns in the very block
+    // that would have released it); dropped at admission, re-submittable.
+    if !seal_pool::SealPool::producible(s.last_height, tip.saturating_add(1)) {
+        return rej(format!(
+            "seal window expired: last {} cannot produce at tip {tip} (covered entries are burn-swept)",
+            s.last_height
+        ));
+    }
+    // pk resolution — mirror of validate_seal_in's arms (inline pk vs the
+    // registry), then the addr binding
+    let pk: Vec<u8> = match (&s.pk, s.carries_pk) {
+        (Some(p), true) => {
+            if p.len() != tnet_core::keys::PK_LEN {
+                return rej(format!(
+                    "pk length {} != PK_LEN {}",
+                    p.len(),
+                    tnet_core::keys::PK_LEN
+                ));
+            }
+            p.clone()
+        }
+        (Some(_), false) => return rej("pk present but carries_pk unset".into()),
+        (None, true) => return rej("carries_pk set but pk missing".into()),
+        (None, false) => match c.state.pubkeys.get(&s.miner) {
+            Some(pk) => pk.clone(),
+            None => {
+                return rej("seal from unregistered miner without inline pk".into());
+            }
+        },
+    };
+    if tnet_core::v03::addr_bytes_of_pk(&pk) != s.miner {
+        return rej("seal pk does not match the miner identity".into());
+    }
+    // signature: the SAME core face acceptance verifies
+    if s.sig.len() != tnet_core::keys::SIG_LEN {
+        return rej(format!(
+            "seal sig length {} != SIG_LEN {}",
+            s.sig.len(),
+            tnet_core::keys::SIG_LEN
+        ));
+    }
+    let msg = match seal_msg_bytes(&s) {
+        Ok(m) => m,
+        Err(e) => return rej(e),
+    };
+    if !tnet_core::keys::verify_with_ctx(&pk, &msg, &s.sig, &tnet_core::keys::CTX_V03) {
+        return rej("seal signature invalid".into());
+    }
+    let id = match seal_id_v03(&s) {
+        Ok(v) => v,
+        Err(e) => return rej(e),
+    };
+    if c.seal_pool.contains(&id) {
+        return SealAdmitOutcome::Duplicate(hexs(&id));
+    }
+    c.seal_pool.insert(id, face.to_vec(), s.last_height);
+    SealAdmitOutcome::Fresh(hexs(&id))
+}
+
 /// The single mempool-admission gate for txs (RPC submit and gossip MSG_TXS
 /// share it, contract §3/§4): canonical decode (TX_MAX_BYTES-capped,
 /// trailing/truncation fail-closed), genesis fee rule (fail-closed to zero
@@ -8059,6 +8202,86 @@ fn template_seal_check(
     )
 }
 
+/// The template-side seal-pool merge (pool item c): requester seals first
+/// (verbatim — the caller's template_seal_check already gate-cleared
+/// exactly this list), then pooled candidates in insertion order, deduped
+/// by seal_id, capped at MAX_SEALS. Budget face: acceptance binds the
+/// seals segment by COUNT (MAX_SEALS at header encode/decode, body decode
+/// and assemble) plus the per-seal wire cap (SEAL_MAX_BYTES at decode),
+/// while the whole body must encode under MAX_BLOCK_BYTES — at
+/// count <= MAX_SEALS the worst-case seals segment (4 x 8 KiB = 32 KiB)
+/// is far under the 320 KiB body cap, so MAX_SEALS is the binding cap
+/// here, and each candidate probe re-runs template_transition, whose
+/// encode_block_v03 re-verifies the byte truth anyway. A candidate that
+/// fails decode or the probe is skipped AND dropped (the returned id list;
+/// the caller applies the drops after the last ChainView use) — a pooled
+/// face can never fail the template. Pure over the chain besides the
+/// probes: reads the pool, mutates nothing (immutability is what lets it
+/// run while the shared ChainView borrow is live).
+#[allow(clippy::too_many_arguments)]
+fn merge_seal_pool(
+    c: &Chain,
+    view: &ChainView,
+    h: u64,
+    prev: [u8; 32],
+    bits: u8,
+    miner: [u8; 33],
+    requester: Vec<SealV03>,
+    vouches: &[VouchEntryV03],
+) -> (Vec<SealV03>, Vec<[u8; 32]>) {
+    let mut merged = requester;
+    let mut drops: Vec<[u8; 32]> = Vec::new();
+    if c.seal_pool.is_empty() {
+        return (merged, drops);
+    }
+    // dedupe set: the requester ids (a gate-cleared seal is canonical, so
+    // its id always computes; a hypothetical failure just opts that seal
+    // out of dedupe) plus everything merged so far
+    let mut added: HashSet<[u8; 32]> =
+        merged.iter().filter_map(|s| seal_id_v03(s).ok()).collect();
+    for entry in c.seal_pool.candidates() {
+        if merged.len() >= MAX_SEALS {
+            // the binding cap (see the doc): nothing pooled can join
+            break;
+        }
+        if added.contains(&entry.id) {
+            // already riding (requester copy or an earlier pooled pick) —
+            // the pooled entry STAYS for a future template that omits it
+            continue;
+        }
+        // defensive decode: the face was admission-checked at entry, but
+        // the merge trusts nothing about stored state — an undecodable
+        // face is skipped and dropped, never fails the template
+        let cand = match decode_seal_v03(&entry.face) {
+            Ok(s) => s,
+            Err(e) => {
+                println!(
+                    "seal pool: dropping pooled seal {} (decode at merge: {e})",
+                    hexs(&entry.id)
+                );
+                drops.push(entry.id);
+                continue;
+            }
+        };
+        let mut probe = merged.clone();
+        probe.push(cand.clone());
+        match template_transition(c, view, h, prev, bits, miner, &[], &probe, vouches) {
+            Ok(_) => {
+                added.insert(entry.id);
+                merged.push(cand);
+            }
+            Err(e) => {
+                println!(
+                    "seal pool: dropping pooled seal {} (rejected by the template probe: {e})",
+                    hexs(&entry.id)
+                );
+                drops.push(entry.id);
+            }
+        }
+    }
+    (merged, drops)
+}
+
 /// Build the miner template for h = tip+1 (caller is the rpc session thread).
 /// Holds the chain lock throughout: the pinned tx prefix, the mempool eviction
 /// and the state root must be one consistent snapshot (amendment: the txs in
@@ -8080,6 +8303,12 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
         Ok(b) => b,
         Err(e) => return serde_json::json!({ "err": e }),
     };
+    // Seal-pool window sweep (pool item b, node-local hygiene): entries
+    // whose covered escrow window can no longer produce at h are dead
+    // weight — the pool is transport-only, acceptance never consults it,
+    // and a swept seal is re-submittable. Runs before the view so the
+    // &mut pool mutation never overlaps the shared immutable borrow.
+    c.seal_pool.sweep(h);
     // shared immutable view for seal validation (same shape accept_phase1 and
     // the ledger replay build)
     let view = ChainView {
@@ -8113,6 +8342,23 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
     } else {
         Vec::new()
     };
+    // ESCROW RESCUE MERGE (pool item c; v0.4.0 transport face — a NEW
+    // transport path with no prior semantics to preserve): pooled
+    // admission-checked seals join the requester's own set. Requester
+    // seals first, their order and semantics above VERBATIM — the gate at
+    // template_seal_check already failed the whole template on a bad
+    // requester seal BEFORE any pool code ran, and the pool can neither
+    // rescue nor worsen that. Then pooled seals by insertion order,
+    // deduped by seal_id, capped at MAX_SEALS. Every candidate re-proves
+    // itself through template_transition — the SAME encode/validate/
+    // transition the final template runs (which re-checks the body byte
+    // budget via encode_block_v03) — so a pooled face that cannot ride
+    // this height is skipped and dropped from the pool, NEVER fails the
+    // template. Deferred pool drops run with the other pool mutations
+    // after the last ChainView use (borrow discipline, same seam as the
+    // mempool eviction below).
+    let (seals, seal_pool_drops) =
+        merge_seal_pool(&c, &view, h, prev, bits as u8, miner, seals, &vouches);
     // deterministic pinned prefix: mempool head, <= MAX_TXS, truncated at
     // the FIRST tx the acceptance transition rejects. Failure is monotone in
     // prefix length (signatures are checked list-wide, apply aborts in
@@ -8220,6 +8466,13 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
                 (keep.len(), keep, proj, doomed, face)
             }
         };
+    // Deferred seal-pool drops (the merge's skipped candidates): applied
+    // here, after the last ChainView use, so the &mut pool mutation never
+    // overlaps the shared immutable borrow (the same seam the mempool
+    // eviction below uses). Transport hygiene; nothing gates on it.
+    for id in &seal_pool_drops {
+        c.seal_pool.remove(id);
+    }
     if !evicted.is_empty() {
         // S2 WAL: every eviction must survive a restart — tombstone before
         // the pool mutation. Failure is loud and non-fatal: the replayed tx
@@ -9791,6 +10044,11 @@ fn execute_reorg(
         // apply loop between here and there only ever REMOVES from the
         // index, and removals on an empty set are exact no-ops)
         mempool_ids: HashSet::new(),
+        // The seal pool RESETS with the rebuild: a pooled seal's recount
+        // basis (the rows it seals over) may be gone with the rolled-back
+        // branch, and the pool is transport hygiene — a dropped rescue
+        // seal is re-submittable, never a correctness input.
+        seal_pool: Default::default(),
         snapshot_at: rebuilt.snapshot_at,
         snapshot_anchor: rebuilt.snapshot_anchor,
         pruned: rebuilt.pruned,
@@ -10615,9 +10873,77 @@ fn handle_register(
     serde_json::json!({"register": {"ok": true, "addr": hexs(&addr)}})
 }
 
+/// Seal-verb rate limiter, per peer IP (120/min — the same backstop class
+/// as submit/register; each admitted call costs an ML-DSA-87 verify plus
+/// a bounded-pool insert under the chain lock).
+static SEAL_RATE: std::sync::OnceLock<Mutex<limits::RateLimiter>> = std::sync::OnceLock::new();
+
+/// The `{"seal":{"face":"<encode_seal_v03 hex>"}}` verb (v0.4.0 escrow
+/// auto-claim, transport face — dormant composition): transport admission
+/// of one aggregation-seal face into the node-local bounded pool, so a
+/// LATER template of any miner can carry it (the cross-miner rescue path;
+/// pooling alone changes nothing on the chain). One line in, one line
+/// out: the ack face mirrors the hit/hitr convention —
+/// `{"sealr":{"ok":<bool>,"id":"<seal_id hex, empty when uncomputable>",
+/// "err":<string|null>}}`, seal_id = sha256 over the canonical seal face
+/// (core seal_id_v03). Admission is a TRANSPORT pre-check only
+/// (seal_admit_locked): acceptance keeps validating every seal a block
+/// carries, byte-identically. A duplicate face answers ok:true with the
+/// SAME id — idempotent re-submission is success, never an error.
+fn handle_seal(
+    ctx: &GossipCtx,
+    req: &serde_json::Value,
+    peer_ip: Option<IpAddr>,
+) -> serde_json::Value {
+    let ack = |ok: bool, id: &str, err: Option<&str>| {
+        serde_json::json!({"sealr": {"ok": ok, "id": id, "err": err}})
+    };
+    {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let key = peer_ip
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        let admit = SEAL_RATE
+            .get_or_init(|| Mutex::new(limits::RateLimiter::new(120, 60)))
+            .lock()
+            .expect("seal rate limiter")
+            .admit(now, key.as_bytes());
+        if !admit {
+            return ack(false, "", Some("rate limited (per-ip, 120/min)"));
+        }
+    }
+    let face_hex = req["seal"]["face"].as_str().unwrap_or("");
+    if face_hex.is_empty() {
+        return ack(false, "", Some("missing face"));
+    }
+    let face = match unhex(face_hex) {
+        Err(e) => return ack(false, "", Some(&format!("bad face hex: {e}"))),
+        Ok(f) => f,
+    };
+    let mut c = lock_ok(&ctx.chain);
+    let (resp, fresh) = match seal_admit_locked(&mut c, &face) {
+        SealAdmitOutcome::Fresh(id) => (ack(true, &id, None), Some(id)),
+        SealAdmitOutcome::Duplicate(id) => (ack(true, &id, None), None),
+        SealAdmitOutcome::Rejected(e, id) => (ack(false, &id.unwrap_or_default(), Some(&e)), None),
+    };
+    if let Some(id) = fresh {
+        println!("seal {id} pooled ({} entries)", c.seal_pool.len());
+    }
+    resp
+}
+
 /// Node RPC (contract §3): {"tip"} | {"hit"} | {"acct"} | {"pool"} |
 /// {"submit":{"tx":"<hex>"}} (T1-node tx entry) | {"template":{"seals":[...],
 /// "miner":"<hex66>"}} (T1-node miner template; seals/miner optional) |
+/// {"seal":{"face":"<encode_seal_v03 hex>"}} (v0.4.0 escrow auto-claim
+/// transport entry: admission-checked into the node-local bounded pool so
+/// a later template of any miner can carry it; ack
+/// {"sealr":{"ok":<bool>,"id":"<seal_id hex>","err":<string|null>}},
+/// duplicate = idempotent ok:true; pooling is transport-only — the
+/// authoritative seal validation stays at block acceptance) |
 /// {"vouch":{"face":"<hex vouch face>"}} (receive face; fail-closed
 /// until the activation height) | {"register":{"pk","endpoint","sig"}}
 /// (verify-leg self-registration into the node-local dynamic registry;
@@ -11048,6 +11374,25 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                     .get(&a)
                                     .map(std::vec::Vec::len)
                                     .unwrap_or(0),
+                                // claim-transport additive face (2026-12-20):
+                                // the per-entry [credited_height, amount]
+                                // pairs the wallet `claim` verb builds seals
+                                // from (order-stable BTreeMap iteration, so
+                                // the wallet's range grouping is
+                                // reproducible); old readers ignore unknown
+                                // fields.
+                                "escrow_list": c
+                                    .state
+                                    .escrow
+                                    .get(&a)
+                                    .map(|v| {
+                                        v.iter()
+                                            .map(|(h, amt)| {
+                                                serde_json::json!([h, amt])
+                                            })
+                                            .collect::<Vec<serde_json::Value>>()
+                                    })
+                                    .unwrap_or_default(),
                             }}),
                             Err(e) => serde_json::json!({"err": e}),
                         }
@@ -11128,6 +11473,13 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                 resp
                             }
                         }
+                    }
+                    Some(k) if k == "seal" => {
+                        // Seal transport entry (v0.4.0 escrow auto-claim;
+                        // dormant composition): admission-checked face
+                        // into the node-local pool, one-line ack
+                        // {"sealr":...} — see handle_seal.
+                        handle_seal(&ctx, &req, peer_ip)
                     }
                     Some(k) if k == "register" => {
                         // Verify-leg self-registration (the pin-era dynamic
@@ -14296,6 +14648,7 @@ mod e5_status_tests {
             state: StateV03::default(),
             mempool: vec![],
             mempool_ids: HashSet::new(),
+            seal_pool: Default::default(),
             snapshot_at: None,
             snapshot_anchor: None,
             pruned: false,
@@ -14328,6 +14681,7 @@ mod e5_status_tests {
             state: StateV03::default(),
             mempool: vec![],
             mempool_ids: HashSet::new(),
+            seal_pool: Default::default(),
             snapshot_at: Some(50),
             snapshot_anchor: None,
             pruned: false,
@@ -16695,6 +17049,7 @@ mod fee_schedule_tests {
             state: StateV03::default(),
             mempool: vec![],
             mempool_ids: HashSet::new(),
+            seal_pool: Default::default(),
             snapshot_at: Some(50),
             snapshot_anchor: None,
             pruned: false,
@@ -16750,6 +17105,7 @@ mod mempool_fee_floor_tests {
             state: StateV03::default(),
             mempool: vec![],
             mempool_ids: HashSet::new(),
+            seal_pool: Default::default(),
             snapshot_at: None,
             snapshot_anchor: None,
             pruned: false,
@@ -17308,6 +17664,7 @@ mod block_index_tests {
             state: StateV03::default(),
             mempool: vec![],
             mempool_ids: HashSet::new(),
+            seal_pool: Default::default(),
             snapshot_at: None,
             snapshot_anchor: None,
             pruned: false,
@@ -17378,6 +17735,7 @@ mod vouch_gossip_tests {
             state: StateV03::default(),
             mempool: vec![],
             mempool_ids: HashSet::new(),
+            seal_pool: Default::default(),
             snapshot_at: None,
             snapshot_anchor: None,
             pruned: false,
@@ -17595,6 +17953,7 @@ mod vouch_acceptance_tests {
             state: StateV03::default(),
             mempool: vec![],
             mempool_ids: HashSet::new(),
+            seal_pool: Default::default(),
             snapshot_at: None,
             snapshot_anchor: None,
             pruned: false,
@@ -17905,6 +18264,7 @@ mod vouch_participation_tests {
             state: StateV03::default(),
             mempool: vec![],
             mempool_ids: HashSet::new(),
+            seal_pool: Default::default(),
             snapshot_at: None,
             snapshot_anchor: None,
             pruned: false,
@@ -18219,6 +18579,7 @@ mod batch_vouch_acceptance_tests {
             state: StateV03::default(),
             mempool: vec![],
             mempool_ids: HashSet::new(),
+            seal_pool: Default::default(),
             snapshot_at: None,
             snapshot_anchor: None,
             pruned: false,
@@ -19080,6 +19441,7 @@ mod gov_tx_tests {
             state: StateV03::default(),
             mempool: vec![],
             mempool_ids: HashSet::new(),
+            seal_pool: Default::default(),
             snapshot_at: None,
             snapshot_anchor: None,
             pruned: false,
@@ -21243,6 +21605,7 @@ mod pack_report_tests {
             state: StateV03::default(),
             mempool: vec![],
             mempool_ids: HashSet::new(),
+            seal_pool: Default::default(),
             snapshot_at: None,
             snapshot_anchor: None,
             pruned: false,
@@ -22667,6 +23030,7 @@ mod verify_committee_dynamic_tests {
             state: StateV03::default(),
             mempool: vec![],
             mempool_ids: HashSet::new(),
+            seal_pool: Default::default(),
             snapshot_at: None,
             snapshot_anchor: None,
             pruned: false,
@@ -22947,6 +23311,7 @@ mod verify_register_face_tests {
                 state,
                 mempool: vec![],
                 mempool_ids: HashSet::new(),
+                seal_pool: Default::default(),
                 snapshot_at: None,
                 snapshot_anchor: None,
                 pruned: false,
@@ -23238,6 +23603,573 @@ mod verify_register_face_tests {
         let legs = lock_ok(&ctx2.verify_registry).legs_snapshot();
         assert_eq!(legs[0].addr, addr);
         assert_eq!(legs[0].endpoint, "10.0.0.7:9221");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Seal transport tests (v0.4.0 escrow auto-claim, dormant composition): the
+// {"seal"} RPC admission face, the bounded pool mechanics, and the template
+// merge (requester-first dedupe + MAX_SEALS cap + authoritative-probe drop +
+// the cross-miner rescue shape). The acceptance face itself is UNCHANGED by
+// the feature — these tests pin the transport around it.
+#[cfg(test)]
+mod seal_transport_tests {
+    use super::*;
+    use tnet_core::START_BITS;
+    use tnet_core::v03::{seal_leaf, sign_seal};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sealpool_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn ctx_for(chain: Chain, dir: &Path) -> GossipCtx {
+        GossipCtx {
+            chain: Arc::new(Mutex::new(chain)),
+            data: dir.to_path_buf(),
+            mode: Mode::Ordering,
+            miner_rpc: "127.0.0.1:1".to_string(),
+            verify_pool: vec![],
+            verify_allow_hosts: vec![],
+            verify_map: Default::default(),
+            verify_committee: 2,
+            verify_registry: Arc::new(Mutex::new(verify_registry::VerifyRegistry::load(dir))),
+            wal: Arc::new(MempoolWal::new(dir.join("wal.jsonl"))),
+            uplink: Arc::new(Mutex::new(None)),
+            fans: Arc::new(Mutex::new(Vec::new())),
+            tls_server: None,
+            tls_client: None,
+            gossip_addr: None,
+            scores: Arc::new(Mutex::new(peer_score::PeerScore::new())),
+            metrics: Arc::new(Mutex::new(metrics::NodeMetrics::new())),
+            uplink_peer: Arc::new(Mutex::new(None)),
+            gossip_conns: Arc::new(AtomicUsize::new(0)),
+            gossip_conns_per_addr: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Mines `upto` empty-body blocks ALL by `miner` (registered pk) into
+    /// `c` — the recount basis for the miner's seals (one escrow entry per
+    /// accepted block, every height a `mined_by` hit). `hashes` carries
+    /// every hash INCLUDING the genesis anchor at index 0.
+    fn mine_blocks(
+        c: &mut Chain,
+        hashes: &mut Vec<[u8; 32]>,
+        miner: &[u8; 33],
+        upto: u64,
+    ) {
+        let mut prev_base = c.rows.last().map(|r| r.header.base_fee).unwrap_or(0);
+        for h in (hashes.len() as u64)..=upto {
+            let base = expected_base_fee(h, prev_base, 0);
+            let params = AssembleParams {
+                height: h,
+                prev: hashes[(h - 1) as usize],
+                ts: 1_700_000_000 + h,
+                bits: START_BITS as u8,
+                miner: *miner,
+                state_root: None,
+                base_fee: base,
+                fee_burned: 0,
+            };
+            let mut blk = assemble_block(
+                &params,
+                &BodyV03 {
+                    service_vouches: vec![],
+                    txs: vec![],
+                    seals: vec![],
+                    vouches: vec![],
+                    seal_votes: vec![],
+                },
+            )
+            .expect("assemble replay block");
+            blk.header.unit.seed =
+                pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
+            let hash = block_hash_v03(&blk).expect("hash");
+            let face = encode_block_v03(&blk).expect("face");
+            replay_row(c, blk, hash, false, 0, &face).expect("replay");
+            prev_base = base;
+            hashes.push(hash);
+        }
+    }
+
+    /// A chain of `n` blocks all mined by the given key's address, the pk
+    /// registered. Returns (chain, hashes[0..=n]).
+    fn miner_chain(n: u64, _sk: &[u8], pk: &[u8], miner: &[u8; 33]) -> (Chain, Vec<[u8; 32]>) {
+        let mut c = fresh_replay_chain();
+        c.state.pubkeys.insert(*miner, pk.to_vec());
+        let mut hashes = vec![genesis_anchor().expect("anchor")];
+        mine_blocks(&mut c, &mut hashes, miner, n);
+        (c, hashes)
+    }
+
+    /// One honest seal over hashes[first..=last] (a leaf per covered
+    /// height), inline pk, signed by the miner key.
+    fn seal_over(
+        sk: &[u8],
+        pk: &[u8],
+        miner: &[u8; 33],
+        hashes: &[[u8; 32]],
+        first: u64,
+        last: u64,
+    ) -> SealV03 {
+        let leaves: Vec<[u8; 32]> = (first..=last)
+            .map(|h| seal_leaf(h, &hashes[h as usize]))
+            .collect();
+        let mut seal = SealV03 {
+            carries_pk: true,
+            miner: *miner,
+            first_height: first,
+            last_height: last,
+            count: (last - first + 1) as u32,
+            block_root: merkle_root(&leaves),
+            pk: Some(pk.to_vec()),
+            sig: Vec::new(),
+        };
+        sign_seal(sk, pk, &mut seal).expect("seal signs");
+        seal
+    }
+
+    fn expect_rejected(r: SealAdmitOutcome, needle: &str) {
+        match r {
+            SealAdmitOutcome::Rejected(e, _) => assert!(
+                e.contains(needle),
+                "rejection must name {needle:?}: {e}"
+            ),
+            other => panic!("expected a rejection naming {needle:?}, got {other:?}"),
+        }
+    }
+
+    fn expect_fresh(r: SealAdmitOutcome) -> String {
+        match r {
+            SealAdmitOutcome::Fresh(id) => id,
+            other => panic!("expected a fresh insert, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pool_cap_constant_is_the_documented_512() {
+        assert_eq!(seal_pool::SEAL_POOL_CAP, 512);
+    }
+
+    #[test]
+    fn pool_insert_is_deduped_and_oldest_dropped_at_cap() {
+        let mut p = seal_pool::SealPool::with_limits(4);
+        let mut ids = Vec::new();
+        for i in 0..5u8 {
+            let id = [i; 32];
+            ids.push(id);
+            assert!(p.insert(id, vec![i; 8], 100));
+        }
+        assert_eq!(p.len(), 4, "hard cap holds");
+        assert!(!p.contains(&ids[0]), "the OLDEST entry was dropped");
+        for id in &ids[1..] {
+            assert!(p.contains(id));
+        }
+        // duplicate insert is a no-op (the caller acks idempotent success)
+        assert!(!p.insert(ids[4], vec![9; 8], 100));
+        assert_eq!(p.len(), 4);
+    }
+
+    #[test]
+    fn pool_sweep_drops_only_unproducible_entries() {
+        // entry eh survives block h iff h - eh <= ESCROW_WINDOW (the core
+        // burn sweep): at h=74, eh=10 survives on the boundary, eh=9 burns
+        let mut p = seal_pool::SealPool::default();
+        p.insert([1; 32], vec![], 10);
+        p.insert([2; 32], vec![], 9);
+        p.insert([3; 32], vec![], 74);
+        assert_eq!(p.sweep(74), 1);
+        assert!(!p.contains(&[2; 32]), "the expired entry is swept");
+        assert!(p.contains(&[1; 32]) && p.contains(&[3; 32]));
+    }
+
+    #[test]
+    fn admission_rejects_undecodable_garbage() {
+        let (sk, pk) = tnet_core::keys::keypair_from_seed(&[0xA1; 32]);
+        let miner = tnet_core::v03::addr_bytes_of_pk(&pk);
+        let (mut c, _) = miner_chain(16, &sk, &pk, &miner);
+        let r = seal_admit_locked(&mut c, &[0xff; 64]);
+        expect_rejected(r, "bad seal face");
+        assert_eq!(c.seal_pool.len(), 0, "nothing pooled on reject");
+    }
+
+    #[test]
+    fn admission_rejects_a_bad_signature() {
+        let (sk, pk) = tnet_core::keys::keypair_from_seed(&[0xA2; 32]);
+        let miner = tnet_core::v03::addr_bytes_of_pk(&pk);
+        let (mut c, hashes) = miner_chain(16, &sk, &pk, &miner);
+        let seal = seal_over(&sk, &pk, &miner, &hashes, 1, 16);
+        let mut face = encode_seal_v03(&seal).expect("encode");
+        let n = face.len();
+        face[n - 1] ^= 0x01;
+        let r = seal_admit_locked(&mut c, &face);
+        expect_rejected(r, "seal signature invalid");
+        assert_eq!(c.seal_pool.len(), 0);
+    }
+
+    #[test]
+    fn admission_rejects_span_over_the_escrow_window() {
+        let (sk, pk) = tnet_core::keys::keypair_from_seed(&[0xA3; 32]);
+        let miner = tnet_core::v03::addr_bytes_of_pk(&pk);
+        let (mut c, _) = miner_chain(16, &sk, &pk, &miner);
+        // shape-only face: admission recounts nothing, so the leaves are
+        // fake; count stays within 1..=SEAL_RUN_MAX so the SPAN arm (70
+        // wide over a 64 window) is the one that fires
+        let leaves: Vec<[u8; 32]> = (1..=70).map(|h| seal_leaf(h, &[h as u8; 32])).collect();
+        let mut wide = SealV03 {
+            carries_pk: true,
+            miner,
+            first_height: 1,
+            last_height: 70,
+            count: 32,
+            block_root: merkle_root(&leaves),
+            pk: Some(pk.to_vec()),
+            sig: Vec::new(),
+        };
+        sign_seal(&sk, &pk, &mut wide).expect("sign");
+        let face = encode_seal_v03(&wide).expect("encode");
+        expect_rejected(
+            seal_admit_locked(&mut c, &face),
+            "exceeds the escrow window",
+        );
+    }
+
+    #[test]
+    fn admission_rejects_far_future_heights() {
+        let (sk, pk) = tnet_core::keys::keypair_from_seed(&[0xA4; 32]);
+        let miner = tnet_core::v03::addr_bytes_of_pk(&pk);
+        // genesis chain: tip = 0, any covered height is unmined
+        let (mut c, _) = miner_chain(0, &sk, &pk, &miner);
+        let fake: Vec<[u8; 32]> = vec![[9u8; 32]; 9];
+        let seal = seal_over(&sk, &pk, &miner, &fake, 1, 8);
+        let face = encode_seal_v03(&seal).expect("encode");
+        expect_rejected(seal_admit_locked(&mut c, &face), "far-future guard");
+    }
+
+    #[test]
+    fn admission_window_boundary_exact_at_the_burn_sweep() {
+        let (sk, pk) = tnet_core::keys::keypair_from_seed(&[0xA5; 32]);
+        let miner = tnet_core::v03::addr_bytes_of_pk(&pk);
+        let (mut c, hashes) = miner_chain(70, &sk, &pk, &miner);
+        // at tip=70 the earliest possible release is h=71; an entry at eh
+        // burns when h - eh > 64, so last=7 (71-7=64) is the oldest
+        // producible last height and last=6 (71-6=65) is burn-swept
+        let ok = seal_over(&sk, &pk, &miner, &hashes, 7, 7);
+        let ok_face = encode_seal_v03(&ok).expect("encode");
+        expect_fresh(seal_admit_locked(&mut c, &ok_face));
+        let stale = seal_over(&sk, &pk, &miner, &hashes, 6, 6);
+        let stale_face = encode_seal_v03(&stale).expect("encode");
+        expect_rejected(
+            seal_admit_locked(&mut c, &stale_face),
+            "seal window expired",
+        );
+        assert_eq!(c.seal_pool.len(), 1);
+    }
+
+    #[test]
+    fn admission_duplicate_face_is_idempotent() {
+        let (sk, pk) = tnet_core::keys::keypair_from_seed(&[0xA6; 32]);
+        let miner = tnet_core::v03::addr_bytes_of_pk(&pk);
+        let (mut c, hashes) = miner_chain(16, &sk, &pk, &miner);
+        let seal = seal_over(&sk, &pk, &miner, &hashes, 1, 16);
+        let face = encode_seal_v03(&seal).expect("encode");
+        let id = expect_fresh(seal_admit_locked(&mut c, &face));
+        match seal_admit_locked(&mut c, &face) {
+            SealAdmitOutcome::Duplicate(id2) => assert_eq!(id, id2, "same seal_id"),
+            other => panic!("expected the idempotent duplicate ack, got {other:?}"),
+        }
+        assert_eq!(c.seal_pool.len(), 1, "no second entry");
+    }
+
+    #[test]
+    fn admission_registry_pk_path_and_shape_refusals() {
+        let (sk, pk) = tnet_core::keys::keypair_from_seed(&[0xA7; 32]);
+        let miner = tnet_core::v03::addr_bytes_of_pk(&pk);
+        let (mut c, hashes) = miner_chain(16, &sk, &pk, &miner);
+        // registered miner, no inline pk — the registry arm resolves the pk
+        let mut no_pk = seal_over(&sk, &pk, &miner, &hashes, 1, 4);
+        no_pk.carries_pk = false;
+        no_pk.pk = None;
+        sign_seal(&sk, &pk, &mut no_pk).expect("re-sign");
+        let face = encode_seal_v03(&no_pk).expect("encode");
+        expect_fresh(seal_admit_locked(&mut c, &face));
+        // unregistered miner without inline pk
+        let (sk2, pk2) = tnet_core::keys::keypair_from_seed(&[0xA8; 32]);
+        let miner2 = tnet_core::v03::addr_bytes_of_pk(&pk2);
+        let mut anon = seal_over(&sk2, &pk2, &miner2, &hashes, 1, 4);
+        anon.carries_pk = false;
+        anon.pk = None;
+        sign_seal(&sk2, &pk2, &mut anon).expect("re-sign");
+        expect_rejected(
+            seal_admit_locked(&mut c, &encode_seal_v03(&anon).expect("encode")),
+            "unregistered miner",
+        );
+        // count outside 1..=SEAL_RUN_MAX (mirrors the core acceptance check)
+        let mut zero = seal_over(&sk, &pk, &miner, &hashes, 1, 4);
+        zero.count = 0;
+        sign_seal(&sk, &pk, &mut zero).expect("re-sign");
+        expect_rejected(
+            seal_admit_locked(&mut c, &encode_seal_v03(&zero).expect("encode")),
+            "outside 1..=B=",
+        );
+        // first > last
+        let mut inverted = seal_over(&sk, &pk, &miner, &hashes, 2, 2);
+        inverted.first_height = 8;
+        sign_seal(&sk, &pk, &mut inverted).expect("re-sign");
+        expect_rejected(
+            seal_admit_locked(&mut c, &encode_seal_v03(&inverted).expect("encode")),
+            "range invalid",
+        );
+    }
+
+    #[test]
+    fn template_carries_a_pooled_seal_for_another_miner() {
+        // THE RESCUE SHAPE: miner X mines and pools a seal; the template is
+        // requested by miner Y (requester seals empty) — X's seal rides it
+        let (x_sk, x_pk) = tnet_core::keys::keypair_from_seed(&[0xB7; 32]);
+        let x = tnet_core::v03::addr_bytes_of_pk(&x_pk);
+        let (mut c, hashes) = miner_chain(16, &x_sk, &x_pk, &x);
+        let seal = seal_over(&x_sk, &x_pk, &x, &hashes, 1, 16);
+        let face = encode_seal_v03(&seal).expect("encode");
+        expect_fresh(seal_admit_locked(&mut c, &face));
+        let dir = temp_dir("rescue");
+        let ctx = ctx_for(c, &dir);
+        let (y_sk, y_pk) = tnet_core::keys::keypair_from_seed(&[0xB8; 32]);
+        let y = tnet_core::v03::addr_bytes_of_pk(&y_pk);
+        let _ = y_sk;
+        let resp = build_template(&ctx, y, vec![]);
+        assert!(
+            resp.get("err").is_none(),
+            "a pooled seal must never fail the template: {resp}"
+        );
+        let echo = resp["template"]["seals_echo"].as_array().expect("echo");
+        assert_eq!(
+            echo.len(),
+            1,
+            "X's pooled seal rides Y's template: {resp}"
+        );
+        assert_eq!(echo[0].as_str(), Some(hexs(&face).as_str()), "byte-exact");
+        // the pool KEEPS the entry (a future template can carry it again;
+        // the window sweep retires it)
+        assert_eq!(lock_ok(&ctx.chain).seal_pool.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn template_merge_dedupes_a_requester_copy() {
+        let (x_sk, x_pk) = tnet_core::keys::keypair_from_seed(&[0xB9; 32]);
+        let x = tnet_core::v03::addr_bytes_of_pk(&x_pk);
+        let (mut c, hashes) = miner_chain(16, &x_sk, &x_pk, &x);
+        let seal = seal_over(&x_sk, &x_pk, &x, &hashes, 1, 16);
+        let face = encode_seal_v03(&seal).expect("encode");
+        expect_fresh(seal_admit_locked(&mut c, &face));
+        let dir = temp_dir("dedupe");
+        let ctx = ctx_for(c, &dir);
+        // X requests a template that ALREADY carries its own seal — the
+        // pooled copy must not duplicate it
+        let resp = build_template(&ctx, x, vec![seal.clone()]);
+        assert!(resp.get("err").is_none(), "{resp}");
+        let echo = resp["template"]["seals_echo"].as_array().expect("echo");
+        assert_eq!(echo.len(), 1, "one copy only: {resp}");
+        assert_eq!(echo[0].as_str(), Some(hexs(&face).as_str()));
+        // dedupe is per-template: the pooled entry stays for a later
+        // template that omits the requester seal
+        assert_eq!(lock_ok(&ctx.chain).seal_pool.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn template_merge_cap_is_max_seals_requester_first() {
+        let (x_sk, x_pk) = tnet_core::keys::keypair_from_seed(&[0xBA; 32]);
+        let x = tnet_core::v03::addr_bytes_of_pk(&x_pk);
+        let (mut c, hashes) = miner_chain(40, &x_sk, &x_pk, &x);
+        let dir = temp_dir("cap");
+        // four requester seals hit the MAX_SEALS cap exactly
+        let mut requester = Vec::new();
+        for r in [1u64, 5, 9, 13] {
+            requester.push(seal_over(&x_sk, &x_pk, &x, &hashes, r, r + 3));
+        }
+        // three pooled seals would fit the byte budget but not the count
+        let mut pooled_faces = Vec::new();
+        for r in [17u64, 21, 25] {
+            let f = encode_seal_v03(&seal_over(&x_sk, &x_pk, &x, &hashes, r, r + 3))
+                .expect("encode");
+            pooled_faces.push(f.clone());
+            expect_fresh(seal_admit_locked(&mut c, &f));
+        }
+        assert_eq!(c.seal_pool.len(), 3);
+        let ctx = ctx_for(c, &dir);
+        let resp = build_template(&ctx, x, requester);
+        assert!(resp.get("err").is_none(), "{resp}");
+        let echo = resp["template"]["seals_echo"].as_array().expect("echo");
+        assert_eq!(echo.len(), 4, "MAX_SEALS binds: {resp}");
+        // the cap BREAK is not a drop: the pool keeps every pooled entry
+        assert_eq!(lock_ok(&ctx.chain).seal_pool.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn template_merge_fills_the_cap_after_the_requester() {
+        let (x_sk, x_pk) = tnet_core::keys::keypair_from_seed(&[0xBB; 32]);
+        let x = tnet_core::v03::addr_bytes_of_pk(&x_pk);
+        let (mut c, hashes) = miner_chain(40, &x_sk, &x_pk, &x);
+        let dir = temp_dir("fill");
+        let mut requester = Vec::new();
+        for r in [1u64, 5] {
+            requester.push(seal_over(&x_sk, &x_pk, &x, &hashes, r, r + 3));
+        }
+        for r in [9u64, 13, 17] {
+            let f = encode_seal_v03(&seal_over(&x_sk, &x_pk, &x, &hashes, r, r + 3))
+                .expect("encode");
+            expect_fresh(seal_admit_locked(&mut c, &f));
+        }
+        let ctx = ctx_for(c, &dir);
+        let resp = build_template(&ctx, x, requester);
+        assert!(resp.get("err").is_none(), "{resp}");
+        let echo = resp["template"]["seals_echo"].as_array().expect("echo");
+        assert_eq!(echo.len(), 4, "2 requester + 2 pooled fill the cap: {resp}");
+        // requester seals ride FIRST and in their request order
+        let r1 = encode_seal_v03(&seal_over(&x_sk, &x_pk, &x, &hashes, 1, 4)).expect("encode");
+        let r2 = encode_seal_v03(&seal_over(&x_sk, &x_pk, &x, &hashes, 5, 8)).expect("encode");
+        assert_eq!(echo[0].as_str(), Some(hexs(&r1).as_str()));
+        assert_eq!(echo[1].as_str(), Some(hexs(&r2).as_str()));
+        // the third pooled candidate skipped by the cap is KEPT (no drop)
+        assert_eq!(lock_ok(&ctx.chain).seal_pool.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn template_merge_skips_and_drops_an_undecodable_pooled_face() {
+        let (x_sk, x_pk) = tnet_core::keys::keypair_from_seed(&[0xBC; 32]);
+        let x = tnet_core::v03::addr_bytes_of_pk(&x_pk);
+        let (mut c, _) = miner_chain(16, &x_sk, &x_pk, &x);
+        // direct pool poke (in-crate transport face): a face that cannot
+        // decode — the merge must skip AND drop it, never fail the template
+        c.seal_pool.insert([0xEE; 32], vec![0x00; 10], 16);
+        let dir = temp_dir("decode-drift");
+        let ctx = ctx_for(c, &dir);
+        let resp = build_template(&ctx, x, vec![]);
+        assert!(resp.get("err").is_none(), "{resp}");
+        assert_eq!(
+            resp["template"]["seals_echo"].as_array().expect("echo").len(),
+            0
+        );
+        assert_eq!(lock_ok(&ctx.chain).seal_pool.len(), 0, "dropped");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn template_merge_drops_a_seal_the_authoritative_recount_refuses() {
+        let (x_sk, x_pk) = tnet_core::keys::keypair_from_seed(&[0xBD; 32]);
+        let x = tnet_core::v03::addr_bytes_of_pk(&x_pk);
+        let (mut c, hashes) = miner_chain(16, &x_sk, &x_pk, &x);
+        // a well-signed seal overclaiming count=3 over eight covered
+        // heights PASSES the admission shapes (admission recounts nothing)
+        // and must still die at the merge's authoritative probe
+        let leaves: Vec<[u8; 32]> = (1..=8)
+            .map(|h| seal_leaf(h, &hashes[h as usize]))
+            .collect();
+        let mut overclaim = SealV03 {
+            carries_pk: true,
+            miner: x,
+            first_height: 1,
+            last_height: 8,
+            count: 3,
+            block_root: merkle_root(&leaves),
+            pk: Some(x_pk.to_vec()),
+            sig: Vec::new(),
+        };
+        sign_seal(&x_sk, &x_pk, &mut overclaim).expect("sign");
+        let face = encode_seal_v03(&overclaim).expect("encode");
+        expect_fresh(seal_admit_locked(&mut c, &face));
+        assert_eq!(c.seal_pool.len(), 1);
+        let dir = temp_dir("recount");
+        let ctx = ctx_for(c, &dir);
+        let resp = build_template(&ctx, x, vec![]);
+        assert!(
+            resp.get("err").is_none(),
+            "a bad pooled seal must never fail the template: {resp}"
+        );
+        assert_eq!(
+            resp["template"]["seals_echo"].as_array().expect("echo").len(),
+            0,
+            "the overclaim does not ride"
+        );
+        assert_eq!(lock_ok(&ctx.chain).seal_pool.len(), 0, "dropped");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn template_build_sweeps_a_window_expired_pool_entry() {
+        let (x_sk, x_pk) = tnet_core::keys::keypair_from_seed(&[0xBE; 32]);
+        let x = tnet_core::v03::addr_bytes_of_pk(&x_pk);
+        let (mut c, mut hashes) = miner_chain(70, &x_sk, &x_pk, &x);
+        // admissible at tip=70 (7+64 = 71 = the earliest release height)
+        let seal = seal_over(&x_sk, &x_pk, &x, &hashes, 7, 7);
+        let face = encode_seal_v03(&seal).expect("encode");
+        expect_fresh(seal_admit_locked(&mut c, &face));
+        // one more block lands before the template is requested: h=72 can
+        // no longer release an entry at 7 (72-7=65 > 64) — the build-time
+        // sweep must retire it
+        mine_blocks(&mut c, &mut hashes, &x, 71);
+        let dir = temp_dir("sweep");
+        let ctx = ctx_for(c, &dir);
+        let resp = build_template(&ctx, x, vec![]);
+        assert!(resp.get("err").is_none(), "{resp}");
+        assert_eq!(
+            resp["template"]["seals_echo"].as_array().expect("echo").len(),
+            0,
+            "the expired seal does not ride"
+        );
+        assert_eq!(lock_ok(&ctx.chain).seal_pool.len(), 0, "swept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seal_verb_ack_shape_idempotence_and_pooling() {
+        let (sk, pk) = tnet_core::keys::keypair_from_seed(&[0xBF; 32]);
+        let miner = tnet_core::v03::addr_bytes_of_pk(&pk);
+        let (c, hashes) = miner_chain(16, &sk, &pk, &miner);
+        let dir = temp_dir("verb");
+        let ctx = ctx_for(c, &dir);
+        let ip = Some("127.0.0.1".parse().expect("ip"));
+        // missing face
+        let r = handle_seal(&ctx, &serde_json::json!({"seal": {}}), ip);
+        assert_eq!(r["sealr"]["ok"].as_bool(), Some(false));
+        assert!(r["sealr"]["err"].as_str().unwrap_or("").contains("missing face"));
+        assert_eq!(r["sealr"]["id"].as_str(), Some(""));
+        // bad hex
+        let r = handle_seal(&ctx, &serde_json::json!({"seal": {"face": "zz"}}), ip);
+        assert_eq!(r["sealr"]["ok"].as_bool(), Some(false));
+        assert!(r["sealr"]["err"].as_str().unwrap_or("").contains("bad face hex"));
+        // undecodable bytes
+        let r = handle_seal(&ctx, &serde_json::json!({"seal": {"face": hexs(&vec![0xff_u8; 32])}}), ip);
+        assert_eq!(r["sealr"]["ok"].as_bool(), Some(false));
+        assert!(r["sealr"]["err"].as_str().unwrap_or("").contains("bad seal face"));
+        // the honest face pools with the exact ack contract
+        let seal = seal_over(&sk, &pk, &miner, &hashes, 1, 16);
+        let face = encode_seal_v03(&seal).expect("encode");
+        let id_hex = hexs(&seal_id_v03(&seal).expect("id"));
+        let req = serde_json::json!({"seal": {"face": hexs(&face)}});
+        let r = handle_seal(&ctx, &req, ip);
+        assert_eq!(r["sealr"]["ok"].as_bool(), Some(true), "{r}");
+        assert_eq!(r["sealr"]["id"].as_str(), Some(id_hex.as_str()));
+        assert_eq!(r["sealr"]["err"], serde_json::Value::Null);
+        assert_eq!(lock_ok(&ctx.chain).seal_pool.len(), 1);
+        // the duplicate answers ok:true with the SAME id — idempotent
+        let r2 = handle_seal(&ctx, &req, ip);
+        assert_eq!(r2["sealr"]["ok"].as_bool(), Some(true), "{r2}");
+        assert_eq!(r2["sealr"]["id"].as_str(), Some(id_hex.as_str()));
+        assert_eq!(lock_ok(&ctx.chain).seal_pool.len(), 1, "no second entry");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
