@@ -292,7 +292,9 @@ pub struct StateV03 {
     /// clock for the miss ladder, incremented exactly once per fired
     /// trigger at the single write point. Never reset by any window,
     /// height, or regime change — a committed leaf that joins the root
-    /// fold beside the four status maps above.
+    /// fold beside the four status maps above (from the draw pin on;
+    /// below the pin the migration gate keeps the fifth leaf out of the
+    /// fold, observer ruling 2026-12-20).
     pub trigger_count: BTreeMap<[u8; 33], u64>,
     /// The replay-ratcheted admission floor MIN_LOCK(h) (doc 61 face 1 +
     /// §8.2#2, the G1 ruling: consensus/replay/audit consume
@@ -307,8 +309,10 @@ pub struct StateV03 {
     /// state root (the §8.2#2 genesis recursion re-derives it on every
     /// replay, the same root-exclusion discipline as the
     /// pending-verifier-pay bootstrap face; the two carry faces remain
-    /// fold-excluded — the trigger_count leaf beside them IS committed,
-    /// the A-case fifth leaf by owner decision 2026-12-20).
+    /// fold-excluded — the trigger_count leaf beside them IS committed
+    /// (from the draw pin on; below it the migration gate keeps the
+    /// fifth leaf out of the fold), the A-case fifth leaf by owner
+    /// decision 2026-12-20).
     pub min_lock_carry: crate::v03::MinLockCarry,
     /// The PREVIOUS block's drawn verifier roster — the rolling carry the
     /// expanded-adjudication driver reads at block h (doc 61 face 6 +
@@ -323,7 +327,7 @@ pub struct StateV03 {
     /// each block's own body and re-derives on replay; the two carry
     /// faces remain fold-excluded — only the trigger_count leaf joined
     /// the committed set, the A-case fifth leaf by owner decision
-    /// 2026-12-20).
+    /// 2026-12-20, gated on the draw pin like the mechanism itself).
     pub drawn_carry: std::collections::BTreeSet<[u8; 33]>,
 }
 
@@ -448,18 +452,63 @@ fn state_leaf32(comp: StateLeafComp, key: &[u8], value32: &[u8; 32]) -> [u8; 32]
 /// survives as [`state_root_v03_legacy`] for the auditor's pre-activation
 /// chains only. A zero balance is not a holding: an account that spent its
 /// last atom stops being a leaf (it can re-enter by holding again).
+///
+/// Migration gate (observer ruling on the v0.4.0 swap-window stop line,
+/// 2026-12-20): the A-case fifth leaf (TriggerCount component scalar +
+/// per-address leaves) folds ONLY at heights >= [`crate::v03::VERIFY_DRAW_HEIGHT`].
+/// With the shipped pins `None` EVERY height takes the old-canonical path, so
+/// this face is byte-identical to the pre-A-case derivation and the existing
+/// ledger boots unchanged; at activation the same single pin that arms the
+/// draw mechanism starts the fifth-leaf root world — one coordinated moment,
+/// no second flip. Callers that know the block height MUST use
+/// [`state_root_v03_at`]; this heightless form delegates with the
+/// shipped-constant semantics evaluated at u64::MAX (the tip posture: old-
+/// canonical while the pin is `None`, armed once it ships), which keeps
+/// zero-height-aware callers correct without a second gate.
 pub fn state_root_v03(st: &StateV03) -> [u8; 32] {
-    merkle_root(&collect_state_leaves(st, false))
+    state_root_v03_from(
+        st,
+        crate::v03::VERIFY_DRAW_HEIGHT,
+        u64::MAX,
+    )
+}
+
+/// The HEIGHT-AWARE canonical root — the one gate every height-aware
+/// consumer routes through (the transition per-block root, the checkpoint
+/// faces, the replay/boot face, the auditor mirror). The TriggerCount
+/// component scalar + per-address leaves fold only when
+/// [`crate::v03::verify_draw_active_from`](`crate::v03::VERIFY_DRAW_HEIGHT`, `height`)
+/// holds; below the pin the derivation is the old-canonical one, byte-identical
+/// to the pre-A-case chain.
+pub fn state_root_v03_at(st: &StateV03, height: u64) -> [u8; 32] {
+    state_root_v03_from(st, crate::v03::VERIFY_DRAW_HEIGHT, height)
+}
+
+/// The pin-injectable core of the canonical root (the `_from` seam
+/// convention): `activation` overrides the shipped [`crate::v03::VERIFY_DRAW_HEIGHT`]
+/// so the armed fold is unit-testable before launch day while the shipped
+/// build stays closed. Production faces never call this directly — they go
+/// through [`state_root_v03_at`].
+pub fn state_root_v03_from(st: &StateV03, activation: Option<u64>, height: u64) -> [u8; 32] {
+    merkle_root(&collect_state_leaves(
+        st,
+        false,
+        crate::v03::verify_draw_active_from(activation, height),
+    ))
 }
 
 /// The legacy pre-live-root face: zero-value BALANCES leaves INCLUDED. Audit-only —
 /// vidi-verify uses it to re-audit pre-activation chains whose checkpoint
 /// headers pin this legacy derivation. Never change its inputs.
 pub fn state_root_v03_legacy(st: &StateV03) -> [u8; 32] {
-    merkle_root(&collect_state_leaves(st, true))
+    merkle_root(&collect_state_leaves(st, true, false))
 }
 
-fn collect_state_leaves(st: &StateV03, legacy: bool) -> Vec<[u8; 32]> {
+fn collect_state_leaves(
+    st: &StateV03,
+    legacy: bool,
+    fold_trigger_count: bool,
+) -> Vec<[u8; 32]> {
     let mut leaves: Vec<[u8; 32]> = Vec::new();
     for (addr, bal) in &st.balances {
         // amendment: zero-value balance leaves stay out of the live root
@@ -657,13 +706,17 @@ fn collect_state_leaves(st: &StateV03, legacy: bool) -> Vec<[u8; 32]> {
     // trigger_count: the A-case fifth committed verifier leaf (owner
     // decision 2026-12-20). Canonical face ONLY — the legacy audit root
     // keeps its frozen pre-activation derivation (never change its
-    // inputs). The component folds at every height: the fixed-key scalar
-    // leaf commits the entry count (0 on the empty genesis map — the
-    // empty map is itself committed, so every canonical root binds this
-    // leaf's existence and the pre-pin hexes move by design, the A-case
-    // intent), then one leaf per address carries the lifetime count
-    // exactly like the four verifier maps above.
-    if !legacy {
+    // inputs). Migration gate (observer ruling 2026-12-20): the fold
+    // arms at heights >= VERIFY_DRAW_HEIGHT through the SAME single pin
+    // that arms the draw mechanism — with the shipped pins None every
+    // height takes the old-canonical path, so the existing ledger's
+    // roots (genesis anchor included) never moved; at activation the
+    // fifth-leaf root world starts with the mechanism, one coordinated
+    // moment. The fixed-key scalar leaf commits the entry count (0 on
+    // the empty genesis map — the empty map is itself committed), then
+    // one leaf per address carries the lifetime count exactly like the
+    // four verifier maps above.
+    if !legacy && fold_trigger_count {
         leaves.push(state_leaf(
             StateLeafComp::TriggerCount,
             b"trigger_count",
@@ -5136,13 +5189,20 @@ mod tests {
         // change to the leaf formula must trip this pin. (Re-pinned when
         // governance landed: the state tree gained the three GovParams leaves, so the
         // root over this fixed state moved — the SEALED inputs themselves
-        // are unchanged, as the mutation check above still proves. And
-        // re-pinned again for the A-case fifth leaf: the tree gained the
-        // always-present trigger_count component scalar, owner decision
-        // 2026-12-20.)
+        // are unchanged, as the mutation check above still proves. The
+        // migration gate (observer ruling 2026-12-20) restores the PRE-pin
+        // value below — the fifth leaf no longer folds below the draw pin —
+        // and pins the armed row (the A-case fifth leaf, owner decision
+        // 2026-12-20) beside it so both worlds stay frozen.)
         assert_eq!(
             hexs(&root),
-            "8b77278364995792264edd9f3f8d9a334a94f28aa16ecab18d2fc16d3d647f8f"
+            "a59db7f28805895571bda3b11da2d1691a110b882d0ac715c49b7f4a57814f19",
+            "pre-pin: the old-canonical sealed-input freeze"
+        );
+        assert_eq!(
+            hexs(&state_root_v03_from(&st, Some(1_000), 1_000)),
+            "8b77278364995792264edd9f3f8d9a334a94f28aa16ecab18d2fc16d3d647f8f",
+            "armed: the freeze holds with the fifth-leaf scalar in the fold"
         );
     }
 
@@ -5151,16 +5211,24 @@ mod tests {
     /// maps still mint ZERO leaves while empty — and beside them the
     /// A-case fifth committed leaf (trigger_count, owner decision
     /// 2026-12-20) folds its COMPONENT leaf at every height: the
-    /// fixed-key scalar commits the entry count, so even the empty map
-    /// moves the canonical root (the intended pre-pin root change). The
-    /// hex pin below IS that face: it was produced with the four status
-    /// maps and the trigger_count map empty (the only state they hold
-    /// below the dispute pin), and any fold change — order, encoding, a
-    /// new pre-dispute leaf — trips it. Filling each map moves the root,
-    /// and the per-entry leaf count pins the exact one-leaf-per-entry
-    /// encoding (never a packed leaf).
+    /// fixed-key scalar commits the entry count, so at/after the draw pin
+    /// even the empty map moves the canonical root. The hex pins below ARE
+    /// that face in both regimes (the migration gate, observer ruling
+    /// 2026-12-20): the PRE-pin row is the old-canonical derivation (the
+    /// shipped-None world — byte-identical to the pre-A-case capture, the
+    /// value the existing ledger's checkpoints pin), the ARMED row is the
+    /// fifth-leaf world driven through the pin-injectable core. Both were
+    /// produced with the four status maps and the trigger_count map empty
+    /// (the only state they hold below the dispute pin), and any fold
+    /// change — order, encoding, a new pre-dispute leaf — trips them.
+    /// Filling each map moves the root, and the per-entry leaf count pins
+    /// the exact one-leaf-per-entry encoding (never a packed leaf).
     #[test]
     fn dispute_leaves_empty_maps_and_the_fifth_leaf_component_face() {
+        // the injected draw pin for the armed rows (any height works — the
+        // fold arms at every height >= the pin; the dispute semantics ride
+        // their own injected pins elsewhere in this suite)
+        const ARMED_H: u64 = 1_000;
         let a = fixed_addr(0x61);
         let b = fixed_addr(0x62);
         let mut st = StateV03::default();
@@ -5177,17 +5245,28 @@ mod tests {
         );
         st.slashed_vote.insert((a, fake_hash(1)), 123);
         st.pending_verifier_pay.insert(a, 2);
-        // byte-identity face: the legacy fixture root under THIS fold,
-        // frozen. The four empty status maps contribute nothing; the one
-        // extra leaf is the fifth committed component's own scalar (the
-        // A-case marker — the intended pre-pin root change, owner
-        // decision 2026-12-20; cross-checked by the older frozen-root
-        // pins moving by exactly that leaf in the same run).
+        // PRE-pin row (the shipped-None world): the old-canonical derivation,
+        // frozen — the empty trigger_count map mints NOTHING below the pin
+        // (this is the value the live chain's checkpoints carry).
         let legacy = state_root_v03(&st);
         assert_eq!(
             hexs(&legacy),
+            "2e31dadb34b90054edc7c6db3bc6d7e983f7d0109b947661ad9aa697352606c6",
+            "pre-pin: the empty maps mint no fifth-leaf scalar (old-canonical)"
+        );
+        // the gate face: the SAME state at an armed height folds the single
+        // fifth-leaf component scalar (the A-case marker, owner decision
+        // 2026-12-20) — and the height boundary is exact
+        let armed = state_root_v03_from(&st, Some(ARMED_H), ARMED_H);
+        assert_eq!(
+            hexs(&armed),
             "dd06d2c4f9021047cc383051970f020532ee532fa01d1b23eac9affbbd268c51",
-            "the empty maps fold the single fifth-leaf component scalar"
+            "armed: the empty maps fold the single fifth-leaf component scalar"
+        );
+        assert_eq!(
+            hexs(&state_root_v03_from(&st, Some(ARMED_H), ARMED_H - 1)),
+            hexs(&legacy),
+            "the height below the pin stays old-canonical"
         );
         // each filled map moves the root off the legacy face
         let mut probe = st.clone();
@@ -5202,19 +5281,30 @@ mod tests {
         let mut probe = st.clone();
         probe.miss_log.insert(a, vec![990, 992]);
         assert_ne!(state_root_v03(&probe), legacy, "miss log witnessed");
-        // the fifth leaf is COMMITTED (A-case): an entry moves the root
-        // and the count value is load-bearing
+        // the fifth leaf is COMMITTED (A-case) — in the ARMED world: an
+        // entry moves the armed root and the count value is load-bearing;
+        // below the pin the gate keeps the fifth leaf INERT (the same
+        // mutation leaves the pre-pin root byte-identical — the migration
+        // contract the replay of the existing ledger depends on)
         let mut probe = st.clone();
         probe.trigger_count.insert(a, 1);
-        assert_ne!(state_root_v03(&probe), legacy, "trigger count witnessed");
+        assert_eq!(
+            state_root_v03(&probe), legacy,
+            "pre-pin: the fifth leaf is inert (the gate is closed)"
+        );
+        assert_ne!(
+            state_root_v03_from(&probe, Some(ARMED_H), ARMED_H),
+            armed,
+            "armed: trigger count witnessed"
+        );
         let mut p1 = st.clone();
         p1.trigger_count.insert(a, 1);
         let mut p2 = st.clone();
         p2.trigger_count.insert(a, 2);
         assert_ne!(
-            state_root_v03(&p1),
-            state_root_v03(&p2),
-            "the lifetime count value is load-bearing"
+            state_root_v03_from(&p1, Some(ARMED_H), ARMED_H),
+            state_root_v03_from(&p2, Some(ARMED_H), ARMED_H),
+            "armed: the lifetime count value is load-bearing"
         );
         // the value faces are load-bearing: a different suspension end
         // height (or a different missed height) folds to a different root
@@ -5234,29 +5324,30 @@ mod tests {
         assert_eq!(state_root_v03(&mo), state_root_v03(&m1));
         // exact encoding face: legacy leaves + 5 (1 suspension + 1 strike
         // + 1 blacklist + 2 misses, deduped) = the filled leaf vector; one
-        // leaf per entry, never a packed leaf.
-        let base_len = collect_state_leaves(&st, false).len();
+        // leaf per entry, never a packed leaf. (The pre-pin fold — the
+        // fifth leaf mints nothing.)
+        let base_len = collect_state_leaves(&st, false, false).len();
         let mut filled = st.clone();
         filled.suspended_until.insert(a, 1_000);
         filled.strikes.insert(a, 1);
         filled.blacklist.insert(b);
         filled.miss_log.insert(a, vec![990, 992, 990]);
         assert_eq!(
-            collect_state_leaves(&filled, false).len(),
+            collect_state_leaves(&filled, false, false).len(),
             base_len + 5,
             "dedup folds the repeated miss into one leaf; each face is its own leaf"
         );
         assert_ne!(state_root_v03(&filled), legacy);
-        // the fifth leaf's encoding face: one entry leaf per address on
-        // top of the component scalar already counted in base_len, and
-        // the LEGACY audit face keeps its frozen derivation —
-        // trigger_count never enters it (canonical-only fold)
+        // the fifth leaf's encoding face (ARMED fold): one entry leaf per
+        // address on top of the component scalar, and the LEGACY audit
+        // face keeps its frozen derivation — trigger_count never enters
+        // it (canonical-only fold)
         let mut t1 = st.clone();
         t1.trigger_count.insert(a, 7);
         assert_eq!(
-            collect_state_leaves(&t1, false).len(),
-            base_len + 1,
-            "one entry leaf per address on top of the component scalar"
+            collect_state_leaves(&t1, false, true).len(),
+            collect_state_leaves(&st, false, true).len() + 1,
+            "armed: one entry leaf per address on top of the component scalar"
         );
         assert_eq!(
             state_root_v03_legacy(&t1),
@@ -5738,16 +5829,23 @@ mod gov_state_tests {
     /// The DEFAULT state's root is a frozen constant — this is the value
     /// the genesis header commits, so it IS the genesis anchor's feed.
     /// (Re-pinned when governance landed: the tree gained the three GovParams leaves with
-    /// the real launch parameters 1000/1000/0. And re-pinned again for
-    /// the A-case fifth leaf: the tree gained the always-present
-    /// trigger_count component scalar over the empty genesis map, owner
-    /// decision 2026-12-20 — the intended genesis-anchor move.)
+    /// the real launch parameters 1000/1000/0. The migration gate (observer
+    /// ruling 2026-12-20) keeps the PRE-pin value here — genesis is h=0,
+    /// always below the draw pin, so the genesis anchor is pin-invariant —
+    /// and pins the armed default root (the A-case fifth leaf, owner
+    /// decision 2026-12-20) beside it.)
     #[test]
     fn default_state_root_is_pinned() {
         let root = state_root_v03(&StateV03::default());
         assert_eq!(
             hexs(&root),
-            "6bdadf808673d8043e14a587b97fca79717b0ccfd1209b3bf1206372198d9520"
+            "3241af1dbd0649f9f0db525cb57bfb6fb1a46d357398b70ee5d110dc8a28020b",
+            "pre-pin: the genesis anchor's feed is the old-canonical default root"
+        );
+        assert_eq!(
+            hexs(&state_root_v03_from(&StateV03::default(), Some(1_000), 1_000)),
+            "6bdadf808673d8043e14a587b97fca79717b0ccfd1209b3bf1206372198d9520",
+            "armed: the default root moves by the fifth-leaf component scalar"
         );
     }
 }
@@ -11411,7 +11509,7 @@ mod verify_committee_tests {
         assert_eq!(
             state_root_v03(&no_carry),
             state_root_v03(&live),
-            "fold-excluded: the ratcheted carry never moves the root (the carry faces stay leaf-less; trigger_count alone commits)"
+            "fold-excluded: the ratcheted carry never moves the root (the carry faces stay leaf-less; trigger_count alone commits, armed)"
         );
         let mut no_roster = live.clone();
         no_roster.drawn_carry.clear();
@@ -11843,21 +11941,27 @@ mod verifier_dynamics_tests {
     }
 
     /// doc 61 8.2 ruling 7: the four status leaves mint ZERO leaves while
-    /// empty; the A-case fifth leaf (trigger_count, owner decision
-    /// 2026-12-20) contributes its single component scalar even on this
-    /// legacy-shaped fixture — the intended pre-pin root change. The
-    /// literal was re-pinned for that leaf (the pre-A-case capture lived
-    /// at the sprint base); 14 is the fixture's leaf count with the
-    /// component scalar in it.
+    /// empty. Both regime rows pinned (the migration gate, observer ruling
+    /// 2026-12-20): PRE-pin the root is the old-canonical capture (the
+    /// shipped-None world; the fifth leaf mints nothing, 13 leaves), ARMED
+    /// (the draw pin injected through the `_from` core) it moves by the
+    /// A-case fifth leaf's single component scalar (owner decision
+    /// 2026-12-20; 14 leaves with the scalar in it).
     #[test]
     fn legacy_state_root_pins_with_the_fifth_leaf_marker() {
         let st = legacy_fixture();
         assert_eq!(
             hexs(&state_root_v03(&st)),
-            "c5194fb300101df025061d6e12779e1bb38a4a2e37e034c1f2fff8521e2bfeca",
-            "legacy fixture root moves by exactly the fifth-leaf component scalar"
+            "625f11b9e05ae25ced58803a6cc909232a937ed57967799caa83f69a621ef7dc",
+            "pre-pin: the old-canonical legacy-fixture root (13 leaves)"
         );
-        assert_eq!(collect_state_leaves(&st, false).len(), 14);
+        assert_eq!(collect_state_leaves(&st, false, false).len(), 13);
+        assert_eq!(
+            hexs(&state_root_v03_from(&st, Some(1_000), 1_000)),
+            "c5194fb300101df025061d6e12779e1bb38a4a2e37e034c1f2fff8521e2bfeca",
+            "armed: the root moves by exactly the fifth-leaf component scalar"
+        );
+        assert_eq!(collect_state_leaves(&st, false, true).len(), 14);
         // the all-empty posture is separately pinned by
         // default_state_root_is_pinned
         assert_eq!(
@@ -11892,7 +11996,18 @@ mod verifier_dynamics_tests {
 
         let mut st = base.clone();
         st.trigger_count.insert(fx_addr(0xA1), 2);
-        assert_ne!(state_root_v03(&st), root, "trigger_count witnessed");
+        // the migration gate: below the draw pin the fifth leaf is INERT
+        // (the pre-pin root stays byte-identical), armed it is witnessed
+        // like the four status maps
+        assert_eq!(
+            state_root_v03(&st), root,
+            "pre-pin: trigger_count is inert (the gate is closed)"
+        );
+        assert_ne!(
+            state_root_v03_from(&st, Some(1_000), 1_000),
+            state_root_v03_from(&base, Some(1_000), 1_000),
+            "armed: trigger_count witnessed"
+        );
     }
 
     /// shipped pins are None: the ladder is the legacy floor at every
@@ -12564,11 +12679,12 @@ mod verifier_attendance_tests {
     /// emptiness assertions of the same advance green (the four status
     /// leaves plus the fifth committed leaf's count map), at the B4 code
     /// whose legacy path is byte-inert (both B4 insertions gate on the
-    /// drawn roster being Some). The literal moved exactly once since the
-    /// B4 capture: the A-case fifth leaf's always-present component
-    /// scalar joined the canonical fold (owner decision 2026-12-20).
+    /// drawn roster being Some). The migration gate (observer ruling
+    /// 2026-12-20) restores the pre-A-case capture: below the draw pin
+    /// the fifth leaf mints nothing, so the advance's root is the exact
+    /// B4-era value again.
     const LEGACY_ADVANCE_ROOT: &str =
-        "c278d043c01634dd10ab70c8620d3f765f3b9153a6b2f200658fe386012934db";
+        "eef5a87474e3d5f4fcb71d7ddd476e2fedb29925ac2bae440c7c3ba71192f018";
 
     /// Wiring, gating and the pre-pin zero-write regression through the
     /// transition: (a) a draw-regime block records the absent member's
@@ -12657,7 +12773,7 @@ mod verifier_attendance_tests {
         assert!(leg.strikes.is_empty() && leg.blacklist.is_empty());
         assert!(
             leg.trigger_count.is_empty(),
-            "pre-pin: no lifetime count writes (the fifth leaf's component scalar is part of the fold itself)"
+            "pre-pin: no lifetime count writes (and the fifth leaf's scalar is gate-excluded below the pin)"
         );
         assert_eq!(
             hexs(&state_root_v03(&leg)),
@@ -12796,23 +12912,39 @@ mod verifier_redesign_prelude {
         st
     }
 
-    /// ROOT REGRESSION (the A-case face): the fifth committed leaf's
-    /// component scalar exists at every height, so the canonical roots of
-    /// the default state and the populated fixture carry exactly that one
-    /// extra leaf versus their pre-A-case captures (the intended pre-pin
-    /// root change, owner decision 2026-12-20). The four status leaves
+    /// ROOT REGRESSION (the migration-gate face, observer ruling
+    /// 2026-12-20): below the draw pin the canonical roots of the default
+    /// state and the populated fixture are the OLD-canonical captures (the
+    /// existing ledger's checkpoints pin exactly these — the fifth leaf
+    /// mints nothing pre-pin), and the armed rows (draw pin injected
+    /// through the `_from` core) carry the fifth-leaf captures (the A-case
+    /// fifth leaf, owner decision 2026-12-20). The four status leaves
     /// still start structurally empty and the excluded pending map still
     /// excludes.
     #[test]
     fn pre_pin_state_root_pins_the_fifth_leaf_face() {
         const PRISTINE_DEFAULT_ROOT: &str =
-            "6bdadf808673d8043e14a587b97fca79717b0ccfd1209b3bf1206372198d9520";
+            "3241af1dbd0649f9f0db525cb57bfb6fb1a46d357398b70ee5d110dc8a28020b";
         const PRISTINE_LEGACY_ROOT: &str =
+            "6a59528a59a88b719fee444db97052d5f4dcaa3c493c576c11bc57f182c0a48e";
+        const ARMED_DEFAULT_ROOT: &str =
+            "6bdadf808673d8043e14a587b97fca79717b0ccfd1209b3bf1206372198d9520";
+        const ARMED_LEGACY_ROOT: &str =
             "cd7cb31d0049d6ab7bd8c43ea68daa02237765ceae2630d8a651b2beadf1f20a";
         let d = hexs(&state_root_v03(&StateV03::default()));
-        assert_eq!(d, PRISTINE_DEFAULT_ROOT, "default-state root drifted");
+        assert_eq!(d, PRISTINE_DEFAULT_ROOT, "pre-pin default-state root drifted");
         let f = hexs(&state_root_v03(&legacy_root_fixture()));
-        assert_eq!(f, PRISTINE_LEGACY_ROOT, "legacy-fixture root drifted");
+        assert_eq!(f, PRISTINE_LEGACY_ROOT, "pre-pin legacy-fixture root drifted");
+        assert_eq!(
+            hexs(&state_root_v03_from(&StateV03::default(), Some(1_000), 1_000)),
+            ARMED_DEFAULT_ROOT,
+            "armed default root drifted"
+        );
+        assert_eq!(
+            hexs(&state_root_v03_from(&legacy_root_fixture(), Some(1_000), 1_000)),
+            ARMED_LEGACY_ROOT,
+            "armed legacy-fixture root drifted"
+        );
         // the structural face behind the pins: the five new leaves start
         // empty on a default state
         let empty = StateV03::default();
@@ -12822,15 +12954,16 @@ mod verifier_redesign_prelude {
         assert!(empty.miss_log.is_empty());
         assert!(
             empty.trigger_count.is_empty(),
-            "genesis lifetime counts: the empty map (its component scalar is the fold's own face)"
+            "genesis lifetime counts: the empty map (its scalar folds only at/after the draw pin)"
         );
     }
 
     /// Each populated leaf MOVES the root (the component is witnessed),
     /// the fold is deterministic (identical content rebuilds the identical
     /// root), and re-emptying restores the pristine root exactly (the
-    /// four status maps mint zero leaves when empty and the fifth leaf's
-    /// component scalar is already in the pristine pin).
+    /// four status maps mint zero leaves when empty; the fifth leaf's
+    /// scalar rides only the armed fold, so the pre-pin pristine pin is
+    /// the old-canonical capture).
     #[test]
     fn populated_leaves_are_witnessed_and_the_fold_is_deterministic() {
         let pristine = hexs(&state_root_v03(&legacy_root_fixture()));
@@ -12854,7 +12987,28 @@ mod verifier_redesign_prelude {
 
         st.trigger_count.insert(fixed_addr(0xA5), 3);
         let with_count = hexs(&state_root_v03(&st));
-        assert_ne!(with_count, with_miss, "trigger_count witnessed");
+        // the migration gate: below the pin the fifth leaf is inert (the
+        // pre-pin root does not move), armed it is witnessed like the four
+        // status maps
+        assert_eq!(
+            with_count, with_miss,
+            "pre-pin: trigger_count is inert (the gate is closed)"
+        );
+        assert_ne!(
+            hexs(&state_root_v03_from(&st, Some(1_000), 1_000)),
+            hexs(&state_root_v03_from(
+                // the same fixture one mutation earlier: rebuild it by
+                // dropping the trigger entry
+                &{
+                    let mut m = st.clone();
+                    m.trigger_count.clear();
+                    m
+                },
+                Some(1_000),
+                1_000
+            )),
+            "armed: trigger_count witnessed"
+        );
 
         // deterministic rebuild: identical content, identical root
         let mut twin = legacy_root_fixture();

@@ -24,7 +24,7 @@
 
 use std::collections::BTreeSet;
 use tnet_core::keys;
-use tnet_core::state_v03::{state_root_v03, state_root_v03_legacy, StateV03};
+use tnet_core::state_v03::{state_root_v03, state_root_v03_from, state_root_v03_legacy, StateV03};
 use tnet_core::v03::{
     addr_bytes_of_pk, seal_vote_sign, verify_schedule_pins_consistent,
     verify_schedule_pins_consistent_from, VERIFIER_MIN_LOCK, VERIFIER_MIN_LOCK_HEIGHT,
@@ -215,19 +215,27 @@ fn lifetime_count_never_resets_across_intervening_heights() {
     assert_eq!(st.suspended_until[&a.addr], 173 + 128);
 }
 
-/// The fifth leaf folds into the CANONICAL root and the LEGACY face
-/// excludes it: mutating a `trigger_count` entry moves `state_root_v03`
-/// (value-binding, not presence-only), while `state_root_v03_legacy` —
-/// which historical replay faces bind — stays byte-identical under the
-/// same mutation.
+/// The fifth leaf folds into the CANONICAL root from the draw pin on
+/// (the migration gate, observer ruling 2026-12-20) and the LEGACY face
+/// excludes it at every height: below the pin mutating a `trigger_count`
+/// entry leaves `state_root_v03` byte-identical (the gate is closed — the
+/// existing ledger's roots never moved), at/after the injected pin it
+/// moves (value-binding, not presence-only), and `state_root_v03_legacy`
+/// — which historical replay faces bind — stays byte-identical under the
+/// same mutation in both regimes.
 #[test]
 fn trigger_count_leaf_folds_into_canonical_root_and_legacy_excludes_it() {
     // The exact hex `state_root_v03` derives for the pristine empty-map
-    // genesis `StateV03::default()` with P1a's fifth fold entry landed
-    // (the shipped-None pins keep every pre-pin state empty, so this is
-    // the every-height pre-pin canonical root).
+    // genesis `StateV03::default()` in the shipped-None world: the
+    // old-canonical capture (the value the existing ledger and the
+    // genesis anchor pin; identical at every pre-pin height).
     const PRISTINE_GENESIS_ROOT_HEX: &str =
+        "3241af1dbd0649f9f0db525cb57bfb6fb1a46d357398b70ee5d110dc8a28020b";
+    // the armed world's pristine root: the same state with the fifth-leaf
+    // component scalar folded in (the A-case capture)
+    const ARMED_GENESIS_ROOT_HEX: &str =
         "6bdadf808673d8043e14a587b97fca79717b0ccfd1209b3bf1206372198d9520";
+    const PIN: u64 = 1_000;
 
     let mut st = StateV03::default();
     let root_before = state_root_v03(&st);
@@ -237,20 +245,31 @@ fn trigger_count_leaf_folds_into_canonical_root_and_legacy_excludes_it() {
         PRISTINE_GENESIS_ROOT_HEX,
         "genesis empty-map root equals the pristine hex"
     );
+    assert_eq!(
+        to_hex(&state_root_v03_from(&st, Some(PIN), PIN)),
+        ARMED_GENESIS_ROOT_HEX,
+        "armed: the empty map folds the fifth-leaf component scalar"
+    );
 
     // mutate the fifth leaf: one entry, then a different value
     let key = fx_addr(0xAA);
     st.trigger_count.insert(key, 1);
     let root_one = state_root_v03(&st);
-    assert_ne!(
+    assert_eq!(
         root_one, root_before,
-        "the fifth fold entry binds trigger_count into the canonical root"
+        "pre-pin: the gate keeps the fifth leaf inert (the root never moves)"
+    );
+    let armed_one = state_root_v03_from(&st, Some(PIN), PIN);
+    assert_ne!(
+        to_hex(&armed_one),
+        ARMED_GENESIS_ROOT_HEX,
+        "armed: the fifth fold entry binds trigger_count into the canonical root"
     );
     st.trigger_count.insert(key, 7);
     assert_ne!(
-        state_root_v03(&st),
-        root_one,
-        "the fold binds the VALUE, not just the entry's presence"
+        state_root_v03_from(&st, Some(PIN), PIN),
+        armed_one,
+        "armed: the fold binds the VALUE, not just the entry's presence"
     );
 
     // the legacy face excludes the fifth leaf: byte-identical under the

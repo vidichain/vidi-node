@@ -7506,11 +7506,13 @@ mod tests {
         assert_eq!(genesis_anchor().unwrap(), a1, "anchor deterministic");
         // genesis-day freeze: the anchor literal the boot banner announces
         // must never drift — a changed anchor means the genesis state moved.
-        // (Re-pinned for the A-case fifth leaf: the genesis state root
-        // moved by the always-present trigger_count component scalar,
-        // owner decision 2026-12-20 — the intended genesis-anchor move.)
+        // The migration gate (observer ruling 2026-12-20) keeps the
+        // pre-A-case anchor: genesis is h=0, always below the draw pin, so
+        // the fifth-leaf fold never touches the anchor's feed (the A-case
+        // re-pin to 7afa6140 was withdrawn — an anchor move would break the
+        // replay of the existing ledger at record 1).
         assert!(
-            hash_str(&a1).starts_with("7afa61400f8edb82"),
+            hash_str(&a1).starts_with("6eb7f8a6602e234e"),
             "genesis anchor literal drifted: {}",
             hash_str(&a1)
         );

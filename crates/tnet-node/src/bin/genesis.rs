@@ -303,7 +303,7 @@ use tnet_core::fork_choice::{
     chain_work, plan_reorg, plan_rollback, requeue_txs, PlanError, MAX_REORG_DEPTH,
 };
 use tnet_core::gov::gov_active_at;
-use tnet_core::state_v03::{state_root_v03, StateV03};
+use tnet_core::state_v03::{state_root_v03, state_root_v03_at, StateV03};
 use tnet_core::v03::{
     assemble_block, bits_for_height_v03, block_hash_v03, check_header_fee_burned,
     check_vouch_entry_batch_gated, check_vouch_set, claim_digest_of_full,
@@ -1546,8 +1546,8 @@ fn convert_ledger(target: &Path) -> Result<(), String> {
         noff += used;
         record_count += 1;
     }
-    let old_root = tnet_core::state_v03::state_root_v03(&old_chain.state);
-    let new_root = tnet_core::state_v03::state_root_v03(&new_chain.state);
+    let old_root = tnet_core::state_v03::state_root_v03_at(&old_chain.state, old_chain.tip_height());
+    let new_root = tnet_core::state_v03::state_root_v03_at(&new_chain.state, new_chain.tip_height());
     if old_chain.tip_height() != new_chain.tip_height()
         || old_chain.hashes.last() != new_chain.hashes.last()
         || old_root != new_root
@@ -2336,7 +2336,7 @@ fn pruned_boot_build(
                 // can run
                 if h.is_multiple_of(STATE_ROOT_EVERY) {
                     let row = c.rows.last().expect("replay pushed a row");
-                    let recomputed = tnet_core::state_v03::state_root_v03(&c.state);
+                    let recomputed = tnet_core::state_v03::state_root_v03_at(&c.state, h);
                     let ok = match row.header.state_root {
                         Some(sr) => sr == recomputed,
                         None => false,
@@ -2730,7 +2730,7 @@ fn pre_anchor_pin_pairs(checkpoint_height: u64, pins: &[[u8; 32]]) -> Vec<(u64, 
 /// [`pruned_compact_if_due`]) and boot re-verifies whatever is on disk.
 fn pruned_write_marker(c: &Chain, data: &Path, b: &BlockV03) -> Result<(), String> {
     let h = b.header.height;
-    let root = tnet_core::state_v03::state_root_v03(&c.state);
+    let root = tnet_core::state_v03::state_root_v03_at(&c.state, h);
     if b.header.state_root != Some(root) {
         return Err(format!(
             "header state_root at h={h} disagrees with the recomputed state ({} vs {}) — refusing to write a lying marker",
@@ -2949,8 +2949,8 @@ fn pruned_compact_if_due(
     let reproduces = vc.tip_height() == tip
         && hash_start < c.hashes.len()
         && vc.hashes[..] == c.hashes[hash_start..]
-        && tnet_core::state_v03::state_root_v03(&vc.state)
-            == tnet_core::state_v03::state_root_v03(&c.state)
+        && tnet_core::state_v03::state_root_v03_at(&vc.state, tip)
+            == tnet_core::state_v03::state_root_v03_at(&c.state, tip)
         && vc.rows.iter().zip(c.rows[row_start..].iter()).all(|(vr, lr)| {
             vr.hash == lr.hash && vr.head_only == (vr.header.height < cut)
         });
@@ -4419,7 +4419,13 @@ fn state_transition(
     // activation. A lying header is rejected here AND in boot replay.
     check_header_fee_burned(&b.header, &b.body.txs)?;
     if let Some(claimed) = b.header.state_root {
-        let actual = state_root_v03(proj);
+        // the HEIGHT-AWARE gate (observer ruling 2026-12-20): the fifth
+        // leaf folds only at/after the draw pin, so the per-block root —
+        // live acceptance, replay, reorg and template preview all route
+        // through this one face — reproduces the pre-pin chain's roots
+        // byte-identically and switches worlds with the pin, one
+        // coordinated moment
+        let actual = state_root_v03_at(proj, b.header.height);
         if actual != claimed {
             return Err(format!(
                 "state_root mismatch: claimed {} actual {}",
@@ -8511,7 +8517,7 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
         // header's claim binds. The preview votes in the draft satisfy the
         // block-validity quorum gate only (that gate stays on h's OWN
         // carried votes); they touch neither the settlement nor any root.
-        pinned_proj.map(|p| hexs(&state_root_v03(&p)))
+        pinned_proj.map(|p| hexs(&state_root_v03_at(&p, h)))
     } else {
         None
     };
@@ -9574,13 +9580,13 @@ fn catchup_apply(ctx: &GossipCtx, blocks: &[BlockV03]) {
             // The checkpoint-root chain IS the trust anchor: a claimed root
             // that the recomputed state does not reproduce is a hard stop.
             match b.header.state_root {
-                Some(sr) if sr == state_root_v03(&c.state) => {}
+                Some(sr) if sr == state_root_v03_at(&c.state, h) => {}
                 other => {
                     eprintln!(
                         "gossip: catch-up checkpoint root mismatch at h={h} (claimed {:?}, \
                          recomputed {}) — restart reinstalls the marker state (fail-closed)",
                         other.map(|x| hexs(&x)[..16].to_string()),
-                        &hexs(&state_root_v03(&c.state))[..16]
+                        &hexs(&state_root_v03_at(&c.state, h))[..16]
                     );
                     std::process::exit(2);
                 }
@@ -11897,6 +11903,11 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                     "height": c
                                         .snapshot_at
                                         .map_or(c.tip_height(), |h| h.max(c.tip_height())),
+                                    // the SHIPPED-CONSTANT heightless face, deliberately:
+                                    // this echo must agree BITWISE with the leaf mirror
+                                    // stateproof::state_leaves builds the proofs from —
+                                    // the pair upgrades to the armed fold together at
+                                    // the draw pin, never one side alone
                                     "state_root": hexs(&state_root_v03(&c.state)),
                                     "leaf": hexs(&p.leaf),
                                     "index": p.index,
@@ -12071,7 +12082,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                             let resp = Ok(serde_json::json!({"snapshot": {
                                 "ok": true,
                                 "height": h,
-                                "state_root": hexs(&state_root_v03(&st)),
+                                "state_root": hexs(&state_root_v03_at(&st, h)),
                                 "envelope": hexs(&envelope),
                                 "anchor": anchor_js,
                             }}));
@@ -12394,7 +12405,10 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                             } else {
                                 serde_json::Value::Null
                             };
-                            let root = state_root_v03(&st);
+                            // the envelope-committed root, height-aware (the
+                            // migration gate): chunk verification binds the
+                            // same derivation encode_snapshot committed
+                            let root = state_root_v03_at(&st, h);
                             let chunk_size = limits::SNAPSHOT_CHUNK_MAX_BYTES;
                             let (chunks, manifest) =
                                 snapshot::chunk_envelope(&envelope, chunk_size).map_err(|e| {
@@ -13206,6 +13220,11 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                             serde_json::json!({"cone": {"ok": false,
                                                 "err": format!("query: {e}")}})
                                         })?;
+                                    // the SHIPPED-CONSTANT heightless face, deliberately:
+                                    // this echo must agree BITWISE with the leaf mirror
+                                    // prove_cone_batch builds the proofs from — the pair
+                                    // upgrades to the armed fold together at the draw
+                                    // pin, never one side alone
                                     let root = state_root_v03(&st);
                                     let proofs = cone::prove_cone_batch(&st, &queries)
                                         .map_err(|e| {
@@ -13978,6 +13997,11 @@ fn run_selftest() {
         // The state tree gained the three GovParams leaves, so the
         // genesis header's state_root (the default-state root) moved the
         // anchor. Old value: f98598e1cb7c56345ebf65ecd689710f918a58eebe8c18c32eac968f940b4ace
+        // The migration gate (observer ruling 2026-12-20) keeps THIS
+        // literal: genesis is h=0, always below the draw pin, so the
+        // A-case fifth leaf never folds into the anchor's feed — the
+        // anchor is draw-pin-invariant, exactly the value the existing
+        // ledger's record 1 prev names (the stop line this unit fixes).
         "6eb7f8a6602e234e8c6d2ac5aa9d3aea2501dd8014fd9fcd9f1371d28d91ec36",
         "genesis anchor drifted"
     );
@@ -24170,6 +24194,132 @@ mod seal_transport_tests {
         assert_eq!(r2["sealr"]["ok"].as_bool(), Some(true), "{r2}");
         assert_eq!(r2["sealr"]["id"].as_str(), Some(id_hex.as_str()));
         assert_eq!(lock_ok(&ctx.chain).seal_pool.len(), 1, "no second entry");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// REAL-CHAIN REPLAY — the migration acceptance (observer ruling on the
+/// v0.4.0 swap-window stop line, 2026-12-20). The committed fixture is the
+/// first 128 records of the REAL mainnet ledger, a byte-prefix of the 42MB
+/// seed1 capture cut at an exact record boundary (1837 records in the full
+/// capture; the walk reaches EOF clean). Under the A-case unconditional
+/// fifth-leaf fold this replay DIED at record 1: the moved genesis anchor
+/// (6eb7f8a6 -> 7afa6140) failed the boot's `prev` check against the
+/// stored chain. The migration gate keeps the anchor draw-pin-invariant,
+/// so the prefix must replay clean end to end, and every checkpoint
+/// header's own committed root must reproduce through the HEIGHT-AWARE
+/// face at that height — the exact assertions the stop line was about.
+#[cfg(test)]
+mod real_chain_replay_tests {
+    use super::*;
+    use tnet_core::v03::genesis_anchor;
+
+    /// the fixture's identity: 128 records, 1,177,759 bytes, sha256 below
+    const FIXTURE_RECORDS: usize = 128;
+    const FIXTURE_SHA256: &str =
+        "d72e3d8555f3e13c6793d396da92400ac4a994a92dd393508dd478377b3fad75";
+
+    fn fixture_path() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/seed1-ledger-prefix.vldg")
+    }
+
+    #[test]
+    fn real_chain_prefix_replays_clean_through_the_boot_face() {
+        let raw = std::fs::read(fixture_path()).expect("the committed fixture is present");
+        assert_eq!(
+            hexs(&Sha256::digest(&raw)),
+            FIXTURE_SHA256,
+            "fixture bytes drifted (re-cut the prefix from the capture, never hand-edit)"
+        );
+        // pass 1 — the structural walk (record framing only), the boot's
+        // first face: every record decodes, the prefix ends exactly on a
+        // boundary
+        let mut records: Vec<tnet_core::ledger_vldg::LedgerRecord> = Vec::new();
+        let mut off = 0usize;
+        while off < raw.len() {
+            let (rec, used) = tnet_core::ledger_vldg::decode_record(&raw[off..])
+                .expect("every fixture record decodes (a prefix cut at a boundary)");
+            records.push(rec);
+            off += used;
+        }
+        assert_eq!(records.len(), FIXTURE_RECORDS, "128 records in the prefix");
+        assert_eq!(off, raw.len(), "the walk consumes the file exactly");
+
+        // the stop line, named: record 1's prev IS the genesis anchor —
+        // the check the moved anchor failed and the gate restores
+        let first = tnet_core::ledger_vldg::decode_record_block(&records[0])
+            .expect("record 1 decodes");
+        assert_eq!(
+            first.header.prev,
+            genesis_anchor().expect("genesis anchor derives"),
+            "record 1 prev == the genesis anchor (the migration contract)"
+        );
+
+        // pass 2 — the boot replay (replay_row, the exact body load_chain
+        // drives), with the HEIGHT-AWARE checkpoint gate riding every 50th
+        // height against the REAL header-committed roots
+        let mut c = fresh_replay_chain();
+        let mut offset = 0u64;
+        for (k, rec) in records.iter().enumerate() {
+            let block = tnet_core::ledger_vldg::decode_record_block(rec)
+                .unwrap_or_else(|e| panic!("record {} decode: {e}", k + 1));
+            let hash = block_hash_v03(&block)
+                .unwrap_or_else(|e| panic!("record {} hash: {e}", k + 1));
+            assert_eq!(
+                block.header.height,
+                (k + 1) as u64,
+                "records map h=1..=128 contiguously (a genesis-anchored archive prefix)"
+            );
+            let h = block.header.height;
+            // the binding audit, asserted directly: the cargo test env runs
+            // the escape hatch report-only (the workspace config scopes it
+            // to test processes), so the load-bearing check is that the
+            // REAL ledger audits CLEAN row by row — zero violations, not
+            // merely tolerated ones
+            let reasons = audit_unit_bindings_report(&block, hash);
+            assert!(
+                reasons.is_empty(),
+                "record {k} (h={h}) binding audit violations: {reasons:?}"
+            );
+            replay_row(&mut c, block.clone(), hash, rec.gpu, offset, &rec.face)
+                .unwrap_or_else(|e| panic!("record {} (h={h}) failed to replay: {e}", k + 1));
+            if h % STATE_ROOT_EVERY == 0 {
+                let claimed = block
+                    .header
+                    .state_root
+                    .unwrap_or_else(|| panic!("checkpoint h={h} header carries its root"));
+                assert_eq!(
+                    claimed,
+                    state_root_v03_at(&c.state, h),
+                    "checkpoint root at h={h} reproduces through the height-aware gate"
+                );
+            }
+            offset += (78 + rec.face.len()) as u64;
+        }
+        assert_eq!(c.tip_height(), FIXTURE_RECORDS as u64, "replay reached the end clean");
+        assert_eq!(
+            c.hashes.len(),
+            FIXTURE_RECORDS as usize,
+            "one hash per replayed record (the anchor rides c.anchor())"
+        );
+        assert_eq!(offset as usize, raw.len(), "offsets walked the file exactly");
+
+        // the binary's own boot orchestration over a data dir holding the
+        // fixture (archive mode): same tip, same last hash — boot just works
+        let dir = std::env::temp_dir().join(format!(
+            "rcr-boot-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp data dir");
+        std::fs::copy(fixture_path(), ledger_path(&dir)).expect("fixture copy");
+        let booted = load_chain(&dir, Mode::Archive);
+        assert_eq!(booted.tip_height(), FIXTURE_RECORDS as u64, "boot reached the end clean");
+        assert_eq!(booted.hashes.last(), c.hashes.last(), "boot reproduces the same spine");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

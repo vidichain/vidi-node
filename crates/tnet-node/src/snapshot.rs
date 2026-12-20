@@ -45,7 +45,9 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tnet_core::state_v03::{state_root_v03, DutyBlock, StateV03};
+use tnet_core::state_v03::{state_root_v03_at, DutyBlock, StateV03};
+#[cfg(test)]
+use tnet_core::state_v03::state_root_v03;
 use tnet_core::v03::{
     SealedRange, VouchClaimRecordV03, STATE_ROOT_EVERY, VOUCH_BATCH_K,
 };
@@ -686,14 +688,17 @@ pub fn encode_snapshot(
             "height {height} is not a checkpoint (want > 0, % {STATE_ROOT_EVERY} == 0)"
         ));
     }
-    let root = state_root_v03(st);
+    // the HEIGHT-AWARE gate (observer ruling 2026-12-20): the envelope
+    // commits the root the checkpoint header binds, so it derives through
+    // the same face the acceptance/replay chain validates the header with
+    let root = state_root_v03_at(st, height);
     let payload = canonical_payload(st, height, claim_table, pre_anchor_hashes)?;
     Ok(assemble_envelope(height, root, &payload))
 }
 
 /// Decode + verify an envelope. Checks, in order: shape, magic, checksum,
 /// height rule, strict payload parse, canonical re-encode equality,
-/// `state_root_v03(state) == root`, and — when supplied — `root ==
+/// `state_root_v03_at(state, height) == root`, and — when supplied — `root ==
 /// expected_root` (the replica pins this to the checkpoint header value).
 pub fn decode_snapshot(
     bytes: &[u8],
@@ -743,7 +748,9 @@ pub fn decode_snapshot(
     let pre_anchor_hashes =
         pre_anchor_hashes_of_wire(wire.pre_anchor_hashes.clone(), height)?;
     let state = wire_to_state(wire)?;
-    let actual = state_root_v03(&state);
+    // the HEIGHT-AWARE gate (observer ruling 2026-12-20): verify against
+    // the envelope's OWN height — the same face encode_snapshot committed
+    let actual = state_root_v03_at(&state, height);
     if actual != root {
         return Err(format!(
             "state root mismatch: envelope says {}, state hashes to {}",
