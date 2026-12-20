@@ -4,6 +4,19 @@ Notable milestones of the vidi node lineage. Releases carry full
 notes on the releases page; this file records the line's activation
 history and durable behavior changes in one place.
 
+## 2026-12-20 — v0.4.2: the activation pins revert
+
+- Reverts the h2150 activation pin: the activation stalled the chain
+  on 2026-12-20 (the committee draw seated addresses with no
+  verification history and the block took 0/4 committee votes). The
+  activation pins and the gossip version step are removed pending the
+  verifier-draw redesign.
+- Nodes that never crossed h2150 under v0.4.1 upgrade cleanly to
+  v0.4.2: the gossip version returns to the pre-pin value. No wire or
+  ledger format change versus the pre-pin line; fresh nodes may also
+  run v0.3.1. Crate manifests move to 0.4.2 so the binary reports the
+  release version at startup.
+
 ## 2026-12-20 — v0.4.1: activation pin for h2150
 
 - Arms the verifier redesign (minimum-lock ladder, drawn committee,
