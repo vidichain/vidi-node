@@ -29,7 +29,45 @@ use crate::Block;
 /// Fired to 2 with the batch-vouch activation (height 300, 2026-12-18):
 /// pre-fire peers handshaked at 1, so a vintage mismatch now fails loud at
 /// hello instead of silently diverging past the semantic fork.
-pub const PROTOCOL_VERSION: u8 = 2;
+pub const PROTOCOL_VERSION_PRE_DRAW: u8 = 2;
+/// The shipped gossip version: the pre-draw face tonight. From
+/// [`crate::v03::VERIFY_DRAW_HEIGHT`] on it steps to
+/// [`PROTOCOL_VERSION_DRAW`] — the 96 KiB seal segment and the 9-vote cap
+/// are consensus-visible, so a pre-draw peer must fail loud at hello, not
+/// silently mis-decode a 9-vote body (spec 61 §8.1#2 plan a).
+pub const PROTOCOL_VERSION: u8 = PROTOCOL_VERSION_PRE_DRAW;
+/// The gossip version the draw pin steps to (h300 precedent, commit
+/// 691ea80c: the constant steps in the SAME commit that arms the height
+/// pin — no old/new coexistence window, a vintage mismatch fails loud at
+/// hello and on the first frame).
+pub const PROTOCOL_VERSION_DRAW: u8 = 3;
+/// Height-stepping seam of the gossip version: [`PROTOCOL_VERSION`] below
+/// [`crate::v03::VERIFY_DRAW_HEIGHT`], [`PROTOCOL_VERSION_DRAW`] at/after
+/// it — separately addressable so the `Some(a)` semantics are
+/// unit-testable without touching the shipped constant (same convention
+/// as `verify_committee_active_from`). The shipped wire face stays the
+/// constant above: hello advertises it and every frame stamps it, so the
+/// fire commit flips the constant exactly the way 691ea80c did.
+pub fn protocol_version_from(activation: Option<u64>, height: u64) -> u8 {
+    if crate::v03::verify_draw_active_from(activation, height) {
+        PROTOCOL_VERSION_DRAW
+    } else {
+        PROTOCOL_VERSION
+    }
+}
+/// Fail-closed coupling: the shipped constant and the shipped draw pin
+/// can never drift apart — arming the pin without stepping the version,
+/// or stepping it while the pin is still dormant, refuses to compile.
+const fn gossip_version_steps_with_the_draw_pin() -> bool {
+    match crate::v03::VERIFY_DRAW_HEIGHT {
+        None => PROTOCOL_VERSION == PROTOCOL_VERSION_PRE_DRAW,
+        Some(_) => PROTOCOL_VERSION == PROTOCOL_VERSION_DRAW,
+    }
+}
+const _: () = assert!(
+    gossip_version_steps_with_the_draw_pin(),
+    "gossip version and VERIFY_DRAW_HEIGHT must move in one commit (h300 precedent)"
+);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BinError(pub String);
@@ -651,5 +689,34 @@ mod tests {
             hello_decode(payload).unwrap(),
             (1, PROTOCOL_VERSION, ROLE_FOLLOWER)
         );
+    }
+
+    #[test]
+    fn protocol_version_steps_only_at_the_draw_pin() {
+        // shipped faces agree while the draw pin is dormant: the wire is
+        // byte-identical to the pre-draw world at every height
+        assert_eq!(PROTOCOL_VERSION, PROTOCOL_VERSION_PRE_DRAW);
+        assert_eq!(crate::v03::VERIFY_DRAW_HEIGHT, None);
+        assert_eq!(protocol_version_from(None, 0), PROTOCOL_VERSION);
+        assert_eq!(
+            protocol_version_from(None, u64::MAX),
+            PROTOCOL_VERSION_PRE_DRAW
+        );
+        // Some(a) semantics mirror verify_draw_active_from: inclusive at
+        // the pin, the old face strictly below it
+        assert_eq!(
+            protocol_version_from(Some(800), 799),
+            PROTOCOL_VERSION_PRE_DRAW
+        );
+        assert_eq!(protocol_version_from(Some(800), 800), PROTOCOL_VERSION_DRAW);
+        // the stepping face agrees with the v03 draw gate for every input
+        for h in [0u64, 799, 800, u64::MAX] {
+            assert_eq!(
+                protocol_version_from(Some(800), h) == PROTOCOL_VERSION_DRAW,
+                crate::v03::verify_draw_active_from(Some(800), h)
+            );
+        }
+        // the step target is the next vintage, never a reuse
+        assert_eq!(PROTOCOL_VERSION_DRAW, 3);
     }
 }

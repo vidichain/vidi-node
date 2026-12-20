@@ -42,7 +42,7 @@ use crate::v03::{
     TX_KIND_SEND, TX_KIND_UNLOCK,
 };
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn sha(b: &[u8]) -> [u8; 32] {
     Sha256::digest(b).into()
@@ -119,6 +119,37 @@ pub enum StateLeafComp {
     /// is bit-identical (zero new leaves); at/after the pin it is bounded
     /// by one block's distinct valid signers and REPLACED every block.
     PendingVerifierPay = 20,
+    /// addr -> suspension end height (doc 61 face 5 miss ladder): one leaf
+    /// per suspended address, value = the end height; an entry at or below
+    /// the judging height has served out. Written only at/after the
+    /// dispute pin, so every pre-pin state_root is bit-identical (zero
+    /// new leaves).
+    SuspendedUntil = 21,
+    /// addr -> adjudication strikes (doc 61 §8.1#4): one leaf per struck
+    /// address, value = the strike count. Written only at/after the
+    /// dispute pin — zero leaves below it.
+    Strikes = 22,
+    /// one leaf per adjudicated-off address (doc 61 §8.2#5: registry
+    /// removal, not a funds freeze), value = 1 (presence). Written only
+    /// at/after the dispute pin — zero leaves below it.
+    Blacklist = 23,
+    /// one leaf per missed-duty height (doc 61 face 5 attendance log,
+    /// windowed): key = addr || height LE8, value = 1 (presence) — one
+    /// leaf per entry keeps each miss independently auditable (the
+    /// duty-log convention), never a packed leaf. Written only at/after
+    /// the dispute pin — zero leaves below it.
+    MissLog = 24,
+    /// The A-case fifth committed verifier leaf (owner decision
+    /// 2026-12-20): the LIFETIME suspension-trigger count, addr -> the
+    /// number of miss-ladder triggers the address has ever fired. The
+    /// component itself folds at every height — a fixed-key scalar leaf
+    /// commits the entry count (0 on the empty genesis map, so every
+    /// canonical root binds this leaf's existence from genesis; the
+    /// intended pre-pin root change), then one leaf per address carries
+    /// the count exactly like the four verifier maps above. Canonical
+    /// face only: the legacy audit root keeps its frozen pre-activation
+    /// derivation. Never reset by any window, height, or regime change.
+    TriggerCount = 25,
 }
 
 /// One live HTLC. Keyed by H in `StateV03.htlc`; H is
@@ -218,14 +249,82 @@ pub struct StateV03 {
     /// refused before it), so every pre-pin state_root is bit-identical
     /// (zero new leaves), same convention as `duty_log`.
     pub slashed_vote: BTreeMap<([u8; 33], [u8; 32]), u64>,
-    /// Pending verifier-pay work (settle-at-h+1): written by block h's
+    /// Pending verifier-pay weights (settle-at-h+1): written by block h's
     /// transition from h's own carried votes (valid ok=true, deduped by
     /// work identity, capped at one per signer, lock floor judged at h) and
-    /// PAID by block h+1's settlement against h+1's budget. Empty below the
+    /// PAID by block h+1's settlement against h+1's budget. The value is
+    /// the PAY WEIGHT of the signer: the shipped legacy face records 1 per
+    /// distinct valid signer (work_i in {0,1}); past the draw pin it
+    /// records weight_i = w_i * signed_i with w_i =
+    /// [`crate::v03::verify_payout_weight`] read at the pending-build
+    /// locked-table read (doc 61 face 4 + 8.2 ruling 6). Empty below the
     /// verify pin — every pre-pin state_root is bit-identical (zero new
     /// leaves); at/after the pin the map is bounded by one block's distinct
     /// valid signers and replaced every block, never carried across two.
     pub pending_verifier_pay: BTreeMap<[u8; 33], u64>,
+    /// Phase-3 dispute leaves (doc 61 §8.2#7), structurally present from
+    /// tonight, WRITTEN only at/after the dispute pin — empty below it, so
+    /// every pre-pin state_root is bit-identical (zero new leaves; the
+    /// leaves join the root fold only when the dispute face ships, same
+    /// convention as `duty_log`). The admission-side consumer
+    /// ([`crate::v03::eligible_count_at_lock`]) reads them only at/after
+    /// the pin, so the empty maps below the pin are observationally inert.
+    /// addr -> suspension end height: while `suspended_until[addr] > h` the
+    /// address is serving a miss-ladder suspension and sits out of the
+    /// eligible set; an entry at or below `h` has served out.
+    pub suspended_until: BTreeMap<[u8; 33], u64>,
+    /// addr -> adjudication strikes (doc 61 §8.1#4: first wrong verdict
+    /// costs 50% bps + one strike; a second one takes the full position and
+    /// the address enters [`StateV03::blacklist`]).
+    pub strikes: BTreeMap<[u8; 33], u8>,
+    /// Adjudicated-off addresses (doc 61 §8.2#5: the semantic is
+    /// verifier-registry removal, NOT a funds freeze — the address keeps
+    /// ordinary wallet rights and is refused only at the eligible-set and
+    /// draw entries).
+    pub blacklist: BTreeSet<[u8; 33]>,
+    /// addr -> missed-duty heights (doc 61 face 5 attendance log). Only the
+    /// trailing window is kept — entries older than
+    /// [`crate::v03::STAKE_GATE_WINDOW_W`] are pruned after each
+    /// settlement, so the memory face stays bounded.
+    pub miss_log: BTreeMap<[u8; 33], Vec<u64>>,
+    /// addr -> the LIFETIME suspension-trigger count (the A-case fifth
+    /// committed state leaf, owner decision 2026-12-20): the escalation
+    /// clock for the miss ladder, incremented exactly once per fired
+    /// trigger at the single write point. Never reset by any window,
+    /// height, or regime change — a committed leaf that joins the root
+    /// fold beside the four status maps above.
+    pub trigger_count: BTreeMap<[u8; 33], u64>,
+    /// The replay-ratcheted admission floor MIN_LOCK(h) (doc 61 face 1 +
+    /// §8.2#2, the G1 ruling: consensus/replay/audit consume
+    /// [`crate::v03::MinLockCarry`] only — the reference walks are
+    /// test-only). Stepped as the block transition's FIRST statement
+    /// against the parent snapshot; every admission-floor consumer (draw
+    /// plan, fallback verdict, roster floor/count, lock-age gate,
+    /// expanded-adjudication draw) takes this value. Starts at the static
+    /// [`crate::v03::VERIFIER_MIN_LOCK`] (the pre-pin face) and stays
+    /// pinned there while the ladder is dormant, so every pre-pin state is
+    /// bit-identical. The carry is deliberately fold-EXCLUDED from the
+    /// state root (the §8.2#2 genesis recursion re-derives it on every
+    /// replay, the same root-exclusion discipline as the
+    /// pending-verifier-pay bootstrap face; the two carry faces remain
+    /// fold-excluded — the trigger_count leaf beside them IS committed,
+    /// the A-case fifth leaf by owner decision 2026-12-20).
+    pub min_lock_carry: crate::v03::MinLockCarry,
+    /// The PREVIOUS block's drawn verifier roster — the rolling carry the
+    /// expanded-adjudication driver reads at block h (doc 61 face 6 +
+    /// 8.1#6: the disputed block h-1's roster is the fail-closed input
+    /// side of the dispute detection; the raw votes re-ride h's body, but
+    /// the roster must come from chain state, never from the body it
+    /// authenticates). Wholesale-replaced at the tail of every transition
+    /// with the block's own draw (empty on a legacy or fallback-governed
+    /// block), so the map stays bounded by one roster (N <= 9) and every
+    /// pre-draw-pin state is bit-identical. Like the carry it is
+    /// fold-EXCLUDED from the state root (§8.2#7: the roster re-rides
+    /// each block's own body and re-derives on replay; the two carry
+    /// faces remain fold-excluded — only the trigger_count leaf joined
+    /// the committed set, the A-case fifth leaf by owner decision
+    /// 2026-12-20).
+    pub drawn_carry: std::collections::BTreeSet<[u8; 33]>,
 }
 
 /// One block's duty face for the stake gate.
@@ -514,6 +613,66 @@ fn collect_state_leaves(st: &StateV03, legacy: bool) -> Vec<[u8; 32]> {
         k.extend_from_slice(pow);
         leaves.push(state_leaf(StateLeafComp::SlashedVote, &k, *amount));
     }
+    // verifier redesign (doc 61) phase-3 leaves: appended AFTER SlashedVote
+    // under the same strict-prefix convention. All four maps are
+    // structurally empty until the phase pins arm their writers, so each
+    // empty leaf mints ZERO leaves — every pre-pin state_root fixture stays
+    // bit-identical (pinned by test). (Unlike the excluded pending map
+    // below, these faces are settled chain state, not a preview-ambiguous
+    // derivative — they fold. The template-time root prediction at the
+    // dispute pin stays the writer side's obligation: the miss/suspension
+    // writers run inside the settlement, so a template preview must replay
+    // the same settled outcome from its own body before sealing the
+    // header.)
+    // suspended_until: one leaf per addr, value = the banned-until height
+    // (an expired entry with value <= h still commits its raw fact).
+    for (addr, until) in &st.suspended_until {
+        leaves.push(state_leaf(StateLeafComp::SuspendedUntil, addr, *until));
+    }
+    // strikes: one leaf per addr, value = the strike count (u8 as u64).
+    for (addr, s) in &st.strikes {
+        leaves.push(state_leaf(StateLeafComp::Strikes, addr, *s as u64));
+    }
+    // blacklist: one presence leaf per addr, value = the constant marker 1
+    // (the key IS the fact; a zero-value-style exclusion like the balances
+    // amendment would erase the conviction, so the marker is explicit).
+    for addr in &st.blacklist {
+        leaves.push(state_leaf(StateLeafComp::Blacklist, addr, 1));
+    }
+    // miss_log: one leaf per (addr, miss height) pair — key = addr || height
+    // LE8, value = the constant marker 1. The Vec is committed in a sorted,
+    // deduplicated copy so the fold stays deterministic even against a
+    // caller-appended unsorted window (the prune helper keeps the stored
+    // order canonical; the fold does not trust it).
+    for (addr, misses) in &st.miss_log {
+        let mut hs = misses.clone();
+        hs.sort_unstable();
+        hs.dedup();
+        for m in hs {
+            let mut k = addr.to_vec();
+            k.extend_from_slice(&m.to_le_bytes());
+            leaves.push(state_leaf(StateLeafComp::MissLog, &k, 1));
+        }
+    }
+    // trigger_count: the A-case fifth committed verifier leaf (owner
+    // decision 2026-12-20). Canonical face ONLY — the legacy audit root
+    // keeps its frozen pre-activation derivation (never change its
+    // inputs). The component folds at every height: the fixed-key scalar
+    // leaf commits the entry count (0 on the empty genesis map — the
+    // empty map is itself committed, so every canonical root binds this
+    // leaf's existence and the pre-pin hexes move by design, the A-case
+    // intent), then one leaf per address carries the lifetime count
+    // exactly like the four verifier maps above.
+    if !legacy {
+        leaves.push(state_leaf(
+            StateLeafComp::TriggerCount,
+            b"trigger_count",
+            st.trigger_count.len() as u64,
+        ));
+        for (addr, c) in &st.trigger_count {
+            leaves.push(state_leaf(StateLeafComp::TriggerCount, addr, *c));
+        }
+    }
     // pending verifier pay: BOOTSTRAP RULING 2026-12-19 — these leaves are
     // REMOVED from the root fold before the first post-pin block exists.
     // The map is derived from h's OWN carried seal votes, so folding it made
@@ -527,9 +686,995 @@ fn collect_state_leaves(st: &StateV03, legacy: bool) -> Vec<[u8; 32]> {
     // segment, committed by the block hash, and the h+1 settlement replays
     // them from the body. The settlement still reads
     // st.pending_verifier_pay — only the ROOT FOLD excludes it.
+
     leaves
 }
 
+// ---------------------------------------------------------------------------
+// VERIFIER REDESIGN CONTRACT HELPERS (doc 61, final v2; phase prelude) — the
+// pure state queries the pins' consumers share. Regime discipline
+// (observer rulings 2026-12-20): pins switch regimes WHOLESALE per block —
+// never mix regimes inside a block; pre-phase-3-pin the eligible count is
+// the pure `locked >= MIN_LOCK` count (the suspension/blacklist leaves are
+// structurally empty and are NOT read); from the phase-3 pin on the count
+// is the full formula. Integer arithmetic only (u128 intermediates, floor
+// division); no floats anywhere.
+// ---------------------------------------------------------------------------
+
+/// The shared eligible-set predicate at an EXPLICIT floor — THE one
+/// filter closure (observer ruling, 2026-12-20: the COUNT and the SET
+/// construction must walk ONE closure — no count/set drift anywhere a
+/// phase-3 consumer counts the eligible set and builds its candidate
+/// table). Consumers: the admission count
+/// ([`crate::v03::eligible_count_at_lock_from`]), the draw-weight table
+/// ([`eligible_table_at_lock_from`]) and the draws built on it.
+/// `full_formula` arms the
+/// phase-3 leaf exclusions: blacklisted addresses always drop, and a
+/// `suspended_until` entry suspends while its value > h (an expired entry
+/// counts again — §8.2#3). Below the regime the leaves are never read:
+/// the answer is the pure threshold predicate byte-identical to the
+/// legacy face.
+/// The status arm of the one eligible predicate (doc 61 §8.2#3/§8.2#7):
+/// an address passes unless it is blacklisted or serving a suspension
+/// (a `suspended_until` entry still in the future at `h` — an entry at or
+/// below `h` has lapsed and the address counts again). This is the exact
+/// point check the draw roster, the draw-entry/vote-admission leaf face and
+/// the auditor's replay mirror consume — one status rule, no second copy.
+pub fn eligible_status_ok_at(
+    addr: &[u8; 33],
+    h: u64,
+    suspended_until: &BTreeMap<[u8; 33], u64>,
+    blacklist: &BTreeSet<[u8; 33]>,
+) -> bool {
+    !blacklist.contains(addr)
+        && match suspended_until.get(addr) {
+            Some(&until) => until <= h, // expired bans count again
+            None => true,
+        }
+}
+
+pub(crate) fn eligible_pred_at_lock<'a>(
+    min_lock: u128,
+    full_formula: bool,
+    h: u64,
+    suspended_until: &'a BTreeMap<[u8; 33], u64>,
+    blacklist: &'a BTreeSet<[u8; 33]>,
+) -> impl Fn(&[u8; 33], u64) -> bool + 'a {
+    move |addr: &[u8; 33], amt: u64| {
+        (amt as u128) >= min_lock
+            && (!full_formula || eligible_status_ok_at(addr, h, suspended_until, blacklist))
+    }
+}
+
+/// The eligible-set COUNT over EXPLICIT leaf maps — the map-taking core the
+/// state-based count ([`crate::v03::eligible_count_at_lock_from`]) and the
+/// auditor's replay (its own leaf books) both consume, so node and auditor
+/// count through ONE closure. `dispute_pin` arms the phase-3 leaf
+/// exclusions wholesale per height (below it the maps are never read: the
+/// pure threshold count, byte-identical to the legacy face).
+pub fn eligible_count_at_lock_maps(
+    locked: &BTreeMap<[u8; 33], u64>,
+    min_lock: u128,
+    h: u64,
+    dispute_pin: Option<u64>,
+    suspended_until: &BTreeMap<[u8; 33], u64>,
+    blacklist: &BTreeSet<[u8; 33]>,
+) -> u64 {
+    let full_formula = crate::v03::verify_dispute_active_from(dispute_pin, h);
+    let pred = eligible_pred_at_lock(min_lock, full_formula, h, suspended_until, blacklist);
+    locked.iter().filter(|&(addr, &amt)| pred(addr, amt)).count() as u64
+}
+
+/// The eligible COUNT's set form over the same explicit maps — the
+/// draw-weight table the standing draw and the expanded-adjudication draw
+/// feed [`crate::committee::select_committee`]. The count and the table
+/// cannot drift: both walk the one closure above.
+pub fn eligible_table_at_lock_maps(
+    locked: &BTreeMap<[u8; 33], u64>,
+    min_lock: u128,
+    h: u64,
+    dispute_pin: Option<u64>,
+    suspended_until: &BTreeMap<[u8; 33], u64>,
+    blacklist: &BTreeSet<[u8; 33]>,
+) -> BTreeMap<[u8; 33], u64> {
+    let full_formula = crate::v03::verify_dispute_active_from(dispute_pin, h);
+    let pred = eligible_pred_at_lock(min_lock, full_formula, h, suspended_until, blacklist);
+    locked
+        .iter()
+        .filter(|&(addr, &amt)| pred(addr, amt))
+        .map(|(addr, &amt)| (*addr, amt))
+        .collect()
+}
+
+/// The eligible SET at an EXPLICIT floor — the SAME predicate
+/// ([`eligible_pred_at_lock`]) the shipped admission count
+/// ([`crate::v03::eligible_count_at_lock_from`]) counts with, materialized
+/// as the draw-weight table (address byte order,
+/// locked amounts as weights). This is the candidate table the expanded
+/// adjudication draw (doc 61 face 6 step 2) feeds
+/// [`crate::committee::select_committee`]; the set/count pair cannot
+/// drift because both walk the one closure.
+pub fn eligible_table_at_lock_from(
+    st: &StateV03,
+    min_lock: u128,
+    h: u64,
+    dispute_pin: Option<u64>,
+) -> BTreeMap<[u8; 33], u64> {
+    eligible_table_at_lock_maps(
+        &st.locked,
+        min_lock,
+        h,
+        dispute_pin,
+        &st.suspended_until,
+        &st.blacklist,
+    )
+}
+
+/// The miss-log window prune (doc 61 face 5 + §8.2#7 — the bounded-memory
+/// face): keep per address only the miss heights inside the trailing
+/// [`crate::v03::STAKE_GATE_WINDOW_W`] window (an entry `m` survives iff
+/// `m + W > h`, i.e. the last W heights, `m >= h - (W - 1)`), drop the
+/// emptied vectors. Checked arithmetic throughout (an entry near u64::MAX
+/// cannot wrap into survival); the stored Vec stays sorted ascending.
+/// Pure maintenance: callers run it where they already mutate the log (the
+/// miss writer, the phase-2 unit); the leaves it removes leave the root
+/// exactly when the facts they committed expire from the window.
+pub fn prune_miss_log(st: &mut StateV03, h: u64) {
+    let w = crate::v03::STAKE_GATE_WINDOW_W;
+    st.miss_log.retain(|_, misses| {
+        misses.retain(|&m| match m.checked_add(w) {
+            Some(expiry) => expiry > h, // alive while m + W > h
+            None => false,              // cannot be inside any window: drop
+        });
+        !misses.is_empty()
+    });
+}
+
+// ---------------------------------------------------------------------------
+// EXPANDED ADJUDICATION + GRADED PENALTIES (doc 61 face 6 steps 2-4, §8.1#4,
+// §8.2#4/#5 — unit C1b). Builds on the C1a prelude: the detector names the
+// disputes, this half re-votes them by an expanded committee and executes
+// the graded penalties. Determinism: draw, verdict and penalties are pure
+// functions of (state, votes, heights) — same inputs, same penalties, on
+// every machine, forever. Integer arithmetic only (u128 intermediates,
+// floor bps division via the shared [`crate::gov::apply_bps`], checked
+// ops fail-closed); no floats anywhere. Evidence-gated fail-open (§8.2#4):
+// penalties run ONLY on a Q'-met majority verdict — this module's own
+// entry points construct the guilty list exclusively from verdicts.
+// ---------------------------------------------------------------------------
+
+/// The expanded-adjudication draw (doc 61 face 6 step 2): the disputed block
+/// h's committee expands for h+1 — `N(h+1) = min(N_MAX, 2 x N(h) +
+/// 2 x disputes)` ([`crate::v03::expanded_adjudication_size`]) — drawn by
+/// the standing contract's own implementation
+/// ([`crate::committee::select_committee`], the same
+/// `sha256(COMMITTEE_DOMAIN || prev_hash || height)` seed recipe) over the
+/// h+1 eligible table ([`eligible_table_at_lock_from`], the SAME
+/// predicate the eligible count walks — no count/set drift).
+///
+/// `min_lock` is the floor the candidate table filters at. It is a
+/// CALLER-SUPPLIED carry value, never derived here: the ratchet's
+/// only-up history is replay-derivable (no state leaf, §8.2#2), so the
+/// phase-3 transition threads [`crate::v03::MinLockCarry`] and this draw
+/// consumes its output verbatim.
+///
+/// Wholesale regime face: pre-pin (or below-pin draw height) answers an
+/// EMPTY set — the caller cannot be handed an adjudicator slate the
+/// regime never declared. A zero dispute count also answers empty: the
+/// expansion exists only to re-vote disputed identities, and a
+/// dispute-free block never expands (the standing draw owns it).
+///
+/// `height` is the RIDE height (h+1) — the draw binds h+1's seed and the
+/// adjudicator votes ride h+1's seal segment (§8.1#6; the 9-seat cap
+/// fits the 96KiB segment — the wire budget itself is the phase-2 line's
+/// face, not this unit's).
+pub fn draw_adjudicators_from(
+    st: &StateV03,
+    prev_hash: &[u8; 32],
+    height: u64,
+    standing_size: usize,
+    dispute_count: usize,
+    min_lock: u128,
+    pin: Option<u64>,
+) -> Result<Vec<[u8; 33]>, String> {
+    if !crate::v03::verify_dispute_active_from(pin, height) {
+        return Ok(Vec::new());
+    }
+    if dispute_count == 0 {
+        return Ok(Vec::new());
+    }
+    // The floor is the CALLER-SUPPLIED carry value (the G1 ruling,
+    // discharged): the transition's settlement call site passes the
+    // state-carried [`crate::v03::MinLockCarry`] stepped for this ride
+    // height — no fixed-BASE or composite-walk call may be buried in this
+    // path (the reference walks are test-only).
+    let n_prime = crate::v03::expanded_adjudication_size(standing_size, dispute_count);
+    let table = eligible_table_at_lock_from(st, min_lock, height, pin);
+    // The floor filter already ran through the shared predicate, so the
+    // draw's own min_stake parameter stays 0 — an IDENTICAL draw to
+    // handing select_committee the pre-filtered table (it is
+    // deterministic in its inputs; the eligible weights ride unchanged).
+    crate::committee::select_committee(&table, prev_hash, height, n_prime, 0)
+}
+
+/// The shipped-constant face of [`draw_adjudicators_from`] — reads
+/// [`crate::v03::VERIFY_DISPUTE_HEIGHT`] (None tonight: always empty,
+/// wholesale).
+pub fn draw_adjudicators(
+    st: &StateV03,
+    prev_hash: &[u8; 32],
+    height: u64,
+    standing_size: usize,
+    dispute_count: usize,
+    min_lock: u128,
+) -> Result<Vec<[u8; 33]>, String> {
+    draw_adjudicators_from(
+        st,
+        prev_hash,
+        height,
+        standing_size,
+        dispute_count,
+        min_lock,
+        crate::v03::VERIFY_DISPUTE_HEIGHT,
+    )
+}
+
+/// ONE seizure implementation for the dispute channel (doc 61 face 6 step 4;
+/// the challenge paths' order verbatim): take `amount` atoms of `addr`'s
+/// TOTAL holdings — locked first, balance makes up the rest, unlocking
+/// entries make up the remainder at face value (earliest entries first —
+/// Vec order is append order, so the seizure is deterministic; zeroed
+/// entries leave the state; an emptied stake loses its `locked_since`
+/// record, the challenge-path rule). Returns the seized amount. The base
+/// is checked BEFORE any mutation, so a shortage is a typed refusal with
+/// the state untouched (fail-closed, never a torn partial take). The
+/// caller owns the seized atoms' destination — the dispute channel burns
+/// them (conservation: paid unchanged, burned up exactly by the seizure).
+fn seize_total_holdings(st: &mut StateV03, addr: &[u8; 33], amount: u64) -> Result<u64, String> {
+    if amount == 0 {
+        return Ok(0);
+    }
+    let locked_amt = st.locked.get(addr).copied().unwrap_or(0);
+    let bal_amt = st.balances.get(addr).copied().unwrap_or(0);
+    let unl_amt = st
+        .unlocking
+        .iter()
+        .filter(|(a, _, _)| a == addr)
+        .map(|(_, amt, _)| *amt)
+        .try_fold(0u64, |acc, amt| {
+            acc.checked_add(amt)
+                .ok_or_else(|| "dispute seizure base overflow".to_string())
+        })?;
+    let base = locked_amt
+        .checked_add(bal_amt)
+        .and_then(|t| t.checked_add(unl_amt))
+        .ok_or_else(|| "dispute seizure base overflow".to_string())?;
+    if amount > base {
+        return Err(format!(
+            "dispute seizure {amount} exceeds total holdings {base} (fail-closed)"
+        ));
+    }
+    let from_locked = locked_amt.min(amount);
+    let mut from_unlocking = amount - from_locked;
+    let from_balance = from_unlocking.min(bal_amt);
+    from_unlocking -= from_balance;
+    if from_locked > 0 {
+        *st.locked
+            .get_mut(addr)
+            .ok_or_else(|| "locked entry vanished (internal)".to_string())? -= from_locked;
+    }
+    if from_balance > 0 {
+        *st.balances.entry(*addr).or_insert(0) -= from_balance;
+    }
+    if from_unlocking > 0 {
+        for e in st.unlocking.iter_mut() {
+            if from_unlocking == 0 {
+                break;
+            }
+            if e.0 != *addr {
+                continue;
+            }
+            let take = e.1.min(from_unlocking);
+            e.1 -= take;
+            from_unlocking -= take;
+        }
+        // unreachable by the base check above — defense in depth
+        if from_unlocking > 0 {
+            return Err("insufficient holdings for dispute seizure".into());
+        }
+        // zeroed entries leave the state (a 0-amt entry would mint an
+        // unlocking leaf on an empty seizure remainder)
+        st.unlocking.retain(|e| !(e.0 == *addr && e.1 == 0));
+    }
+    // emptied stake loses its establishment record (same rule as the
+    // challenge paths)
+    if locked_amt - from_locked == 0 {
+        st.locked_since.remove(addr);
+    }
+    Ok(amount)
+}
+
+/// One executed conviction of the dispute channel — the receipt the
+/// transition logs (pure data, never a consensus input beyond the state
+/// it witnesses).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisputePenaltyReceipt {
+    /// The condemned address.
+    pub addr: [u8; 33],
+    /// The bps actually applied (5000 first offense, 10000 on escalation).
+    pub bps: u16,
+    /// Atoms seized from the total holdings and burned (the adjudication
+    /// channel has no challenger — 100% of the seizure burns, face 6 step 4).
+    pub burned: u64,
+    /// The strike count AFTER this conviction (prior + 1).
+    pub strikes: u8,
+    /// Whether this conviction reached the ladder's terminal face (full
+    /// seizure + blacklist insert).
+    pub escalated: bool,
+}
+
+/// The graded dispute-minority conviction (doc 61 face 6 step 4 / §8.1#4):
+/// the FIRST offense seizes HALF the total-holdings face value (bps
+/// [`crate::v03::DISPUTE_MINORITY_FIRST_BPS`]) and records strike 1;
+/// reaching the SECOND conviction (a prior strike on the books) seizes
+/// the FULL holdings (bps [`crate::v03::DISPUTE_MINORITY_FULL_BPS`]) and
+/// inserts the blacklist leaf (voting admission + draw entry refuse the
+/// address wholesale from the pin on, §8.1#5; the address stays a plain
+/// wallet — the blacklist is a registry removal, not a fund freeze).
+///
+/// The seizure burns — the adjudication channel has no challenger, so
+/// conservation reads: paid unchanged, `burned` up exactly by the seized
+/// atoms.
+///
+/// CALLER GATE (fail-open §8.2#4): this function runs ONLY on a Q'-met
+/// majority verdict — the driver
+/// ([`apply_dispute_minority_penalties`]) constructs its guilty list
+/// exclusively from [`crate::v03::adjudication_verdict_from`] answers.
+pub fn apply_dispute_minority_penalty(
+    st: &mut StateV03,
+    addr: &[u8; 33],
+) -> Result<DisputePenaltyReceipt, String> {
+    let prior = st.strikes.get(addr).copied().unwrap_or(0);
+    // the graded ladder reads the PRIOR count (one implementation with the
+    // auditor's mirror): a prior strike means this conviction is the
+    // SECOND — the terminal face
+    let escalated = crate::v03::dispute_repeats_offense(prior);
+    let bps = crate::v03::dispute_penalty_bps(prior);
+    let locked_amt = st.locked.get(addr).copied().unwrap_or(0);
+    let bal_amt = st.balances.get(addr).copied().unwrap_or(0);
+    let unl_amt = st
+        .unlocking
+        .iter()
+        .filter(|(a, _, _)| a == addr)
+        .map(|(_, amt, _)| *amt)
+        .try_fold(0u64, |acc, amt| {
+            acc.checked_add(amt)
+                .ok_or_else(|| "dispute penalty base overflow".to_string())
+        })?;
+    let base = locked_amt
+        .checked_add(bal_amt)
+        .and_then(|t| t.checked_add(unl_amt))
+        .ok_or_else(|| "dispute penalty base overflow".to_string())?;
+    let slash = apply_bps(base, bps);
+    let burned = seize_total_holdings(st, addr, slash)?;
+    debug_assert_eq!(burned, slash);
+    st.burned = st
+        .burned
+        .checked_add(burned)
+        .ok_or_else(|| "burned overflow (dispute penalty)".to_string())?;
+    // the strike records THIS conviction on both faces (checked u8 — the
+    // terminal face is the blacklist, so the counter cannot legitimately
+    // run away; fail loudly, never wrap)
+    let after = prior
+        .checked_add(1)
+        .ok_or_else(|| "strike counter overflow (dispute penalty)".to_string())?;
+    st.strikes.insert(*addr, after);
+    if escalated {
+        st.blacklist.insert(*addr);
+    }
+    Ok(DisputePenaltyReceipt {
+        addr: *addr,
+        bps,
+        burned,
+        strikes: after,
+        escalated,
+    })
+}
+
+/// The round's conviction pass: one graded penalty per CONDEMNED ADDRESS
+/// per adjudication round. The round cap is ONE (face 6 step 2 — no second
+/// adjudication exists), so a member on the minority side of TWO disputed
+/// identities is convicted ONCE here (the strike and the seizure are per
+/// conviction, not per identity; seizing per identity would compound on
+/// an already-reduced base). `guilty` comes from the driver's verdicts
+/// (sorted sets — the dedup below is defense in depth, deterministic).
+pub fn apply_dispute_minority_penalties(
+    st: &mut StateV03,
+    guilty: &[[u8; 33]],
+) -> Result<Vec<DisputePenaltyReceipt>, String> {
+    let mut receipts = Vec::new();
+    let mut seen = BTreeSet::new();
+    for addr in guilty {
+        if !seen.insert(*addr) {
+            continue;
+        }
+        receipts.push(apply_dispute_minority_penalty(st, addr)?);
+    }
+    Ok(receipts)
+}
+
+/// The full expanded-adjudication round (doc 61 face 6 steps 2-4, §8.2#5) —
+/// detect (the C1a detector) -> expand + draw -> re-vote verdicts ->
+/// condemn the minority -> graded penalties. Round cap ONE by
+/// construction: the function consumes exactly one adjudicator-vote
+/// slice and answers exactly one verdict per disputed identity — no
+/// second-round API exists, and the majority face (or the fail-open no
+/// verdict) is final.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdjudicationOutcome {
+    /// The expanded size the round drew for (0 when nothing ran).
+    pub expanded_size: usize,
+    /// The drawn adjudicator slate (sorted addresses; empty when nothing
+    /// ran).
+    pub adjudicators: Vec<[u8; 33]>,
+    /// One verdict per disputed identity, in the detector's identity
+    /// order (sorted).
+    pub verdicts: Vec<(crate::v03::SealWorkIdentity, crate::v03::AdjudicationVerdict)>,
+    /// The executed convictions (one per condemned address).
+    pub receipts: Vec<DisputePenaltyReceipt>,
+}
+
+/// The injected-pin core of [`run_expanded_adjudication`] — every pin
+/// face inside dispatches through `pin` (the `_from` convention; the
+/// shipped regime is unit-testable without touching the shipped `None`
+/// constant).
+///
+/// `min_lock` is the carry-threaded floor the draw's candidate table
+/// filters at — same seam as [`draw_adjudicators_from`].
+pub fn run_expanded_adjudication_from(
+    st: &mut StateV03,
+    pin: Option<u64>,
+    prev_hash: &[u8; 32],
+    disputed_height: u64,
+    standing_drawn: &BTreeSet<[u8; 33]>,
+    standing_votes: &[crate::v03::SealVoteV03],
+    adjudicator_votes: &[crate::v03::SealVoteV03],
+    min_lock: u128,
+) -> Result<AdjudicationOutcome, String> {
+    let disputes = crate::v03::detect_seal_vote_disputes_from(
+        pin,
+        standing_drawn,
+        standing_votes,
+        disputed_height,
+    );
+    if disputes.is_empty() {
+        return Ok(AdjudicationOutcome {
+            expanded_size: 0,
+            adjudicators: Vec::new(),
+            verdicts: Vec::new(),
+            receipts: Vec::new(),
+        });
+    }
+    let ride_height = disputed_height
+        .checked_add(1)
+        .ok_or_else(|| "adjudication ride height overflow".to_string())?;
+    // The floor is the caller-supplied carry value (the G1 ruling,
+    // discharged): the settlement call site passes the state-carried
+    // [`crate::v03::MinLockCarry`] stepped for the ride height. The
+    // transition's own call site is the ONLY production caller.
+    let standing_size = standing_drawn.len();
+    let expanded = crate::v03::expanded_adjudication_size(standing_size, disputes.len());
+    let adjudicators = draw_adjudicators_from(
+        st,
+        prev_hash,
+        ride_height,
+        standing_size,
+        disputes.len(),
+        min_lock,
+        pin,
+    )?;
+    let adj_set: BTreeSet<[u8; 33]> = adjudicators.iter().copied().collect();
+    let splits = crate::v03::group_seal_vote_faces_from(
+        pin,
+        standing_drawn,
+        standing_votes,
+        disputed_height,
+    );
+    let mut verdicts = Vec::new();
+    let mut guilty: Vec<[u8; 33]> = Vec::new();
+    for id in &disputes {
+        let verdict = crate::v03::adjudication_verdict_from(
+            pin,
+            &adj_set,
+            expanded,
+            adjudicator_votes,
+            id,
+            ride_height,
+        );
+        let (ok_side, not_ok_side) = splits
+            .get(id)
+            .ok_or_else(|| "disputed identity vanished from the split (internal)".to_string())?;
+        guilty.extend(crate::v03::adjudication_minority(verdict, ok_side, not_ok_side));
+        verdicts.push((id.clone(), verdict));
+    }
+    let receipts = apply_dispute_minority_penalties(st, &guilty)?;
+    Ok(AdjudicationOutcome {
+        expanded_size: expanded,
+        adjudicators,
+        verdicts,
+        receipts,
+    })
+}
+
+/// The shipped-constant face of [`run_expanded_adjudication_from`] — reads
+/// [`crate::v03::VERIFY_DISPUTE_HEIGHT`] (None tonight: always the empty
+/// zero-op outcome, wholesale).
+pub fn run_expanded_adjudication(
+    st: &mut StateV03,
+    prev_hash: &[u8; 32],
+    disputed_height: u64,
+    standing_drawn: &BTreeSet<[u8; 33]>,
+    standing_votes: &[crate::v03::SealVoteV03],
+    adjudicator_votes: &[crate::v03::SealVoteV03],
+    min_lock: u128,
+) -> Result<AdjudicationOutcome, String> {
+    run_expanded_adjudication_from(
+        st,
+        crate::v03::VERIFY_DISPUTE_HEIGHT,
+        prev_hash,
+        disputed_height,
+        standing_drawn,
+        standing_votes,
+        adjudicator_votes,
+        min_lock,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// DRAW MACHINERY (doc 61 face 2 + 8.1 ruling 1 + 8.2 rulings 1-3, unit B2)
+// and the ATTENDANCE MISS LADDER (face 5, unit B4), repointed onto the
+// canonical contract faces above and in crate::v03 (observer merge
+// rulings, 2026-12-20): no second ladder, count, closure or fallback
+// definition may survive the fuse. The fallback verdict is the canonical
+// verifier_fallback_governs face and the draw candidate set walks the
+// canonical eligible_table_at_lock_from closure, so the plan's count and
+// set cannot drift; admission composes the canonical
+// seal_vote_admissible_at face with the drawn-set check and the
+// dispute-pin status conjunct in ONE place consumed by the quorum count
+// and the payment filter alike.
+// ---------------------------------------------------------------------------
+
+/// The draw plan's parent read point (doc 61 face 1 + 8.2 ruling 1): the
+/// ladder threshold MIN_LOCK(h-1) folded against `st` as the PARENT state
+/// (end of h-1), then the eligible count over that same parent table at
+/// h-1 — the read the draw plan's sizing fields share with the candidate
+/// table below (G2 ruling: eligible counts = the count at
+/// (parent_state, threshold, h-1), never a fixed-BASE count).
+///
+/// The draw plan's parent read point (doc 61 face 1 + 8.2 ruling 1 + the
+/// G1/G2 rulings): the floor is the state-carried [`crate::v03::MinLockCarry`]
+/// value the transition stepped BEFORE this read (the caller passes
+/// `parent_min_lock` — the carry as it held at the transition's entry,
+/// i.e. MIN_LOCK(h-1)), and the eligible count runs over that same parent
+/// table at h-1 — the read the draw plan's sizing fields share with the
+/// candidate table below. No walk face exists in this path: the reference
+/// walks are test-only, and the carry is the only floor source in
+/// production.
+fn parent_min_lock_and_eligible(
+    st: &StateV03,
+    dispute_pin: Option<u64>,
+    h: u64,
+    parent_min_lock: u128,
+) -> (u128, usize) {
+    let parent = h.saturating_sub(1);
+    let eligible =
+        crate::v03::eligible_count_at_lock_from(dispute_pin, st, parent_min_lock, parent);
+    (parent_min_lock, eligible)
+}
+
+/// The per-block verifier draw plan (doc 61 face 2 + 8.1 ruling 1 + 8.2
+/// rulings 1-3): everything the seal gate and the settlement need,
+/// derived ONCE per block at the parent-state read point. Deterministic
+/// on (state, prev_hash, h) — replay recomputes it byte-identically.
+#[derive(Debug)]
+pub struct VerifierDraw {
+    /// `Some(set)` when the draw regime governs block h (draw pin active,
+    /// no fallback): exactly N(h) drawn addresses, the only signers whose
+    /// votes count. `None` = a legacy block: every carried vote keeps the
+    /// pre-draw face (first-come admission, quorum 2, 8-cap).
+    pub drawn: Option<std::collections::BTreeSet<[u8; 33]>>,
+    /// N(h) — committee_size_for(eligible); 0 on a legacy block.
+    pub size: usize,
+    /// Q(h) — the required distinct valid seal-vote keys: quorum_for(N)
+    /// in the draw regime, the legacy [`crate::v03::VERIFY_SEAL_QUORUM`]
+    /// otherwise.
+    pub required: usize,
+    /// eligible(h-1) at the MIN_LOCK(h-1) threshold — the parent read
+    /// point the draw weights against.
+    pub eligible: usize,
+    /// MIN_LOCK(h-1) — the carry read point the draw weights against.
+    pub min_lock: u128,
+    /// 8.2 ruling 1: the wholesale fallback GOVERNS the block — the
+    /// canonical [`crate::v03::verifier_fallback_governs`] verdict
+    /// (ladder-active AND the eligible set, judged at h's own admission
+    /// floor on the parent read point, below the committee floor) — and
+    /// the WHOLE block reverts to the legacy first-come path. This field
+    /// only reports the verdict; every reverted face consumes the
+    /// canonical face itself.
+    pub fallback: bool,
+}
+
+impl StateV03 {
+    /// THE drawn-regime seal-vote admission face (doc 61 face 2 + face
+    /// 1's lock-age gate + the dispute-pin status bar — observer ruling:
+    /// ONE admission definition consumed by the quorum count AND the
+    /// payment filter). A carried vote is admitted only when
+    /// 1. its signer is a DRAWN member of block h,
+    /// 2. the canonical [`crate::v03::seal_vote_admissible_at_from`] face
+    ///    passes — structural validity plus, from the draw pin on, the
+    ///    lock-age gate on the applied block-h state, reverted wholesale
+    ///    inside a fallback-governed block,
+    /// 3. at/after the dispute pin the signer is neither blacklisted nor
+    ///    serving a suspension ([`eligible_status_ok_at`], the same edge
+    ///    the eligible count applies — an entry lifting exactly at h no
+    ///    longer bars). Below the pin the leaves are structurally empty
+    ///    and never consulted (the wholesale convention).
+    /// A missing lock establishment fails closed. Legacy blocks never
+    /// consult this face (their admission slice is the unfiltered carried
+    /// votes).
+    fn seal_vote_admitted(
+        &self,
+        v: &crate::v03::SealVoteV03,
+        h: u64,
+        drawn: &std::collections::BTreeSet<[u8; 33]>,
+        draw_pin: Option<u64>,
+        ladder_pin: Option<u64>,
+        dispute_pin: Option<u64>,
+    ) -> bool {
+        let signer = crate::v03::addr_bytes_of_pk(&v.pk);
+        if !drawn.contains(&signer) {
+            return false;
+        }
+        // The admission floor is the state-carried carry (the G1 ruling):
+        // the transition stepped it at entry, so it holds MIN_LOCK(h) —
+        // the floor the lock-age gate and the fallback re-check judge at.
+        if !crate::v03::seal_vote_admissible_at_floor(
+            draw_pin,
+            ladder_pin,
+            dispute_pin,
+            self,
+            v,
+            h,
+            self.min_lock_carry.value,
+        ) {
+            return false;
+        }
+        !crate::v03::verify_dispute_active_from(dispute_pin, h)
+            || eligible_status_ok_at(&signer, h, &self.suspended_until, &self.blacklist)
+    }
+
+    /// Shipped-pins wrapper — the production draw plan. `self` must be
+    /// the PARENT state (end of h-1): the block transition calls this as
+    /// its first statement, before any tx applies. The parent floor is
+    /// the state-carried [`crate::v03::MinLockCarry`] (MIN_LOCK(h-1) at
+    /// the parent read point); h's own floor is the carry stepped ONE
+    /// block on this same snapshot — the same arithmetic the transition
+    /// runs against the field, never a walk.
+    pub fn verifier_draw_plan(&self, prev_hash: &[u8; 32], h: u64) -> Result<VerifierDraw, String> {
+        let mut own = self.min_lock_carry;
+        own.step_from(crate::v03::VERIFIER_MIN_LOCK_HEIGHT, self, h);
+        self.verifier_draw_plan_from(
+            prev_hash,
+            h,
+            crate::v03::VERIFIER_MIN_LOCK_HEIGHT,
+            crate::v03::VERIFY_DRAW_HEIGHT,
+            crate::v03::VERIFY_DISPUTE_HEIGHT,
+            self.min_lock_carry.value,
+            own.value,
+        )
+    }
+
+    /// The draw plan with the regime verdicts INJECTED (TEST SEAM, the
+    /// gov_lifecycle_tick_with convention). The floors are CALLER-SUPPLIED
+    /// carry values (the G1 ruling): `parent_min_lock` = MIN_LOCK(h-1)
+    /// (the parent read point the count and the candidate table weight
+    /// against), `own_min_lock` = MIN_LOCK(h) (the floor the fallback
+    /// verdict judges h at — the A4 face, the transition's own stepped
+    /// carry). No walk face exists in this path.
+    fn verifier_draw_plan_from(
+        &self,
+        prev_hash: &[u8; 32],
+        h: u64,
+        min_lock_pin: Option<u64>,
+        draw_pin: Option<u64>,
+        dispute_pin: Option<u64>,
+        parent_min_lock: u128,
+        own_min_lock: u128,
+    ) -> Result<VerifierDraw, String> {
+        if !crate::v03::verify_draw_active_from(draw_pin, h) {
+            // wholesale pre-pin: no draw, legacy quorum, no fallback —
+            // every downstream face keeps the pre-draw bytes
+            return Ok(VerifierDraw {
+                drawn: None,
+                size: 0,
+                required: crate::v03::VERIFY_SEAL_QUORUM,
+                eligible: 0,
+                min_lock: 0,
+                fallback: false,
+            });
+        }
+        // Parent read point (the G2 ruling): the count and the candidate
+        // set read the PARENT table at h-1 against MIN_LOCK(h-1) — the
+        // state-carried carry value — never the composite walk face at h,
+        // never a fixed-BASE count.
+        let (min_lock, eligible) =
+            parent_min_lock_and_eligible(self, dispute_pin, h, parent_min_lock);
+        // 8.2 ruling 1, the A4 face: the fallback verdict IS the canonical
+        // governs face — ladder-active AND the eligible set judged at h's
+        // OWN admission floor (the stepped carry) over the parent-state
+        // read point. Below the committee floor the WHOLE block takes the
+        // legacy first-come path; no second verdict definition exists.
+        let fallback = crate::v03::verifier_fallback_governs_at_floor(
+            min_lock_pin,
+            dispute_pin,
+            self,
+            own_min_lock,
+            h,
+        );
+        if fallback {
+            return Ok(VerifierDraw {
+                drawn: None,
+                size: 0,
+                required: crate::v03::VERIFY_SEAL_QUORUM,
+                eligible,
+                min_lock,
+                fallback: true,
+            });
+        }
+        // ONE filter closure for the candidate set (observer ruling: the
+        // set and the count share a single predicate) — the canonical
+        // table face walks [`eligible_pred_at_lock`], the exact status
+        // predicate the count above applies, judged at the same parent
+        // height. select_committee's own min_stake filter applies the
+        // threshold half downstream, and the checked parity below fails
+        // the block if the two faces ever drift.
+        let parent = h.saturating_sub(1);
+        let candidates = eligible_table_at_lock_from(self, min_lock, parent, dispute_pin);
+        let counted = candidates
+            .iter()
+            .filter(|(_, &w)| (w as u128) >= min_lock)
+            .count();
+        if counted != eligible {
+            return Err(format!(
+                "verifier draw: candidate set ({counted}) and eligible count ({eligible}) disagree on the shared predicate (fail-closed)"
+            ));
+        }
+        let n = crate::v03::committee_size_for(eligible);
+        // select_committee's weight face is u64; the ladder caps at
+        // BASE << STEP_MAX so the conversion cannot fail in consensus
+        // use, and an overflow refuses the block instead of truncating.
+        let threshold = u64::try_from(min_lock).map_err(|_| {
+            "verifier draw: MIN_LOCK(h-1) exceeds the u64 weight face (fail-closed)".to_string()
+        })?;
+        let roster = crate::committee::select_committee(&candidates, prev_hash, h, n, threshold)?;
+        // n <= eligible (committee_size_for) and the draw returns the
+        // whole table when k >= members, so the roster is exactly N(h);
+        // its size is also the ADMISSION cap (distinct drawn keys can
+        // never exceed N) — no separate cap face.
+        debug_assert_eq!(roster.len(), n, "the drawn roster is exactly N(h)");
+        Ok(VerifierDraw {
+            drawn: Some(roster.into_iter().collect()),
+            size: n,
+            required: crate::v03::quorum_for(n),
+            eligible,
+            min_lock,
+            fallback: false,
+        })
+    }
+}
+
+impl StateV03 {
+    /// Single write point for verifier miss events (doc 61 face 5): push
+    /// the height, then keep only the trailing STAKE_GATE_WINDOW_W entries
+    /// for the address (entries with height >= h-19 survive). Memory is
+    /// bounded to 20 u64s per address that ever missed a drawn duty; the
+    /// map stays structurally empty below the draw pin (the only caller is
+    /// the draw regime's attendance face,
+    /// [`Self::settle_verifier_attendance`]).
+    pub fn record_verifier_miss(&mut self, addr: [u8; 33], h: u64) {
+        let log = self.miss_log.entry(addr).or_default();
+        log.push(h);
+        let keep_from = h.saturating_sub(crate::v03::STAKE_GATE_WINDOW_W - 1);
+        log.retain(|&missed| missed >= keep_from);
+    }
+}
+
+/// One fired miss-ladder trigger (doc 61 face 5): the faces the journal
+/// line carries and the tests assert, in one deterministic value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifierSuspension {
+    /// the suspended address.
+    pub addr: [u8; 33],
+    /// the post-push miss count that fired the trigger (the log length —
+    /// every entry is in-window by the write point's prune).
+    pub window_count: u64,
+    /// the suspension length this trigger derived (the escalation face).
+    pub duration: u64,
+    /// the absolute lift height written into `suspended_until`.
+    pub until: u64,
+    /// the atoms actually burned from the address BALANCE (the whole
+    /// balance when it held less than the fixed penalty; 0 on an empty
+    /// balance — the suspension applies regardless).
+    pub burned: u64,
+}
+
+impl StateV03 {
+    /// Suspension window face (doc 61 face 5): the address is suspended at
+    /// `h` iff a `suspended_until` entry holds a value > h; an entry
+    /// lifting exactly at `h` no longer bars — the same edge the eligible
+    /// count applies. Production consumers walk the canonical faces
+    /// ([`eligible_status_ok_at`] inside the admission face and the count;
+    /// the draw table face); this direct read stays as the TEST
+    /// observation window on the raw leaf edge.
+    #[cfg(test)]
+    fn is_suspended_at(&self, addr: &[u8; 33], h: u64) -> bool {
+        match self.suspended_until.get(addr) {
+            Some(&until) => until > h,
+            None => false,
+        }
+    }
+
+    /// Attendance miss ladder (doc 61 face 5 + 8.1 ruling 3 + 8.2 ruling
+    /// 7), the per-block write the DRAW regime owes its roster: every
+    /// drawn address absent from `h`'s admitted valid vote keys misses one
+    /// duty; a window carrying [`crate::v03::MISS_TRIGGER_COUNT`] or more
+    /// misses suspends the address and burns the fixed penalty.
+    ///
+    /// GATING: called by the block transition ONLY when the draw regime
+    /// governs the block (a drawn roster exists — the wholesale
+    /// `VERIFY_DRAW_HEIGHT` face, fallback blocks included in `None`), so
+    /// pre-pin and fallback blocks write NOTHING and every pre-pin state
+    /// root stays bit-identical. The leaves' READS (eligible count, draw
+    /// entry, vote admission) stay gated behind the dispute pin per the
+    /// observer rulings — with the draw pin active and the dispute pin
+    /// still None the ladder writes populated leaves the count ignores,
+    /// the two-regime shape ruling 2 fixes.
+    ///
+    /// ATTENDED FACE: the distinct signer addresses of `admitted` votes
+    /// passing [`crate::v03::seal_vote_valid_at`] — the same admitted
+    /// slice + validity face the block's quorum gate counts. A drawn
+    /// member whose vote fails admission (undrawn, lock-age fresh or
+    /// status-barred) contributed nothing and misses; a carried vote that
+    /// fails well-formedness or signature is no attendance either.
+    ///
+    /// DETERMINISM: the roster iterates in BTreeSet order, one miss event
+    /// per drawn address per block; every effect (log push + prune,
+    /// lifetime count increment, suspension write, balance debit, burned
+    /// counter) is integer-only and checked — an overflow refuses the
+    /// whole block (fail-closed).
+    /// Returns the fired triggers in roster order (the journal line is
+    /// printed here; the values double as the test assertions).
+    pub fn settle_verifier_attendance(
+        &mut self,
+        h: u64,
+        drawn: &std::collections::BTreeSet<[u8; 33]>,
+        admitted: &[crate::v03::SealVoteV03],
+    ) -> Result<Vec<VerifierSuspension>, String> {
+        let mut attended: std::collections::BTreeSet<[u8; 33]> = std::collections::BTreeSet::new();
+        for v in admitted {
+            if crate::v03::seal_vote_valid_at(v, h) {
+                attended.insert(crate::v03::addr_bytes_of_pk(&v.pk));
+            }
+        }
+        let mut fired: Vec<VerifierSuspension> = Vec::new();
+        for addr in drawn {
+            if attended.contains(addr) {
+                continue;
+            }
+            self.record_verifier_miss(*addr, h);
+            if let Some(ev) = self.verifier_miss_ladder(*addr, h)? {
+                // Greppable journal line (the VERIFIER-FALLBACK /
+                // DoubleSeal println precedent — the core library carries
+                // no logging facade).
+                println!(
+                    "VERIFIER-SUSPEND at h={h}: addr={} missed to window={}; suspended {} blocks until {} and burned {} atoms",
+                    hexs(&ev.addr),
+                    ev.window_count,
+                    ev.duration,
+                    ev.until,
+                    ev.burned
+                );
+                fired.push(ev);
+            }
+        }
+        Ok(fired)
+    }
+
+    /// One miss event's ladder step for `addr` (the event was ALREADY
+    /// pushed by [`Self::record_verifier_miss`]). Below
+    /// [`crate::v03::MISS_TRIGGER_COUNT`] in-window misses the ladder
+    /// is inert — no trigger fires and nothing increments (the missed
+    /// block's income is lost simply through the absent vote, face 5
+    /// row 1). At the trigger, at this single write point: the address's
+    /// LIFETIME trigger count checks in one increment on the committed
+    /// `trigger_count` leaf (the A-case fifth leaf, owner decision
+    /// 2026-12-20 — None reads as 0, overflow refuses the block,
+    /// fail-closed, never wraps), the suspension length derives from the
+    /// POST-increment lifetime count through the shared
+    /// [`crate::v03::suspension_duration_for_triggers`] face (D(c):
+    /// doubling per lifetime trigger, capped at 4096 blocks — ONE
+    /// implementation for the node and the auditor), and the entry is
+    /// written into `suspended_until` exactly as before: punishing-only
+    /// max, never shortening an existing one, and exactly
+    /// [`crate::v03::verify_miss_fine_atoms`] atoms burn from the BALANCE
+    /// with the seizure-path debit discipline (checked debit, the global
+    /// burned counter); a balance below the penalty burns whole, a zero
+    /// balance burns nothing — the suspension applies regardless. Returns
+    /// the fired trigger's faces, or None below the trigger.
+    fn verifier_miss_ladder(
+        &mut self,
+        addr: [u8; 33],
+        h: u64,
+    ) -> Result<Option<VerifierSuspension>, String> {
+        let n = self.miss_log.get(&addr).map(|v| v.len()).unwrap_or(0) as u64;
+        // the trigger determination is UNCHANGED (three in-window misses
+        // arm the suspension — doc 61 face 5, §8.1#3)
+        if n < crate::v03::MISS_TRIGGER_COUNT as u64 {
+            return Ok(None);
+        }
+        // the LIFETIME trigger count (the A-case fifth committed leaf):
+        // checked increment at the single write point — None reads as 0,
+        // overflow refuses the block (fail-closed, never wraps). The
+        // count is never reset by any window, height, or regime change.
+        let counter = self.trigger_count.entry(addr).or_insert(0);
+        let c = counter
+            .checked_add(1)
+            .ok_or_else(|| "lifetime trigger count overflow (fail-closed)".to_string())?;
+        *counter = c;
+        // the duration derives from the post-increment LIFETIME count
+        // through the shared D(c) face
+        let duration = crate::v03::suspension_duration_for_triggers(c);
+        let until = h
+            .checked_add(duration)
+            .ok_or_else(|| "suspension lift height overflow (fail-closed)".to_string())?;
+        // punishing-only: a re-derivation never shortens an active
+        // suspension entry (the escalation is monotone in the window
+        // count; the max keeps that face even across a window slide).
+        let cur = self.suspended_until.get(&addr).copied().unwrap_or(0);
+        if until > cur {
+            self.suspended_until.insert(addr, until);
+        }
+        // PENALTY (8.1 ruling 3, balance-only base — the B4-17 ruling):
+        // the fixed fine burns from the BALANCE only — locked stake and
+        // unlocking entries are untouched (an absence is the mildest tier
+        // of face 5: lose income, then time, then this fixed fine; the
+        // destructive tiers live on face 6). The debit is the
+        // seizure-path discipline: checked arithmetic, the global burned
+        // counter, deterministic.
+        let bal = self.balances.get(&addr).copied().unwrap_or(0);
+        let take = crate::v03::verify_miss_fine_atoms(bal);
+        if take > 0 {
+            let cur = self
+                .balances
+                .get_mut(&addr)
+                .expect("balance entry existed at the read above");
+            *cur = cur
+                .checked_sub(take)
+                .ok_or_else(|| "balance debit underflow (miss penalty, fail-closed)".to_string())?;
+            self.burned = self
+                .burned
+                .checked_add(take)
+                .ok_or_else(|| "burned counter overflow (miss penalty)".to_string())?;
+        }
+        Ok(Some(VerifierSuspension {
+            addr,
+            window_count: n,
+            duration,
+            until,
+            burned: take,
+        }))
+    }
+}
 impl StateV03 {
     /// SPEC-2 conservation identity (full, incl. outstanding).
     pub fn escrow_conservation_v03(&self) -> Result<(), String> {
@@ -748,6 +1893,67 @@ impl StateV03 {
         seal_releases: &[SealRelease],
         duty: &BlockDuty,
     ) -> Result<(), String> {
+        self.advance_block_v03_duty_with_pins(
+            h,
+            miner,
+            txs,
+            base_fee,
+            seal_releases,
+            duty,
+            crate::v03::VERIFIER_MIN_LOCK_HEIGHT,
+            crate::v03::VERIFY_DRAW_HEIGHT,
+            crate::v03::VERIFY_DISPUTE_HEIGHT,
+        )
+    }
+
+    /// The transition with the verifier-regime verdicts INJECTED (TEST
+    /// SEAM, the gov_lifecycle_tick_with convention): the shipped entry
+    /// passes the shipped pins, so the draw-regime faces are unit-tested
+    /// here without touching the shipped constants.
+    fn advance_block_v03_duty_with_pins(
+        &mut self,
+        h: u64,
+        miner: [u8; 33],
+        txs: &[crate::v03::TxV03],
+        base_fee: u64,
+        seal_releases: &[SealRelease],
+        duty: &BlockDuty,
+        min_lock_pin: Option<u64>,
+        draw_pin: Option<u64>,
+        dispute_pin: Option<u64>,
+    ) -> Result<(), String> {
+        // CARRY STEP (doc 61 face 1, the G1 ruling — the FIRST statement
+        // of the transition): the state-carried MinLockCarry advances one
+        // block against the PARENT snapshot (`self` is still end-of-h-1),
+        // the same arithmetic the reference walk pins in the unit suite.
+        // After this statement the field holds MIN_LOCK(h) — h's own
+        // admission floor, which every downstream consumer (fallback
+        // verdict, roster floor/count, lock-age gate, expanded-adjudication
+        // draw) takes verbatim. `parent_floor` snapshots MIN_LOCK(h-1),
+        // the parent read point the draw plan's count and candidate table
+        // weight against. Dormant pin: step pins the field back to the
+        // static legacy face — byte-neutral, and the root leaf mints
+        // nothing.
+        let parent_floor = self.min_lock_carry.value;
+        let mut carry = std::mem::take(&mut self.min_lock_carry);
+        carry.step_from(min_lock_pin, self, h);
+        self.min_lock_carry = carry;
+        // VERIFIER DRAW PLAN (doc 61 face 2): still on the parent state —
+        // `self` is unchanged so far, the parent-table read point the
+        // rulings demand, so block h's own txs cannot move who was drawn.
+        // The per-vote admission below reads the applied face instead, on
+        // purpose. A fallback verdict surfaces through the canonical alert
+        // consult below (once per transition, on the settlement snapshot)
+        // — the plan itself stays silent.
+        let draw = self.verifier_draw_plan_from(
+            &duty.prev_hash,
+            h,
+            min_lock_pin,
+            draw_pin,
+            dispute_pin,
+            parent_floor,
+            self.min_lock_carry.value,
+        )?;
         // governance lifecycle tick — effectuate-due scheduled
         // entries, then finalize-due proposals — runs at the START of the
         // shared per-block transition, BEFORE this block's txs, so replay,
@@ -921,22 +2127,97 @@ impl StateV03 {
             .coinbase_stake_total
             .checked_add(coinbase_stake)
             .ok_or_else(|| "coinbase_stake_total overflow".to_string())?;
+        // Drawn-regime admission slice (doc 61 face 2 + face 1's lock-age
+        // gate): past the draw pin, outside the fallback, a vote counts
+        // only when THE ONE admission face
+        // ([`StateV03::seal_vote_admitted`]) passes — drawn membership,
+        // the canonical admissibility (validity + lock-age, fallback-
+        // reverted), and the dispute-pin status conjunct live in that ONE
+        // face. The gate and the settlement consume this ONE admitted
+        // slice; a legacy block (pre-pin, or a fallback block under 8.2
+        // ruling 1) carries every vote unchanged.
+        let seal_admitted: Vec<crate::v03::SealVoteV03> = match draw.drawn.as_ref() {
+            Some(drawn) => {
+                // The blacklist conjunct at the transition (8.1#5, the
+                // B4-5 ruling): a blacklisted signer's carried vote is a
+                // registry-removal violation — the block is REFUSED
+                // outright (fail-closed, its own error string), never
+                // silently weighted to zero, behind the dispute pin like
+                // every status-leaf read. Suspension stays a filter (the
+                // miss ladder's face: the address serves its window and
+                // returns); the blacklist does not.
+                if crate::v03::verify_dispute_active_from(dispute_pin, h) {
+                    for v in duty.seal_votes {
+                        let signer = crate::v03::addr_bytes_of_pk(&v.pk);
+                        if self.blacklist.contains(&signer) {
+                            return Err(format!(
+                                "seal-vote signer {} is blacklisted — the dispute regime refuses the vote (fail-closed)",
+                                hexs(&signer)
+                            ));
+                        }
+                    }
+                }
+                duty.seal_votes
+                    .iter()
+                    .filter(|v| {
+                        self.seal_vote_admitted(v, h, drawn, draw_pin, min_lock_pin, dispute_pin)
+                    })
+                    .cloned()
+                    .collect()
+            }
+            None => duty.seal_votes.to_vec(),
+        };
+        // Small-eligible-set wholesale fallback (doc 61 §8.2#1): consulted
+        // exactly ONCE per block transition — the single evaluation of the
+        // affected block — on this settlement snapshot, the same read the
+        // admission faces below consume (quorum counter, roster draw,
+        // lock-age gate). The floor is the state-carried carry (the G1
+        // ruling) — the value the transition stepped at entry, never a
+        // walk re-derivation. Emits the alert-grade warning only when the
+        // phase-1 pin is active AND the eligible set judged at the block's
+        // own admission floor holds fewer than three addresses; the
+        // reverted faces themselves sit inside the consumption helpers.
+        // Below the phase-1 pin (or while it is None) the admission face
+        // IS the pre-pin face, so the fallback is vacuous and this stays
+        // silent — the shipped build emits nothing at every height. The
+        // injected-pins form keeps the seam's verdicts testable (the
+        // shipped wrapper feeds the shipped constants).
+        let carry_floor = self.min_lock_carry.value;
+        crate::v03::verifier_fallback_alert_at_floor(
+            min_lock_pin,
+            dispute_pin,
+            self,
+            carry_floor,
+            h,
+        );
         // Sealing quorum (block validity at/after the verify pin, replay-
         // deterministic): a body whose carried sealing votes do not include
-        // >= VERIFY_SEAL_QUORUM distinct-key valid ok=true v2 votes for
+        // >= the required quorum of distinct-key valid ok=true v2 votes for
         // THIS height fails validation (fail-closed rejection, whole
         // block). Below the pin the rule is absent. The votes arrive via
         // the duty face — callers (acceptance and replay alike) pass the
         // decoded body's `seal_votes`, so a transition without the body's
         // votes cannot sneak past the rule (the legacy `advance_block_v03`
         // wrapper hands the empty `BlockDuty::none()` face and therefore
-        // refuses every at-pin block by construction).
+        // refuses every at-pin block by construction). The count runs over
+        // the ONE admitted slice above — in the draw regime the quorum is
+        // Q(h) = quorum_for(N(h)) over drawn-admitted signers only (the
+        // drawn roster holds exactly N members, so the admission cap is N
+        // by construction); a legacy or fallback block keeps the shipped
+        // constant-2 face verbatim (its slice is the unfiltered carried
+        // votes).
         if crate::v03::verify_committee_active_at(h) {
-            let keys = crate::v03::distinct_valid_seal_vote_keys(duty.seal_votes, h);
-            if keys < crate::v03::VERIFY_SEAL_QUORUM {
+            let keys = crate::v03::distinct_valid_seal_vote_keys(&seal_admitted, h);
+            if keys < draw.required {
+                if draw.drawn.is_some() {
+                    return Err(format!(
+                        "seal-vote quorum not met: {keys} distinct valid drawn votes, {} required of the N={} drawn committee at/after the draw pin",
+                        draw.required, draw.size
+                    ));
+                }
                 return Err(format!(
                     "seal-vote quorum not met: {keys} distinct valid votes, {} required at/after the verify pin",
-                    crate::v03::VERIFY_SEAL_QUORUM
+                    draw.required
                 ));
             }
         }
@@ -952,11 +2233,20 @@ impl StateV03 {
                 duty.prev_hash,
                 duty.vouches,
                 duty.served,
-                duty.seal_votes,
+                // the ADMITTED slice, not the raw carried face: in the
+                // draw regime an undrawn or lock-age-failing vote neither
+                // counts for the quorum nor records work; legacy blocks
+                // pass the identical slice
+                &seal_admitted,
                 crate::v03::STAKE_GATE_ACTIVATION_HEIGHT,
                 crate::v03::STAKE_GATE_CREDIT_ACTIVATION_HEIGHT,
                 crate::v03::STAKE_GATE_PARTICIPANT_ONLY_HEIGHT,
                 crate::v03::VERIFY_COMMITTEE_ACTIVATION_HEIGHT,
+                // Face 4 (weighted payout) is wholesale past the draw pin:
+                // the draw governs block h exactly when a roster exists. A
+                // legacy block AND a fallback block (8.2 ruling 1 — the
+                // whole block reverts) keep the work face bit-identical.
+                draw.drawn.is_some(),
             )?;
         } else {
             let total_locked: u64 = self.locked.values().sum();
@@ -988,6 +2278,85 @@ impl StateV03 {
                 .pool
                 .checked_add(carry)
                 .ok_or_else(|| "pool carry overflow".to_string())?;
+        }
+        // ATTENDANCE MISS LADDER (doc 61 face 5 + 8.1 ruling 3): runs ONLY
+        // when the draw regime governs this block (a roster exists — the
+        // wholesale VERIFY_DRAW_HEIGHT face; pre-pin AND fallback blocks
+        // take the None arm and write nothing, so every pre-pin root stays
+        // bit-identical). Placed AFTER the quorum gate: an invalid block
+        // refuses before any ladder write, and after the settlement whose
+        // pending composition shares the admitted slice — the attendance
+        // reads the same face, so a replay re-derives identical misses
+        // from identical inputs.
+        if let Some(drawn) = draw.drawn.as_ref() {
+            self.settle_verifier_attendance(h, drawn, &seal_admitted)?;
+        }
+        // EXPANDED ADJUDICATION (doc 61 face 6 steps 2-4 + 8.1#6, unit
+        // C1b's driver at the settlement call site): the PREVIOUS block's
+        // disputes — detected there by the same canonical detector — are
+        // re-adjudicated here. Wiring contract (8.1#6, observer ruling):
+        // detection at h feeds h+1's expansion draw; the adjudicator
+        // votes ride the ride-height seal segment and feed ONLY the
+        // penalty path (payments untouched); a disputed block never
+        // blocks (the round is fail-open, §8.2#4). Mechanics: the block's
+        // own body re-carries the disputed block's standing votes and
+        // carries the adjudicator re-votes; both faces filter the same
+        // raw carried slice internally (height + roster + well-formedness
+        // + panel membership), so replay, the template preview and the
+        // auditor re-derive the identical round from identical bodies.
+        // The standing roster comes from the state-carried drawn_carry
+        // (the previous transition's draw) — never from the body it
+        // authenticates (fail-closed input side, the detector's own
+        // doc). The panel's candidate floor is the state-carried
+        // MinLockCarry stepped for the ride height (the C1b seam, the G1
+        // ruling). Gating: the dispute pin at this height AND a
+        // non-empty previous roster on file — everything else (pre-pin,
+        // dispute-free, rosterless) takes the wholesale zero-op. Order:
+        // after the attendance ladder (this block's own drawn duty is
+        // the first-class face; the condemned seize/strike/burn then
+        // lands in the same settled state — effective from the next
+        // builder's view, the disputed+2 face of 8.1#6).
+        if crate::v03::verify_dispute_active_from(dispute_pin, h) {
+            let prev_height = h.saturating_sub(1);
+            let standing = self.drawn_carry.clone();
+            if !standing.is_empty() {
+                let ride_floor = self.min_lock_carry.value;
+                let outcome = run_expanded_adjudication_from(
+                    self,
+                    dispute_pin,
+                    &duty.prev_hash,
+                    prev_height,
+                    &standing,
+                    &duty.seal_votes,
+                    &duty.seal_votes,
+                    ride_floor,
+                )?;
+                // Greppable journal line per condemned identity-side (the
+                // VERIFIER-SUSPEND precedent): the conviction face the
+                // tests and the operators read. An unresolved identity is
+                // fail-open silent (no penalty, no line).
+                for r in &outcome.receipts {
+                    println!(
+                        "DISPUTE-CONDEMN at h={h}: addr={} bps={} strikes={} escalated={} burned={}",
+                        hexs(&r.addr),
+                        r.bps,
+                        r.strikes,
+                        r.escalated,
+                        r.burned
+                    );
+                }
+            }
+        }
+        // ROSTER CARRY REPLACE (wholesale): the carry now becomes THIS
+        // block's drawn roster — the input side the NEXT block's
+        // adjudication driver reads. A legacy or fallback-governed block
+        // (drawn = None) replaces with the empty set wholesale: a
+        // rosterless block feeds no disputes forward, exactly the
+        // pre-draw bytes. Placed last so the driver above always reads
+        // the PREVIOUS block's roster, never its own.
+        self.drawn_carry.clear();
+        if let Some(drawn) = draw.drawn.as_ref() {
+            self.drawn_carry.extend(drawn.iter().copied());
         }
         // tips are miner income outside the 350 share — now credited inside
         // apply_tx's projection; nothing accumulates here.
@@ -1025,6 +2394,18 @@ impl StateV03 {
     ///    settled height is the block AFTER the vote's block.
     /// 5. trim: duty_log entries below h - W + 1 leave the window and the
     ///    map (bounded state).
+    ///
+    /// `weighted` (doc 61 face 4) is the wholesale draw-pin face of the
+    /// verify-committee branch: TRUE from the draw pin on (no fallback) the
+    /// pending records weight_i = w_i * signed_i with w_i =
+    /// [`crate::v03::verify_payout_weight`] and signed_i the distinct valid
+    /// vote key face, and the budget splits by the ONE weighted-settle
+    /// face ([`crate::v03::verify_weighted_payout`] — the same
+    /// implementation the auditor's replay mirror runs), the remainder
+    /// burned as today. FALSE (legacy and fallback blocks) the shipped
+    /// work_i in {0,1} proportional path runs bit-identical. The weight
+    /// and the admission floor share ONE locked-table read at the
+    /// pending-build point (8.2 ruling 6, no h/h+1 crossing).
     // The allow list covers the PRE-GATE attendee path, kept verbatim: the
     // newer clippy flags its let-then-pass closure tail and the base-
     // guarded floor division; rewriting consensus arithmetic text for lint
@@ -1048,22 +2429,36 @@ impl StateV03 {
         credit_activation: Option<u64>,
         participant_activation: Option<u64>,
         verify_activation: Option<u64>,
+        weighted: bool,
     ) -> Result<(), String> {
         let min_stake = crate::v03::STAKE_GATE_MIN_STAKE;
         let window = crate::v03::STAKE_GATE_WINDOW_W;
-        // 1) eligible table + roster (post-tx locked table; deterministic)
+        // 1) eligible table + roster (post-tx locked table; deterministic).
+        //    The `eligible` table keeps the legacy 1G predicate — it also
+        //    feeds the compliant-set split below, which the roster wiring
+        //    must not disturb. The roster SIZE + draw pool are two-regime
+        //    behind the phase-1 pin (doc 61 §5 face 1): below
+        //    VERIFIER_MIN_LOCK_HEIGHT both faces are the legacy 1G
+        //    attendance arithmetic, byte-for-byte; at/above it the count is
+        //    the dynamic eligible_count and the pool floor moves with it,
+        //    so the counted set and the drawn set are one set (wholesale,
+        //    doc 61 §8.2#3 — no dynamic size over a legacy pool).
         let eligible: Vec<([u8; 33], u64)> = self
             .locked
             .iter()
             .filter(|(_, &amt)| amt >= min_stake)
             .map(|(a, &amt)| (*a, amt))
             .collect();
+        let roster_floor = crate::v03::stake_gate_roster_floor_at(self, h)?;
+        let roster_size = crate::v03::stake_gate_roster_size(
+            crate::v03::stake_gate_roster_eligible_at(self, h),
+        );
         let roster = crate::committee::select_committee(
             &self.locked,
             &prev_hash,
             h,
-            crate::v03::stake_gate_roster_size(eligible.len()),
-            min_stake,
+            roster_size,
+            roster_floor,
         )?;
         // 2) record this block's duty face: carried vouch entries in block h
         //    credit block h's duty through the window arithmetic of
@@ -1104,7 +2499,9 @@ impl StateV03 {
         // running unchanged so admission queries keep working; ONLY
         // the payment step changes shape: the budget pays the carried
         // sealing votes by verified work instead of pro-rata over the
-        // compliant locked base.
+        // compliant locked base. Past the draw pin (`weighted`, doc 61
+        // face 4) the verified-work face becomes the pay-weight face: the
+        // budget splits by w_i * signed_i instead of the unit work_i.
         if crate::v03::verify_committee_active_from(verify_activation, h) {
             // SETTLE-AT-h+1 (checkpoint ruling): block h's settlement PAYS
             // the pending map — the vote work recorded by the PREVIOUS
@@ -1143,18 +2540,32 @@ impl StateV03 {
             // honest recompute per signer per block. Self-signed votes over
             // INVENTED identities are all well-formed, valid_at-passing and
             // mutually non-conflicting (a challenge never fires on them),
-            // yet only the signer's first valid identity counts; work_i is
-            // therefore always in {0, 1}.
+            // yet only the signer's first valid identity counts; signed_i
+            // is therefore always in {0, 1} — and these two dedup rules
+            // remain the signed_i basis in the weighted regime too (doc 61
+            // face 4).
             type SeenWork =
                 std::collections::BTreeSet<([u8; 33], [u8; 32], u64, [u8; 33], [u8; 32])>;
             let mut seen: SeenWork = std::collections::BTreeSet::new();
             let mut work: BTreeMap<[u8; 33], u64> = BTreeMap::new();
             for v in seal_votes {
-                if !crate::v03::seal_vote_valid_at(v, h) {
+                // Admission-aware validity: structural validity plus, from
+                // the VERIFY_DRAW_HEIGHT pin on, the lock-age gate — the
+                // same face the quorum rule counts, so a lock-age-
+                // ineligible signer neither seals a block nor earns work.
+                // Below the pin the gate passes everyone and this filter is
+                // byte-identical to the bare structural face.
+                if !crate::v03::seal_vote_admissible_at(self, v, h) {
                     continue;
                 }
                 let signer = crate::v03::addr_bytes_of_pk(&v.pk);
-                if self.locked.get(&signer).copied().unwrap_or(0) < crate::v03::VERIFIER_MIN_LOCK {
+                // WEIGHT READ POINT (doc 61 8.2 ruling 6): ONE locked-table
+                // lookup on the applied block-h state feeds BOTH the
+                // admission floor and the pay weight — the pending build is
+                // the only read, no h/h+1 crossing, replay re-derives the
+                // same weights from the same table.
+                let locked_at_h = self.locked.get(&signer).copied().unwrap_or(0);
+                if locked_at_h < crate::v03::VERIFIER_MIN_LOCK {
                     continue;
                 }
                 if !seen.insert((signer, v.seed, v.nonce, v.miner, v.prompt_sha)) {
@@ -1163,58 +2574,69 @@ impl StateV03 {
                 if work.contains_key(&signer) {
                     continue;
                 }
+                // The recorded value is the pay weight: weighted (draw pin
+                // on, no fallback) it is w_i * signed_i with signed_i = 1
+                // for this distinct valid key and w_i = the canonical
+                // [`crate::v03::verify_payout_weight`] of the read above
+                // (a signer below one UNIT stays a counted voter at
+                // weight 0 — paid nothing, its slice burns); legacy blocks
+                // keep the unit work face.
+                let contribution: u64 = if weighted {
+                    crate::v03::verify_payout_weight(locked_at_h)
+                } else {
+                    1
+                };
                 let cur = work.entry(signer).or_insert(0);
                 *cur = cur
-                    .checked_add(1)
+                    .checked_add(contribution)
                     .ok_or_else(|| "seal-vote work overflow".to_string())?;
             }
-            // ① pay the PENDING map floor-divided against THIS block's
-            //    budget (deterministic BTreeMap order). An empty pending
-            //    (nothing recorded at h-1 — e.g. the pin height itself)
-            //    pays nothing and the WHOLE budget burns.
-            let total_work: u64 = self.pending_verifier_pay.values().sum();
-            let mut paid = 0u64;
-            if total_work > 0 {
-                let mut distributed: BTreeMap<[u8; 33], u64> = BTreeMap::new();
-                for (addr, w) in &self.pending_verifier_pay {
-                    let share = ((budget as u128) * (*w as u128) / (total_work as u128)) as u64;
-                    if share > 0 {
-                        let cur = distributed.entry(*addr).or_insert(0);
-                        *cur = cur.checked_add(share).ok_or_else(|| {
-                            "stake share overflow (verifier distributed)".to_string()
-                        })?;
-                        paid = paid
-                            .checked_add(share)
-                            .ok_or_else(|| "stake share overflow (verifier paid)".to_string())?;
-                    }
-                }
-                for (addr, share) in distributed {
-                    let cur = self.balances.entry(addr).or_insert(0);
-                    *cur = cur
-                        .checked_add(share)
-                        .ok_or_else(|| "balance overflow (verifier stake share)".to_string())?;
-                }
+            // (1) pay the PENDING map floor-divided against THIS block's
+            //     budget through the ONE weighted-settle face — the
+            //     canonical [`crate::v03::verify_weighted_payout`], the
+            //     same implementation the auditor's replay mirror runs
+            //     (share_i = budget * weight_i / sum_weights, u128 floor,
+            //     exact conservation; deterministic BTreeMap address
+            //     order). Weights past the draw pin, the unit work_i face
+            //     below it (where the division degenerates to the shipped
+            //     proportional split). An empty pending (nothing recorded
+            //     at h-1 — e.g. the pin height itself) pays nothing and
+            //     the WHOLE budget burns; a pending whose weights all
+            //     read 0 sums to 0 and burns whole the same way.
+            let (distributed, gate_burn) =
+                crate::v03::verify_weighted_payout(budget, &self.pending_verifier_pay);
+            debug_assert_eq!(
+                distributed.values().sum::<u64>() + gate_burn,
+                budget,
+                "paid + burned == budget, exact"
+            );
+            for (addr, share) in distributed {
+                let cur = self.balances.entry(addr).or_insert(0);
+                *cur = cur
+                    .checked_add(share)
+                    .ok_or_else(|| "balance overflow (verifier stake share)".to_string())?;
             }
-            // ② Every atom that did not land in a verifier balance BURNS:
-            //    the floor dust of the per-voter division, the slices of
-            //    pending entries below the lock floor (filtered at write
-            //    time), and the WHOLE budget when the pending map is empty.
-            //    Compliant-but-not-voting attendees are simply not paid —
-            //    no separate carve-out: at or after the pin the stake
-            //    share CONCENTRATES ON THE VERIFIERS (owner ruling; their
-            //    slice no longer spreads across the attendee base).
-            //    `paid + burned == budget` is exact by construction.
-            let gate_burn = budget.saturating_sub(paid);
-            debug_assert_eq!(paid + gate_burn, budget);
+            // (2) Every atom that did not land in a verifier balance BURNS
+            //     (the face's burned answer): the floor dust of the
+            //     per-voter division, the slices of zero-weight pending
+            //     entries (locked below UNIT past the draw pin), and the
+            //     WHOLE budget when the pending map is empty or
+            //     weightless. Compliant-but-not-voting attendees are
+            //     simply not paid — no separate carve-out: at or after the
+            //     pin the stake share CONCENTRATES ON THE VERIFIERS (owner
+            //     ruling; their slice no longer spreads across the
+            //     attendee base). `paid + burned == budget` is exact by
+            //     the face's own construction.
             self.burned = self
                 .burned
                 .checked_add(gate_burn)
                 .ok_or_else(|| "stake-gate burn overflow".to_string())?;
-            // ③ record THIS block's vote work as the new pending — the map
-            //    is REPLACED every block (bounded: one block's distinct
+            // ③ record THIS block's vote weights as the new pending — the
+            //    map is REPLACED every block (bounded: one block's distinct
             //    signers at most), so a stale entry can never survive a
-            //    block. The lock floor was judged at the vote's own height
-            //    (the write above); payment does not re-judge it.
+            //    block. The lock floor AND the weight were judged at the
+            //    vote's own height (the single read above); payment does
+            //    not re-judge them.
             self.pending_verifier_pay = work;
             // 5) trim: the window is the last W entries; anything older
             // leaves (identical to the attendee path)
@@ -1376,7 +2798,15 @@ impl StateV03 {
         // shipped activation constants (gov: `None`; htlc: `Some(1)`).
         // The `_with` variant is the TEST SEAM: judgment-for-judgment
         // identical to the production entry.
-        self.apply_tx_with_verdicts(h, t, base_fee, miner, gov_active_at(h), htlc_active_at(h))
+        self.apply_tx_with_verdicts(
+            h,
+            t,
+            base_fee,
+            miner,
+            gov_active_at(h),
+            htlc_active_at(h),
+            crate::v03::verify_dispute_active_at(h),
+        )
     }
 
     /// [`Self::apply_tx`] with the governance-activation verdict INJECTED
@@ -1393,7 +2823,42 @@ impl StateV03 {
         miner: &[u8; 33],
         gov_active: bool,
     ) -> Result<(), String> {
-        self.apply_tx_with_verdicts(h, t, base_fee, miner, gov_active, htlc_active_at(h))
+        self.apply_tx_with_verdicts(
+            h,
+            t,
+            base_fee,
+            miner,
+            gov_active,
+            htlc_active_at(h),
+            crate::v03::verify_dispute_active_at(h),
+        )
+    }
+
+    /// [`Self::apply_tx`] with the PHASE-3 DISPUTE verdict INJECTED — the
+    /// equivocation-escalation rehearsal seam (the gov/htlc doctrine): the
+    /// positive full-seizure + blacklist conviction path has never
+    /// executed against the shipped (None) constant, and pin day must not
+    /// be its first run. Not a relaxation: `dispute_active = false`
+    /// reproduces the production face judgment-for-judgment (the legacy
+    /// bps, no blacklist).
+    #[allow(dead_code)] // pin-day rehearsal face: must compile today, runs when the phase-3 pin arms (see doc)
+    fn apply_tx_with_dispute_verdict(
+        &mut self,
+        h: u64,
+        t: &crate::v03::TxV03,
+        base_fee: u64,
+        miner: &[u8; 33],
+        dispute_active: bool,
+    ) -> Result<(), String> {
+        self.apply_tx_with_verdicts(
+            h,
+            t,
+            base_fee,
+            miner,
+            gov_active_at(h),
+            htlc_active_at(h),
+            dispute_active,
+        )
     }
 
     /// [`Self::apply_tx_with_gov_verdict`] with BOTH activation verdicts
@@ -1402,7 +2867,10 @@ impl StateV03 {
     /// activation height on (`Some(1)`), and the seam stays available so
     /// the pre-activation refusal is still rehearsable. `htlc_active =
     /// false` refuses with the exact production text (same discipline as
-    /// the gov seam — not a relaxation).
+    /// the gov seam — not a relaxation). The phase-3 dispute verdict is
+    /// injected alongside: it arms the equivocation escalation in the
+    /// seal-vote challenge arm (kind 10) and NOTHING else — a `false`
+    /// there is the production face at every shipped height tonight.
     fn apply_tx_with_verdicts(
         &mut self,
         h: u64,
@@ -1411,6 +2879,7 @@ impl StateV03 {
         miner: &[u8; 33],
         gov_active: bool,
         htlc_active: bool,
+        dispute_active: bool,
     ) -> Result<(), String> {
         // governance txs are refused BEFORE any other judgment while
         // governance is inactive, so the refusal text is deterministic no
@@ -1850,7 +3319,21 @@ impl StateV03 {
                     .checked_add(bal_amt)
                     .and_then(|tot| tot.checked_add(unl_amt))
                     .ok_or_else(|| "seal challenge base overflow".to_string())?;
-                let slash = apply_bps(base, proj.gov_params.vouch_slash_bps);
+                // slash bps (doc 61 face 6 step 4 / §8.1#4): below the
+                // phase-3 pin the GovParams value verbatim (the legacy 10%
+                // face); at/after the pin the equivocation conviction —
+                // two signed contradictory faces, ironclad evidence —
+                // escalates to FULL seizure wholesale. The challenger's
+                // own share below stays the GovParams value untouched: the
+                // 10% challenger reward SURVIVES the override.
+                let slash = apply_bps(
+                    base,
+                    if dispute_active {
+                        crate::v03::DISPUTE_MINORITY_FULL_BPS
+                    } else {
+                        proj.gov_params.vouch_slash_bps
+                    },
+                );
                 // 4) challenger reward out of the slash, remainder burns. The
                 //    bps parameters come from the state's GovParams — the
                 //    genesis pack (vouch 1000 / challenger 1000 / missed 0)
@@ -1917,6 +3400,15 @@ impl StateV03 {
                 // (5) the conviction is recorded even at slash = 0 (bps = 0):
                 //     the idempotency key must still bite
                 proj.slashed_vote.insert((signer, pow), slash);
+                // (6) phase-3 escalation (doc 61 face 6 step 4, equivocation
+                //     row): the conviction blacklists the signer — the
+                //     voting-admission and draw-entry refusals read this
+                //     leaf wholesale from the pin on (§8.1#5). Nothing else
+                //     about the conviction moves: the challenger share
+                //     above keeps its GovParams value.
+                if dispute_active {
+                    proj.blacklist.insert(signer);
+                }
             }
             k => return Err(format!("tx kind {k} undefined (fail-closed)")),
         }
@@ -3644,10 +5136,132 @@ mod tests {
         // change to the leaf formula must trip this pin. (Re-pinned when
         // governance landed: the state tree gained the three GovParams leaves, so the
         // root over this fixed state moved — the SEALED inputs themselves
-        // are unchanged, as the mutation check above still proves.)
+        // are unchanged, as the mutation check above still proves. And
+        // re-pinned again for the A-case fifth leaf: the tree gained the
+        // always-present trigger_count component scalar, owner decision
+        // 2026-12-20.)
         assert_eq!(
             hexs(&root),
-            "a59db7f28805895571bda3b11da2d1691a110b882d0ac715c49b7f4a57814f19"
+            "8b77278364995792264edd9f3f8d9a334a94f28aa16ecab18d2fc16d3d647f8f"
+        );
+    }
+
+    /// The phase-3 dispute leaves (doc 61 §8.2#7) fold LAST, after
+    /// every face the pre-dispute folds produce, and the four status
+    /// maps still mint ZERO leaves while empty — and beside them the
+    /// A-case fifth committed leaf (trigger_count, owner decision
+    /// 2026-12-20) folds its COMPONENT leaf at every height: the
+    /// fixed-key scalar commits the entry count, so even the empty map
+    /// moves the canonical root (the intended pre-pin root change). The
+    /// hex pin below IS that face: it was produced with the four status
+    /// maps and the trigger_count map empty (the only state they hold
+    /// below the dispute pin), and any fold change — order, encoding, a
+    /// new pre-dispute leaf — trips it. Filling each map moves the root,
+    /// and the per-entry leaf count pins the exact one-leaf-per-entry
+    /// encoding (never a packed leaf).
+    #[test]
+    fn dispute_leaves_empty_maps_and_the_fifth_leaf_component_face() {
+        let a = fixed_addr(0x61);
+        let b = fixed_addr(0x62);
+        let mut st = StateV03::default();
+        st.balances.insert(a, 5_000_000_000);
+        st.locked.insert(a, 20_000_000_000);
+        st.locked_since.insert(a, 10);
+        st.duty_log.insert(
+            40,
+            DutyBlock {
+                drawn: [a].into_iter().collect(),
+                vouched: [a].into_iter().collect(),
+                served: [a].into_iter().collect(),
+            },
+        );
+        st.slashed_vote.insert((a, fake_hash(1)), 123);
+        st.pending_verifier_pay.insert(a, 2);
+        // byte-identity face: the legacy fixture root under THIS fold,
+        // frozen. The four empty status maps contribute nothing; the one
+        // extra leaf is the fifth committed component's own scalar (the
+        // A-case marker — the intended pre-pin root change, owner
+        // decision 2026-12-20; cross-checked by the older frozen-root
+        // pins moving by exactly that leaf in the same run).
+        let legacy = state_root_v03(&st);
+        assert_eq!(
+            hexs(&legacy),
+            "dd06d2c4f9021047cc383051970f020532ee532fa01d1b23eac9affbbd268c51",
+            "the empty maps fold the single fifth-leaf component scalar"
+        );
+        // each filled map moves the root off the legacy face
+        let mut probe = st.clone();
+        probe.suspended_until.insert(a, 1_000);
+        assert_ne!(state_root_v03(&probe), legacy, "suspension witnessed");
+        let mut probe = st.clone();
+        probe.strikes.insert(a, 1);
+        assert_ne!(state_root_v03(&probe), legacy, "strike witnessed");
+        let mut probe = st.clone();
+        probe.blacklist.insert(b);
+        assert_ne!(state_root_v03(&probe), legacy, "blacklist witnessed");
+        let mut probe = st.clone();
+        probe.miss_log.insert(a, vec![990, 992]);
+        assert_ne!(state_root_v03(&probe), legacy, "miss log witnessed");
+        // the fifth leaf is COMMITTED (A-case): an entry moves the root
+        // and the count value is load-bearing
+        let mut probe = st.clone();
+        probe.trigger_count.insert(a, 1);
+        assert_ne!(state_root_v03(&probe), legacy, "trigger count witnessed");
+        let mut p1 = st.clone();
+        p1.trigger_count.insert(a, 1);
+        let mut p2 = st.clone();
+        p2.trigger_count.insert(a, 2);
+        assert_ne!(
+            state_root_v03(&p1),
+            state_root_v03(&p2),
+            "the lifetime count value is load-bearing"
+        );
+        // the value faces are load-bearing: a different suspension end
+        // height (or a different missed height) folds to a different root
+        let mut p1 = st.clone();
+        p1.suspended_until.insert(a, 1_000);
+        let mut p2 = st.clone();
+        p2.suspended_until.insert(a, 1_001);
+        assert_ne!(state_root_v03(&p1), state_root_v03(&p2));
+        let mut m1 = st.clone();
+        m1.miss_log.insert(a, vec![990, 992]);
+        let mut m2 = st.clone();
+        m2.miss_log.insert(a, vec![990, 993]);
+        assert_ne!(state_root_v03(&m1), state_root_v03(&m2));
+        // the fold is insensitive to the writer's in-memory vec order
+        let mut mo = st.clone();
+        mo.miss_log.insert(a, vec![992, 990]);
+        assert_eq!(state_root_v03(&mo), state_root_v03(&m1));
+        // exact encoding face: legacy leaves + 5 (1 suspension + 1 strike
+        // + 1 blacklist + 2 misses, deduped) = the filled leaf vector; one
+        // leaf per entry, never a packed leaf.
+        let base_len = collect_state_leaves(&st, false).len();
+        let mut filled = st.clone();
+        filled.suspended_until.insert(a, 1_000);
+        filled.strikes.insert(a, 1);
+        filled.blacklist.insert(b);
+        filled.miss_log.insert(a, vec![990, 992, 990]);
+        assert_eq!(
+            collect_state_leaves(&filled, false).len(),
+            base_len + 5,
+            "dedup folds the repeated miss into one leaf; each face is its own leaf"
+        );
+        assert_ne!(state_root_v03(&filled), legacy);
+        // the fifth leaf's encoding face: one entry leaf per address on
+        // top of the component scalar already counted in base_len, and
+        // the LEGACY audit face keeps its frozen derivation —
+        // trigger_count never enters it (canonical-only fold)
+        let mut t1 = st.clone();
+        t1.trigger_count.insert(a, 7);
+        assert_eq!(
+            collect_state_leaves(&t1, false).len(),
+            base_len + 1,
+            "one entry leaf per address on top of the component scalar"
+        );
+        assert_eq!(
+            state_root_v03_legacy(&t1),
+            state_root_v03_legacy(&st),
+            "the legacy audit face stays frozen (canonical-only fold)"
         );
     }
 
@@ -4124,13 +5738,16 @@ mod gov_state_tests {
     /// The DEFAULT state's root is a frozen constant — this is the value
     /// the genesis header commits, so it IS the genesis anchor's feed.
     /// (Re-pinned when governance landed: the tree gained the three GovParams leaves with
-    /// the real launch parameters 1000/1000/0.)
+    /// the real launch parameters 1000/1000/0. And re-pinned again for
+    /// the A-case fifth leaf: the tree gained the always-present
+    /// trigger_count component scalar over the empty genesis map, owner
+    /// decision 2026-12-20 — the intended genesis-anchor move.)
     #[test]
     fn default_state_root_is_pinned() {
         let root = state_root_v03(&StateV03::default());
         assert_eq!(
             hexs(&root),
-            "3241af1dbd0649f9f0db525cb57bfb6fb1a46d357398b70ee5d110dc8a28020b"
+            "6bdadf808673d8043e14a587b97fca79717b0ccfd1209b3bf1206372198d9520"
         );
     }
 }
@@ -5721,14 +7338,30 @@ mod htlc_apply_tests {
     }
 
     fn apply_ok(st: &mut StateV03, h: u64, t: &TxV03) {
-        st.apply_tx_with_verdicts(h, t, 0, &addr(9), false, true)
-            .unwrap_or_else(|e| panic!("apply must accept kind {}: {e}", t.kind));
+        st.apply_tx_with_verdicts(
+            h,
+            t,
+            0,
+            &addr(9),
+            false,
+            true,
+            crate::v03::verify_dispute_active_at(h),
+        )
+        .unwrap_or_else(|e| panic!("apply must accept kind {}: {e}", t.kind));
     }
 
     /// A failed apply must refuse AND leave the state untouched (atomicity).
     fn apply_err(st: &StateV03, h: u64, t: &TxV03) -> String {
         let mut probe = st.clone();
-        let r = probe.apply_tx_with_verdicts(h, t, 0, &addr(9), false, true);
+        let r = probe.apply_tx_with_verdicts(
+            h,
+            t,
+            0,
+            &addr(9),
+            false,
+            true,
+            crate::v03::verify_dispute_active_at(h),
+        );
         assert!(r.is_err(), "apply must refuse kind {}", t.kind);
         assert_eq!(probe, *st, "a failed apply must leave the state untouched");
         r.unwrap_err()
@@ -6036,7 +7669,15 @@ mod htlc_apply_tests {
         // injected verdict false: the exact same deterministic text (the
         // fail-closed machine is unchanged)
         let mut probe = st.clone();
-        let r = probe.apply_tx_with_verdicts(10, &t, 0, &addr(9), false, false);
+        let r = probe.apply_tx_with_verdicts(
+            10,
+            &t,
+            0,
+            &addr(9),
+            false,
+            false,
+            crate::v03::verify_dispute_active_at(10),
+        );
         assert_eq!(
             r.unwrap_err(),
             "htlc txs are fail-closed to zero until the activation height"
@@ -6101,6 +7742,7 @@ mod stake_gate_tests {
             None,
             None,
             None,
+            false,
         )
         .unwrap();
     }
@@ -6354,6 +7996,7 @@ mod stake_gate_tests {
             Some(A),
             None,
             None,
+            false,
         )
         .unwrap();
         let duty = &st.duty_log[&A];
@@ -6373,6 +8016,7 @@ mod stake_gate_tests {
             Some(A),
             None,
             None,
+            false,
         )
         .unwrap();
         assert!(st2.duty_log[&A].served.is_empty());
@@ -6396,6 +8040,7 @@ mod stake_gate_tests {
                 Some(A),
                 None,
                 None,
+                false,
             )
             .unwrap();
         }
@@ -6429,10 +8074,23 @@ mod stake_gate_tests {
             None,
             None,
             None,
+            false,
         )
         .unwrap();
-        b.settle_stake_share(A, BUDGET, h32(1), &[], &[], &[], Some(A), None, None, None)
-            .unwrap();
+        b.settle_stake_share(
+            A,
+            BUDGET,
+            h32(1),
+            &[],
+            &[],
+            &[],
+            Some(A),
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
         assert_eq!(a.duty_log[&A].served, b.duty_log[&A].served);
         assert!(a.duty_log[&A].served.is_empty());
         assert_eq!(state_root_v03(&a), state_root_v03(&b));
@@ -6455,6 +8113,7 @@ mod stake_gate_tests {
             Some(A),
             None,
             None,
+            false,
         )
         .unwrap();
         without
@@ -6469,6 +8128,7 @@ mod stake_gate_tests {
                 Some(A),
                 None,
                 None,
+                false,
             )
             .unwrap();
         assert_eq!(
@@ -6535,6 +8195,7 @@ mod stake_gate_tests {
             credit_activation,
             None,
             None,
+            false,
         )
         .unwrap_or_else(|e| panic!("h={h} settle: {e}"));
         let paid = st.balances.values().sum::<u64>() - before_bal;
@@ -6753,6 +8414,7 @@ mod stake_gate_tests {
                     gate,
                     None,
                     None,
+                    false,
                 )
                 .unwrap();
                 // the whole budget burns every height, on either gate
@@ -6832,6 +8494,7 @@ mod stake_gate_tests {
                 gate,
                 None,
                 None,
+                false,
             )
             .unwrap();
             st
@@ -7035,6 +8698,7 @@ mod stake_gate_tests {
             None,
             participant,
             None,
+            false,
         )
         .unwrap_or_else(|e| panic!("h={h} settle: {e}"));
         drawn
@@ -7554,6 +9218,7 @@ mod stake_gate_tests {
             None,
             Some(H),
             None,
+            false,
         )
         .unwrap();
         let grace: std::collections::BTreeSet<[u8; 33]> = (1..=18u8)
@@ -7579,6 +9244,7 @@ mod stake_gate_tests {
                 None,
                 Some(H),
                 None,
+                false,
             )
             .unwrap();
         for a in &drawn {
@@ -7622,6 +9288,7 @@ mod stake_gate_tests {
                 None,
                 None,
                 None,
+                false,
             )
             .unwrap();
         let base_none: u128 = base + w_g as u128;
@@ -7657,6 +9324,7 @@ mod stake_gate_tests {
             None,
             Some(H),
             None,
+            false,
         )
         .unwrap();
         let grace: Vec<[u8; 33]> = (1..=18u8)
@@ -7721,6 +9389,7 @@ mod stake_gate_tests {
             None,
             Some(H),
             None,
+            false,
         )
         .unwrap();
         assert!(some.balances.is_empty(), "nobody is compliant at the fire");
@@ -7730,8 +9399,20 @@ mod stake_gate_tests {
         );
         // the None twin at the same height still pays its grace member
         let mut none = single_height_fixture();
-        none.settle_stake_share(H, BUDGET, h32(1), &[], &[], &[], Some(A), None, None, None)
-            .unwrap();
+        none.settle_stake_share(
+            H,
+            BUDGET,
+            h32(1),
+            &[],
+            &[],
+            &[],
+            Some(A),
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
         let drawn_n = roster_with(&none.locked, h32(1), H);
         let grace_n: Vec<[u8; 33]> = (1..=18u8)
             .map(addr)
@@ -7762,12 +9443,25 @@ mod stake_gate_tests {
                 None,
                 Some(H),
                 None,
+                false,
             )
             .unwrap();
         let mut dust_none = StateV03::default();
         dust_none.locked.insert(addr(1), STAKE_GATE_MIN_STAKE / 2);
         dust_none
-            .settle_stake_share(H, BUDGET, h32(1), &[], &[], &[], Some(A), None, None, None)
+            .settle_stake_share(
+                H,
+                BUDGET,
+                h32(1),
+                &[],
+                &[],
+                &[],
+                Some(A),
+                None,
+                None,
+                None,
+                false,
+            )
             .unwrap();
         assert_eq!(dust_some, dust_none, "an empty roster erases the gate");
         assert_eq!(dust_some.burned, BUDGET);
@@ -7806,6 +9500,7 @@ mod stake_gate_tests {
             None,
             Some(H),
             None,
+            false,
         )
         .unwrap();
         assert!(
@@ -7829,6 +9524,7 @@ mod stake_gate_tests {
             Some(H),
             Some(H),
             None,
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -7898,6 +9594,7 @@ mod stake_gate_tests {
                         crate::v03::STAKE_GATE_CREDIT_ACTIVATION_HEIGHT,
                         None,
                         None,
+                        false,
                     )
                     .unwrap();
                 } else {
@@ -8041,6 +9738,7 @@ mod verify_committee_tests {
             Some(PIN),
             Some(PIN),
             Some(PIN),
+            false,
         )
         .unwrap();
     }
@@ -8124,6 +9822,7 @@ mod verify_committee_tests {
                         crate::v03::STAKE_GATE_CREDIT_ACTIVATION_HEIGHT,
                         crate::v03::STAKE_GATE_PARTICIPANT_ONLY_HEIGHT,
                         None,
+                        false,
                     )
                     .unwrap();
                 } else {
@@ -8436,6 +10135,32 @@ mod verify_committee_tests {
             "the 700 votes pay at 701"
         );
         assert_eq!(st.balances[&b.addr], budget701 / 2);
+    }
+
+    /// The draw-pin lock-age gate is dormant until VERIFY_DRAW_HEIGHT is
+    /// pinned: through the PRODUCTION transition at the verify pin (750),
+    /// quorum votes from signers whose locked_since table is EMPTY still
+    /// count, and the settlement records their work exactly as before.
+    /// When the owner pins the draw height this exact face flips wholesale
+    /// (an empty locked_since fails each vote closed and the block misses
+    /// the quorum) — this test then red-lines as the activation marker.
+    #[test]
+    fn draw_gate_dormant_at_verify_pin_empty_locked_since() {
+        let a = actor(1);
+        let b = actor(2);
+        let mut st = vc_state(&[&a, &b]);
+        assert!(
+            st.locked_since.is_empty(),
+            "the fixture rides no establishment at all"
+        );
+        let two = vec![vote(&a, PIN), vote(&b, PIN)];
+        st.advance_block_v03_duty(PIN, vc_addr(9), &[], 0, &[], &duty(h32(1), &two))
+            .expect("draw gate dormant: quorum met with an empty locked_since");
+        assert_eq!(
+            st.pending_verifier_pay,
+            BTreeMap::from([(a.addr, 1), (b.addr, 1)]),
+            "the work face records the same pending as the structural filter did"
+        );
     }
 
     /// The full challenge machine through the production advance: the two
@@ -8932,4 +10657,3107 @@ mod verify_committee_tests {
         assert_eq!(st.balances[&b.addr], budget2 / 2);
         assert_eq!(st.burned, budget + (budget2 - 2 * (budget2 / 2)));
     }
+
+    /// The kind-10 equivocation fixture shared by the phase-3 escalation
+    /// rehearsals: a genuine equivocation by `victim` at `disputed`, two
+    /// clean witnesses on the honest side, packaged as a challenge from
+    /// `challenger`. Returns the tx and the victim's holdings face parts.
+    fn dispute_evidence_tx(
+        victim: &Actor,
+        w1: &Actor,
+        w2: &Actor,
+        challenger: &Actor,
+        disputed: u64,
+    ) -> crate::v03::TxV03 {
+        let honest = seal_vote_sign(
+            &victim.sk, &victim.pk, [0xAB; 32], 77, disputed, vc_addr(0x33), true, [1, 2, 3, 4],
+            [0x0D; 32], [0x0E; 32], [0x0C; 32], vec![], 4_000,
+        )
+        .unwrap();
+        let lie = seal_vote_sign(
+            &victim.sk, &victim.pk, [0xAB; 32], 77, disputed, vc_addr(0x33), false, [0, 0, 0, 0],
+            [0; 32], [0; 32], [0; 32], vec![], 4_100,
+        )
+        .unwrap();
+        let witness = |a: &Actor, ms: u64| {
+            seal_vote_sign(
+                &a.sk, &a.pk, [0xAB; 32], 77, disputed, vc_addr(0x33), true, [1, 2, 3, 4],
+                [0x0D; 32], [0x0E; 32], [0x0C; 32], vec![], ms,
+            )
+            .unwrap()
+        };
+        crate::v03::TxV03 {
+            htlc: None,
+            challenge: Some(ChallengeFields {
+                verdict_a: honest,
+                verdict_b: lie,
+                witnesses: vec![witness(w1, 5_000), witness(w2, 5_100)],
+            }),
+            kind: crate::v03::TX_KIND_CHALLENGE,
+            from: challenger.addr,
+            nonce: 0,
+            fee: 0,
+            to: [0u8; 33],
+            amount: 0,
+            ops: vec![],
+            gov: None,
+            first_pk: Some(challenger.pk.clone()),
+            sig: Vec::new(),
+        }
+    }
+
+    /// Phase-3 escalation rehearsal (doc 61 face 6 step 4, equivocation row,
+    /// injected dispute verdict): the conviction seizes the FULL holdings
+    /// (bps 10000 over the 10G locked + 500 liquid base), the challenger's
+    /// 10% SHARE SURVIVES the override (1,000,000,050 out of the full
+    /// slash), the remainder burns, the idempotency key records the full
+    /// face, and the blacklist leaf inserts. The adjudication channel's
+    /// strike counter is NOT touched by the challenge channel.
+    #[test]
+    fn dispute_pin_escalates_equivocation_to_full_and_blacklists() {
+        let victim = actor(0x0B);
+        let w1 = actor(0x15);
+        let w2 = actor(0x16);
+        let challenger = actor(0x1E);
+        let mut st = StateV03::default();
+        for a in [&victim, &w1, &w2] {
+            st.locked.insert(a.addr, VERIFIER_MIN_LOCK);
+        }
+        st.locked_since.insert(victim.addr, 700);
+        st.balances.insert(victim.addr, 500);
+        st.balances.insert(challenger.addr, 0);
+        let tx = dispute_evidence_tx(&victim, &w1, &w2, &challenger, 690);
+        let burned_before = st.burned;
+        st.apply_tx_with_dispute_verdict(PIN, &tx, 0, &vc_addr(0x44), true)
+            .expect("challenge applies under the injected dispute verdict");
+        // base = 10,000,000,000 locked + 500 liquid = 10,000,000,500; the
+        // full face seizes (locked first to zero, then the 500 liquid)
+        assert_eq!(st.locked[&victim.addr], 0, "locked seized to zero");
+        assert_eq!(st.balances[&victim.addr], 0, "balance makes up the remainder");
+        assert_eq!(
+            st.locked_since.get(&victim.addr),
+            None,
+            "the emptied stake loses its establishment record"
+        );
+        // the challenger's 10% SHARE on the full slash: 1,000,000,050
+        assert_eq!(st.balances[&challenger.addr], 1_000_000_050);
+        assert_eq!(st.burned - burned_before, 9_000_000_450, "the remainder burns");
+        assert_eq!(
+            st.slashed_vote[&(victim.addr, [0x0E; 32])],
+            10_000_000_500,
+            "the conviction records the FULL face under (signer, agreed pow digest)"
+        );
+        assert!(
+            st.blacklist.contains(&victim.addr),
+            "the equivocation conviction blacklists the signer (§8.1#5)"
+        );
+        assert!(st.strikes.is_empty(), "the challenge channel never writes strikes");
+        st.escrow_conservation_v03().expect("escrow conservation holds");
+    }
+
+    /// The seam's `false` face reproduces the production conviction
+    /// judgment-for-judgment: the legacy 10% bps, NO blacklist, the same
+    /// challenger share — and the shipped advance's own challenge test
+    /// (above) pins the same numbers end to end.
+    #[test]
+    fn dispute_verdict_false_reproduces_the_legacy_challenge_face() {
+        let victim = actor(0x0B);
+        let w1 = actor(0x15);
+        let w2 = actor(0x16);
+        let challenger = actor(0x1E);
+        let mut st = StateV03::default();
+        for a in [&victim, &w1, &w2] {
+            st.locked.insert(a.addr, VERIFIER_MIN_LOCK);
+        }
+        st.locked_since.insert(victim.addr, 700);
+        st.balances.insert(victim.addr, 500);
+        st.balances.insert(challenger.addr, 0);
+        let tx = dispute_evidence_tx(&victim, &w1, &w2, &challenger, 690);
+        let burned_before = st.burned;
+        st.apply_tx_with_dispute_verdict(PIN, &tx, 0, &vc_addr(0x44), false)
+            .expect("challenge applies on the legacy face");
+        // slash = 10% of the total holdings = 1,000,000,050; locked covers
+        // it whole, the balance keeps its 500, locked_since survives
+        assert_eq!(st.locked[&victim.addr], VERIFIER_MIN_LOCK - 1_000_000_050);
+        assert_eq!(st.balances[&victim.addr], 500);
+        assert_eq!(st.locked_since[&victim.addr], 700);
+        assert_eq!(st.balances[&challenger.addr], 100_000_005);
+        assert_eq!(st.burned - burned_before, 900_000_045);
+        assert_eq!(st.slashed_vote[&(victim.addr, [0x0E; 32])], 1_000_000_050);
+        assert!(
+            !st.blacklist.contains(&victim.addr),
+            "below the dispute verdict the conviction never blacklists"
+        );
+    }
+    // ---- doc 61 unit B2: the weighted draw, drawn-only admission, Q
+    // scaling and the 8.2#1 fallback. The shipped VERIFY_DRAW_HEIGHT is
+    // None, so every draw-regime face below drives the injected-pins
+    // seams (verifier_draw_plan_from / advance_block_v03_duty_with_pins)
+    // with Some(PIN) — the owner pins the real heights later. ----
+
+    fn plan_for(
+        st: &StateV03,
+        prev: [u8; 32],
+        h: u64,
+        draw_pin: Option<u64>,
+        dispute_pin: Option<u64>,
+    ) -> VerifierDraw {
+        let mut own = st.min_lock_carry;
+        own.step_from(None, st, h);
+        st.verifier_draw_plan_from(
+            &prev,
+            h,
+            None,
+            draw_pin,
+            dispute_pin,
+            st.min_lock_carry.value,
+            own.value,
+        )
+        .expect("draw plan derives")
+    }
+
+    /// vc_state plus lock establishments aged far past LOCK_AGE_MIN at
+    /// the pin (the draw-regime admission gate demands them).
+    fn aged_fixture(actors: &[Actor]) -> StateV03 {
+        let refs: Vec<&Actor> = actors.iter().collect();
+        let mut st = vc_state(&refs);
+        for a in actors {
+            st.locked_since.insert(a.addr, 0);
+        }
+        st
+    }
+
+    /// Same state + same prev_hash -> the same drawn committee twice;
+    /// eligible 12 sizes N=3 and Q(3)=2 (8.1 ruling 1 vectors).
+    #[test]
+    fn draw_plan_is_deterministic_and_sizes_n3_q2() {
+        let actors: Vec<Actor> = (1..=12).map(actor).collect();
+        let refs: Vec<&Actor> = actors.iter().collect();
+        let st = vc_state(&refs);
+        let p1 = plan_for(&st, h32(7), PIN, Some(PIN), None);
+        let p2 = plan_for(&st, h32(7), PIN, Some(PIN), None);
+        assert_eq!(
+            p1.drawn, p2.drawn,
+            "same state + prev_hash draws the same committee twice"
+        );
+        assert_eq!(p1.eligible, 12);
+        assert_eq!(p1.size, 3, "eligible 12 -> N=3");
+        assert_eq!(p1.required, 2, "Q(3)=2");
+        assert_eq!(p1.drawn.as_ref().expect("drawn").len(), 3);
+        assert!(!p1.fallback);
+        assert_eq!(
+            p1.min_lock, VERIFIER_MIN_LOCK as u128,
+            "min-lock pin None folds to the legacy floor"
+        );
+    }
+
+    /// eligible 20 -> N=5 and Q(5)=4 (8.1 ruling 1: 20 -> N5), and the
+    /// roster is exactly five distinct addresses.
+    #[test]
+    fn draw_plan_scales_the_committee_and_the_quorum() {
+        let actors: Vec<Actor> = (1..=20).map(actor).collect();
+        let refs: Vec<&Actor> = actors.iter().collect();
+        let st = vc_state(&refs);
+        let p = plan_for(&st, h32(7), PIN, Some(PIN), None);
+        assert_eq!(p.eligible, 20);
+        assert_eq!(p.size, 5, "eligible 20 -> N=5");
+        assert_eq!(p.required, 4, "Q(5)=4");
+        let drawn = p.drawn.as_ref().expect("drawn");
+        assert_eq!(drawn.len(), 5);
+        assert_eq!(
+            drawn.iter().filter(|a| st.locked.contains_key(*a)).count(),
+            5,
+            "every drawn member comes from the locked table"
+        );
+    }
+
+    /// Draw-entry exclusions (fail-closed): past the dispute pin a
+    /// suspended (until > h-1) and a blacklisted address are out of BOTH
+    /// the count and the candidate table — the shared predicate — so with
+    /// 3 clean members left the roster IS the clean set. A suspension
+    /// lifting exactly at h-1 no longer bars; below the dispute pin the
+    /// count stays pure (the leaves are never consulted).
+    #[test]
+    fn draw_excludes_suspended_and_blacklisted_after_the_dispute_pin() {
+        let actors: Vec<Actor> = (1..=5).map(actor).collect();
+        let refs: Vec<&Actor> = actors.iter().collect();
+        let mut st = vc_state(&refs);
+        st.suspended_until.insert(actors[3].addr, 5_000);
+        st.blacklist.insert(actors[4].addr);
+
+        let p = plan_for(&st, h32(7), PIN, Some(PIN), Some(400));
+        assert_eq!(
+            p.eligible, 3,
+            "suspended + blacklisted are out of the count"
+        );
+        assert!(!p.fallback);
+        let drawn = p.drawn.as_ref().expect("drawn");
+        assert!(!drawn.contains(&actors[3].addr), "suspended is not drawn");
+        assert!(!drawn.contains(&actors[4].addr), "blacklisted is not drawn");
+        assert_eq!(drawn.len(), 3, "the roster is exactly the clean set");
+
+        let mut lifted = st.clone();
+        *lifted.suspended_until.get_mut(&actors[3].addr).unwrap() = PIN - 1;
+        let p2 = plan_for(&lifted, h32(7), PIN, Some(PIN), Some(400));
+        assert_eq!(
+            p2.eligible, 4,
+            "a suspension lifting exactly at h-1 no longer bars"
+        );
+        assert!(!p2.drawn.as_ref().unwrap().contains(&actors[4].addr));
+
+        let p3 = plan_for(&st, h32(7), PIN, Some(PIN), None);
+        assert_eq!(p3.eligible, 5, "pre-dispute-pin the count is pure");
+    }
+
+    /// 8.2 ruling 1 at the plan face: the fallback verdict is the
+    /// canonical governs face — with the ladder pin active (the
+    /// production-ordered posture) eligible < 3 flags the fallback, the
+    /// draw is off, and the quorum requirement is the shipped constant.
+    #[test]
+    fn plan_falls_back_below_the_committee_floor() {
+        let actors: Vec<Actor> = (1..=2).map(actor).collect();
+        let refs: Vec<&Actor> = actors.iter().collect();
+        let st = vc_state(&refs);
+        let mut own = st.min_lock_carry;
+        own.step_from(Some(PIN), &st, PIN);
+        let p = st
+            .verifier_draw_plan_from(
+                &h32(7),
+                PIN,
+                Some(PIN),
+                Some(PIN),
+                None,
+                st.min_lock_carry.value,
+                own.value,
+            )
+            .expect("draw plan derives");
+        assert!(p.fallback, "eligible 2 < 3 fires the fallback");
+        assert!(p.drawn.is_none(), "a fallback block draws nobody");
+        assert_eq!(p.required, VERIFY_SEAL_QUORUM, "legacy quorum");
+        assert_eq!(p.eligible, 2);
+        // three eligible AT the block's own stepped floor: the ladder step
+        // at h folds the floor to BASE (16 tVIDI), so the no-fallback
+        // fixture must hold that floor — the A4 face judges h's own
+        // admission floor on the parent read point
+        let three: Vec<Actor> = (1..=3).map(actor).collect();
+        let mut rich = StateV03::default();
+        for a in &three {
+            rich.locked.insert(a.addr, 16_000_000_000);
+        }
+        let mut rich_own = rich.min_lock_carry;
+        rich_own.step_from(Some(PIN), &rich, PIN);
+        assert!(
+            !rich
+                .verifier_draw_plan_from(
+                    &h32(7),
+                    PIN,
+                    Some(PIN),
+                    Some(PIN),
+                    None,
+                    rich.min_lock_carry.value,
+                    rich_own.value,
+                )
+                .expect("draw plan derives")
+                .fallback
+        );
+    }
+
+    /// Admission unit face — THE one admission face (drawn membership +
+    /// the canonical admissibility's lock-age arm): `h - locked_since >=
+    /// LOCK_AGE_MIN` (exactly 64 admits, 63 refuses, a missing
+    /// establishment fails closed, an undrawn signer never admits).
+    #[test]
+    fn seal_vote_admission_needs_drawn_membership_and_lock_age() {
+        let a = actor(1);
+        let b = actor(2);
+        let mut st = vc_state(&[&a, &b]);
+        let mut drawn = std::collections::BTreeSet::new();
+        drawn.insert(a.addr);
+        let v = vote(&a, PIN);
+        st.locked_since
+            .insert(a.addr, PIN - crate::v03::LOCK_AGE_MIN);
+        assert!(
+            st.seal_vote_admitted(&v, PIN, &drawn, Some(PIN), None, None),
+            "aged exactly 64 admits"
+        );
+        st.locked_since
+            .insert(a.addr, PIN - crate::v03::LOCK_AGE_MIN + 1);
+        assert!(
+            !st.seal_vote_admitted(&v, PIN, &drawn, Some(PIN), None, None),
+            "63 blocks is below the floor"
+        );
+        st.locked_since.remove(&a.addr);
+        assert!(
+            !st.seal_vote_admitted(&v, PIN, &drawn, Some(PIN), None, None),
+            "missing establishment fails closed"
+        );
+        let vb = vote(&b, PIN);
+        assert!(
+            !st.seal_vote_admitted(&vb, PIN, &drawn, Some(PIN), None, None),
+            "an undrawn signer never admits"
+        );
+    }
+
+    /// The blacklist conjunct AT the transition (8.1#5, the B4-5 ruling):
+    /// a draw-regime block carrying a blacklisted signer's vote is
+    /// REFUSED with the conjunct's own error string (fail-closed — the
+    /// registry-removal face is a block-validity surface, not a silent
+    /// zero weight); the identical block without the blacklist entry
+    /// accepts, the (now merely undrawn) vote ignored end to end. The
+    /// conjunct is dispute-pin gated: the same block below the dispute
+    /// pin carries the vote unchanged (byte-identical legacy posture).
+    #[test]
+    fn blacklisted_signers_vote_refuses_the_draw_regime_block() {
+        let actors: Vec<Actor> = (1..=12).map(actor).collect();
+        let st0 = aged_fixture(&actors);
+        let plan = plan_for(&st0, h32(7), PIN, Some(PIN), None);
+        let drawn = plan.drawn.as_ref().expect("drawn").clone();
+        let drawn_actors: Vec<&Actor> = actors.iter().filter(|a| drawn.contains(&a.addr)).collect();
+        let outsider: Vec<&Actor> = actors.iter().filter(|a| !drawn.contains(&a.addr)).collect();
+        assert!(outsider.len() >= 1);
+
+        // two drawn votes meet Q(3)=2; the blacklisted outsider's vote
+        // rides along — and blows the block up
+        let votes = vec![
+            vote(drawn_actors[0], PIN),
+            vote(drawn_actors[1], PIN),
+            vote(outsider[0], PIN),
+        ];
+        let mut st = aged_fixture(&actors);
+        st.blacklist.insert(outsider[0].addr);
+        let e = st
+            .advance_block_v03_duty_with_pins(
+                PIN,
+                vc_addr(9),
+                &[],
+                0,
+                &[],
+                &duty(h32(7), &votes),
+                None,
+                Some(PIN),
+                Some(400),
+            )
+            .unwrap_err();
+        assert!(
+            e.contains("blacklisted"),
+            "the refusal names the conjunct: {e}"
+        );
+        assert!(
+            e.contains("fail-closed"),
+            "the refusal carries the fail-closed mark: {e}"
+        );
+        assert!(
+            st.pending_verifier_pay.is_empty(),
+            "the refusal precedes any state write"
+        );
+
+        // the same block, blacklist removed: accepts, the undrawn vote
+        // ignored (admission filter), the two drawn signers recorded
+        let mut clean = aged_fixture(&actors);
+        clean
+            .advance_block_v03_duty_with_pins(
+                PIN,
+                vc_addr(9),
+                &[],
+                0,
+                &[],
+                &duty(h32(7), &votes),
+                None,
+                Some(PIN),
+                Some(400),
+            )
+            .expect("without the blacklist entry the block accepts");
+        assert_eq!(clean.pending_verifier_pay.len(), 2);
+
+        // dispute pin None: the conjunct is dormant, the same block with
+        // the blacklist entry carried accepts (the pre-pin posture)
+        let mut pred = aged_fixture(&actors);
+        pred.blacklist.insert(outsider[0].addr);
+        pred.advance_block_v03_duty_with_pins(
+            PIN,
+            vc_addr(9),
+            &[],
+            0,
+            &[],
+            &duty(h32(7), &votes),
+            None,
+            Some(PIN),
+            None,
+        )
+        .expect("below the dispute pin the conjunct is dormant");
+        assert_eq!(pred.pending_verifier_pay.len(), 2);
+    }
+
+    /// Drawn-only admission through the transition: an undrawn
+    /// valid-signature vote neither counts toward the quorum nor records
+    /// work (one drawn + two undrawn REFUSES where the legacy face would
+    /// count three; two drawn pass with the undrawn rider ignored).
+    #[test]
+    fn drawn_only_admission_in_the_transition() {
+        let actors: Vec<Actor> = (1..=12).map(actor).collect();
+        let st0 = aged_fixture(&actors);
+        let plan = plan_for(&st0, h32(7), PIN, Some(PIN), None);
+        assert_eq!(plan.size, 3);
+        let drawn = plan.drawn.as_ref().expect("drawn").clone();
+        let drawn_actors: Vec<&Actor> = actors.iter().filter(|a| drawn.contains(&a.addr)).collect();
+        let undrawn: Vec<&Actor> = actors.iter().filter(|a| !drawn.contains(&a.addr)).collect();
+        assert_eq!(drawn_actors.len(), 3);
+        assert!(undrawn.len() >= 2);
+
+        // accept: two drawn votes meet Q(3)=2; an undrawn valid vote rides
+        // along and must be ignored end to end
+        let votes = vec![
+            vote(drawn_actors[0], PIN),
+            vote(drawn_actors[1], PIN),
+            vote(undrawn[0], PIN),
+        ];
+        let mut st = aged_fixture(&actors);
+        st.advance_block_v03_duty_with_pins(
+            PIN,
+            vc_addr(9),
+            &[],
+            0,
+            &[],
+            &duty(h32(7), &votes),
+            None,
+            Some(PIN),
+            None,
+        )
+        .expect("two drawn votes meet Q(3)=2");
+        assert_eq!(
+            st.pending_verifier_pay.len(),
+            2,
+            "exactly the two drawn signers recorded"
+        );
+        assert!(st.pending_verifier_pay.contains_key(&drawn_actors[0].addr));
+        assert!(st.pending_verifier_pay.contains_key(&drawn_actors[1].addr));
+        assert!(
+            !st.pending_verifier_pay.contains_key(&undrawn[0].addr),
+            "the undrawn vote records no work"
+        );
+
+        // refuse: one drawn + two undrawn — legacy counting would see
+        // three valid votes and pass; the drawn filter is the
+        // discriminator
+        let votes_r = vec![
+            vote(drawn_actors[0], PIN),
+            vote(undrawn[0], PIN),
+            vote(undrawn[1], PIN),
+        ];
+        let mut st = aged_fixture(&actors);
+        let e = st
+            .advance_block_v03_duty_with_pins(
+                PIN,
+                vc_addr(9),
+                &[],
+                0,
+                &[],
+                &duty(h32(7), &votes_r),
+                None,
+                Some(PIN),
+                None,
+            )
+            .unwrap_err();
+        assert!(e.contains("quorum"), "typed refusal: {e}");
+        assert!(
+            e.contains("drawn"),
+            "the refusal names the drawn regime: {e}"
+        );
+    }
+
+    /// Q scaling through the transition: N=5 needs 4 — three drawn votes
+    /// refuse, four pass (the legacy constant-2 face would pass both).
+    #[test]
+    fn quorum_scales_with_the_drawn_committee_in_the_transition() {
+        let actors: Vec<Actor> = (1..=20).map(actor).collect();
+        let st0 = aged_fixture(&actors);
+        let plan = plan_for(&st0, h32(7), PIN, Some(PIN), None);
+        assert_eq!(plan.size, 5);
+        assert_eq!(plan.required, 4);
+        let drawn = plan.drawn.as_ref().expect("drawn").clone();
+        let drawn_actors: Vec<&Actor> = actors.iter().filter(|a| drawn.contains(&a.addr)).collect();
+        assert_eq!(drawn_actors.len(), 5);
+
+        let three: Vec<SealVoteV03> = drawn_actors[..3].iter().map(|a| vote(a, PIN)).collect();
+        let mut st = aged_fixture(&actors);
+        let e = st
+            .advance_block_v03_duty_with_pins(
+                PIN,
+                vc_addr(9),
+                &[],
+                0,
+                &[],
+                &duty(h32(7), &three),
+                None,
+                Some(PIN),
+                None,
+            )
+            .unwrap_err();
+        assert!(e.contains("quorum"), "3 < Q(5)=4: {e}");
+
+        let four: Vec<SealVoteV03> = drawn_actors[..4].iter().map(|a| vote(a, PIN)).collect();
+        let mut st = aged_fixture(&actors);
+        st.advance_block_v03_duty_with_pins(
+            PIN,
+            vc_addr(9),
+            &[],
+            0,
+            &[],
+            &duty(h32(7), &four),
+            None,
+            Some(PIN),
+            None,
+        )
+        .expect("four drawn votes meet Q(5)=4");
+        assert_eq!(st.pending_verifier_pay.len(), 4);
+    }
+
+    /// 8.2 ruling 1 wholesale: a fallback block (ladder + draw pins
+    /// active, eligible 2) accepts and refuses on the byte-identical
+    /// legacy faces — same state root, same pending map, same error
+    /// string — as the same block advanced with the pins off. The fixture
+    /// carries NO lock establishments on purpose: the legacy path never
+    /// consults them, proving the age gate is off in a fallback block.
+    #[test]
+    fn fallback_block_is_byte_identical_to_the_legacy_path() {
+        let actors: Vec<Actor> = (1..=2).map(actor).collect();
+        let refs: Vec<&Actor> = actors.iter().collect();
+        let fixture = || vc_state(&refs);
+
+        let fb_probe = fixture();
+        let mut fb_own = fb_probe.min_lock_carry;
+        fb_own.step_from(Some(PIN), &fb_probe, PIN);
+        assert!(fb_probe
+            .verifier_draw_plan_from(
+                &h32(7),
+                PIN,
+                Some(PIN),
+                Some(PIN),
+                None,
+                fb_probe.min_lock_carry.value,
+                fb_own.value,
+            )
+            .expect("draw plan derives")
+            .fallback);
+        let votes = vec![vote(&actors[0], PIN), vote(&actors[1], PIN)];
+        let mut fb = fixture();
+        fb.advance_block_v03_duty_with_pins(
+            PIN,
+            vc_addr(9),
+            &[],
+            0,
+            &[],
+            &duty(h32(7), &votes),
+            Some(PIN),
+            Some(PIN),
+            None,
+        )
+        .expect("the fallback block accepts on legacy quorum");
+        let mut lg = fixture();
+        lg.advance_block_v03_duty_with_pins(
+            PIN,
+            vc_addr(9),
+            &[],
+            0,
+            &[],
+            &duty(h32(7), &votes),
+            None,
+            None,
+            None,
+        )
+        .expect("the legacy block accepts");
+        // fallback byte-parity: identical state root on every ADMISSION
+        // face. The ONE legitimate delta is the ladder carry itself — the
+        // fallback reverts the block's admission face, never the ladder's
+        // memory (the carry steps to the dynamic floor at the pin exactly
+        // as the reference walk does at a fallback height; the legacy
+        // block's dormant pin pins its carry to the static default, which
+        // mints no leaf). Normalize that single leaf away and the roots
+        // must still match byte for byte.
+        assert_eq!(
+            fb.min_lock_carry.value,
+            16_000_000_000,
+            "the carry ratcheted to BASE at the pin (the ladder is memory, not admission)"
+        );
+        assert_eq!(
+            lg.min_lock_carry.value,
+            crate::v03::VERIFIER_MIN_LOCK as u128,
+            "dormant pin: the carry stays the legacy default"
+        );
+        let mut fb_norm = fb.clone();
+        fb_norm.min_lock_carry = lg.min_lock_carry;
+        assert_eq!(
+            hexs(&state_root_v03(&fb_norm)),
+            hexs(&state_root_v03(&lg)),
+            "fallback byte-parity: identical state root on every admission face"
+        );
+        assert_eq!(fb.pending_verifier_pay, lg.pending_verifier_pay);
+
+        let one = vec![vote(&actors[0], PIN)];
+        let mut fb2 = fixture();
+        let e_fb = fb2
+            .advance_block_v03_duty_with_pins(
+                PIN,
+                vc_addr(9),
+                &[],
+                0,
+                &[],
+                &duty(h32(7), &one),
+                Some(PIN),
+                Some(PIN),
+                None,
+            )
+            .unwrap_err();
+        let mut lg2 = fixture();
+        let e_lg = lg2
+            .advance_block_v03_duty_with_pins(
+                PIN,
+                vc_addr(9),
+                &[],
+                0,
+                &[],
+                &duty(h32(7), &one),
+                None,
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(e_fb, e_lg, "the refusal faces are byte-identical");
+    }
+
+    /// The state-carried MinLockCarry (the G1 ruling) under the
+    /// fold-exclusion ruling (observer, sprint close-out): dormant pin —
+    /// the transition pins the carry to the static default; active pin —
+    /// the FIRST statement steps the carry to h's own floor, and BOTH
+    /// carries are fold-EXCLUDED: mutating them must never move the state
+    /// root (the genesis recursion re-derives both on replay; the two
+    /// carry faces remain fold-excluded even though the trigger_count
+    /// leaf beside them IS committed — the A-case fifth leaf, owner
+    /// decision 2026-12-20).
+    #[test]
+    fn state_carry_steps_in_the_transition_and_the_fold_excludes_both() {
+        let actors: Vec<Actor> = (1..=12).map(actor).collect();
+        // Rich enough that the stepped floor (BASE = 16G) keeps the whole
+        // set eligible — no fallback, the drawn regime governs.
+        let fixture = || {
+            let mut s = aged_fixture(&actors);
+            for a in &actors {
+                s.locked.insert(a.addr, 20_000_000_000);
+            }
+            s
+        };
+        let st = fixture();
+        let base_plan = plan_for(&st, h32(7), PIN, Some(PIN), None);
+        let drawn = base_plan.drawn.as_ref().expect("drawn").clone();
+        let drawn_actors: Vec<&Actor> = actors.iter().filter(|a| drawn.contains(&a.addr)).collect();
+        assert_eq!(drawn_actors.len(), 3);
+        let votes = vec![vote(drawn_actors[0], PIN), vote(drawn_actors[1], PIN)];
+
+        // Dormant ladder pin: the step pins the carry back to the static
+        // default (wholesale dormancy — no dynamic residue) and the
+        // drawn-roster carry stays empty (draw regime off).
+        let mut dormant = fixture();
+        dormant
+            .advance_block_v03_duty_with_pins(
+                PIN,
+                vc_addr(9),
+                &[],
+                0,
+                &[],
+                &duty(h32(7), &votes),
+                None,
+                None,
+                None,
+            )
+            .expect("dormant block accepts");
+        assert_eq!(
+            dormant.min_lock_carry,
+            crate::v03::MinLockCarry::default(),
+            "dormant pin: the carry is pinned to the static default"
+        );
+        assert!(dormant.drawn_carry.is_empty(), "no draw below the pin");
+
+        // Active ladder + draw pins: the FIRST statement steps the carry
+        // to the block's own floor (the reference walk's answer on the
+        // same parent snapshot), and both carries stay fold-excluded.
+        let mut live = fixture();
+        live.advance_block_v03_duty_with_pins(
+            PIN,
+            vc_addr(9),
+            &[],
+            0,
+            &[],
+            &duty(h32(7), &votes),
+            Some(PIN),
+            Some(PIN),
+            None,
+        )
+        .expect("draw-regime block accepts");
+        let walked = {
+            let mut c = live.min_lock_carry;
+            c.step_from(Some(PIN), &st, PIN);
+            c.value
+        };
+        assert_eq!(
+            live.min_lock_carry.value, walked,
+            "the field holds exactly the stepped floor of this block"
+        );
+        assert_eq!(
+            live.drawn_carry, drawn,
+            "the roster carry replaced wholesale with this block's draw"
+        );
+        let mut no_carry = live.clone();
+        no_carry.min_lock_carry = crate::v03::MinLockCarry::default();
+        assert_eq!(
+            state_root_v03(&no_carry),
+            state_root_v03(&live),
+            "fold-excluded: the ratcheted carry never moves the root (the carry faces stay leaf-less; trigger_count alone commits)"
+        );
+        let mut no_roster = live.clone();
+        no_roster.drawn_carry.clear();
+        assert_eq!(
+            state_root_v03(&no_roster),
+            state_root_v03(&live),
+            "fold-excluded: the drawn-roster carry never moves the root"
+        );
+    }
+
+    /// The lock-age gate through the transition: a drawn signer whose
+    /// establishment is younger than LOCK_AGE_MIN does not count — the
+    /// block falls below Q and refuses; aging the establishment to
+    /// exactly the floor admits the same vote face.
+    #[test]
+    fn lock_age_gate_refuses_a_fresh_drawn_signer_in_the_transition() {
+        let actors: Vec<Actor> = (1..=12).map(actor).collect();
+        let st0 = aged_fixture(&actors);
+        let plan = plan_for(&st0, h32(7), PIN, Some(PIN), None);
+        let drawn = plan.drawn.as_ref().expect("drawn").clone();
+        let drawn_actors: Vec<&Actor> = actors.iter().filter(|a| drawn.contains(&a.addr)).collect();
+        assert_eq!(drawn_actors.len(), 3);
+
+        // fresh establishment on the first drawn signer: their vote is
+        // not admitted, the second drawn vote alone cannot meet Q(3)=2
+        let votes = vec![vote(drawn_actors[0], PIN), vote(drawn_actors[1], PIN)];
+        let mut fresh = aged_fixture(&actors);
+        fresh.locked_since.insert(drawn_actors[0].addr, PIN - 1);
+        let e = fresh
+            .advance_block_v03_duty_with_pins(
+                PIN,
+                vc_addr(9),
+                &[],
+                0,
+                &[],
+                &duty(h32(7), &votes),
+                None,
+                Some(PIN),
+                None,
+            )
+            .unwrap_err();
+        assert!(e.contains("quorum"), "one admitted drawn vote < Q: {e}");
+
+        // aged to exactly the floor, the identical votes pass
+        let mut aged = aged_fixture(&actors);
+        aged.locked_since
+            .insert(drawn_actors[0].addr, PIN - crate::v03::LOCK_AGE_MIN);
+        aged.advance_block_v03_duty_with_pins(
+            PIN,
+            vc_addr(9),
+            &[],
+            0,
+            &[],
+            &duty(h32(7), &votes),
+            None,
+            Some(PIN),
+            None,
+        )
+        .expect("both drawn votes admitted at the age floor");
+    }
+
+    // ---- doc 61 unit B3: the weighted payout (face 4, 8.2 ruling 6).
+    // Past the draw pin the pending records weight_i = w_i * signed_i with
+    // w_i = min(floor(locked / UNIT), CAP) read at the pending-build
+    // locked-table read, and the budget splits by weight with the floor
+    // dust burned; legacy and fallback blocks keep the unit work face
+    // bit-identical. The shipped VERIFY_DRAW_HEIGHT is None, so the
+    // weighted faces below drive the injected seams
+    // (settle_stake_share's weighted flag / advance_block_v03_duty_with_pins
+    // with Some(PIN)). ----
+
+    /// The settlement core with the face-4 weighted regime injected (the
+    /// `weighted` seam; the production transition passes
+    /// draw.drawn.is_some()).
+    fn settle_weighted(st: &mut StateV03, h: u64, budget: u64, votes: &[SealVoteV03]) {
+        st.settle_stake_share(
+            h,
+            budget,
+            h32(1),
+            &[],
+            &[],
+            votes,
+            Some(PIN),
+            Some(PIN),
+            Some(PIN),
+            Some(PIN),
+            true,
+        )
+        .unwrap();
+    }
+
+    /// Actors locked at `lock` each, establishments aged far past
+    /// LOCK_AGE_MIN (the draw-regime admission gate demands them).
+    fn aged_locked_fixture(actors: &[Actor], lock: u64) -> StateV03 {
+        let mut st = StateV03::default();
+        for a in actors {
+            st.locked.insert(a.addr, lock);
+        }
+        for a in actors {
+            st.locked_since.insert(a.addr, 0);
+        }
+        st
+    }
+
+    /// The pure weight table (the canonical face, one implementation for
+    /// node and auditor): floor division below the cap, hard stop at the
+    /// cap — 16 tVIDI buys one unit, 256 tVIDI (the whale) binds the cap
+    /// at exactly 16, everything above stays 16.
+    #[test]
+    fn pay_weight_pure_vectors() {
+        assert_eq!(crate::v03::verify_payout_weight(0), 0);
+        assert_eq!(crate::v03::verify_payout_weight(1), 0);
+        assert_eq!(
+            crate::v03::verify_payout_weight(crate::v03::VERIFY_PAYOUT_UNIT as u64 - 1),
+            0,
+            "one atom below the unit earns no weight"
+        );
+        assert_eq!(
+            crate::v03::verify_payout_weight(crate::v03::VERIFY_PAYOUT_UNIT as u64),
+            1,
+            "exactly one unit earns weight 1"
+        );
+        assert_eq!(
+            crate::v03::verify_payout_weight(crate::v03::VERIFY_PAYOUT_UNIT as u64 + 1),
+            1,
+            "floor division: no partial weight"
+        );
+        assert_eq!(
+            crate::v03::verify_payout_weight(255 * 1_000_000_000),
+            15,
+            "255 tVIDI floors to 15 — below the cap"
+        );
+        assert_eq!(
+            crate::v03::verify_payout_weight(256 * 1_000_000_000),
+            16,
+            "the 256-coin whale binds the cap at exactly 16"
+        );
+        assert_eq!(
+            crate::v03::verify_payout_weight(257 * 1_000_000_000),
+            16,
+            "beyond the cap the weight stops"
+        );
+        assert_eq!(
+            crate::v03::verify_payout_weight(u64::MAX),
+            crate::v03::VERIFY_PAYOUT_WEIGHT_CAP
+        );
+    }
+
+    /// Conservation exact under weights: whale (256 tVIDI -> weight 16)
+    /// plus a farm of four 16-tVIDI accounts (weight 1 each) split the
+    /// budget 16/20 vs 1/20 with the floor dust burned — paid + burned ==
+    /// budget every block, and the cap-binding weight is visible in the
+    /// pending face.
+    #[test]
+    fn weighted_settlement_splits_by_weight_and_conserves_exactly() {
+        let whale = actor(1);
+        let farm: Vec<Actor> = (2..=5).map(actor).collect();
+        let unit_lock = 16_000_000_000u64;
+        let mut st = StateV03::default();
+        st.locked.insert(whale.addr, 256_000_000_000);
+        for f in &farm {
+            st.locked.insert(f.addr, unit_lock);
+        }
+        let votes: Vec<SealVoteV03> = std::iter::once(&whale)
+            .chain(farm.iter())
+            .map(|a| vote(a, PIN))
+            .collect();
+        let b1 = 15_000_000_003u64;
+        settle_weighted(&mut st, PIN, b1, &votes);
+        // the first weighted block pays the pre-PIN pending (empty): the
+        // whole budget burns, nothing is credited yet
+        assert_eq!(st.burned, b1, "empty pending -> whole budget burned");
+        assert!(
+            !st.balances.contains_key(&whale.addr),
+            "settle-at-h+1: nothing paid before the pending exists"
+        );
+        assert_eq!(
+            st.pending_verifier_pay,
+            BTreeMap::from([
+                (whale.addr, 16),
+                (farm[0].addr, 1),
+                (farm[1].addr, 1),
+                (farm[2].addr, 1),
+                (farm[3].addr, 1),
+            ]),
+            "the whale binds the cap at 16, every farm unit reads exactly 1"
+        );
+
+        // the next block pays the weighted pending against its own budget
+        let b2 = 15_000_000_019u64;
+        settle_weighted(&mut st, PIN + 1, b2, &[]);
+        let whale_share = ((b2 as u128) * 16 / 20) as u64;
+        let farm_share = ((b2 as u128) / 20) as u64;
+        let paid = whale_share + 4 * farm_share;
+        assert_eq!(st.balances[&whale.addr], whale_share, "16/20 of the budget");
+        for f in &farm {
+            assert_eq!(st.balances[&f.addr], farm_share, "1/20 of the budget");
+        }
+        // conservation exact: paid + burned == budget, block by block
+        assert_eq!(st.burned, b1 + (b2 - paid), "the floor dust burns, no more");
+        assert_eq!(whale_share + 4 * farm_share + (b2 - paid), b2);
+        // the empty vote face replaces the pending wholesale
+        assert!(st.pending_verifier_pay.is_empty());
+    }
+
+    /// Farm dilution at the settlement: eight 16-tVIDI accounts (weight 1
+    /// each — never fractional, never stacked) outweigh nothing and are
+    /// outweighed 16:8 by the capped whale; the split stays exact and the
+    /// remainder burns.
+    #[test]
+    fn farm_of_unit_accounts_each_carries_weight_one() {
+        let whale = actor(1);
+        let farm: Vec<Actor> = (2..=9).map(actor).collect();
+        let unit_lock = 16_000_000_000u64;
+        let mut st = StateV03::default();
+        st.locked.insert(whale.addr, 256_000_000_000);
+        for f in &farm {
+            st.locked.insert(f.addr, unit_lock);
+        }
+        let votes: Vec<SealVoteV03> = std::iter::once(&whale)
+            .chain(farm.iter())
+            .map(|a| vote(a, PIN))
+            .collect();
+        assert_eq!(votes.len(), 9, "the whale plus the eight-unit farm");
+        settle_weighted(&mut st, PIN, 15_000_000_003, &votes);
+        let mut want = BTreeMap::from([(whale.addr, 16u64)]);
+        for f in &farm {
+            want.insert(f.addr, 1);
+        }
+        assert_eq!(st.pending_verifier_pay, want, "farm accounts sit at 1");
+
+        let b2 = 15_000_000_011u64;
+        settle_weighted(&mut st, PIN + 1, b2, &[]);
+        let whale_share = ((b2 as u128) * 16 / 24) as u64;
+        let farm_share = ((b2 as u128) / 24) as u64;
+        let paid = whale_share + 8 * farm_share;
+        assert_eq!(st.balances[&whale.addr], whale_share);
+        for f in &farm {
+            assert_eq!(st.balances[&f.addr], farm_share);
+        }
+        assert_eq!(st.burned, 15_000_000_003 + (b2 - paid));
+        assert_eq!(paid + (b2 - paid), b2, "conservation exact");
+    }
+
+    /// Zero pay weight burns whole: no signed votes leave an empty pending
+    /// (whole budget burned at the next settlement), and signed verifiers
+    /// locked below one UNIT (the shipped 10 tVIDI floor) record weight 0,
+    /// sum to 0 and burn the budget they could not claim.
+    #[test]
+    fn zero_signed_or_zero_weight_burns_the_whole_budget() {
+        // (a) zero signed: an empty pending burns the whole budget
+        let a = actor(1);
+        let mut st = vc_state(&[&a]);
+        let b1 = 15_000_000_003u64;
+        settle_weighted(&mut st, PIN, b1, &[]);
+        assert!(st.pending_verifier_pay.is_empty());
+        assert_eq!(st.burned, b1);
+        let b2 = 15_000_000_007u64;
+        settle_weighted(&mut st, PIN + 1, b2, &[]);
+        assert_eq!(st.burned, b1 + b2, "nothing paid, nothing redistributed");
+        assert!(st.balances.is_empty());
+
+        // (b) signed but weightless: both verifiers hold the legacy 10
+        // tVIDI floor — above the admission floor, below one UNIT — so
+        // their valid votes record weight 0 and the budget burns whole
+        let c = actor(2);
+        let mut st = vc_state(&[&a, &c]);
+        let votes = vec![vote(&a, PIN), vote(&c, PIN)];
+        settle_weighted(&mut st, PIN, b1, &votes);
+        assert_eq!(
+            st.pending_verifier_pay,
+            BTreeMap::from([(a.addr, 0), (c.addr, 0)]),
+            "the signed face is recorded, the weight face reads 0"
+        );
+        settle_weighted(&mut st, PIN + 1, b2, &[]);
+        assert_eq!(st.burned, b1 + b2, "a weightless pending pays nothing");
+        assert!(st.balances.is_empty());
+    }
+
+    /// Pre-pin regression pin: the legacy face (weighted = false, the face
+    /// the transition takes below the draw pin and in a fallback block)
+    /// ignores lock sizes — a 256-coin whale and a 16-coin farm account
+    /// both record work exactly 1 and split the budget 50/50. Any weight
+    /// leak into the legacy path flips this pin.
+    #[test]
+    fn legacy_work_face_ignores_lock_weights() {
+        let whale = actor(1);
+        let small = actor(2);
+        let mut st = StateV03::default();
+        st.locked.insert(whale.addr, 256_000_000_000);
+        st.locked.insert(small.addr, 16_000_000_000);
+        let votes = vec![vote(&whale, PIN), vote(&small, PIN)];
+        let b1 = 15_000_000_003u64;
+        settle_direct(&mut st, PIN, b1, &votes);
+        assert_eq!(
+            st.pending_verifier_pay,
+            BTreeMap::from([(whale.addr, 1), (small.addr, 1)]),
+            "the legacy pending is the unit work face — locks did not leak"
+        );
+        let b2 = 15_000_000_001u64;
+        settle_direct(&mut st, PIN + 1, b2, &[]);
+        assert_eq!(st.balances[&whale.addr], b2 / 2);
+        assert_eq!(st.balances[&small.addr], b2 / 2);
+        assert_eq!(st.burned, b1 + (b2 - 2 * (b2 / 2)), "identical to pre-B3");
+    }
+
+    /// The wholesale draw-pin face through the transition: at the injected
+    /// draw pin the drawn signers' pending records their weights (16
+    /// tVIDI locks -> 1 each), the pin block itself burns whole (the
+    /// pre-pin pending is empty), and the NEXT block pays that pending
+    /// 50/50 with the dust burned while recording its own committee's
+    /// weights — settle-at-h+1 with the weighted face end to end.
+    #[test]
+    fn draw_regime_transition_records_weights_and_settles_next_block() {
+        let actors: Vec<Actor> = (1..=12).map(actor).collect();
+        let unit_lock = 16_000_000_000u64;
+        let st0 = aged_locked_fixture(&actors, unit_lock);
+        let plan = plan_for(&st0, h32(7), PIN, Some(PIN), None);
+        assert_eq!(plan.size, 3, "eligible 12 -> N=3");
+        assert_eq!(plan.required, 2, "Q(3)=2");
+        let drawn = plan.drawn.as_ref().expect("drawn").clone();
+        let drawn_actors: Vec<&Actor> = actors.iter().filter(|a| drawn.contains(&a.addr)).collect();
+
+        // block PIN: two drawn votes meet the quorum; the settlement pays
+        // the empty pre-pin pending (whole budget burns) and records the
+        // voters' weights
+        let votes = vec![vote(drawn_actors[0], PIN), vote(drawn_actors[1], PIN)];
+        let mut st = aged_locked_fixture(&actors, unit_lock);
+        st.advance_block_v03_duty_with_pins(
+            PIN,
+            vc_addr(9),
+            &[],
+            0,
+            &[],
+            &duty(h32(7), &votes),
+            None,
+            Some(PIN),
+            None,
+        )
+        .expect("two drawn votes meet Q(3)=2");
+        let b_pin = crate::v03::coinbase_for(PIN).1;
+        assert_eq!(st.burned, b_pin, "the pin block pays an empty pending");
+        assert_eq!(
+            st.pending_verifier_pay,
+            BTreeMap::from([(drawn_actors[0].addr, 1), (drawn_actors[1].addr, 1)]),
+            "16 tVIDI locks floor to weight 1 in the drawn regime"
+        );
+        assert!(st.balances.is_empty());
+
+        // block PIN+1: pays PIN's weighted pending 50/50 against its own
+        // budget and records ITS committee's weights as the new pending
+        let plan2 = plan_for(&st, h32(8), PIN + 1, Some(PIN), None);
+        let drawn2 = plan2.drawn.as_ref().expect("drawn").clone();
+        let drawn2_actors: Vec<&Actor> =
+            actors.iter().filter(|a| drawn2.contains(&a.addr)).collect();
+        let votes2 = vec![
+            vote(drawn2_actors[0], PIN + 1),
+            vote(drawn2_actors[1], PIN + 1),
+        ];
+        st.advance_block_v03_duty_with_pins(
+            PIN + 1,
+            vc_addr(9),
+            &[],
+            0,
+            &[],
+            &duty(h32(8), &votes2),
+            None,
+            Some(PIN),
+            None,
+        )
+        .expect("two drawn votes meet Q(3)=2 at PIN+1");
+        let b_pin1 = crate::v03::coinbase_for(PIN + 1).1;
+        let share = b_pin1 / 2;
+        let mut expected: BTreeMap<[u8; 33], u64> = BTreeMap::new();
+        for v in &drawn_actors[..2] {
+            *expected.entry(v.addr).or_insert(0) += share;
+        }
+        assert_eq!(st.balances, expected, "the PIN pending paid 50/50");
+        assert_eq!(
+            st.burned,
+            b_pin + (b_pin1 - 2 * share),
+            "the split dust burns; conservation exact per block"
+        );
+        assert_eq!(
+            st.pending_verifier_pay,
+            BTreeMap::from([(drawn2_actors[0].addr, 1), (drawn2_actors[1].addr, 1),]),
+            "the new pending is PIN+1's own committee weights"
+        );
+    }
 }
+
+#[cfg(test)]
+mod verifier_dynamics_tests {
+    use super::*;
+
+    fn fx_addr(tag: u8) -> [u8; 33] {
+        let mut a = [0u8; 33];
+        a[0] = tag;
+        a
+    }
+
+    const BASE: u128 = 16_000_000_000;
+    const LEGACY: u128 = 10_000_000_000;
+
+    fn spread_locked(st: &mut StateV03, tag: u8, n: u16, amount: u128) {
+        for i in 0..n {
+            let mut a = fx_addr(tag);
+            a[1] = (i >> 8) as u8;
+            a[2] = i as u8;
+            st.locked.insert(a, amount as u64);
+        }
+    }
+
+    /// A legacy-shaped state (pre-status-leaves posture: balances, locked,
+    /// locked_since, nonces, unlocking, pool, burned — all four verifier
+    /// status leaves empty).
+    fn legacy_fixture() -> StateV03 {
+        let mut st = StateV03::default();
+        st.balances.insert(fx_addr(0xA1), 5_000_000_000);
+        st.balances.insert(fx_addr(0xA2), 16_000_000_000);
+        st.locked.insert(fx_addr(0xA1), LEGACY as u64);
+        st.locked.insert(fx_addr(0xA2), BASE as u64);
+        st.locked_since.insert(fx_addr(0xA1), 100);
+        st.nonces.insert(fx_addr(0xA1), 3);
+        st.unlocking.push((fx_addr(0xA2), 1_000, 200));
+        st.pool = 7;
+        st.burned = 11;
+        st
+    }
+
+    /// doc 61 8.2 ruling 7: the four status leaves mint ZERO leaves while
+    /// empty; the A-case fifth leaf (trigger_count, owner decision
+    /// 2026-12-20) contributes its single component scalar even on this
+    /// legacy-shaped fixture — the intended pre-pin root change. The
+    /// literal was re-pinned for that leaf (the pre-A-case capture lived
+    /// at the sprint base); 14 is the fixture's leaf count with the
+    /// component scalar in it.
+    #[test]
+    fn legacy_state_root_pins_with_the_fifth_leaf_marker() {
+        let st = legacy_fixture();
+        assert_eq!(
+            hexs(&state_root_v03(&st)),
+            "c5194fb300101df025061d6e12779e1bb38a4a2e37e034c1f2fff8521e2bfeca",
+            "legacy fixture root moves by exactly the fifth-leaf component scalar"
+        );
+        assert_eq!(collect_state_leaves(&st, false).len(), 14);
+        // the all-empty posture is separately pinned by
+        // default_state_root_is_pinned
+        assert_eq!(
+            state_root_v03(&StateV03::default()),
+            state_root_v03(&StateV03::default())
+        );
+    }
+
+    /// each status leaf's fold hook is LIVE: filling it moves the root
+    /// (the new tags commit after SlashedVote, strict-prefix convention),
+    /// and the fifth committed leaf is witnessed the same way.
+    #[test]
+    fn status_leaf_hooks_move_the_root() {
+        let base = legacy_fixture();
+        let root = state_root_v03(&base);
+
+        let mut st = base.clone();
+        st.suspended_until.insert(fx_addr(0xA1), 500);
+        assert_ne!(state_root_v03(&st), root, "suspended_until witnessed");
+
+        let mut st = base.clone();
+        st.strikes.insert(fx_addr(0xA1), 1);
+        assert_ne!(state_root_v03(&st), root, "strikes witnessed");
+
+        let mut st = base.clone();
+        st.blacklist.insert(fx_addr(0xA1));
+        assert_ne!(state_root_v03(&st), root, "blacklist witnessed");
+
+        let mut st = base.clone();
+        st.miss_log.insert(fx_addr(0xA1), vec![100, 130]);
+        assert_ne!(state_root_v03(&st), root, "miss_log witnessed");
+
+        let mut st = base.clone();
+        st.trigger_count.insert(fx_addr(0xA1), 2);
+        assert_ne!(state_root_v03(&st), root, "trigger_count witnessed");
+    }
+
+    /// shipped pins are None: the ladder is the legacy floor at every
+    /// height whatever the locked table holds; a carry stepped at a
+    /// pre-pin height resets to the floor wholesale.
+    #[test]
+    fn min_lock_at_is_the_legacy_floor_while_the_pin_is_none() {
+        let mut st = legacy_fixture();
+        spread_locked(&mut st, 0x40, 500, 1_000 * BASE);
+        for h in [0u64, 1, 99, 100, 5_000, u64::MAX] {
+            assert_eq!(crate::v03::min_lock_at(&st, h), LEGACY, "h={h}");
+        }
+        let mut carry = crate::v03::MinLockCarry { value: 512 * BASE };
+        carry.step(&st, 7);
+        assert_eq!(carry.value, LEGACY, "pre-pin step resets wholesale");
+    }
+
+    /// ladder semantics under Some(pin): doubles per STEP of eligible,
+    /// ratchets only-up through an eligible collapse, caps at 2^5.
+    #[test]
+    fn min_lock_steps_doubles_ratchets_and_caps() {
+        // 120 eligible at the legacy floor: E = 120 -> exponent 2 -> 64
+        let mut wide = StateV03::default();
+        spread_locked(&mut wide, 0x10, 120, BASE);
+        assert_eq!(
+            crate::v03::min_lock_at_from(Some(100), &wide, 100),
+            64_000_000_000,
+            "E=120 doubles the ticket twice from BASE"
+        );
+        // at the new threshold nobody qualifies: the ratchet holds the rung
+        // (only-up, 8.2 ruling 2)
+        assert_eq!(
+            crate::v03::min_lock_at_from(Some(100), &wide, 102),
+            64_000_000_000,
+            "a shrinking eligible set never lowers the bar"
+        );
+        // cap: 1000 eligible -> exponent min(20, 5) = 5 -> 512
+        let mut huge = StateV03::default();
+        spread_locked(&mut huge, 0x20, 1_000, BASE);
+        assert_eq!(
+            crate::v03::min_lock_at_from(Some(100), &huge, 100),
+            512_000_000_000,
+            "STEP_MAX caps the ladder at BASE << 5"
+        );
+    }
+
+    /// the carry replays the reference fold: stepping block-by-block
+    /// matches the single-shot min_lock_at at every height.
+    #[test]
+    fn carry_step_replays_the_reference_fold() {
+        let mut wide = StateV03::default();
+        spread_locked(&mut wide, 0x10, 120, BASE);
+        let mut carry = crate::v03::MinLockCarry { value: LEGACY };
+        for k in 100u64..=102 {
+            carry.step_from(Some(100), &wide, k);
+            assert_eq!(
+                carry.value,
+                crate::v03::min_lock_at_from(Some(100), &wide, k)
+            );
+        }
+        assert_eq!(carry.value, 64_000_000_000);
+        // shipped (None) pins: wholesale pre-pin reset even from a dirty carry
+        let mut shipped = crate::v03::MinLockCarry { value: 512 * BASE };
+        shipped.step(&wide, 42);
+        assert_eq!(shipped.value, LEGACY);
+    }
+
+    /// eligibility is a two-regime helper (observer ruling 2): pre-dispute
+    /// the count is PURE (status leaves never consulted even when
+    /// populated); post-dispute it applies the full formula, the
+    /// suspension window is value > h (value == h has lifted) and
+    /// blacklist is forever.
+    #[test]
+    fn eligible_count_is_two_regime_over_the_dispute_pin() {
+        let mut st = StateV03::default();
+        for tag in [0xC1u8, 0xC2, 0xC3, 0xC4] {
+            st.locked.insert(fx_addr(tag), BASE as u64);
+        }
+        st.locked.insert(fx_addr(0xC5), LEGACY as u64);
+        st.suspended_until.insert(fx_addr(0xC1), 250); // out at 200, back at 250
+        st.suspended_until.insert(fx_addr(0xC2), 200); // lifts exactly at 200
+        st.blacklist.insert(fx_addr(0xC3)); // out forever
+
+        // pre-pin regime (dispute None): PURE count, leaves ignored wholesale
+        assert_eq!(
+            crate::v03::eligible_count_at_lock_from(None, &st, BASE, 200),
+            4,
+            "pre-pin count never consults the status leaves"
+        );
+        // post-pin at h=200: c1 suspended (250 > 200), c2 lifted (200 == 200),
+        // c3 blacklisted, c4 eligible, c5 below threshold
+        assert_eq!(
+            crate::v03::eligible_count_at_lock_from(Some(200), &st, BASE, 200),
+            2,
+            "suspension window is value > h; a lift at exactly h counts"
+        );
+        // at h=250 c1's suspension has lifted too
+        assert_eq!(
+            crate::v03::eligible_count_at_lock_from(Some(200), &st, BASE, 250),
+            3,
+            "c1 back at 250, c2 lifted, c4 still eligible"
+        );
+    }
+
+    /// shipped pins: eligible_count counts the legacy floor PURE; the
+    /// explicit-threshold helper takes u128 thresholds without loss.
+    #[test]
+    fn eligible_count_faces_under_shipped_pins() {
+        let st = legacy_fixture(); // locked: 10G + 16G
+        assert_eq!(
+            crate::v03::eligible_count(&st, 900),
+            2,
+            "both holdings clear the legacy floor"
+        );
+        assert_eq!(
+            crate::v03::eligible_count_at_lock(&st, BASE, 900),
+            1,
+            "16 only"
+        );
+        assert_eq!(crate::v03::eligible_count_at_lock(&st, BASE + 1, 900), 0);
+    }
+
+    /// the fallback verdict is the canonical A4 face (verifier_fallback_
+    /// active = the raw geometric fact, governs = ladder-active AND the
+    /// predicate — the only consumption face): dormant below the phase-1
+    /// pin, and past it exactly when the eligible set judged at the
+    /// block's OWN admission floor counts below the committee floor of 3.
+    #[test]
+    fn verifier_fallback_faces() {
+        // shipped (None ladder pin): governs is false at every height,
+        // wholesale — even while the raw predicate fires
+        assert!(crate::v03::verifier_fallback_active(&legacy_fixture(), 100_000));
+        assert!(!crate::v03::verifier_fallback_governs(&legacy_fixture(), 100_000));
+
+        let mut small = StateV03::default();
+        spread_locked(&mut small, 0xD1, 2, BASE);
+        let mut three = small.clone();
+        three.locked.insert(fx_addr(0xD3), BASE as u64);
+
+        // past the ladder pin the threshold folds to BASE on this
+        // snapshot, so 2 eligible < 3 fires and 3 does not — the governs
+        // face, the consumption form the transition and the plan use
+        assert!(crate::v03::verifier_fallback_governs_from(
+            Some(100),
+            None,
+            &small,
+            300
+        ));
+        assert!(!crate::v03::verifier_fallback_governs_from(
+            Some(100),
+            None,
+            &three,
+            300
+        ));
+        // the raw predicate agrees at the same read point (the two-branch
+        // core, no pin gate — every consumer decides for itself)
+        assert!(crate::v03::verifier_fallback_active_from(
+            Some(100),
+            None,
+            &small,
+            300
+        ));
+        assert!(!crate::v03::verifier_fallback_active_from(
+            Some(100),
+            None,
+            &three,
+            300
+        ));
+        // ladder pin None: false even with the eligible set collapsed
+        // (wholesale per block)
+        assert!(!crate::v03::verifier_fallback_governs_from(
+            None,
+            None,
+            &small,
+            300
+        ));
+    }
+
+    /// N(h)/Q(h) vectors (8.1 ruling 1): 12 -> 3, 20 -> 5, 36 -> 9, cap 9,
+    /// floor 3; quorum 3 -> 2, 5 -> 4, 9 -> 6, floor 2.
+    #[test]
+    fn committee_and_quorum_size_vectors() {
+        assert_eq!(crate::v03::committee_size_for(0), 3);
+        assert_eq!(crate::v03::committee_size_for(1), 3);
+        assert_eq!(crate::v03::committee_size_for(3), 3);
+        assert_eq!(
+            crate::v03::committee_size_for(4),
+            3,
+            "ceil(1) rises to the floor 3"
+        );
+        assert_eq!(crate::v03::committee_size_for(12), 3);
+        assert_eq!(crate::v03::committee_size_for(16), 4);
+        assert_eq!(crate::v03::committee_size_for(20), 5);
+        assert_eq!(crate::v03::committee_size_for(24), 6);
+        assert_eq!(crate::v03::committee_size_for(28), 7);
+        assert_eq!(crate::v03::committee_size_for(32), 8);
+        assert_eq!(crate::v03::committee_size_for(36), 9);
+        assert_eq!(crate::v03::committee_size_for(40), 9, "cap 9");
+        assert_eq!(crate::v03::committee_size_for(1_000_000), 9, "cap 9");
+        assert_eq!(crate::v03::quorum_for(1), 2);
+        assert_eq!(crate::v03::quorum_for(2), 2);
+        assert_eq!(crate::v03::quorum_for(3), 2);
+        assert_eq!(crate::v03::quorum_for(4), 3, "ceil(8/3)");
+        assert_eq!(crate::v03::quorum_for(5), 4, "ceil(10/3)");
+        assert_eq!(crate::v03::quorum_for(6), 4);
+        assert_eq!(crate::v03::quorum_for(7), 5, "ceil(14/3)");
+        assert_eq!(crate::v03::quorum_for(8), 6, "ceil(16/3)");
+        assert_eq!(crate::v03::quorum_for(9), 6);
+        assert_eq!(crate::v03::quorum_for(12), 8);
+    }
+
+    /// the miss write point is the ONLY writer and bounds the log to the
+    /// trailing STAKE_GATE_WINDOW_W entries per address (8.2 ruling 7):
+    /// entries with height >= h-19 survive the prune.
+    #[test]
+    fn miss_write_point_bounds_to_the_window() {
+        let mut st = StateV03::default();
+        let a = fx_addr(0xE1);
+        let b = fx_addr(0xE2);
+        for h in 1..=30u64 {
+            st.record_verifier_miss(a, h);
+        }
+        let log = &st.miss_log[&a];
+        assert_eq!(
+            log.len(),
+            crate::v03::STAKE_GATE_WINDOW_W as usize,
+            "the log never exceeds the window"
+        );
+        assert_eq!(
+            log.first(),
+            Some(&11),
+            "entries with height >= h-19 survive"
+        );
+        assert_eq!(log.last(), Some(&30));
+        // a later miss slides the window (31..=39 were never missed, so the
+        // windowed content is sparse: 21..=30 plus 40)
+        st.record_verifier_miss(a, 40);
+        let log = &st.miss_log[&a];
+        assert_eq!(log.first(), Some(&21));
+        assert_eq!(log.last(), Some(&40));
+        assert_eq!(log.len(), 11, "keep >= h-19 = 21; 31..=39 never happened");
+        // addresses are independent
+        st.record_verifier_miss(b, 2);
+        assert_eq!(st.miss_log[&b], vec![2]);
+    }
+
+    /// misses recorded through the write point fold into the root (one
+    /// leaf per event) and the prune runs with the push (one write step).
+    #[test]
+    fn miss_log_faces_into_the_root() {
+        let mut st = StateV03::default();
+        let a = fx_addr(0xE1);
+        st.record_verifier_miss(a, 10);
+        let r1 = state_root_v03(&st);
+        st.record_verifier_miss(a, 11);
+        assert_eq!(st.miss_log[&a], vec![10, 11]);
+        let r2 = state_root_v03(&st);
+        assert_ne!(r2, r1, "each miss event is its own leaf");
+        st.record_verifier_miss(a, 29); // keep_from = 10: nothing drops yet
+        assert_eq!(st.miss_log[&a], vec![10, 11, 29]);
+        st.record_verifier_miss(a, 31); // keep_from = 12: 10 and 11 drop out
+        assert_eq!(st.miss_log[&a], vec![29, 31]);
+        assert_ne!(state_root_v03(&st), r2);
+    }
+}
+
+// ---- doc 61 unit B4: the attendance miss ladder, the suspension and the
+// fixed penalty burn (face 5, 8.1 ruling 3, 8.2 ruling 7). The shipped
+// VERIFY_DRAW_HEIGHT is None, so the draw-regime faces below drive the
+// injected-pins seams (settle_verifier_attendance directly, and
+// advance_block_v03_duty_with_pins with Some(PIN) for the wiring) — the
+// owner pins the real heights later. ----
+#[cfg(test)]
+mod verifier_attendance_tests {
+    use super::*;
+    use crate::keys;
+    use crate::v03::{
+        addr_bytes_of_pk, coinbase_for, seal_vote_sign, suspension_duration_for_triggers,
+        SealVoteV03, MISS_FINE_ATOMS, MISS_SUSPEND_BASE, MISS_SUSPEND_CAP, MISS_TRIGGER_COUNT,
+        VERIFIER_MIN_LOCK,
+    };
+
+    const PIN: u64 = 750;
+
+    fn fx_addr(tag: u8) -> [u8; 33] {
+        let mut a = [0u8; 33];
+        a[0] = 0xB4;
+        a[1] = tag;
+        a
+    }
+
+    fn h32(tag: u8) -> [u8; 32] {
+        [tag; 32]
+    }
+
+    struct Actor {
+        sk: Vec<u8>,
+        pk: Vec<u8>,
+        addr: [u8; 33],
+    }
+
+    fn actor(tag: u8) -> Actor {
+        let (sk, pk) = keys::keypair_from_seed(&[tag; 32]);
+        let addr = addr_bytes_of_pk(&pk);
+        Actor { sk, pk, addr }
+    }
+
+    /// One honest ok=true verdict cast by `a` for height `h` over a fixed
+    /// per-actor unit identity.
+    fn vote(a: &Actor, h: u64) -> SealVoteV03 {
+        seal_vote_sign(
+            &a.sk,
+            &a.pk,
+            [a.addr[1]; 32],
+            a.addr[1] as u64,
+            h,
+            fx_addr(0x40),
+            true,
+            [1, 2, 3, 4],
+            [a.addr[1]; 32],
+            [a.addr[1]; 32],
+            [a.addr[1]; 32],
+            vec![],
+            3_000,
+        )
+        .expect("vote signs")
+    }
+
+    /// A draw-eligible fixture: VERIFIER_MIN_LOCK locked per actor and a
+    /// lock establishment aged far past LOCK_AGE_MIN. `fund` seeds a
+    /// balance so the penalty burn has something to take.
+    fn aged_state(actors: &[&Actor], fund: Option<u64>) -> StateV03 {
+        let mut st = StateV03::default();
+        for a in actors {
+            st.locked.insert(a.addr, VERIFIER_MIN_LOCK);
+            st.locked_since.insert(a.addr, 0);
+            if let Some(bal) = fund {
+                st.balances.insert(a.addr, bal);
+            }
+        }
+        st
+    }
+
+    fn roster(actors: &[&Actor]) -> std::collections::BTreeSet<[u8; 33]> {
+        actors.iter().map(|a| a.addr).collect()
+    }
+
+    /// The shared escalation table (the A-case face — the canonical
+    /// [`suspension_duration_for_triggers`]): D(c) doubles per LIFETIME
+    /// trigger from 64 and hard-stops at 4096 (the shift cap lands
+    /// exactly on MISS_SUSPEND_CAP); u64::MAX holds the cap. The write
+    /// point feeds it the post-increment lifetime count.
+    #[test]
+    fn suspension_duration_doubles_per_lifetime_trigger_and_caps() {
+        assert_eq!(MISS_TRIGGER_COUNT, 3);
+        assert_eq!(MISS_SUSPEND_BASE, 64);
+        assert_eq!(MISS_SUSPEND_CAP, 4096);
+        assert_eq!(MISS_FINE_ATOMS, 1_000_000_000);
+        assert_eq!(64u64 << 6, MISS_SUSPEND_CAP, "the shift cap is exact");
+        let expect = [64u64, 128, 256, 512, 1024, 2048, 4096, 4096];
+        for (i, d) in expect.iter().enumerate() {
+            let c = i as u64 + 1;
+            assert_eq!(
+                suspension_duration_for_triggers(c),
+                *d,
+                "D(c={c}) doubles per lifetime trigger"
+            );
+        }
+        assert_eq!(
+            suspension_duration_for_triggers(u64::MAX),
+            4096,
+            "beyond the cap the ceiling holds"
+        );
+    }
+
+    /// Two in-window misses are inert (face 5 row 1): the log records the
+    /// events, no suspension, no burn — the missed block's income is lost
+    /// simply through the absent vote.
+    #[test]
+    fn two_misses_record_without_penalty() {
+        let a = actor(1);
+        let mut st = aged_state(&[&a], Some(5_000_000_000));
+        let r = roster(&[&a]);
+        st.settle_verifier_attendance(100, &r, &[]).unwrap();
+        st.settle_verifier_attendance(101, &r, &[]).unwrap();
+        assert_eq!(st.miss_log[&a.addr], vec![100, 101]);
+        assert!(st.suspended_until.is_empty(), "no trigger below 3 misses");
+        assert!(
+            st.trigger_count.is_empty(),
+            "no lifetime count below the trigger"
+        );
+        assert_eq!(st.balances[&a.addr], 5_000_000_000, "balance untouched");
+        assert_eq!(st.burned, 0, "nothing burned below the trigger");
+    }
+
+    /// The trigger face: the third in-window miss suspends for 64 blocks,
+    /// burns exactly the fixed 1 tVIDI from the BALANCE, and returns the
+    /// event faces the journal line carries.
+    #[test]
+    fn third_miss_suspends_burns_and_fires_the_log_face() {
+        let a = actor(1);
+        let mut st = aged_state(&[&a], Some(5_000_000_000));
+        let r = roster(&[&a]);
+        let root0 = state_root_v03(&st);
+        assert!(st.settle_verifier_attendance(100, &r, &[]).unwrap().is_empty());
+        assert!(st.settle_verifier_attendance(101, &r, &[]).unwrap().is_empty());
+        let fired = st.settle_verifier_attendance(102, &r, &[]).unwrap();
+        assert_eq!(
+            fired,
+            vec![VerifierSuspension {
+                addr: a.addr,
+                window_count: 3,
+                duration: 64,
+                until: 166,
+                burned: 1_000_000_000,
+            }],
+            "the trigger event carries the full journal face"
+        );
+        assert_eq!(st.suspended_until[&a.addr], 166, "h + 64");
+        assert_eq!(st.balances[&a.addr], 4_000_000_000, "exactly 1 tVIDI debited");
+        assert_eq!(st.burned, 1_000_000_000, "the penalty joins the burn counter");
+        assert_eq!(st.miss_log[&a.addr], vec![100, 101, 102]);
+        assert_eq!(
+            st.trigger_count[&a.addr], 1,
+            "the lifetime count joined the committed leaf"
+        );
+        assert_ne!(
+            state_root_v03(&st),
+            root0,
+            "the suspension and the burn move the state root"
+        );
+    }
+
+    /// The deterministic floor: a balance below the fixed penalty burns
+    /// WHOLE; a zero balance burns nothing — both suspend regardless.
+    #[test]
+    fn penalty_burns_whole_balance_below_one_coin_and_nothing_on_zero() {
+        let a = actor(1);
+        let mut st = aged_state(&[&a], Some(400_000_000));
+        let r = roster(&[&a]);
+        for h in 100..=102u64 {
+            st.settle_verifier_attendance(h, &r, &[]).unwrap();
+        }
+        assert_eq!(st.balances[&a.addr], 0, "the whole balance burned");
+        assert_eq!(st.burned, 400_000_000, "the deterministic floor");
+        assert_eq!(st.suspended_until[&a.addr], 166, "suspension unaffected");
+
+        let b = actor(2);
+        let mut st = aged_state(&[&b], None);
+        let rb = roster(&[&b]);
+        for h in 100..=102u64 {
+            st.settle_verifier_attendance(h, &rb, &[]).unwrap();
+        }
+        assert!(
+            st.balances.get(&b.addr).is_none(),
+            "no balance entry ever existed, the debit is a no-op"
+        );
+        assert_eq!(st.burned, 0, "a zero balance burns nothing");
+        assert_eq!(
+            st.suspended_until[&b.addr],
+            166,
+            "the suspension applies regardless of holdings"
+        );
+    }
+
+    fn r2_of(a: &Actor) -> std::collections::BTreeSet<[u8; 33]> {
+        let mut r = std::collections::BTreeSet::new();
+        r.insert(a.addr);
+        r
+    }
+
+    /// The escalation: each LIFETIME trigger doubles the duration (64 at
+    /// the first, 128 at the second, 1024 at the fifth) even when every
+    /// miss rides the same window — the derivation reads the
+    /// post-increment committed count — and every trigger burns the
+    /// FIXED penalty (8.1 ruling 3: escalation walks time, never
+    /// money). The suspension entry never shortens.
+    #[test]
+    fn escalation_doubles_per_lifetime_trigger() {
+        let a = actor(1);
+        let mut st = aged_state(&[&a], Some(100_000_000_000));
+        let r = roster(&[&a]);
+        let mut durations: Vec<u64> = Vec::new();
+        let mut until: u64 = 0;
+        for h in 100..=106u64 {
+            for ev in st.settle_verifier_attendance(h, &r, &[]).unwrap() {
+                durations.push(ev.duration);
+                until = ev.until;
+            }
+        }
+        assert_eq!(
+            durations,
+            vec![64, 128, 256, 512, 1024],
+            "triggers at the 3rd..7th miss: lifetime counts 1..5"
+        );
+        assert_eq!(until, 106 + 1024, "the last trigger's lift height");
+        assert_eq!(
+            st.suspended_until[&a.addr], 106 + 1024,
+            "the entry holds the longest active suspension"
+        );
+        assert_eq!(
+            st.trigger_count[&a.addr], 5,
+            "the lifetime count walked 1..5 alongside the durations"
+        );
+        assert_eq!(
+            st.burned,
+            5 * MISS_FINE_ATOMS,
+            "five triggers, five FIXED burns — the duration escalates, the fine does not"
+        );
+        assert_eq!(st.balances[&a.addr], 100_000_000_000 - 5 * MISS_FINE_ATOMS);
+    }
+
+    /// The ceiling: the seventh LIFETIME trigger lands on
+    /// MISS_SUSPEND_CAP and every trigger after holds it (each still
+    /// burns the fixed fine). The window count keeps its own bounded
+    /// journal face while the count climbs.
+    #[test]
+    fn duration_caps_at_4096_on_the_lifetime_count() {
+        let a = actor(1);
+        let mut st = aged_state(&[&a], Some(1_000_000_000_000));
+        let r = roster(&[&a]);
+        let mut durations: Vec<u64> = Vec::new();
+        for h in 100..=111u64 {
+            for ev in st.settle_verifier_attendance(h, &r, &[]).unwrap() {
+                durations.push(ev.duration);
+            }
+        }
+        // 12 misses -> triggers at the 3rd..12th miss -> lifetime
+        // counts 1..10
+        assert_eq!(
+            durations,
+            vec![64, 128, 256, 512, 1024, 2048, 4096, 4096, 4096, 4096],
+            "D(c): doubles to the cap at c=7, holds after"
+        );
+        assert_eq!(st.trigger_count[&a.addr], 10);
+        assert_eq!(st.burned, 10 * MISS_FINE_ATOMS);
+    }
+
+    /// The window slide drops aged entries (the FACT record restarts at
+    /// the base), but the LIFETIME count never resets: a fully separated
+    /// offense cycle's next trigger derives from the committed lifetime
+    /// count (c=2 -> 128), not the window — the escalation clock is the
+    /// committed leaf, the window only bounds the fact log (the
+    /// suspended draw-entry skip makes separated cycles the production
+    /// norm; see the escalation test for the overlapping face).
+    #[test]
+    fn window_slide_drops_old_misses_and_the_lifetime_count_escalates() {
+        let a = actor(1);
+        let mut st = aged_state(&[&a], Some(10_000_000_000));
+        let r = roster(&[&a]);
+        for h in 1..=3u64 {
+            st.settle_verifier_attendance(h, &r, &[]).unwrap();
+        }
+        assert_eq!(st.suspended_until[&a.addr], 3 + 64, "first trigger: base 64");
+        assert_eq!(st.trigger_count[&a.addr], 1);
+        assert_eq!(st.miss_log[&a.addr], vec![1, 2, 3]);
+        // a gap longer than the window: the old burst ages out at the
+        // first push past h-19
+        assert!(st.settle_verifier_attendance(100, &r, &[]).unwrap().is_empty());
+        assert_eq!(st.miss_log[&a.addr], vec![100], "1, 2, 3 dropped");
+        assert_eq!(
+            st.trigger_count[&a.addr], 1,
+            "the lifetime count never resets with the window"
+        );
+        assert!(st.settle_verifier_attendance(101, &r, &[]).unwrap().is_empty());
+        // the new cycle's third miss: the FACT record restarted but the
+        // LIFETIME count is 2 — duration 128
+        let fired = st.settle_verifier_attendance(102, &r, &[]).unwrap();
+        assert_eq!(fired.len(), 1);
+        assert_eq!(
+            fired[0].duration, 128,
+            "the lifetime count escalates across separated cycles"
+        );
+        assert_eq!(fired[0].window_count, 3, "the window face reports the fresh log");
+        assert_eq!(st.suspended_until[&a.addr], 102 + 128, "the entry replaces");
+        assert_eq!(st.burned, 2 * MISS_FINE_ATOMS, "one burn per trigger");
+        assert_eq!(st.miss_log[&a.addr], vec![100, 101, 102]);
+        assert_eq!(st.trigger_count[&a.addr], 2);
+    }
+
+    /// The lifetime count is fail-closed at the top of its range: a
+    /// count at u64::MAX turns the next trigger into a block refusal
+    /// (checked add — never a wrap), and the committed count stays put.
+    #[test]
+    fn trigger_count_overflow_fails_closed() {
+        let a = actor(1);
+        let mut st = aged_state(&[&a], Some(5_000_000_000));
+        st.trigger_count.insert(a.addr, u64::MAX);
+        let r = roster(&[&a]);
+        // two misses arm the window; the third fires the trigger and the
+        // checked increment refuses the block
+        assert!(st.settle_verifier_attendance(100, &r, &[]).unwrap().is_empty());
+        assert!(st.settle_verifier_attendance(101, &r, &[]).unwrap().is_empty());
+        let e = st.settle_verifier_attendance(102, &r, &[]).unwrap_err();
+        assert!(
+            e.contains("lifetime trigger count overflow"),
+            "the distinct fail-closed error: {e}"
+        );
+        assert_eq!(
+            st.trigger_count[&a.addr],
+            u64::MAX,
+            "the count never wraps"
+        );
+    }
+
+    /// The suspension window face and its echoes: until > h bars, an entry
+    /// lifting exactly at h no longer bars; the ONE admission face carries
+    /// the status conjunct behind the dispute pin (the same edge the
+    /// eligible count applies), and the shipped dispute pin (None) never
+    /// consults the leaves.
+    #[test]
+    fn suspension_bars_at_h_and_lifts_exactly_at_h() {
+        let a = actor(1);
+        let mut st = aged_state(&[&a], None);
+        let v = vote(&a, PIN);
+        let drawn = r2_of(&a);
+        assert!(
+            st.seal_vote_admitted(&v, PIN, &drawn, Some(PIN), None, Some(400)),
+            "guard: drawn + aged admits with no suspension entry"
+        );
+        assert_eq!(
+            crate::v03::eligible_count_at_lock_from(Some(400), &st, VERIFIER_MIN_LOCK as u128, PIN),
+            1,
+            "guard: eligible before the entry"
+        );
+
+        // an ACTIVE entry (until > h) bars the admission conjunct inside
+        // the one face (dispute pin armed)...
+        st.suspended_until.insert(a.addr, PIN + 1);
+        assert!(st.is_suspended_at(&a.addr, PIN), "until > h bars");
+        assert!(
+            !st.seal_vote_admitted(&v, PIN, &drawn, Some(PIN), None, Some(400)),
+            "the status conjunct flips the admit fail-closed"
+        );
+        // ...and bars the eligible count under the injected dispute pin
+        assert_eq!(
+            crate::v03::eligible_count_at_lock_from(Some(400), &st, VERIFIER_MIN_LOCK as u128, PIN),
+            0,
+            "an active entry bars the eligible count (8.2 ruling 3)"
+        );
+
+        // an entry lifting EXACTLY at h no longer bars either face — the
+        // same edge both exclusions apply
+        st.suspended_until.insert(a.addr, PIN);
+        assert!(!st.is_suspended_at(&a.addr, PIN), "a lift at exactly h no longer bars");
+        assert!(
+            st.seal_vote_admitted(&v, PIN, &drawn, Some(PIN), None, Some(400)),
+            "the lifted admission reads clean again"
+        );
+        assert_eq!(
+            crate::v03::eligible_count_at_lock_from(Some(400), &st, VERIFIER_MIN_LOCK as u128, PIN),
+            1,
+            "the lifted eligible count reads clean again"
+        );
+
+        // the SHIPPED dispute pin is None: the count is pure, the leaves
+        // are never consulted even when populated (wholesale convention)
+        st.suspended_until.insert(a.addr, PIN + 1);
+        assert_eq!(
+            crate::v03::eligible_count_at_lock(&st, VERIFIER_MIN_LOCK as u128, PIN),
+            1,
+            "pre-dispute-pin the count ignores the populated entry"
+        );
+    }
+
+    /// Capture literal: the state root of the legacy-path advance below
+    /// (draw pin None) — pinned byte-for-byte so any ladder write leaking
+    /// into the pre-pin path splits it. Captured with the five-leaf
+    /// emptiness assertions of the same advance green (the four status
+    /// leaves plus the fifth committed leaf's count map), at the B4 code
+    /// whose legacy path is byte-inert (both B4 insertions gate on the
+    /// drawn roster being Some). The literal moved exactly once since the
+    /// B4 capture: the A-case fifth leaf's always-present component
+    /// scalar joined the canonical fold (owner decision 2026-12-20).
+    const LEGACY_ADVANCE_ROOT: &str =
+        "c278d043c01634dd10ab70c8620d3f765f3b9153a6b2f200658fe386012934db";
+
+    /// Wiring, gating and the pre-pin zero-write regression through the
+    /// transition: (a) a draw-regime block records the absent member's
+    /// miss and nothing else; (b) the SAME block on the legacy path (draw
+    /// pin None) writes NO status leaf and pins the captured root; (c) a
+    /// quorum-refused draw-regime block writes nothing; (d) the attendance
+    /// consumes the ADMITTED slice — a drawn member whose carried vote
+    /// fails the lock-age admission misses even though it signed.
+    #[test]
+    fn draw_regime_records_misses_and_pre_pin_writes_nothing() {
+        let actors: Vec<Actor> = (1..=12).map(actor).collect();
+        let refs: Vec<&Actor> = actors.iter().collect();
+        let st0 = aged_state(&refs, Some(100_000_000_000));
+        let mut own0 = st0.min_lock_carry;
+        own0.step_from(None, &st0, PIN);
+        let plan = st0
+            .verifier_draw_plan_from(
+                &h32(7),
+                PIN,
+                None,
+                Some(PIN),
+                Some(PIN),
+                st0.min_lock_carry.value,
+                own0.value,
+            )
+            .expect("draw plan derives");
+        assert_eq!(plan.size, 3);
+        let drawn = plan.drawn.as_ref().expect("drawn").clone();
+        let drawn_actors: Vec<&Actor> =
+            actors.iter().filter(|a| drawn.contains(&a.addr)).collect();
+        let absent = drawn_actors[2];
+
+        // (a) two drawn votes meet Q(3)=2; the third drawn member missed
+        let votes = vec![vote(drawn_actors[0], PIN), vote(drawn_actors[1], PIN)];
+        let mut st = aged_state(&refs, Some(100_000_000_000));
+        st.advance_block_v03_duty_with_pins(
+            PIN,
+            fx_addr(9),
+            &[],
+            0,
+            &[],
+            &duty_face(&votes),
+            None,
+            Some(PIN),
+            Some(PIN),
+        )
+        .expect("two drawn votes meet Q(3)=2");
+        assert_eq!(
+            st.miss_log.get(&absent.addr),
+            Some(&vec![PIN]),
+            "exactly the absent drawn member missed, exactly once"
+        );
+        assert_eq!(st.miss_log.len(), 1);
+        assert!(
+            st.suspended_until.is_empty(),
+            "one miss is below the trigger — no suspension, no burn"
+        );
+        assert!(
+            st.trigger_count.is_empty(),
+            "one miss increments no lifetime count"
+        );
+        assert_eq!(
+            st.burned,
+            coinbase_for(PIN).1,
+            "only the settlement's own empty-pending burn — no ladder penalty on top"
+        );
+        assert_eq!(st.pending_verifier_pay.len(), 2, "the two attendees were paid");
+
+        // (b) the same block on the legacy path (draw pin None): zero
+        // status-leaf writes, root pinned against the captured literal
+        let mut leg = aged_state(&refs, Some(100_000_000_000));
+        leg.advance_block_v03_duty_with_pins(
+            PIN,
+            fx_addr(9),
+            &[],
+            0,
+            &[],
+            &duty_face(&votes),
+            None,
+            None,
+            None,
+        )
+        .expect("the legacy block accepts");
+        assert!(leg.miss_log.is_empty(), "pre-pin: no miss writes");
+        assert!(leg.suspended_until.is_empty(), "pre-pin: no suspension writes");
+        assert!(leg.strikes.is_empty() && leg.blacklist.is_empty());
+        assert!(
+            leg.trigger_count.is_empty(),
+            "pre-pin: no lifetime count writes (the fifth leaf's component scalar is part of the fold itself)"
+        );
+        assert_eq!(
+            hexs(&state_root_v03(&leg)),
+            LEGACY_ADVANCE_ROOT,
+            "the pre-pin root stays byte-identical (regression pin)"
+        );
+
+        // (c) a quorum-refused draw-regime block writes nothing — the
+        // ladder runs only after block validity
+        let one = vec![vote(drawn_actors[0], PIN)];
+        let mut refused = aged_state(&refs, Some(100_000_000_000));
+        let e = refused
+            .advance_block_v03_duty_with_pins(
+                PIN,
+                fx_addr(9),
+                &[],
+                0,
+                &[],
+                &duty_face(&one),
+                None,
+                Some(PIN),
+                Some(PIN),
+            )
+            .unwrap_err();
+        assert!(e.contains("quorum"), "typed refusal: {e}");
+        assert!(refused.miss_log.is_empty(), "no ladder writes on refusal");
+        assert!(refused.suspended_until.is_empty());
+
+        // (d) the attendance reads the ADMITTED slice: a drawn member
+        // whose carried vote fails the lock-age gate misses even though
+        // it signed — its vote neither counts for Q nor spares the miss
+        let votes_c = vec![
+            vote(drawn_actors[0], PIN),
+            vote(drawn_actors[1], PIN),
+            vote(absent, PIN),
+        ];
+        let mut fresh = aged_state(&refs, Some(100_000_000_000));
+        fresh.locked_since.insert(absent.addr, PIN - 1);
+        fresh
+            .advance_block_v03_duty_with_pins(
+                PIN,
+                fx_addr(9),
+                &[],
+                0,
+                &[],
+                &duty_face(&votes_c),
+                None,
+                Some(PIN),
+                Some(PIN),
+            )
+            .expect("two admitted drawn votes still meet Q(3)=2");
+        assert_eq!(
+            fresh.miss_log.get(&absent.addr),
+            Some(&vec![PIN]),
+            "the fresh-lock signer carried a valid vote but missed: unadmitted"
+        );
+        assert_eq!(
+            fresh.miss_log.len(),
+            1,
+            "drawn_actors[0] and [1] attended through their admitted votes"
+        );
+    }
+
+    fn duty_face(votes: &[SealVoteV03]) -> BlockDuty<'_> {
+        BlockDuty {
+            prev_hash: h32(7),
+            vouches: &[],
+            served: &[],
+            seal_votes: votes,
+        }
+    }
+}
+
+
+/// Verifier redesign prelude (doc 61, final v2 2026-12-20; unit C1a): the
+/// four new state leaves' root-fold faces, the bounded miss-log window,
+/// and the contract helpers' regime faces — every assertion below pins a
+/// measured face, never a prediction.
+#[cfg(test)]
+mod verifier_redesign_prelude {
+    use super::*;
+    use crate::v03::{
+        committee_size_for, eligible_count, eligible_count_at_lock,
+        eligible_count_at_lock_from, min_lock_at, min_lock_at_from,
+        min_lock_ladder_from_eligible, quorum_for, verifier_fallback_active,
+        MinLockCarry, VERIFIER_MIN_LOCK, VERIFIER_MIN_LOCK_BASE,
+    };
+    use std::collections::BTreeSet;
+
+    fn fixed_addr(tag: u8) -> [u8; 33] {
+        let mut a = [0u8; 33];
+        a[0] = 0x01;
+        for b in a.iter_mut().skip(1) {
+            *b = tag;
+        }
+        a
+    }
+
+    /// A pre-pin representative snapshot: every folded component carries
+    /// entries (including the EXCLUDED pending map — its presence must
+    /// never move the root), while the four new leaves stay structurally
+    /// empty, exactly the face the live chain ships tonight.
+    fn legacy_root_fixture() -> StateV03 {
+        let mut st = StateV03::default();
+        for t in 1..=4u8 {
+            let a = fixed_addr(0xA0 + t);
+            st.balances.insert(a, 1_000 * t as u64);
+            st.locked.insert(a, VERIFIER_MIN_LOCK + t as u64);
+            st.nonces.insert(a, t as u64);
+            st.locked_since.insert(a, t as u64);
+        }
+        st.unlocking.push((fixed_addr(0xB1), 700, 15));
+        st.pool = 42;
+        st.burned = 7;
+        st.escrow.insert(fixed_addr(0xB2), vec![(1, 350_000_000_000)]);
+        st.pubkeys
+            .insert(fixed_addr(0xB3), vec![9u8; crate::keys::PK_LEN]);
+        st.slashed.insert(fixed_addr(0xB4), (12_000, 70));
+        st.slashed_vouch.insert((fixed_addr(0xB5), 3), 500);
+        st.fee_burned_total = 3;
+        for h in 300..302u64 {
+            st.duty_log.insert(
+                h,
+                DutyBlock {
+                    drawn: [fixed_addr(0xA1), fixed_addr(0xA2)]
+                        .into_iter()
+                        .collect::<BTreeSet<_>>(),
+                    vouched: [fixed_addr(0xA1)].into_iter().collect::<BTreeSet<_>>(),
+                    served: [fixed_addr(0xA3)].into_iter().collect::<BTreeSet<_>>(),
+                },
+            );
+        }
+        st.slashed_vote
+            .insert((fixed_addr(0xB6), [0xAA; 32]), 42);
+        st.pending_verifier_pay.insert(fixed_addr(0xA1), 1);
+        st
+    }
+
+    /// ROOT REGRESSION (the A-case face): the fifth committed leaf's
+    /// component scalar exists at every height, so the canonical roots of
+    /// the default state and the populated fixture carry exactly that one
+    /// extra leaf versus their pre-A-case captures (the intended pre-pin
+    /// root change, owner decision 2026-12-20). The four status leaves
+    /// still start structurally empty and the excluded pending map still
+    /// excludes.
+    #[test]
+    fn pre_pin_state_root_pins_the_fifth_leaf_face() {
+        const PRISTINE_DEFAULT_ROOT: &str =
+            "6bdadf808673d8043e14a587b97fca79717b0ccfd1209b3bf1206372198d9520";
+        const PRISTINE_LEGACY_ROOT: &str =
+            "cd7cb31d0049d6ab7bd8c43ea68daa02237765ceae2630d8a651b2beadf1f20a";
+        let d = hexs(&state_root_v03(&StateV03::default()));
+        assert_eq!(d, PRISTINE_DEFAULT_ROOT, "default-state root drifted");
+        let f = hexs(&state_root_v03(&legacy_root_fixture()));
+        assert_eq!(f, PRISTINE_LEGACY_ROOT, "legacy-fixture root drifted");
+        // the structural face behind the pins: the five new leaves start
+        // empty on a default state
+        let empty = StateV03::default();
+        assert!(empty.suspended_until.is_empty());
+        assert!(empty.strikes.is_empty());
+        assert!(empty.blacklist.is_empty());
+        assert!(empty.miss_log.is_empty());
+        assert!(
+            empty.trigger_count.is_empty(),
+            "genesis lifetime counts: the empty map (its component scalar is the fold's own face)"
+        );
+    }
+
+    /// Each populated leaf MOVES the root (the component is witnessed),
+    /// the fold is deterministic (identical content rebuilds the identical
+    /// root), and re-emptying restores the pristine root exactly (the
+    /// four status maps mint zero leaves when empty and the fifth leaf's
+    /// component scalar is already in the pristine pin).
+    #[test]
+    fn populated_leaves_are_witnessed_and_the_fold_is_deterministic() {
+        let pristine = hexs(&state_root_v03(&legacy_root_fixture()));
+
+        let mut st = legacy_root_fixture();
+        st.suspended_until.insert(fixed_addr(0xA1), 1_000);
+        let with_susp = hexs(&state_root_v03(&st));
+        assert_ne!(with_susp, pristine, "suspended_until witnessed");
+
+        st.strikes.insert(fixed_addr(0xA2), 1);
+        let with_strikes = hexs(&state_root_v03(&st));
+        assert_ne!(with_strikes, with_susp, "strikes witnessed");
+
+        st.blacklist.insert(fixed_addr(0xA3));
+        let with_black = hexs(&state_root_v03(&st));
+        assert_ne!(with_black, with_strikes, "blacklist witnessed");
+
+        st.miss_log.insert(fixed_addr(0xA4), vec![900, 905]);
+        let with_miss = hexs(&state_root_v03(&st));
+        assert_ne!(with_miss, with_black, "miss_log witnessed");
+
+        st.trigger_count.insert(fixed_addr(0xA5), 3);
+        let with_count = hexs(&state_root_v03(&st));
+        assert_ne!(with_count, with_miss, "trigger_count witnessed");
+
+        // deterministic rebuild: identical content, identical root
+        let mut twin = legacy_root_fixture();
+        twin.suspended_until.insert(fixed_addr(0xA1), 1_000);
+        twin.strikes.insert(fixed_addr(0xA2), 1);
+        twin.blacklist.insert(fixed_addr(0xA3));
+        twin.miss_log.insert(fixed_addr(0xA4), vec![900, 905]);
+        twin.trigger_count.insert(fixed_addr(0xA5), 3);
+        assert_eq!(hexs(&state_root_v03(&twin)), with_count);
+
+        // the miss fold is order-insensitive: an unsorted stored Vec
+        // commits the same leaf set as the sorted equivalent
+        let mut shuffled = twin.clone();
+        shuffled.miss_log.insert(fixed_addr(0xA4), vec![905, 900]);
+        assert_eq!(hexs(&state_root_v03(&shuffled)), with_count);
+
+        // re-emptying every leaf restores the pristine root byte-for-byte
+        let mut cleared = twin;
+        cleared.suspended_until.clear();
+        cleared.strikes.clear();
+        cleared.blacklist.clear();
+        cleared.miss_log.clear();
+        cleared.trigger_count.clear();
+        assert_eq!(hexs(&state_root_v03(&cleared)), pristine);
+    }
+
+    /// The miss-log window (W = STAKE_GATE_WINDOW_W = 20): an entry m
+    /// survives iff m + W > h (the last W heights, m >= h - 19); emptied
+    /// vectors leave the map; a wrapping entry cannot survive; the
+    /// sub-window face (h < W - 1) keeps everything logged.
+    #[test]
+    fn prune_miss_log_keeps_only_the_trailing_window() {
+        let mut st = StateV03::default();
+        st.miss_log.insert(fixed_addr(0xC1), vec![1, 50, 80, 81, 99, 100]);
+        prune_miss_log(&mut st, 100);
+        assert_eq!(
+            st.miss_log.get(&fixed_addr(0xC1)),
+            Some(&vec![81, 99, 100]),
+            "m + 20 > 100 keeps m in 81..=100 exactly (m >= h-19)"
+        );
+        // emptied vectors leave the map (memory-bounded face)
+        st.miss_log.insert(fixed_addr(0xC2), vec![10, 11]);
+        prune_miss_log(&mut st, 100);
+        assert!(!st.miss_log.contains_key(&fixed_addr(0xC2)));
+        // sub-window face: nothing expires while h < W - 1
+        let mut young = StateV03::default();
+        young.miss_log.insert(fixed_addr(0xC3), vec![0, 1, 2]);
+        prune_miss_log(&mut young, 5);
+        assert_eq!(young.miss_log.get(&fixed_addr(0xC3)), Some(&vec![0, 1, 2]));
+        // checked arithmetic: an entry near u64::MAX cannot wrap into a
+        // live window
+        let mut wrap = StateV03::default();
+        wrap.miss_log
+            .insert(fixed_addr(0xC4), vec![u64::MAX, 5]);
+        prune_miss_log(&mut wrap, 3);
+        assert_eq!(wrap.miss_log.get(&fixed_addr(0xC4)), Some(&vec![5]));
+    }
+
+    /// Pre-pin the eligible count is the PURE threshold count: the
+    /// suspension/blacklist leaves exist structurally, carry entries, and
+    /// are still never read (regime wholesale, observer ruling 2).
+    #[test]
+    fn eligible_count_pre_pin_is_the_pure_threshold_count() {
+        let mut st = StateV03::default();
+        let a = fixed_addr(0xD1);
+        let b = fixed_addr(0xD2);
+        let c = fixed_addr(0xD3);
+        let d = fixed_addr(0xD4);
+        st.locked.insert(a, VERIFIER_MIN_LOCK - 1); // below the floor
+        st.locked.insert(b, VERIFIER_MIN_LOCK); // at the floor
+        st.locked.insert(c, 20_000_000_000);
+        st.locked.insert(d, 16_000_000_000);
+        // leaves carry LIVE entries that WOULD exclude under the full
+        // formula — pre-pin they must not move the count
+        st.suspended_until.insert(b, 10_000); // suspended far past h
+        st.blacklist.insert(c);
+        let h = 500;
+        assert_eq!(
+            eligible_count_at_lock(&st, VERIFIER_MIN_LOCK as u128, h),
+            3,
+            "pure count: b/c/d at-or-above the floor, leaves unread"
+        );
+        assert_eq!(eligible_count(&st, h), 3, "shipped face = legacy 10G floor");
+        assert_eq!(
+            min_lock_at(&st, h),
+            VERIFIER_MIN_LOCK as u128,
+            "pre-pin floor is the flat legacy value"
+        );
+    }
+
+    /// From the phase-3 pin the count is the FULL formula: suspended
+    /// (value > h) and blacklisted addresses drop out, an EXPIRED ban
+    /// (value <= h) counts again (§8.2#3, observer ruling 2).
+    #[test]
+    fn eligible_count_full_formula_excludes_suspension_and_blacklist() {
+        let mut st = StateV03::default();
+        let a = fixed_addr(0xD1);
+        let b = fixed_addr(0xD2);
+        let c = fixed_addr(0xD3);
+        let d = fixed_addr(0xD4);
+        let e = fixed_addr(0xD5);
+        for (addr, amt) in [
+            (a, VERIFIER_MIN_LOCK),
+            (b, VERIFIER_MIN_LOCK), // live-suspended -> excluded
+            (c, VERIFIER_MIN_LOCK), // blacklisted -> excluded
+            (d, VERIFIER_MIN_LOCK), // expired ban -> counts again
+            (e, VERIFIER_MIN_LOCK), // clean
+        ] {
+            st.locked.insert(addr, amt);
+        }
+        let h = 1_000;
+        st.suspended_until.insert(b, h + 1); // value > h: suspended
+        st.suspended_until.insert(d, h); // value <= h: expired
+        st.blacklist.insert(c);
+        assert_eq!(
+            eligible_count_at_lock_from(
+                Some(h), // the phase-3 regime, injected
+                &st,
+                VERIFIER_MIN_LOCK as u128,
+                h,
+            ),
+            3,
+            "a/d/e count; live-suspended b and blacklisted c drop out"
+        );
+        // the same snapshot below the injected pin stays the pure count
+        assert_eq!(
+            eligible_count_at_lock_from(None, &st, VERIFIER_MIN_LOCK as u128, h),
+            5,
+            "pre-pin face ignores the leaves wholesale"
+        );
+        // an entry whose ban ends exactly at h is expired, not suspended
+        st.suspended_until.insert(b, h);
+        assert_eq!(
+            eligible_count_at_lock_from(Some(h), &st, VERIFIER_MIN_LOCK as u128, h),
+            4,
+            "value == h is expired (only value > h suspends)"
+        );
+    }
+
+    /// The floor ladder (the [`crate::v03::min_lock_at_from`] reference
+    /// walk): pre-pin flat 10G wholesale; post-pin the ladder over the
+    /// eligible set one height back, judged at the floor the previous
+    /// block ran; the STEP band and the STEP_MAX cap bind exactly.
+    #[test]
+    fn min_lock_at_switches_wholesale_from_legacy_to_the_ladder() {
+        let mut st = StateV03::default();
+        for t in 0..51u8 {
+            st.locked
+                .insert(fixed_addr(0xB0 + t), (VERIFIER_MIN_LOCK_BASE as u64) + t as u64);
+        }
+        let h = 2_000;
+        assert_eq!(min_lock_at(&st, h), VERIFIER_MIN_LOCK as u128);
+        // 51 members sit at/above BASE -> eligible(h-1) >= 50 -> one band up
+        assert_eq!(
+            min_lock_at_from(Some(h), &st, h),
+            VERIFIER_MIN_LOCK_BASE as u128 * 2,
+            "50+ eligible at the legacy floor doubles the floor"
+        );
+        // 49 members stay in the first band
+        let mut st49 = StateV03::default();
+        for t in 0..49u8 {
+            st49.locked
+                .insert(fixed_addr(0xB0 + t), (VERIFIER_MIN_LOCK_BASE as u64) + t as u64);
+        }
+        assert_eq!(
+            min_lock_at_from(Some(h), &st49, h),
+            VERIFIER_MIN_LOCK_BASE as u128,
+            "49 eligible keep the BASE band"
+        );
+    }
+
+    /// The pure ladder component and the only-up carry: band edges and the
+    /// cap in integer arithmetic; the ratchet never moves down.
+    #[test]
+    fn ladder_component_and_carry_ratchet_are_only_up() {
+        let base = VERIFIER_MIN_LOCK_BASE as u128;
+        assert_eq!(min_lock_ladder_from_eligible(0), base);
+        assert_eq!(min_lock_ladder_from_eligible(49), base);
+        assert_eq!(min_lock_ladder_from_eligible(50), base * 2);
+        assert_eq!(min_lock_ladder_from_eligible(99), base * 2);
+        assert_eq!(min_lock_ladder_from_eligible(100), base * 4);
+        assert_eq!(min_lock_ladder_from_eligible(149), base * 4);
+        assert_eq!(min_lock_ladder_from_eligible(150), base * 8);
+        assert_eq!(min_lock_ladder_from_eligible(249), base * 16);
+        assert_eq!(
+            min_lock_ladder_from_eligible(250),
+            base * 32,
+            "floor(250/50) = 5 = STEP_MAX: five bands up, 512 tVIDI"
+        );
+        assert_eq!(
+            min_lock_ladder_from_eligible(10_000),
+            base * 32,
+            "the cap saturates at 2^STEP_MAX = 32x (512 tVIDI)"
+        );
+
+        // the only-up ratchet in the carry face the replay threads
+        // ([`MinLockCarry`], stepped against each block's own parent
+        // state): a thin set never lifts the floor, the band jump lifts
+        // it, a contraction cannot re-enter the lower band, the capped
+        // band is the ratchet's ceiling
+        const CARRY_PIN: u64 = 2_000;
+        let mut thin = StateV03::default();
+        for t in 0..49u8 {
+            thin.locked
+                .insert(fixed_addr(t), (VERIFIER_MIN_LOCK_BASE as u64) + t as u64);
+        }
+        let mut fat = StateV03::default();
+        for t in 0..50u8 {
+            fat.locked
+                .insert(fixed_addr(t), (VERIFIER_MIN_LOCK_BASE as u64) + t as u64);
+        }
+        let mut capped = StateV03::default();
+        // amounts above the carry floor in force (32G after the band jump),
+        // so the carry's own read point sees all 250 and saturates the cap
+        for t in 0..250usize {
+            capped
+                .locked
+                .insert(fixed_addr(t as u8), 40_000_000_000 + t as u64);
+        }
+        let mut carry = MinLockCarry {
+            value: VERIFIER_MIN_LOCK as u128,
+        };
+        carry.step_from(Some(CARRY_PIN), &thin, CARRY_PIN);
+        assert_eq!(
+            carry.value,
+            base,
+            "49 eligible keep the floor in the BASE band"
+        );
+        carry.step_from(Some(CARRY_PIN), &fat, CARRY_PIN + 1);
+        assert_eq!(carry.value, base * 2, "the band jump lifts the ratchet");
+        carry.step_from(Some(CARRY_PIN), &thin, CARRY_PIN + 2);
+        assert_eq!(
+            carry.value,
+            base * 2,
+            "ONLY-UP: a contraction cannot re-enter the lower band"
+        );
+        carry.step_from(Some(CARRY_PIN), &capped, CARRY_PIN + 3);
+        assert_eq!(
+            carry.value,
+            base * 32,
+            "the capped band is the ratchet's ceiling"
+        );
+    }
+
+    /// The sizing formulas (§8.1#1/face 3): committee 12->3, 20->5, 36+->9;
+    /// quorum 2/3->2, 4->3, 5->4, 9->6; both integer-only, both floored.
+    #[test]
+    fn committee_and_quorum_sizing_match_the_pinned_formula() {
+        for e in 0..=12usize {
+            assert_eq!(committee_size_for(e), 3, "floor 3 at eligible={e}");
+        }
+        assert_eq!(committee_size_for(13), 4);
+        assert_eq!(committee_size_for(16), 4, "ceil(16/4)=4");
+        assert_eq!(committee_size_for(17), 5);
+        assert_eq!(committee_size_for(20), 5, "the doc's 20->N5 face");
+        assert_eq!(committee_size_for(21), 6);
+        assert_eq!(committee_size_for(29), 8);
+        assert_eq!(committee_size_for(33), 9);
+        assert_eq!(committee_size_for(36), 9, "the doc's 36+->N9 face");
+        assert_eq!(committee_size_for(1_000_000), 9, "ceiling 9");
+        assert_eq!(committee_size_for(usize::MAX), 9, "saturating, no overflow");
+
+        assert_eq!(quorum_for(1), 2);
+        assert_eq!(quorum_for(2), 2);
+        assert_eq!(quorum_for(3), 2, "3 seats: 2/3 quorum, one dead leg tolerated");
+        assert_eq!(quorum_for(4), 3, "ceil(8/3)=3");
+        assert_eq!(quorum_for(5), 4, "ceil(10/3)=4");
+        assert_eq!(quorum_for(6), 4);
+        assert_eq!(quorum_for(7), 5);
+        assert_eq!(quorum_for(8), 6);
+        assert_eq!(quorum_for(9), 6, "9 seats: 6/9 quorum, three dead legs tolerated");
+        assert_eq!(
+            quorum_for(usize::MAX),
+            usize::MAX / 3,
+            "saturating path: MAX*2 and MAX+2 both saturate, MAX/3 floors"
+        );
+    }
+
+    /// The fallback gate (§8.2#1): fewer than 3 eligible at the block's
+    /// own admission floor falls the block back to the
+    /// first-come-first-served path; at 3 it stands down. The caller owns
+    /// the read point (the parent snapshot — the h-1 discipline).
+    #[test]
+    fn verifier_fallback_fires_below_three_eligible() {
+        let mut st = StateV03::default();
+        for t in 0..3u8 {
+            st.locked.insert(fixed_addr(0xF0 + t), VERIFIER_MIN_LOCK);
+        }
+        let h = 3_000;
+        assert_eq!(eligible_count(&st, h), 3);
+        assert!(!verifier_fallback_active(&st, h + 1), "3 eligible: no fallback");
+        // h's own machinery asks about h-1 — two eligible at h means the
+        // h+1 block falls back
+        st.locked.remove(&fixed_addr(0xF0));
+        st.locked.remove(&fixed_addr(0xF1));
+        assert_eq!(eligible_count(&st, h), 1);
+        assert!(
+            verifier_fallback_active(&st, h + 1),
+            "1 eligible at the h-1 read point: the h+1 block falls back"
+        );
+        assert!(verifier_fallback_active(&st, h), "h itself reads h-1 = empty");
+        // empty state falls back too
+        assert!(verifier_fallback_active(&StateV03::default(), h));
+    }
+}
+
+/// Expanded-adjudication end-to-end faces (doc 61 face 6 steps 2-4, §8.1#4,
+/// §8.2#4/#5; unit C1b) — the draw, the round driver, the graded penalty
+/// ladder, the fail-open gate, the round cap, determinism and the pre-pin
+/// zero-op, every face measured against real signed votes and real state
+/// mutations.
+#[cfg(test)]
+mod expanded_adjudication {
+    use super::*;
+    use crate::keys;
+    use crate::v03::{
+        seal_vote_sign, AdjudicationVerdict, DISPUTE_MINORITY_FIRST_BPS,
+        DISPUTE_MINORITY_FULL_BPS, VERIFIER_MIN_LOCK_BASE,
+    };
+    use std::collections::BTreeSet;
+
+    struct Actor {
+        sk: Vec<u8>,
+        pk: Vec<u8>,
+        addr: [u8; 33],
+    }
+
+    fn actor(tag: u8) -> Actor {
+        let (sk, pk) = keys::keypair_from_seed(&[tag; 32]);
+        let addr = crate::v03::addr_bytes_of_pk(&pk);
+        Actor { sk, pk, addr }
+    }
+
+    fn fixed_miner() -> [u8; 33] {
+        let mut m = [0u8; 33];
+        m[0] = 0x01;
+        m[1] = 0x40;
+        m
+    }
+
+    fn fixed_addr(tag: u8) -> [u8; 33] {
+        let mut a = [0u8; 33];
+        a[0] = 0x01;
+        for b in a.iter_mut().skip(1) {
+            *b = tag;
+        }
+        a
+    }
+
+    /// One signed verdict over an identity built from the tag.
+    fn vote(a: &Actor, h: u64, id_tag: u8, ok: bool) -> crate::v03::SealVoteV03 {
+        seal_vote_sign(
+            &a.sk,
+            &a.pk,
+            [id_tag; 32],
+            id_tag as u64,
+            h,
+            fixed_miner(),
+            ok,
+            if ok { [1, 2, 3, 4] } else { [0, 0, 0, 0] },
+            if ok { [id_tag; 32] } else { [0u8; 32] },
+            if ok { [id_tag; 32] } else { [0u8; 32] },
+            [id_tag; 32],
+            vec![],
+            3_000,
+        )
+        .expect("vote signs")
+    }
+
+    fn identity(id_tag: u8) -> crate::v03::SealWorkIdentity {
+        crate::v03::SealWorkIdentity {
+            seed: [id_tag; 32],
+            nonce: id_tag as u64,
+            miner: fixed_miner(),
+            prompt_sha: [id_tag; 32],
+        }
+    }
+
+    const PIN: u64 = 1_000; // the injected phase-3 pin
+    const H: u64 = 1_000; // the disputed block
+    const RIDE: u64 = 1_001; // h+1: the draw height and the vote ride
+    const FLOOR: u128 = VERIFIER_MIN_LOCK_BASE as u128; // the carry-threaded floor under test
+    const PREV: [u8; 32] = [0x07; 32]; // h+1's prev hash (h's own hash)
+
+    /// A 12-member eligible table at 20G each (>= the floor under test),
+    /// every member holding 1,000 liquid.
+    fn table_state() -> (StateV03, Vec<Actor>) {
+        let mut st = StateV03::default();
+        let actors: Vec<Actor> = (0x01..=0x0C).map(actor).collect();
+        for a in &actors {
+            st.locked.insert(a.addr, 20_000_000_000);
+            st.balances.insert(a.addr, 1_000);
+        }
+        (st, actors)
+    }
+
+    fn find<'a>(actors: &'a [Actor], addr: &[u8; 33]) -> &'a Actor {
+        actors.iter().find(|a| &a.addr == addr).expect("actor present")
+    }
+
+    /// The standing split the detector answers: `drawn` is h's committee
+    /// (from the test's own select_committee call), the LAST member votes
+    /// not-ok on `ids`, the rest vote ok — one dispute per id.
+    fn standing_votes(
+        drawn_refs: &[&Actor],
+        h: u64,
+        ids: &[u8],
+    ) -> Vec<crate::v03::SealVoteV03> {
+        let mut votes = Vec::new();
+        for id in ids {
+            for (i, a) in drawn_refs.iter().enumerate() {
+                votes.push(vote(a, h, *id, i + 1 != drawn_refs.len()));
+            }
+        }
+        votes
+    }
+
+    /// The graded LADDER (first offense): half of the total holdings face
+    /// value seizes from the locked bucket first, one strike records, the
+    /// blacklist stays untouched, and the seizure burns exactly.
+    #[test]
+    fn first_offense_seizes_half_records_one_strike() {
+        let mut st = StateV03::default();
+        let (sk, pk) = keys::keypair_from_seed(&[0xB1; 32]);
+        let _ = sk;
+        let addr = crate::v03::addr_bytes_of_pk(&pk);
+        st.locked.insert(addr, 10_000_000_000);
+        st.balances.insert(addr, 1_000);
+        st.locked_since.insert(addr, 500);
+        let burned_before = st.burned;
+        let r = apply_dispute_minority_penalty(&mut st, &addr).expect("first offense applies");
+        assert_eq!(r.addr, addr);
+        assert_eq!(r.bps, DISPUTE_MINORITY_FIRST_BPS, "first offense face: 5000 bps");
+        assert_eq!(r.bps, 5_000);
+        // base = 10,000,001,000; slash = floor(base/2) = 5,000,000,500;
+        // the locked bucket covers it whole
+        assert_eq!(r.burned, 5_000_000_500);
+        assert_eq!(st.locked[&addr], 4_999_999_500, "locked first");
+        assert_eq!(st.balances[&addr], 1_000, "balance untouched while locked covers");
+        assert_eq!(st.locked_since[&addr], 500, "stake not emptied: establishment survives");
+        assert_eq!(r.strikes, 1, "one strike recorded");
+        assert_eq!(st.strikes[&addr], 1);
+        assert!(!r.escalated);
+        assert!(!st.blacklist.contains(&addr), "first offense never blacklists");
+        assert_eq!(st.burned - burned_before, r.burned, "the seizure burned exactly");
+    }
+
+    /// The terminal face (reaching the second conviction): FULL holdings
+    /// across balance + locked + EVERY unlocking entry at face value
+    /// (earliest first), the emptied stake loses locked_since, the
+    /// blacklist leaf inserts, the strike advances to 2.
+    #[test]
+    fn second_offense_seizes_full_across_all_holdings_and_blacklists() {
+        let mut st = StateV03::default();
+        let (sk, pk) = keys::keypair_from_seed(&[0xB2; 32]);
+        let _ = sk;
+        let addr = crate::v03::addr_bytes_of_pk(&pk);
+        let other = fixed_addr(0xB9);
+        st.locked.insert(addr, 100);
+        st.balances.insert(addr, 100);
+        st.unlocking.push((addr, 300, 1_050));
+        st.unlocking.push((other, 700, 1_060)); // a bystander's entry
+        st.locked_since.insert(addr, 500);
+        st.strikes.insert(addr, 1); // the prior conviction on the books
+        let burned_before = st.burned;
+        let r = apply_dispute_minority_penalty(&mut st, &addr).expect("escalation applies");
+        assert_eq!(r.bps, DISPUTE_MINORITY_FULL_BPS, "terminal face: 10000 bps");
+        assert_eq!(r.bps, 10_000);
+        assert!(r.escalated, "a prior strike escalates this conviction");
+        assert_eq!(r.strikes, 2, "the conviction counter advanced");
+        assert_eq!(st.strikes[&addr], 2);
+        assert!(st.blacklist.contains(&addr), "the terminal face blacklists");
+        // base = 100 + 100 + 300 = 500; slash = 500 = everything
+        assert_eq!(r.burned, 500);
+        assert_eq!(st.locked[&addr], 0);
+        assert_eq!(st.balances[&addr], 0);
+        assert_eq!(
+            st.unlocking.iter().filter(|(a, _, _)| a == &addr).count(),
+            0,
+            "the seized unlocking entry leaves the state (no zero-amt leaf)"
+        );
+        assert!(
+            st.unlocking.iter().any(|(a, amt, _)| a == &other && *amt == 700),
+            "the bystander's unlocking entry is untouched"
+        );
+        assert_eq!(st.locked_since.get(&addr), None, "emptied stake loses the record");
+        assert_eq!(st.burned - burned_before, 500, "conservation: burned up by the seizure");
+    }
+
+    /// Observer ruling 4 regression: the eligible SET and the eligible
+    /// COUNT walk the same closure — across floors, heights and both
+    /// regimes the table's length and contents equal the count's answer.
+    #[test]
+    fn eligible_table_and_count_share_the_predicate() {
+        let mut st = StateV03::default();
+        let a = fixed_addr(0xD1);
+        let b = fixed_addr(0xD2);
+        let c = fixed_addr(0xD3);
+        let d = fixed_addr(0xD4);
+        let e = fixed_addr(0xD5);
+        for (addr, amt) in [
+            (a, 5_000_000_000),
+            (b, 16_000_000_000),
+            (c, 20_000_000_000),
+            (d, 16_000_000_000),
+            (e, 16_000_000_000),
+        ] {
+            st.locked.insert(addr, amt);
+        }
+        let h = 1_000;
+        st.suspended_until.insert(b, h + 1); // live ban
+        st.suspended_until.insert(d, h); // expired ban
+        st.blacklist.insert(c);
+        for floor in [5_000_000_000u128, 16_000_000_000, 17_000_000_000] {
+            for pin in [None, Some(h)] {
+                let table = eligible_table_at_lock_from(&st, floor, h, pin);
+                let count = crate::v03::eligible_count_at_lock_from(pin, &st, floor, h);
+                assert_eq!(
+                    table.len(),
+                    count,
+                    "floor {floor} pin {pin:?}: set and count agree"
+                );
+                for (addr, amt) in &table {
+                    assert!(
+                        (*amt as u128) >= floor,
+                        "every table row sits at/above the floor"
+                    );
+                    if pin.is_some() {
+                        assert!(!st.blacklist.contains(addr), "blacklist never in the table");
+                        if let Some(&until) = st.suspended_until.get(addr) {
+                            assert!(until <= h, "live bans never in the table");
+                        }
+                    }
+                }
+                // the count equals a hand recount of the SAME table
+                assert_eq!(table.values().count(), count);
+            }
+        }
+        // the full-formula face numerically: b live-suspended (drops), c
+        // blacklisted (drops), d expired (stays), e clean, a below the
+        // 16G floor
+        assert_eq!(
+            crate::v03::eligible_count_at_lock_from(Some(h), &st, 16_000_000_000, h),
+            2
+        );
+        assert_eq!(
+            eligible_table_at_lock_from(&st, 16_000_000_000, h, Some(h)),
+            BTreeMap::from([(d, 16_000_000_000), (e, 16_000_000_000)])
+        );
+    }
+
+    /// The draw faces: dead pre-pin, a zero dispute count never expands,
+    /// the exclusion filters bind the candidate table, the draw matches a
+    /// direct select_committee call over the shared-predicate table, and
+    /// a thin table hands out the whole table.
+    #[test]
+    fn draw_faces_gating_exclusions_parity_and_thin_tables() {
+        let (mut st, actors) = table_state();
+        // two REAL members drop out: one blacklisted, one live-suspended
+        // past the draw height
+        let b = actors[1].addr;
+        let c = actors[2].addr;
+        st.blacklist.insert(b);
+        st.suspended_until.insert(c, RIDE + 1); // live at the draw height
+        // pre-pin: empty wholesale
+        assert!(
+            draw_adjudicators_from(&st, &PREV, RIDE, 3, 1, FLOOR, None)
+                .expect("pre-pin draw")
+                .is_empty()
+        );
+        // zero disputes: the expansion never runs
+        assert!(
+            draw_adjudicators_from(&st, &PREV, RIDE, 3, 0, FLOOR, Some(PIN))
+                .expect("no-dispute draw")
+                .is_empty()
+        );
+        // the parity face: the draw equals a direct select_committee call
+        // over the SAME shared-predicate table (weights and byte order
+        // identical, min_stake 0 = the filter already ran)
+        let adjudicators =
+            draw_adjudicators_from(&st, &PREV, RIDE, 3, 1, FLOOR, Some(PIN)).expect("draw");
+        assert_eq!(adjudicators.len(), 8, "2*3 + 2*1 disputes = 8 seats");
+        let table = eligible_table_at_lock_from(&st, FLOOR, RIDE, Some(PIN));
+        assert_eq!(table.len(), 10, "12 members minus the blacklist and the live ban");
+        assert!(!table.contains_key(&b) && !table.contains_key(&c));
+        assert!(
+            !adjudicators.contains(&b) && !adjudicators.contains(&c),
+            "the draw never selects an excluded member"
+        );
+        let direct = crate::committee::select_committee(&table, &PREV, RIDE, 8, 0)
+            .expect("direct draw");
+        assert_eq!(adjudicators, direct, "the draw IS the standing contract's draw");
+        // determinism of the same call
+        assert_eq!(
+            draw_adjudicators_from(&st, &PREV, RIDE, 3, 1, FLOOR, Some(PIN)).expect("redraw"),
+            adjudicators
+        );
+        // a thin table hands out the whole eligible table (k >= n face):
+        // raise the floor so only two members clear it
+        let mut thin = StateV03::default();
+        let t1 = actors[3].addr;
+        let t2 = actors[4].addr;
+        let t3 = actors[5].addr;
+        thin.locked.insert(t1, 20_000_000_000);
+        thin.locked.insert(t2, 20_000_000_000);
+        thin.locked.insert(t3, 10_000_000_000); // below the raised floor
+        let mut want = vec![t1, t2];
+        want.sort();
+        assert_eq!(
+            draw_adjudicators_from(&thin, &PREV, RIDE, 9, 5, 16_000_000_000, Some(PIN))
+                .expect("thin draw"),
+            want,
+            "k = min(9, 2*9+2*5) = 9 >= 2 members: the whole table, sorted"
+        );
+    }
+
+    /// The full round (face 6 steps 2-4): one disputed identity, a clean
+    /// adjudicator majority resolves WorkValid, the wrong-side h voter
+    /// takes the FIRST-OFFENSE face (half seized, strike 1), everyone
+    /// else untouched, and the draw is exactly the standing contract's.
+    #[test]
+    fn driver_resolves_majority_and_condemns_the_wrong_side_first_offense() {
+        let (mut st, actors) = table_state();
+        let standing_set = crate::committee::select_committee(
+            &eligible_table_at_lock_from(&st, FLOOR, H, Some(PIN)),
+            &PREV,
+            H,
+            3,
+            0,
+        )
+        .expect("standing draw")
+        .into_iter()
+        .collect::<BTreeSet<[u8; 33]>>();
+        let standing_refs: Vec<&Actor> =
+            standing_set.iter().map(|a| find(&actors, a)).collect();
+        let votes = standing_votes(&standing_refs, H, &[0x61]); // 2 ok vs 1 not-ok
+        let adjudicators = draw_adjudicators_from(&st, &PREV, RIDE, 3, 1, FLOOR, Some(PIN))
+            .expect("adjudicator draw");
+        assert_eq!(adjudicators.len(), 8);
+        let adj_refs: Vec<&Actor> = adjudicators.iter().map(|a| find(&actors, a)).collect();
+        // 6 ok >= Q'(8) = 6; two adjudicators vote not-ok and are NOT
+        // condemned — the adjudication condemns the DISPUTED block's
+        // wrong side, not the losing adjudicators
+        let mut adjudicator_votes: Vec<_> =
+            adj_refs[..6].iter().map(|a| vote(a, RIDE, 0x61, true)).collect();
+        adjudicator_votes.extend(adj_refs[6..].iter().map(|a| vote(a, RIDE, 0x61, false)));
+        let wrong = *standing_set.last().unwrap(); // the not-ok standing member
+        let burned_before = st.burned;
+        let outcome = run_expanded_adjudication_from(
+            &mut st,
+            Some(PIN),
+            &PREV,
+            H,
+            &standing_set,
+            &votes,
+            &adjudicator_votes,
+            FLOOR,
+        )
+        .expect("round runs");
+        assert_eq!(outcome.expanded_size, 8, "min(9, 2*3 + 2*1)");
+        assert_eq!(outcome.adjudicators, adjudicators);
+        assert_eq!(
+            outcome.verdicts,
+            vec![(identity(0x61), AdjudicationVerdict::WorkValid)],
+            "6 ok >= Q' 6: the majority face is final"
+        );
+        assert_eq!(outcome.receipts.len(), 1, "one wrong-side conviction");
+        let r = &outcome.receipts[0];
+        assert_eq!(r.addr, wrong);
+        assert_eq!(r.bps, 5_000, "first offense");
+        assert_eq!(r.strikes, 1);
+        assert!(!r.escalated);
+        // base = 20G locked + 1,000 liquid; half seizes from locked
+        assert_eq!(r.burned, 10_000_000_500);
+        assert_eq!(st.locked[&wrong], 20_000_000_000 - 10_000_000_500);
+        assert_eq!(st.balances[&wrong], 1_000);
+        assert_eq!(st.strikes[&wrong], 1);
+        assert!(!st.blacklist.contains(&wrong));
+        assert_eq!(st.burned - burned_before, 10_000_000_500, "burned exactly the seizure");
+        // nobody else moved
+        for (addr, amt) in st.locked.iter() {
+            if *addr != wrong {
+                assert_eq!(*amt, 20_000_000_000);
+            }
+        }
+    }
+
+    /// The fail-open gate (§8.2#4): adjudicators split 3-3 under Q'(8)=6
+    /// — the round resolves Unresolved, condemns nobody, and the state
+    /// stands byte-identical.
+    #[test]
+    fn q_unmet_round_penalizes_nothing_and_state_stands_still() {
+        let (mut st, actors) = table_state();
+        let standing_set = crate::committee::select_committee(
+            &eligible_table_at_lock_from(&st, FLOOR, H, Some(PIN)),
+            &PREV,
+            H,
+            3,
+            0,
+        )
+        .expect("standing draw")
+        .into_iter()
+        .collect::<BTreeSet<[u8; 33]>>();
+        let standing_refs: Vec<&Actor> =
+            standing_set.iter().map(|a| find(&actors, a)).collect();
+        let votes = standing_votes(&standing_refs, H, &[0x61]);
+        let adjudicators = draw_adjudicators_from(&st, &PREV, RIDE, 3, 1, FLOOR, Some(PIN))
+            .expect("adjudicator draw");
+        let adj_refs: Vec<&Actor> = adjudicators.iter().map(|a| find(&actors, a)).collect();
+        let adjudicator_votes: Vec<_> = adj_refs[..3]
+            .iter()
+            .map(|a| vote(a, RIDE, 0x61, true))
+            .chain(adj_refs[3..].iter().map(|a| vote(a, RIDE, 0x61, false)))
+            .collect();
+        let before = st.clone();
+        let outcome = run_expanded_adjudication_from(
+            &mut st,
+            Some(PIN),
+            &PREV,
+            H,
+            &standing_set,
+            &votes,
+            &adjudicator_votes,
+            FLOOR,
+        )
+        .expect("round runs");
+        assert_eq!(
+            outcome.verdicts,
+            vec![(identity(0x61), AdjudicationVerdict::Unresolved)],
+            "3-3 under Q' 6: no verdict"
+        );
+        assert!(outcome.receipts.is_empty(), "fail-open: zero penalty");
+        assert_eq!(st, before, "the state stands still (no strikes, no seizure, no burn)");
+    }
+
+    /// The round cap is ONE (face 6 step 2): a member on the wrong side of
+    /// TWO disputed identities is convicted ONCE per round — one strike,
+    /// one seizure — no compounding on an already-reduced base.
+    #[test]
+    fn round_cap_one_conviction_per_address_per_round() {
+        let (mut st, actors) = table_state();
+        let standing_set = crate::committee::select_committee(
+            &eligible_table_at_lock_from(&st, FLOOR, H, Some(PIN)),
+            &PREV,
+            H,
+            3,
+            0,
+        )
+        .expect("standing draw")
+        .into_iter()
+        .collect::<BTreeSet<[u8; 33]>>();
+        let standing_refs: Vec<&Actor> =
+            standing_set.iter().map(|a| find(&actors, a)).collect();
+        let votes = standing_votes(&standing_refs, H, &[0x61, 0x62]); // two disputes
+        // n' = min(9, 2*3 + 2*2) = 9 seats
+        let adjudicators = draw_adjudicators_from(&st, &PREV, RIDE, 3, 2, FLOOR, Some(PIN))
+            .expect("adjudicator draw");
+        assert_eq!(adjudicators.len(), 9, "the cap binds at nine");
+        let adj_refs: Vec<&Actor> = adjudicators.iter().map(|a| find(&actors, a)).collect();
+        let mut adjudicator_votes = Vec::new();
+        for id in [0x61u8, 0x62] {
+            adjudicator_votes.extend(adj_refs[..6].iter().map(|a| vote(a, RIDE, id, true)));
+            adjudicator_votes.extend(adj_refs[6..].iter().map(|a| vote(a, RIDE, id, false)));
+        }
+        let wrong = *standing_set.last().unwrap();
+        let burned_before = st.burned;
+        let outcome = run_expanded_adjudication_from(
+            &mut st,
+            Some(PIN),
+            &PREV,
+            H,
+            &standing_set,
+            &votes,
+            &adjudicator_votes,
+            FLOOR,
+        )
+        .expect("round runs");
+        assert_eq!(outcome.verdicts.len(), 2);
+        assert!(
+            outcome
+                .verdicts
+                .iter()
+                .all(|(_, v)| *v == AdjudicationVerdict::WorkValid),
+            "both identities resolve to the ok majority"
+        );
+        assert_eq!(outcome.receipts.len(), 1, "ONE conviction for the round");
+        assert_eq!(outcome.receipts[0].addr, wrong);
+        assert_eq!(outcome.receipts[0].strikes, 1, "strike 1, not 2");
+        assert_eq!(st.strikes[&wrong], 1);
+        assert_eq!(
+            st.burned - burned_before,
+            10_000_000_500,
+            "one half-seizure — the second identity compounded nothing"
+        );
+        assert_eq!(st.locked[&wrong], 20_000_000_000 - 10_000_000_500);
+    }
+
+    /// Determinism: two independent runs over identical inputs produce
+    /// identical outcomes AND byte-identical post-round states (the
+    /// strikes/blacklist/burned leaves fold identically).
+    #[test]
+    fn same_inputs_same_penalties_determinism() {
+        fn run_once() -> (AdjudicationOutcome, StateV03) {
+            let (mut st, actors) = table_state();
+            let standing_set = crate::committee::select_committee(
+                &eligible_table_at_lock_from(&st, FLOOR, H, Some(PIN)),
+                &PREV,
+                H,
+                3,
+                0,
+            )
+            .expect("standing draw")
+        .into_iter()
+        .collect::<BTreeSet<[u8; 33]>>();
+            let standing_refs: Vec<&Actor> =
+                standing_set.iter().map(|a| find(&actors, a)).collect();
+            let votes = standing_votes(&standing_refs, H, &[0x61]);
+            let adjudicators = draw_adjudicators_from(&st, &PREV, RIDE, 3, 1, FLOOR, Some(PIN))
+                .expect("adjudicator draw");
+            let adj_refs: Vec<&Actor> = adjudicators.iter().map(|a| find(&actors, a)).collect();
+            let adjudicator_votes: Vec<_> = adj_refs[..6]
+                .iter()
+                .map(|a| vote(a, RIDE, 0x61, true))
+                .chain(adj_refs[6..].iter().map(|a| vote(a, RIDE, 0x61, false)))
+                .collect();
+            let outcome = run_expanded_adjudication_from(
+                &mut st,
+                Some(PIN),
+                &PREV,
+                H,
+                &standing_set,
+                &votes,
+                &adjudicator_votes,
+                FLOOR,
+            )
+            .expect("round runs");
+            (outcome, st)
+        }
+        let (outcome1, st1) = run_once();
+        let (outcome2, st2) = run_once();
+        assert_eq!(outcome1, outcome2, "same inputs: same draw, verdicts and penalties");
+        assert_eq!(outcome1.receipts.len(), 1, "the round convicted exactly one side");
+        assert_eq!(st1, st2, "two independent runs mutate byte-identical states");
+        assert_eq!(
+            hexs(&state_root_v03(&st1)),
+            hexs(&state_root_v03(&st2)),
+            "the strikes/burned folds agree"
+        );
+    }
+
+    /// The pre-pin wholesale zero-op: a full split sitting in the votes
+    /// with the shipped None pin (and with an injected pin the height sits
+    /// below) runs nothing — an empty outcome and a byte-identical state.
+    #[test]
+    fn pre_pin_round_is_a_wholesale_zero_op() {
+        let (mut st, actors) = table_state();
+        let standing_set = crate::committee::select_committee(
+            &eligible_table_at_lock_from(&st, FLOOR, H, None),
+            &PREV,
+            H,
+            3,
+            0,
+        )
+        .expect("standing draw")
+        .into_iter()
+        .collect::<BTreeSet<[u8; 33]>>();
+        let standing_refs: Vec<&Actor> =
+            standing_set.iter().map(|a| find(&actors, a)).collect();
+        let votes = standing_votes(&standing_refs, H, &[0x61]);
+        let before = st.clone();
+        // the shipped face (None constant) — empty outcome, state intact
+        let outcome = run_expanded_adjudication(
+            &mut st,
+            &PREV,
+            H,
+            &standing_set,
+            &votes,
+            &[], // not even any adjudicator votes: the zero-op cannot need them
+            FLOOR,
+        )
+        .expect("shipped face runs");
+        assert_eq!(outcome.expanded_size, 0);
+        assert!(outcome.adjudicators.is_empty());
+        assert!(outcome.verdicts.is_empty());
+        assert!(outcome.receipts.is_empty());
+        assert_eq!(st, before, "no leaf moved");
+        // the injected face BELOW the pin answers the same zero-op (the
+        // disputed height sits under the injected pin)
+        let (mut st2, _) = table_state();
+        let before2 = st2.clone();
+        let outcome2 = run_expanded_adjudication_from(
+            &mut st2,
+            Some(PIN + 1), // armed above H: the height is below the pin
+            &PREV,
+            H,
+            &standing_set,
+            &votes,
+            &[],
+            FLOOR,
+        )
+        .expect("injected face runs");
+        assert!(outcome2.verdicts.is_empty() && outcome2.receipts.is_empty());
+        assert_eq!(st2, before2);
+    }
+}
+
