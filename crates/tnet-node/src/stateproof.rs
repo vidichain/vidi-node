@@ -219,18 +219,28 @@ pub const GOV_PARAM_KEYS: [&[u8]; 3] = [
 
 // ---------------- canonical leaf sequence ----------------
 
-/// The canonical leaf sequence whose Merkle root IS `state_root_v03(st)`:
-/// components in tag order (spec §2.5), BTreeMap byte order within maps,
-/// unlocking sorted by the full tuple `(addr, amount, mature)`, escrow and
-/// sealed ranges in stored `Vec` order. This is a line-for-line mirror of the
-/// traversal in `state_root_v03`; the root-equality tests are the guard that
-/// the mirror never drifts.
-///
-/// A user-approved amendment: ZERO-value BALANCES leaves do not enter the
-/// sequence — matching the live root. The pre-amendment sequence (zero
-/// balances included) is [`state_leaves_legacy`], the auditor's face for
-/// pre-activation chains.
+/// The canonical leaf sequence whose Merkle root IS the heightless
+/// `state_root_v03(st)` tip posture: components in tag order (spec §2.5),
+/// BTreeMap byte order within maps, unlocking sorted by the full tuple
+/// `(addr, amount, mature)`, escrow and sealed ranges in stored `Vec` order.
+/// This is a line-for-line mirror of the canonical traversal; the
+/// root-equality tests are the guard that the mirror never drifts.
+/// Height-aware callers MUST use [`state_leaves_at`]; this heightless form
+/// delegates with the tip posture (`u64::MAX`), which pairs it bitwise with
+/// the heightless `state_root_v03` face — the pair arms together at the
+/// draw pin, never one side alone.
 pub fn state_leaves(st: &StateV03) -> Vec<[u8; 32]> {
+    state_leaves_at(st, u64::MAX)
+}
+
+/// The HEIGHT-AWARE canonical leaf sequence — the face every height-known
+/// proof builder routes through. Identical to [`state_leaves`] below the
+/// draw pin (byte-identical pre-pin proofs, zero spillover); at/after the
+/// pin it appends the A-case TriggerCount fold exactly like the canonical
+/// `state_v03::collect_state_leaves` armed block: the fixed-key count
+/// scalar commits the entry count (the empty map is itself committed),
+/// then one leaf per address carries the lifetime count.
+pub fn state_leaves_at(st: &StateV03, height: u64) -> Vec<[u8; 32]> {
     let mut leaves: Vec<[u8; 32]> = Vec::new();
     for (addr, bal) in &st.balances {
         // amendment: zero-value balance leaves stay out (live root face)
@@ -296,6 +306,23 @@ pub fn state_leaves(st: &StateV03) -> Vec<[u8; 32]> {
     // tag 16: vouch-equivocation confiscations
     for ((signer, height), amount) in &st.slashed_vouch {
         leaves.push(slashed_vouch_leaf(signer, *height, *amount));
+    }
+    // the A-case fifth committed verifier leaf (owner decision 2026-12-20),
+    // replicated byte-for-byte from state_v03::collect_state_leaves' armed
+    // block: fixed-key count scalar first (the empty map is itself
+    // committed), then one leaf per address. The fold arms at heights >=
+    // the shipped draw pin through the same single pin that arms the draw
+    // mechanism — below the pin this face is byte-identical to the
+    // pre-A-case sequence, so pre-pin proofs never moved (zero spillover).
+    if tnet_core::v03::verify_draw_active_at(height) {
+        leaves.push(account_leaf(
+            StateLeafComp::TriggerCount,
+            b"trigger_count",
+            st.trigger_count.len() as u64,
+        ));
+        for (addr, c) in &st.trigger_count {
+            leaves.push(account_leaf(StateLeafComp::TriggerCount, addr, *c));
+        }
     }
     leaves
 }
@@ -545,8 +572,21 @@ pub fn escrow_leaf_index(st: &StateV03, addr: &[u8; 33], credited_h: u64) -> Opt
 
 /// Prove one account field (balance / locked / nonce / pubkey) against the
 /// canonical leaf sequence of `st`. Missing account -> hard `Err`.
+/// Heightless tip posture — height-known callers use [`prove_account_at`].
 pub fn prove_account(st: &StateV03, field: AccountField, addr: &[u8; 33]) -> Result<AccountProof, String> {
-    let leaves = state_leaves(st);
+    prove_account_at(st, field, addr, u64::MAX)
+}
+
+/// The height-aware face of [`prove_account`]: the proof folds over the
+/// leaf sequence at `height` (below the draw pin = the pre-pin sequence,
+/// byte-identical to the historical face).
+pub fn prove_account_at(
+    st: &StateV03,
+    field: AccountField,
+    addr: &[u8; 33],
+    height: u64,
+) -> Result<AccountProof, String> {
+    let leaves = state_leaves_at(st, height);
     let idx = account_leaf_index(st, field, addr).ok_or_else(|| {
         format!(
             "stateproof: missing account — no {:?} entry for {}",
@@ -592,8 +632,19 @@ pub fn prove_account(st: &StateV03, field: AccountField, addr: &[u8; 33]) -> Res
 }
 
 /// Prove an unlocking entry identified by `(addr, mature)`. Missing -> `Err`.
+/// Heightless tip posture — height-known callers use [`prove_unlocking_entry_at`].
 pub fn prove_unlocking_entry(st: &StateV03, addr: &[u8; 33], mature: u64) -> Result<AccountProof, String> {
-    let leaves = state_leaves(st);
+    prove_unlocking_entry_at(st, addr, mature, u64::MAX)
+}
+
+/// The height-aware face of [`prove_unlocking_entry`].
+pub fn prove_unlocking_entry_at(
+    st: &StateV03,
+    addr: &[u8; 33],
+    mature: u64,
+    height: u64,
+) -> Result<AccountProof, String> {
+    let leaves = state_leaves_at(st, height);
     let idx = unlocking_leaf_index(st, addr, mature).ok_or_else(|| {
         format!(
             "stateproof: missing entry — no unlocking entry for {} at mature={mature}",
@@ -619,8 +670,19 @@ pub fn prove_unlocking_entry(st: &StateV03, addr: &[u8; 33], mature: u64) -> Res
 }
 
 /// Prove an escrow entry identified by `(addr, credited_height)`. Missing -> `Err`.
+/// Heightless tip posture — height-known callers use [`prove_escrow_entry_at`].
 pub fn prove_escrow_entry(st: &StateV03, addr: &[u8; 33], credited_h: u64) -> Result<AccountProof, String> {
-    let leaves = state_leaves(st);
+    prove_escrow_entry_at(st, addr, credited_h, u64::MAX)
+}
+
+/// The height-aware face of [`prove_escrow_entry`].
+pub fn prove_escrow_entry_at(
+    st: &StateV03,
+    addr: &[u8; 33],
+    credited_h: u64,
+    height: u64,
+) -> Result<AccountProof, String> {
+    let leaves = state_leaves_at(st, height);
     let idx = escrow_leaf_index(st, addr, credited_h).ok_or_else(|| {
         format!(
             "stateproof: missing entry — no escrow entry for {} at credited_height={credited_h}",

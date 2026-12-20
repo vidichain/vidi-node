@@ -183,7 +183,6 @@ impl VerifyRegistry {
     /// address-byte order) for the observation faces and tests — admission
     /// filtering is deliberately NOT applied here (a lapsed leg stays
     /// visible; only [`VerifyRegistry::admitted_legs`] gates selection).
-    /// Observation-face helper; no production reader yet.
     #[allow(dead_code)]
     pub fn legs_snapshot(&self) -> Vec<RegistryLeg> {
         self.legs.values().cloned().collect()

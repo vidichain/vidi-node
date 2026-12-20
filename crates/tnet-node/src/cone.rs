@@ -55,7 +55,7 @@
 // variants are not all reachable from tests.)
 
 use crate::stateproof::{
-    account_leaf_index, account_proof, escrow_leaf_index, state_leaves, unlocking_leaf_index,
+    account_leaf_index, account_proof, escrow_leaf_index, state_leaves_at, unlocking_leaf_index,
     verify_account_proof, AccountField,
 };
 use crate::stateproof::{
@@ -290,12 +290,24 @@ fn resolve_entry(st: &StateV03, query: &ConeQuery) -> Result<(usize, ConeClaim),
 /// Prove one cone entry of `st`. Missing account/entry -> typed hard error.
 /// The revealed claim is read from the state and cross-pinned against the
 /// canonical leaf at the resolved index before emission (a mirror drift is a
-/// [`ConeError::LeafMismatch`], never a lying proof).
+/// [`ConeError::LeafMismatch`], never a lying proof). Heightless tip
+/// posture — height-known callers use [`prove_cone_at`].
 pub fn prove_cone(st: &StateV03, query: &ConeQuery) -> Result<ConeProof, ConeError> {
+    prove_cone_at(st, query, u64::MAX)
+}
+
+/// The height-aware face of [`prove_cone`]: the proof folds over the leaf
+/// sequence at `height` (below the draw pin = the pre-pin sequence,
+/// byte-identical to the historical face).
+pub fn prove_cone_at(
+    st: &StateV03,
+    query: &ConeQuery,
+    height: u64,
+) -> Result<ConeProof, ConeError> {
     let (idx, claim) = resolve_entry(st, query)?;
     let leaf = claim_leaf(&query.addr, &query.field, &claim)
         .ok_or(ConeError::LeafMismatch { index: idx })?;
-    let leaves = state_leaves(st);
+    let leaves = state_leaves_at(st, height);
     if leaves[idx] != leaf {
         return Err(ConeError::LeafMismatch { index: idx });
     }
@@ -325,12 +337,22 @@ pub fn verify_cone(cp: &ConeCheckpoint, query: &ConeQuery, proof: &ConeProof) ->
 /// Prove a batch of cone entries — e.g. one account's balance + nonce + pubkey
 /// statement as three independent proofs sharing the ONE state root.
 /// All-or-nothing: the first missing account/entry fails the whole batch with
-/// its typed error.
+/// its typed error. Heightless tip posture — height-known callers use
+/// [`prove_cone_batch_at`].
 pub fn prove_cone_batch(
     st: &StateV03,
     queries: &[ConeQuery],
 ) -> Result<Vec<ConeProof>, ConeError> {
-    queries.iter().map(|q| prove_cone(st, q)).collect()
+    prove_cone_batch_at(st, queries, u64::MAX)
+}
+
+/// The height-aware face of [`prove_cone_batch`].
+pub fn prove_cone_batch_at(
+    st: &StateV03,
+    queries: &[ConeQuery],
+    height: u64,
+) -> Result<Vec<ConeProof>, ConeError> {
+    queries.iter().map(|q| prove_cone_at(st, q, height)).collect()
 }
 
 /// Verify a batch against the checkpoint. Every member must verify against

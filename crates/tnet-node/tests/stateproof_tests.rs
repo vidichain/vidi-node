@@ -21,11 +21,11 @@ use stateproof::{
     escrow_leaf_index, fee_pool_leaf, gov_param_leaf, gov_proposal_leaf, gov_scheduled_leaf,
     locked_leaf, locked_since_leaf, nonce_leaf, pool_leaf, prove_account, prove_escrow_entry,
     prove_unlocking_entry, pubkey_leaf, sealed_leaf, slashed_leaf, slashed_vouch_leaf,
-    state_leaves, state_leaves_legacy, unlocking_leaf, unlocking_leaf_index,
+    state_leaves, state_leaves_at, state_leaves_legacy, unlocking_leaf, unlocking_leaf_index,
     verify_account_proof, verify_proof, AccountField, GOV_PARAM_KEYS,
 };
 use tnet_core::keys;
-use tnet_core::state_v03::{state_root_v03, state_root_v03_legacy, StateLeafComp, StateV03};
+use tnet_core::state_v03::{state_root_v03, state_root_v03_at, state_root_v03_legacy, StateLeafComp, StateV03};
 use tnet_core::v03::{merkle_root, SealedRange};
 
 fn fixed_addr(tag: u8) -> [u8; 33] {
@@ -142,10 +142,12 @@ fn synthetic_state() -> StateV03 {
 fn empty_state_minimal_tree_and_root_bit_identical() {
     let st = StateV03::default();
     let leaves = state_leaves(&st);
+    // ARMED heightless face: the pre-pin 6 leaves + the TriggerCount
+    // fixed-key scalar (the empty map is itself committed -> count 0)
     assert_eq!(
         leaves.len(),
-        6,
-        "empty state = pool + burned + fee_pool + the three GovParams leaves"
+        7,
+        "armed empty state = pool + burned + fee_pool + three GovParams + trigger_count scalar"
     );
     assert_eq!(leaves[0], pool_leaf(0));
     assert_eq!(leaves[1], burned_leaf(0));
@@ -154,16 +156,30 @@ fn empty_state_minimal_tree_and_root_bit_identical() {
     assert_eq!(leaves[3], gov_param_leaf(GOV_PARAM_KEYS[0], 1000));
     assert_eq!(leaves[4], gov_param_leaf(GOV_PARAM_KEYS[1], 1000));
     assert_eq!(leaves[5], gov_param_leaf(GOV_PARAM_KEYS[2], 0));
+    // the fifth-leaf component scalar rides last (tag order)
+    assert_eq!(
+        leaves[6],
+        account_leaf(StateLeafComp::TriggerCount, b"trigger_count", 0)
+    );
     assert_eq!(
         merkle_root(&leaves),
         state_root_v03(&st),
-        "bit-consistency on the empty state"
+        "bit-consistency on the empty state (armed tip posture)"
     );
-    // the scalars are provable too (idx 0..=5); beyond that fails closed
+    // PRE-PIN face: height-aware at h=0 is byte-identical to the historical
+    // sequence — six leaves, no trigger fold
+    let pre = state_leaves_at(&st, 0);
+    assert_eq!(pre.len(), 6, "pre-pin empty state carries no trigger leaf");
+    assert_eq!(
+        merkle_root(&pre),
+        state_root_v03_at(&st, 0),
+        "pre-pin face pairs with the height-aware canonical root"
+    );
+    // the scalars are provable too (idx 0..=6); beyond that fails closed
     let proof = prove_account(&st, AccountField::Balance, &fixed_addr(0xEE));
     assert!(proof.is_err(), "no accounts in the empty state");
     assert!(verify_proof(&state_root_v03(&st), &account_proof(&leaves, 0).unwrap()));
-    let err = account_proof(&leaves, 6).unwrap_err();
+    let err = account_proof(&leaves, 7).unwrap_err();
     assert!(err.contains("out of range"), "{err}");
 }
 
@@ -179,12 +195,15 @@ fn synthetic_state_root_bit_identical_and_leaves_match_encodings() {
     // + 2 nonces + 3 unlocking + pool + burned + 3 escrow + 2 pubkeys
     // + 3 sealed + 1 slashed + 1 double-seal + fee_pool + 3 GovParams
     // + 1 proposal + 1 locked_since + 1 scheduled + 1 confiscation
-    assert_eq!(leaves.len(), 29);
+    // + 1 trigger_count scalar (armed heightless face)
+    assert_eq!(leaves.len(), 30);
     assert_eq!(
         merkle_root(&leaves),
         state_root_v03(&st),
         "TOTAL GATE: state_leaves folds to state_root_v03 bitwise"
     );
+    // PRE-PIN face: the historical 29-leaf sequence at h=0
+    assert_eq!(state_leaves_at(&st, 0).len(), 29);
     // determinism of the mirror
     assert_eq!(leaves, state_leaves(&st));
 
@@ -480,28 +499,32 @@ fn missing_accounts_fail_closed() {
     assert_eq!(unlocking_leaf_index(&st, &a2, 50), None);
     let err = prove_unlocking_entry(&st, &a2, 50).unwrap_err();
     assert!(err.contains("missing entry"), "{err}");
-    // out-of-range / empty sequences
-    let err = account_proof(&state_leaves(&st), 29).unwrap_err();
+    // out-of-range / empty sequences (armed heightless count = 30)
+    let err = account_proof(&state_leaves(&st), 30).unwrap_err();
+    assert!(err.contains("out of range"), "{err}");
+    // the pre-pin face keeps the historical range (29 leaves at h=0)
+    let err = account_proof(&state_leaves_at(&st, 0), 29).unwrap_err();
     assert!(err.contains("out of range"), "{err}");
     let err = account_proof(&[], 0).unwrap_err();
     assert!(err.contains("empty"), "{err}");
 }
 
-/// Minimal one-account state: seven leaves (balance + the four pre-gov
-/// scalars + the three GovParams leaves), balance at index 0, path length 3.
+/// Minimal one-account state: armed heightless face = balance + the four
+/// pre-gov scalars + the three GovParams leaves + the trigger_count scalar;
+/// balance at index 0; eight leaves pad to a 3-level tree.
 #[test]
 fn minimal_state_shape_and_path_length() {
     let a1 = fixed_addr(0xA1);
     let mut st = StateV03::default();
     st.balances.insert(a1, 777);
     let leaves = state_leaves(&st);
-    assert_eq!(leaves.len(), 7);
+    assert_eq!(leaves.len(), 8);
     assert_eq!(account_leaf_index(&st, AccountField::Balance, &a1), Some(0));
     assert_eq!(leaves[0], balance_leaf(&a1, 777));
     let root = state_root_v03(&st);
     assert_eq!(merkle_root(&leaves), root);
     let proof = prove_account(&st, AccountField::Balance, &a1).unwrap();
-    assert_eq!(proof.path.len(), 3, "7 leaves -> three sibling levels (padded to 8)");
+    assert_eq!(proof.path.len(), 3, "8 leaves -> three sibling levels");
     assert!(verify_proof(&root, &proof));
     // the scalar leaves still prove; the address has no locked entry
     assert!(verify_proof(&root, &account_proof(&leaves, 1).unwrap()));

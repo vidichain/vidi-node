@@ -4359,6 +4359,48 @@ fn check_fee_schedule(c: &Chain, b: &BlockV03) -> Result<(), String> {
     Ok(())
 }
 
+/// The transition pin schedule this node's state machine advances under:
+/// the shipped constants at every production height. Test builds may arm a
+/// synthetic draw window through the cfg(test) thread-local below (the
+/// fleet skip-switch convention, build-test only — the production binary
+/// carries neither the thread-local nor the override branch), so the
+/// pin-window faces are e2e-testable without shipping changed constants.
+/// No runtime input (env, RPC, wire) can move a pin: a shipped pin value
+/// changes only in source, at the fuse commit.
+fn node_transition_pins() -> (Option<u64>, Option<u64>, Option<u64>) {
+    #[cfg(test)]
+    {
+        let armed = TEST_TRANSITION_PINS.with(|c| c.get());
+        if let Some(p) = armed {
+            return p;
+        }
+    }
+    (
+        tnet_core::v03::VERIFIER_MIN_LOCK_HEIGHT,
+        tnet_core::v03::VERIFY_DRAW_HEIGHT,
+        tnet_core::v03::VERIFY_DISPUTE_HEIGHT,
+    )
+}
+
+// cfg(test) thread-local pin override for [`node_transition_pins`]:
+// per-thread scoping keeps parallel test binaries independent — a test
+// arms its own schedule, runs the pin-window faces, and the thread's end
+// is the disarm (no cross-test interference, no restore-on-panic need).
+#[cfg(test)]
+thread_local! {
+    static TEST_TRANSITION_PINS:
+        std::cell::Cell<Option<(Option<u64>, Option<u64>, Option<u64>)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Arm the synthetic transition schedule for the current test thread
+/// (cfg(test) only): `Some((min_lock, draw, dispute))` pins, `None` to
+/// fall back to the shipped constants.
+#[cfg(test)]
+fn arm_test_transition_pins(pins: Option<(Option<u64>, Option<u64>, Option<u64>)>) {
+    TEST_TRANSITION_PINS.with(|c| c.set(pins));
+}
+
 /// State transition (no lock): tx signatures, then on the projection the §4.3
 /// double-seal slashes and the advance, then the state_root value check. Pure
 /// with respect to the chain — aborting here leaves no residue. `vouch_pairs`
@@ -4366,13 +4408,61 @@ fn check_fee_schedule(c: &Chain, b: &BlockV03) -> Result<(), String> {
 /// cheap layer's batch face produced (or the replay resolved from the
 /// ledger spine); the core re-checks the window arithmetic itself, and the
 /// whole face is ignored while the stake-gate constant is None (the duty
-/// branch is dead and replay stays bit-identical).
+/// branch is dead and replay stays bit-identical). STRICT seal gate — the
+/// shipped admission face, byte-identical at every height.
 fn state_transition(
     proj: &mut StateV03,
     b: &BlockV03,
     releases: &[SealRelease],
     offenders: &[[u8; 33]],
     vouch_pairs: &[([u8; 33], u64)],
+) -> Result<(), String> {
+    state_transition_seal_gate(
+        proj,
+        b,
+        releases,
+        offenders,
+        vouch_pairs,
+        tnet_core::state_v03::SealGateMode::STRICT,
+    )
+}
+
+/// The template draft projection's transition entry (doc 61 fix ③, the
+/// template/preview decoupling — the 2026-12-20 h2150 template stall): the
+/// SAME acceptance machine with the seal-quorum gate DEFERRED. The draft
+/// body carries no seal votes (see `template_transition`), so under the
+/// armed draw regime the projection must not run the quorum refusal — the
+/// gate's verdict belongs to the REAL block's STRICT acceptance, which the
+/// sealed face passes through [`state_transition`] unchanged. The mode is
+/// an in-process constant selected by the entry the caller chose; no wire,
+/// RPC, or decoded input produces or carries one (the
+/// `SealGateMode` type is constructor-only in tnet-core — compile-time
+/// guard), so no verb can select this face.
+fn state_transition_template(
+    proj: &mut StateV03,
+    b: &BlockV03,
+    releases: &[SealRelease],
+    offenders: &[[u8; 33]],
+    vouch_pairs: &[([u8; 33], u64)],
+) -> Result<(), String> {
+    state_transition_seal_gate(
+        proj,
+        b,
+        releases,
+        offenders,
+        vouch_pairs,
+        tnet_core::state_v03::SealGateMode::DEFERRED,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn state_transition_seal_gate(
+    proj: &mut StateV03,
+    b: &BlockV03,
+    releases: &[SealRelease],
+    offenders: &[[u8; 33]],
+    vouch_pairs: &[([u8; 33], u64)],
+    seal_gate: tnet_core::state_v03::SealGateMode,
 ) -> Result<(), String> {
     // Same-block first-spend registration (2026-11-18) — the precheck
     // mirrors apply_tx's per-tx sequential registry (see first_spend.rs): a
@@ -4399,8 +4489,12 @@ fn state_transition(
     // constant is None; the live acceptance settles the gate against exactly
     // this face from the activation height on. The pairs are the batch
     // duty interface (signer, anchor_height); the core's own window
-    // arithmetic is the defense-in-depth filter.
-    proj.advance_block_v03_duty(
+    // arithmetic is the defense-in-depth filter. The pin schedule comes
+    // from [`node_transition_pins`] (shipped constants in production; the
+    // cfg(test) seam arms a synthetic window in test builds only) and the
+    // seal gate from the caller's mode.
+    let (min_lock_pin, draw_pin, dispute_pin) = node_transition_pins();
+    proj.advance_block_v03_duty_seam(
         b.header.height,
         b.header.miner,
         &b.body.txs,
@@ -4413,6 +4507,10 @@ fn state_transition(
             // quorum rule judges at/after the verify pin (ignored below it)
             seal_votes: &b.body.seal_votes,
         },
+        min_lock_pin,
+        draw_pin,
+        dispute_pin,
+        seal_gate,
     )?;
     // The header's fee_burned claim must equal the applied
     // base charges — scaffold while FEES_ACTIVE is false (0 == 0), bites at
@@ -4911,10 +5009,11 @@ fn accept_block(
         })?;
         if pin_active {
             // SEALED-FACE ASSEMBLY (echo-splice, observer ruling ①②③):
-            // the two winning verdict faces go into the body face-for-face
+            // the winning verdict faces go into the body face-for-face
             // (canonical codec — byte-identity pinned by test); the
-            // assembly gate refuses anything short of the pin-fixed
-            // quorum, so a sealed face with fewer than 2 votes can never
+            // assembly gate refuses anything short of the block's OWN
+            // sealing quota — the same [`sealing_quota`] face the walk
+            // stopped on, so a sealed face short of the quorum can never
             // exist, let alone commit; and the splice binding-checks every
             // vote against THIS block's own unit (height + seed + nonce +
             // miner) before it rides. The header is untouched — the block
@@ -4926,7 +5025,8 @@ fn accept_block(
             // retained; the pipeline reorder moves only the ms-level state
             // transition behind the walk).
             let votes = sealing_votes_for_body(b, &sealing_faces_res);
-            let spliced = splice_seal_votes(b, votes)?;
+            let required = sealing_quota(&proj, b)?;
+            let spliced = splice_seal_votes(b, votes, required)?;
             state_transition(
                 &mut proj,
                 &spliced,
@@ -5469,24 +5569,136 @@ fn verify_walk_total_budget() -> Duration {
 }
 
 /// The pin-fixed sealing quorum: 2 DISTINCT signing keys (owner ruling at
-/// the pin). `--verify-committee` keeps its legacy meaning BELOW the pin
-/// only — at/after it this constant governs the seal.
+/// the pin). LEGACY-ARM ONLY since the drawn-walk fix (forensics fix ②):
+/// below the draw pin and inside the 8.2#1 wholesale fallback the seal is
+/// this constant, exactly as shipped; in the draw regime the quota is the
+/// plan's `required` = `quorum_for(N(h))` — the walk and the splice gate
+/// consume [`sealing_quota`], never this constant. `--verify-committee`
+/// keeps its legacy meaning BELOW the pin only (in the draw regime the
+/// template projection is gate-deferred and seats no fabricated votes).
 const VERIFY_SEAL_QUORUM: usize = 2;
 
-/// The pinned dynamic committee walk. Selection re-checks EVERY registry
-/// entry's live admission against the state this block builds on, orders
-/// the survivors by per-leg EWMA latency (address bytes as the stable
-/// tie-break), seats the first [`verify_registry::VERIFY_SLATE_SIZE`] as
-/// the active slate and keeps the ordered remainder as the promotion
-/// queue. Each slate candidate gets one [`promote`] window to produce a
+/// THE sealing quota for one block — the same-source face (forensics fix
+/// ②): the walk's stop condition and the splice assembly gate both consume
+/// the draw plan's `required` — `quorum_for(N(h))` in the draw regime, the
+/// pin-fixed [`VERIFY_SEAL_QUORUM`] below the draw pin and inside the
+/// 8.2#1 wholesale fallback (the plan's own legacy arm carries it). The
+/// plan is deterministic on (parent state, prev_hash, h), so every
+/// consumer re-derives the identical value from this one canonical face —
+/// the walk-2-vs-required-4 mismatch that stalled h2150 cannot recur.
+fn sealing_quota(st: &StateV03, b: &BlockV03) -> Result<usize, String> {
+    Ok(st
+        .verifier_draw_plan(&b.header.prev, b.header.height)?
+        .required)
+}
+
+/// The drawn→endpoint resolution face (forensics fix ①): each drawn
+/// seat's CHAIN address resolves to its registered leg through the
+/// registry's stored `addr` key — the membership anchor both faces share
+/// (`addr = addr_bytes_of_pk(pk)`, fail-closed at registration). Every
+/// unresolved seat is a LOUD failure, never a silent zero vote:
+/// - no registration at all → the dedicated log line (height, seat index,
+///   address) + the `drawn_seat_unresolved_total` counter, seat skipped;
+/// - a registered pk that derives to a foreign address → the same loud
+///   treatment under its own line (polling it would seat votes the
+///   consensus admission refuses — explicit refusal instead);
+/// - a registered leg that fails the EWMA-era admission re-check → a loud
+///   line but the seat STAYS IN the polling set: the registry is a pure
+///   transport optimization in the draw regime (§8.2#7 — drawn+signed is
+///   the new attendance), and the consensus admission face alone judges
+///   the vote.
+/// The returned order is EWMA ascending (address bytes as the stable
+/// tie-break) — a pull-CONCURRENCY order only, never a selection: the
+/// slate IS the full resolved roster, uncut.
+fn resolve_drawn_seats(
+    drawn: &std::collections::BTreeSet<[u8; 33]>,
+    st: &StateV03,
+    registry: &Arc<Mutex<verify_registry::VerifyRegistry>>,
+    metrics: &Arc<Mutex<metrics::NodeMetrics>>,
+    height: u64,
+) -> Vec<verify_registry::RegistryLeg> {
+    // One registry pass; the lock drops before any logging/metrics work.
+    let snapshot = lock_ok(registry).legs_snapshot();
+    // The bootstrap-exempt set exactly as selection computes it (the
+    // earliest registration stamps), so the observation below reports the
+    // same admission verdict the legacy slate would have applied.
+    let mut by_age: Vec<&verify_registry::RegistryLeg> = snapshot.iter().collect();
+    by_age.sort_by_key(|l| l.registered_at);
+    let bootstrap_exempt: std::collections::HashSet<[u8; 33]> = by_age
+        .iter()
+        .take(verify_registry::BOOTSTRAP_ATTENDANCE_EXEMPT_LEGS)
+        .map(|l| l.addr)
+        .collect();
+    let mut resolved: Vec<verify_registry::RegistryLeg> = Vec::with_capacity(drawn.len());
+    for (seat, addr) in drawn.iter().enumerate() {
+        let Some(leg) = snapshot.iter().find(|l| &l.addr == addr) else {
+            println!(
+                "VERIFY DRAWN SEAT UNRESOLVED: h={height} seat={seat} addr={} — a drawn committee seat has NO registered endpoint; it cannot be polled (the quorum shrinks to the resolved seats, fail-closed: short quota = honest stall, never a wrong accept)",
+                hexs(addr)
+            );
+            lock_ok(metrics).drawn_seat_unresolved();
+            continue;
+        };
+        // The identity anchor, explicit: the registered pk must derive to
+        // the registered address (= the drawn seat). A drift here means a
+        // corrupted registry row — polling it would fetch a verdict whose
+        // signer cannot match the seat, so refuse the seat loudly.
+        if tnet_core::v03::addr_bytes_of_pk(&leg.pk) != leg.addr {
+            println!(
+                "VERIFY DRAWN SEAT KEY MISMATCH: h={height} seat={seat} addr={} — the registered pk derives to a foreign address; refusing to poll the seat (explicit rejection, never a silent zero vote)",
+                hexs(addr)
+            );
+            lock_ok(metrics).drawn_seat_unresolved();
+            continue;
+        }
+        // EWMA-era admission re-check: OBSERVATION ONLY in the draw regime
+        // (the vote's admission is the consensus face's to judge) — a
+        // lapsed leg stays in the polling set and logs loudly.
+        if let Err(e) =
+            verify_registry::registration_admission_entry(st, addr, bootstrap_exempt.contains(addr))
+        {
+            println!(
+                "VERIFY DRAWN SEAT LAPSED: h={height} seat={seat} addr={} — the registered leg is not currently registry-admitted ({e}); still polled — the drawn admission face judges the vote, not the legacy slate gate",
+                hexs(addr)
+            );
+        }
+        resolved.push(leg.clone());
+    }
+    // Pull-concurrency order only (EWMA ascending, address tie-break).
+    resolved.sort_by(|a, b| {
+        a.ewma_ms
+            .partial_cmp(&b.ewma_ms)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.addr.cmp(&b.addr))
+    });
+    resolved
+}
+
+/// The pinned dynamic committee walk. In the DRAW regime (the canonical
+/// [`StateV03::verifier_draw_plan`] governs the block — the same face the
+/// consensus admission counts against) the slate is the FULL drawn roster,
+/// each seat resolved drawn-address -> registry endpoint through the
+/// stored `addr` key; a seat with no pollable endpoint is a LOUD failure
+/// (log + `drawn_seat_unresolved_total`), never a silent zero vote. In the
+/// legacy regime (below the draw pin and inside the 8.2#1 wholesale
+/// fallback) selection keeps its exact pre-draw shape: every registry
+/// entry's live admission re-checked against the state this block builds
+/// on, ordered by per-leg EWMA latency (address bytes as the stable
+/// tie-break), the first [`verify_registry::VERIFY_SLATE_SIZE`] seated as
+/// the active slate and the ordered remainder as the promotion queue.
+/// Either way, each candidate gets one [`promote`] window to produce a
 /// verdict; a candidate that produces none (transport failure, timeout, or
 /// an unsigned answer — all "no verdict inside the window") is dropped for
-/// this round and the next queue entry is promoted. A SIGNED reject is
-/// still the final attributable veto; unsigned answers carry no vote; the
-/// seal is [`VERIFY_SEAL_QUORUM`] DISTINCT signing keys and the sealed
-/// faces are returned so the producer can carry them in the body (pin-era
-/// carriage). The whole walk stays bounded by the shipped global budgets
-/// (the promote window per candidate, [`total`] across the walk).
+/// this round and, in the legacy arm, the next queue entry is promoted. A
+/// SIGNED reject is still the final attributable veto; unsigned answers
+/// carry no vote; the seal is the block's OWN sealing quota — the draw
+/// plan's `required` (`quorum_for(N(h))`) in the draw regime, the
+/// pin-fixed [`VERIFY_SEAL_QUORUM`] otherwise, ONE face for the walk's
+/// stop condition and the splice gate alike — DISTINCT signing keys, and
+/// the sealed faces are returned so the producer can carry them in the
+/// body (pin-era carriage). The whole walk stays bounded by the shipped
+/// global budgets (the promote window per candidate, [`total`] across the
+/// walk).
 // the committee face's full input surface; regrouping would churn the verify
 // call sites for no behavioral gain
 #[allow(clippy::too_many_arguments)]
@@ -5506,43 +5718,128 @@ fn dyn_committee_verify(
     promote: Duration,
     total: Duration,
 ) -> Result<Vec<serde_json::Value>, VerifyOutcome> {
+    // THE draw plan — the canonical face the consensus admission derives
+    // the drawn roster and the quota from, computed here on the PARENT
+    // state (the walk's read point: `st` is end-of-h-1 on the reordered
+    // pipeline). A plan error is a consensus-visible break — the block's
+    // own transition refuses on this same face — so the typed final
+    // carries the text verbatim.
+    let draw = st
+        .verifier_draw_plan(&b.header.prev, b.header.height)
+        .map_err(VerifyOutcome::FinalReject)?;
+    dyn_committee_verify_plan(
+        b,
+        req,
+        st,
+        registry,
+        metrics,
+        extra_seeds,
+        extra_indexes,
+        request_had_extra,
+        pack_sink,
+        vouch_evictions,
+        vouch_poisoned,
+        verify_map,
+        draw,
+        promote,
+        total,
+    )
+}
+
+/// The walk body with the draw plan INJECTED (the gov_lifecycle_tick_with
+/// seam convention): the production entry derives the plan from the shipped
+/// pins; the drawn-walk tests inject the exact plan the injected-pins
+/// transition will judge against — one roster, one quota, no drift.
+#[allow(clippy::too_many_arguments)]
+fn dyn_committee_verify_plan(
+    b: &BlockV03,
+    req: &serde_json::Value,
+    st: &StateV03,
+    registry: &Arc<Mutex<verify_registry::VerifyRegistry>>,
+    metrics: &Arc<Mutex<metrics::NodeMetrics>>,
+    extra_seeds: &[[u8; 32]],
+    extra_indexes: &[u32],
+    request_had_extra: bool,
+    pack_sink: &mut Vec<PackObservation>,
+    vouch_evictions: &mut Vec<([u8; 32], [u8; 33])>,
+    vouch_poisoned: &mut Vec<[u8; 32]>,
+    verify_map: &std::collections::HashMap<[u8; 33], VerifyMapEntry>,
+    draw: tnet_core::state_v03::VerifierDraw,
+    promote: Duration,
+    total: Duration,
+) -> Result<Vec<serde_json::Value>, VerifyOutcome> {
     let height = b.header.height;
-    let candidates = lock_ok(registry).admitted_legs(st);
+    // THE QUOTA (forensics fix ②, same-source): the walk's stop condition
+    // consumes the plan's `required` — `quorum_for(N(h))` in the draw
+    // regime, the pin-fixed 2 below the draw pin and inside the wholesale
+    // fallback — never a second constant. The splice gate consumes the
+    // SAME face (see [`sealing_quota`]).
+    let required = draw.required;
     let registry_size = lock_ok(registry).size() as u64;
     lock_ok(metrics).set_verify_registry_size(registry_size);
-    let (mut slate, queue_vec) = verify_registry::VerifyRegistry::split_slate(candidates);
-    let mut queue: std::collections::VecDeque<verify_registry::RegistryLeg> =
-        queue_vec.into_iter().collect();
-    if slate.is_empty() {
-        println!(
-            "VERIFY LIVENESS DEGRADED: no admitted verify leg in the dynamic registry (quorum 0/{VERIFY_SEAL_QUORUM})"
-        );
-        lock_ok(metrics).verify_liveness_degraded();
-        return Err(VerifyOutcome::Pending(format!(
-            "verify committee incomplete: no admitted leg in the dynamic registry (quorum 0/{VERIFY_SEAL_QUORUM})"
-        )));
-    }
-    println!(
-        "verify committee (dynamic): h={height} slate={} queue={} promote={}ms total={}ms quorum={VERIFY_SEAL_QUORUM}",
-        slate.len(),
-        queue.len(),
-        promote.as_millis(),
-        total.as_millis()
-    );
+    // THE SELECTION (forensics fix ①): in the draw regime the slate is the
+    // FULL drawn roster resolved seat-by-seat to registry endpoints; the
+    // EWMA-ordered admitted slate and its promotion queue stay the LEGACY
+    // arm only, byte-identical below the draw pin.
+    let (mut slate, mut queue) = match &draw.drawn {
+        Some(drawn) => {
+            let resolved = resolve_drawn_seats(drawn, st, registry, metrics, height);
+            if resolved.is_empty() {
+                println!(
+                    "VERIFY LIVENESS DEGRADED: h={height} none of the {} drawn seat(s) resolved to a pollable endpoint",
+                    drawn.len()
+                );
+                lock_ok(metrics).verify_liveness_degraded();
+                return Err(VerifyOutcome::Pending(format!(
+                    "verify committee incomplete: h={height} no drawn seat resolved to a registered endpoint (0/{} polling faces, quorum {required})",
+                    drawn.len()
+                )));
+            }
+            println!(
+                "verify committee (dynamic drawn): h={height} drawn={} resolved={} required={required} promote={}ms total={}ms",
+                drawn.len(),
+                resolved.len(),
+                promote.as_millis(),
+                total.as_millis()
+            );
+            (resolved, std::collections::VecDeque::new())
+        }
+        None => {
+            let candidates = lock_ok(registry).admitted_legs(st);
+            let (slate, queue_vec) = verify_registry::VerifyRegistry::split_slate(candidates);
+            if slate.is_empty() {
+                println!(
+                    "VERIFY LIVENESS DEGRADED: no admitted verify leg in the dynamic registry (quorum 0/{required})"
+                );
+                lock_ok(metrics).verify_liveness_degraded();
+                return Err(VerifyOutcome::Pending(format!(
+                    "verify committee incomplete: no admitted leg in the dynamic registry (quorum 0/{required})"
+                )));
+            }
+            println!(
+                "verify committee (dynamic): h={height} slate={} queue={} promote={}ms total={}ms quorum={required}",
+                slate.len(),
+                queue_vec.len(),
+                promote.as_millis(),
+                total.as_millis()
+            );
+            (slate, queue_vec.into_iter().collect())
+        }
+    };
     let walk_started = Instant::now();
     let mut votes: Vec<serde_json::Value> = Vec::new();
     let mut vote_pks: Vec<Vec<u8>> = Vec::new();
     let mut last_err = String::new();
     let mut any_answered = false;
     loop {
-        if votes.len() >= VERIFY_SEAL_QUORUM {
+        if votes.len() >= required {
             break;
         }
         if walk_started.elapsed() > total {
             return Err(VerifyOutcome::Pending(format!(
                 "verify committee incomplete: {}/{} quorum — the whole-walk budget ({:?}) expired; last: {}",
                 votes.len(),
-                VERIFY_SEAL_QUORUM,
+                required,
                 total,
                 last_err
             )));
@@ -5555,14 +5852,14 @@ fn dyn_committee_verify(
                 println!(
                     "VERIFY LIVENESS DEGRADED: every registered verify leg failed inside its promote window (quorum {}/{})",
                     votes.len(),
-                    VERIFY_SEAL_QUORUM
+                    required
                 );
                 lock_ok(metrics).verify_liveness_degraded();
             }
             return Err(VerifyOutcome::Pending(format!(
                 "verify committee incomplete: {}/{} quorum ({} distinct signing key(s)); last: {}",
                 votes.len(),
-                VERIFY_SEAL_QUORUM,
+                required,
                 vote_pks.len(),
                 last_err
             )));
@@ -5641,8 +5938,8 @@ fn dyn_committee_verify(
                             // PASS votes than the seal needs — extras are
                             // honest delivered verdicts (the leg's EWMA
                             // credits them) but NOT sealing votes: the body
-                            // carries exactly the quorum the pin fixes.
-                            if votes.len() >= VERIFY_SEAL_QUORUM {
+                            // carries exactly the quorum the plan fixes.
+                            if votes.len() >= required {
                                 println!(
                                     "verify delegate: {ep} SIGNED PASS after the quorum was seated — not a sealing vote"
                                 );
@@ -5660,7 +5957,7 @@ fn dyn_committee_verify(
                                 println!(
                                     "verify delegate: {ep} SIGNED PASS vote ({}/{})",
                                     votes.len() + 1,
-                                    VERIFY_SEAL_QUORUM
+                                    required
                                 );
                                 // Attribution passed inside classify_vote —
                                 // lift the pack claim and the receipt
@@ -5814,10 +6111,12 @@ fn sealing_votes_for_body(
 /// verified faces into [`SealVoteV03`] and letting [`encode_body`] write the
 /// segment reproduces the same bytes; round-trip byte-identity is pinned by
 /// seal_vote_canonical_roundtrip). Fail-closed at every step:
-/// - the assembly gate refuses anything short of [`VERIFY_SEAL_QUORUM`] — a
-///   sealed body with fewer votes cannot exist, let alone commit (ruling ②;
-///   the walk's Ok already guarantees the quorum, this is the belt to the
-///   suspenders);
+/// - the assembly gate refuses anything short of the block's own sealing
+///   quota `required` — the SAME [`sealing_quota`] face the walk stopped
+///   on (`quorum_for(N(h))` in the draw regime, the pin-fixed 2 otherwise;
+///   forensics fix ②) — a sealed body with fewer votes cannot exist, let
+///   alone commit (ruling ②; the walk's Ok already guarantees the quorum,
+///   this is the belt to the suspenders);
 /// - every vote must BIND this block's own unit — height, seed, nonce and
 ///   miner all equal the header's (ruling ③): a verdict minted for any
 ///   other request can never ride this body.
@@ -5830,12 +6129,13 @@ fn sealing_votes_for_body(
 fn splice_seal_votes(
     b: &BlockV03,
     votes: Vec<tnet_core::v03::SealVoteV03>,
+    required: usize,
 ) -> Result<BlockV03, String> {
-    if votes.len() < VERIFY_SEAL_QUORUM {
+    if votes.len() < required {
         return Err(format!(
             "seal-vote assembly gate: {} carried face(s), {} required — a sealed body is never emitted short of the quorum (fail-closed)",
             votes.len(),
-            VERIFY_SEAL_QUORUM
+            required
         ));
     }
     for v in &votes {
@@ -8018,51 +8318,18 @@ fn template_placeholder_miner() -> [u8; 33] {
     m[0] = 0x01;
     m
 }
-/// Two well-formed PREVIEW seal votes for `h`, minted under TWO DISTINCT
-/// fixed ephemeral node-local keys (template policy face — see the draft
-/// site in [`template_transition`] for the boundary and the checkpoint
-/// caveat). Deterministic bytes: fixed-seed keypairs, fixed unit fields.
-/// The quorum gate counts DISTINCT signing keys, so minting both preview
-/// votes under one key seats only 1 distinct key and every template at/after
-/// the pin is refused (the 2026-12-19 h=750 template stall — the journal's
-/// "1 distinct valid votes" was the preview face counting itself).
-fn preview_seal_votes(h: u64) -> Vec<tnet_core::v03::SealVoteV03> {
-    let (sk_a, pk_a) = tnet_core::keys::keypair_from_seed(&[0x77u8; 32]);
-    let (sk_b, pk_b) = tnet_core::keys::keypair_from_seed(&[0x78u8; 32]);
-    let keys = [(&sk_a, &pk_a), (&sk_b, &pk_b)];
-    let mut votes = Vec::with_capacity(VERIFY_SEAL_QUORUM);
-    for (i, (sk, pk)) in keys.iter().enumerate().take(VERIFY_SEAL_QUORUM) {
-        let v = tnet_core::v03::seal_vote_sign(
-            sk,
-            pk,
-            [0u8; 32],
-            i as u64,
-            h,
-            template_placeholder_miner(),
-            true,
-            [1, 2, 3, 4],
-            [0xAA; 32],
-            [0xBB; 32],
-            [0xCC; 32],
-            Vec::new(),
-            0,
-        )
-        .expect("preview seal vote signs");
-        votes.push(v);
-    }
-    votes
-}
-
-
 /// The acceptance transition over a DRAFT block (same assemble_block +
 /// validate_body_seals + state_transition chain the live acceptance path uses
 /// — no second state machine). Pure with respect to the chain: runs on a
 /// state clone. Seal releases/slash offenders flow into the transition
 /// exactly like acceptance, so the checkpoint state root the template hands
-/// out already includes them. Err = a seal was rejected or a tx failed. Ok
-/// carries the projected state PLUS the draft fee face it validated
-/// (base_fee, fee_burned) — the template echoes that face verbatim, one
-/// computation, no second guess (review finding).
+/// out already includes them. The seal-quorum gate is DEFERRED for the
+/// projection (doc 61 fix ③ — the draft body carries no seal votes; the
+/// REAL block passes the STRICT gate in acceptance, byte-identical). Err =
+/// a seal was rejected or a tx failed. Ok carries the projected state PLUS
+/// the draft fee face it validated (base_fee, fee_burned) — the template
+/// echoes that face verbatim, one computation, no second guess (review
+/// finding).
 #[allow(clippy::too_many_arguments)]
 fn template_transition(
     c: &Chain,
@@ -8107,31 +8374,30 @@ fn template_transition(
         base_fee: draft_base_fee,
         fee_burned: draft_fee_burned,
     };
-    // Template PREVIEW duty face (policy face, never consensus input):
-    // at/after the verify pin the block-validity quorum gate stays on h's
-    // OWN carried votes — a vote-less draft body is refused by the
-    // transition — so the preview draft carries a PREVIEW quorum: two
-    // well-formed votes minted under a fixed ephemeral node-local key.
-    // They satisfy the gate (signature, height, cap) so the projection
-    // runs; they ride nothing, commit nothing, broadcast nothing (the
-    // template is an offer; acceptance seals the real committee votes
-    // itself). SETTLE-AT-h+1 keeps the projection EXACT: the settlement
-    // reads the tip state's pending verifier-pay map (h-1's carried votes,
-    // on chain before h is mined), never this draft — so the preview root
-    // (checkpoint heights included) matches the sealed transition's, and
-    // the preview votes touch neither the payment nor any root.
-    let preview_votes = if verify_dynamic_active(h) {
-        preview_seal_votes(h)
-    } else {
-        Vec::new()
-    };
+    // Template DEFERRED-gate projection (doc 61 fix ③, the
+    // template/preview decoupling — owner order 2026-12-20 after the
+    // h2150 stall): the draft body carries NO seal votes. The previous
+    // shape minted two PREVIEW votes to satisfy the h750-era legacy count;
+    // under the draw regime the drawn-only admission filter zeroes any
+    // locally minted vote (a throwaway key is never a drawn member, and it
+    // holds no lock establishment), so every template at/after the draw
+    // pin died in the quorum gate — "seal-vote quorum not met: 0 distinct
+    // valid drawn votes" — before the miner ever saw work. Minting
+    // quorum-substitute votes for a REAL committee would be fabrication,
+    // not projection. The projection therefore runs the SAME acceptance
+    // machine with the seal-quorum gate DEFERRED
+    // (state_transition_template): tx validity, ledger math, emission and
+    // the settlement faces run identically, and the REAL block still
+    // passes the STRICT quorum gate in acceptance before it can exist on
+    // chain (byte-identical refusal at 0 valid drawn votes — pinned by
+    // the template_deferred_gate_tests).
     let draft = assemble_block(
         &params,
         &BodyV03 { service_vouches: vec![],
             txs: txs.to_vec(),
             seals: seals.to_vec(),
             vouches: vouches.to_vec(),
-            seal_votes: preview_votes,
+            seal_votes: Vec::new(),
         },
     )?;
     // The duty face rides the same entries — the (signer, anchor_height)
@@ -8159,7 +8425,7 @@ fn template_transition(
     // a template the node cannot accept is never served
     check_fee_schedule(c, &draft)?;
     let mut proj = c.state.clone();
-    state_transition(&mut proj, &draft, &releases, &offenders, &vouch_pairs)?;
+    state_transition_template(&mut proj, &draft, &releases, &offenders, &vouch_pairs)?;
     Ok((proj, draft_base_fee, draft_fee_burned))
 }
 
@@ -11880,10 +12146,17 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                 serde_json::json!({"stateproof": {"ok": false, "err": e}})
                             })?;
                             let c = lock_ok(&ctx.chain);
+                            // the served height (the echoed one): proofs fold over
+                            // the HEIGHT-AWARE mirror at this height, and the echo
+                            // roots through the matching canonical face — below the
+                            // draw pin both stay byte-identical to the pre-pin face
+                            let sp_h = c
+                                .snapshot_at
+                                .map_or(c.tip_height(), |h| h.max(c.tip_height()));
                             let proof = if let Some(mature) = sp["entry"]["mature"].as_u64() {
-                                stateproof::prove_unlocking_entry(&c.state, &a, mature)
+                                stateproof::prove_unlocking_entry_at(&c.state, &a, mature, sp_h)
                             } else if let Some(credited) = sp["entry"]["credited"].as_u64() {
-                                stateproof::prove_escrow_entry(&c.state, &a, credited)
+                                stateproof::prove_escrow_entry_at(&c.state, &a, credited, sp_h)
                             } else {
                                 let field = match field_s {
                                     "balance" => stateproof::AccountField::Balance,
@@ -11895,20 +12168,18 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                             "err": format!("unknown field {other:?} (want balance|locked|nonce|pubkey)")}}));
                                     }
                                 };
-                                stateproof::prove_account(&c.state, field, &a)
+                                stateproof::prove_account_at(&c.state, field, &a, sp_h)
                             };
                             match proof {
                                 Ok(p) => Ok(serde_json::json!({"stateproof": {
                                     "ok": true,
-                                    "height": c
-                                        .snapshot_at
-                                        .map_or(c.tip_height(), |h| h.max(c.tip_height())),
-                                    // the SHIPPED-CONSTANT heightless face, deliberately:
-                                    // this echo must agree BITWISE with the leaf mirror
-                                    // stateproof::state_leaves builds the proofs from —
-                                    // the pair upgrades to the armed fold together at
-                                    // the draw pin, never one side alone
-                                    "state_root": hexs(&state_root_v03(&c.state)),
+                                    "height": sp_h,
+                                    // the HEIGHT-AWARE face at the served height:
+                                    // this echo agrees BITWISE with the leaf mirror
+                                    // stateproof::state_leaves_at builds the proofs
+                                    // from — the pair upgrades to the armed fold
+                                    // together at the draw pin, never one side alone
+                                    "state_root": hexs(&state_root_v03_at(&c.state, sp_h)),
                                     "leaf": hexs(&p.leaf),
                                     "index": p.index,
                                     "path": p.path.iter().map(|x| hexs(x)).collect::<Vec<_>>(),
@@ -13220,13 +13491,13 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                             serde_json::json!({"cone": {"ok": false,
                                                 "err": format!("query: {e}")}})
                                         })?;
-                                    // the SHIPPED-CONSTANT heightless face, deliberately:
-                                    // this echo must agree BITWISE with the leaf mirror
-                                    // prove_cone_batch builds the proofs from — the pair
-                                    // upgrades to the armed fold together at the draw
-                                    // pin, never one side alone
-                                    let root = state_root_v03(&st);
-                                    let proofs = cone::prove_cone_batch(&st, &queries)
+                                    // the HEIGHT-AWARE face at h: the echo and the
+                                    // proofs fold the same leaf sequence (below the
+                                    // draw pin byte-identical to the pre-pin face) —
+                                    // the pair upgrades to the armed fold together at
+                                    // the draw pin, never one side alone
+                                    let root = state_root_v03_at(&st, h);
+                                    let proofs = cone::prove_cone_batch_at(&st, &queries, h)
                                         .map_err(|e| {
                                             serde_json::json!({"cone": {"ok": false,
                                                 "err": format!("{e:?}")}})
@@ -22916,7 +23187,7 @@ mod verify_committee_dynamic_tests {
         }
         // the splice cannot move the block hash: sha(header) alone, and the
         // seal-votes segment is header-uncommitted
-        let sealed = splice_seal_votes(&blk, votes).expect("assembly gate passes");
+        let sealed = splice_seal_votes(&blk, votes, VERIFY_SEAL_QUORUM).expect("assembly gate passes");
         assert_eq!(
             block_hash_v03(&sealed).expect("hash"),
             block_hash_v03(&blk).expect("hash"),
@@ -22962,7 +23233,7 @@ mod verify_committee_dynamic_tests {
             &[dyn_signed_response(&sk_b, &pk_b, &blk, true, 61_000)],
         );
         assert_eq!(one.len(), 1);
-        let err = splice_seal_votes(&blk, one).expect_err("short quorum refused");
+        let err = splice_seal_votes(&blk, one, VERIFY_SEAL_QUORUM).expect_err("short quorum refused");
         assert!(err.contains("assembly gate"), "got: {err}");
     }
 
@@ -22995,7 +23266,7 @@ mod verify_committee_dynamic_tests {
         )
         .expect("foreign vote signs");
         let votes = vec![foreign.clone(), foreign];
-        let err = splice_seal_votes(&blk, votes).expect_err("foreign unit refused");
+        let err = splice_seal_votes(&blk, votes, VERIFY_SEAL_QUORUM).expect_err("foreign unit refused");
         assert!(err.contains("does not bind this block"), "got: {err}");
     }
 
@@ -23213,7 +23484,7 @@ mod verify_committee_dynamic_tests {
                         .expect("fixture vote signs")
                     })
                     .collect();
-                blk = splice_seal_votes(&blk, votes).expect("fixture splice");
+                blk = splice_seal_votes(&blk, votes, VERIFY_SEAL_QUORUM).expect("fixture splice");
             }
             let hash = block_hash_v03(&blk).expect("fixture hash");
             let face = encode_block_v03(&blk).expect("fixture encode");
@@ -23294,7 +23565,7 @@ mod verify_committee_dynamic_tests {
         let faces = run_walk(&cand, &st, &reg, &metrics, Duration::from_secs(2), Duration::from_secs(30))
             .expect("the walk seals");
         let votes = sealing_votes_for_body(&cand, &faces);
-        let sealed = splice_seal_votes(&cand, votes).expect("assembly gate passes");
+        let sealed = splice_seal_votes(&cand, votes, VERIFY_SEAL_QUORUM).expect("assembly gate passes");
         assert_eq!(
             block_hash_v03(&sealed).expect("hash"),
             block_hash_v03(&cand).expect("hash"),
@@ -23314,6 +23585,474 @@ mod verify_committee_dynamic_tests {
         let err = state_transition(&mut proj_no, &cand, &[], &[], &[])
             .expect_err("vote-free body constructively refused");
         assert!(err.contains("seal-vote quorum not met"), "got: {err}");
+    }
+
+    // ---- the drawn-walk seam (doc 61 rework fixes 1+2): the draw plan
+    // governs the producer walk. The shipped VERIFY_DRAW_HEIGHT is None, so
+    // every test below drives the injected-pins seams — the walk body
+    // takes the plan as a parameter (the gov_lifecycle_tick_with
+    // convention) and the transition runs the core's injected-pins advance
+    // — the exact plan/transition pair the fuse batch arms. ----
+
+    /// One draw-era seat: a leg key whose address IS the chain-lock
+    /// address (the membership anchor — registry addr, lock seat and vote
+    /// signer all derive from one pk).
+    struct DrawSeat {
+        sk: Vec<u8>,
+        pk: Vec<u8>,
+        addr: [u8; 33],
+    }
+
+    fn draw_seat(tag: u8) -> DrawSeat {
+        let (sk, pk) = keys::keypair_from_seed(&[tag; 32]);
+        let addr = addr_bytes_of_pk(&pk);
+        DrawSeat { sk, pk, addr }
+    }
+
+    /// 18 seats: eligible 18 sizes the committee at N=5, so the drawn
+    /// quota is Q(5)=4 — the exact shape the h2150 stall died on
+    /// (walk-2 vs required-4).
+    const DRAW_SEAT_COUNT: usize = 18;
+
+    /// The draw-era state: every seat locked at the static verifier floor
+    /// with its lock establishment aged past LOCK_AGE_MIN (locked_since 0
+    /// — the age is the block height itself).
+    fn draw_state(seats: &[DrawSeat], h: u64) -> StateV03 {
+        let mut st = StateV03::default();
+        for s in seats {
+            st.locked.insert(s.addr, tnet_core::v03::VERIFIER_MIN_LOCK);
+            st.locked_since.insert(s.addr, 0);
+        }
+        // One `served` duty entry at h-1: the active-pool filter (the
+        // vr-redraw-active package) draws seats ONLY from locked intersect
+        // duty-active(W), and an inactive pool honest-halts the plan — the
+        // fixture arms its seats so the full-roster shapes below hold.
+        st.duty_log.insert(
+            h - 1,
+            tnet_core::state_v03::DutyBlock {
+                drawn: std::collections::BTreeSet::new(),
+                vouched: std::collections::BTreeSet::new(),
+                served: seats.iter().map(|s| s.addr).collect(),
+            },
+        );
+        st
+    }
+
+    /// The draw plan for (prev, h) on the injected-pins seam: draw pin
+    /// armed AT `h`, ladder/dispute shipped-dormant — the same injection
+    /// the transition leg of each test drives, so the walk's roster and
+    /// the transition's roster cannot drift.
+    fn draw_plan_at(
+        st: &StateV03,
+        prev: &[u8; 32],
+        h: u64,
+    ) -> tnet_core::state_v03::VerifierDraw {
+        let mut own = st.min_lock_carry;
+        own.step_from(None, st, h);
+        st.verifier_draw_plan_from(
+            prev,
+            h,
+            None,
+            Some(h),
+            None,
+            st.min_lock_carry.value,
+            own.value,
+        )
+        .expect("draw plan derives")
+    }
+
+    /// [`verify_listener`] with a connection counter: the drawn-walk tests
+    /// assert WHICH endpoints the walk polled (exactly the drawn seats, no
+    /// legacy escape), so each listener reports its session count.
+    fn verify_listener_counted(
+        resp: &serde_json::Value,
+        delay: Duration,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        let line = format!("{}\n", serde_json::to_string(resp).expect("serialize"));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_thread = hits.clone();
+        std::thread::spawn(move || {
+            for _ in 0..16 {
+                let Ok((s, _)) = listener.accept() else { break };
+                hits_thread.fetch_add(1, Ordering::SeqCst);
+                let mut s = s;
+                let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+                let mut r = BufReader::new(s.try_clone().expect("clone"));
+                let mut line_in = String::new();
+                let _ = r.read_line(&mut line_in);
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                let _ = s.write_all(line.as_bytes());
+            }
+        });
+        (addr, hits)
+    }
+
+    /// The walk body with the plan INJECTED — the drawn tests' entry (the
+    /// production entry derives the plan from the shipped pins, which stay
+    /// None on this tree).
+    fn run_walk_drawn(
+        blk: &BlockV03,
+        st: &StateV03,
+        plan: tnet_core::state_v03::VerifierDraw,
+        registry: &Arc<Mutex<verify_registry::VerifyRegistry>>,
+        metrics: &Arc<Mutex<metrics::NodeMetrics>>,
+        promote: Duration,
+        total: Duration,
+    ) -> Result<Vec<serde_json::Value>, VerifyOutcome> {
+        let mut pack_sink: Vec<PackObservation> = Vec::new();
+        let mut evictions: Vec<([u8; 32], [u8; 33])> = Vec::new();
+        let mut poisoned: Vec<[u8; 32]> = Vec::new();
+        let empty_map: std::collections::HashMap<[u8; 33], VerifyMapEntry> = Default::default();
+        dyn_committee_verify_plan(
+            blk,
+            &walk_req(blk),
+            st,
+            registry,
+            metrics,
+            &[],
+            &[],
+            false,
+            &mut pack_sink,
+            &mut evictions,
+            &mut poisoned,
+            &empty_map,
+            plan,
+            promote,
+            total,
+        )
+    }
+
+    /// The production transition with the verifier-regime pins INJECTED
+    /// (the same seam the core's draw tests drive): first_spend, then the
+    /// advance on the injected verdict. The fixture blocks carry no txs
+    /// and no root claim, so the surrounding checks pass trivially — the
+    /// face under test is the drawn-quorum rule inside the advance.
+    fn state_transition_with_pins(
+        proj: &mut StateV03,
+        b: &BlockV03,
+        draw_pin: Option<u64>,
+    ) -> Result<(), String> {
+        first_spend::verify_block_tx_signatures(&proj.pubkeys, &b.body.txs)?;
+        proj.advance_block_v03_duty_with_pins(
+            b.header.height,
+            b.header.miner,
+            &b.body.txs,
+            b.header.base_fee,
+            &[],
+            &tnet_core::state_v03::BlockDuty {
+                served: &[],
+                prev_hash: b.header.prev,
+                vouches: &[],
+                seal_votes: &b.body.seal_votes,
+            },
+            None,
+            draw_pin,
+            None,
+        )
+    }
+
+    /// A body carrying EXACTLY the given votes (the splice minus its gate)
+    /// — the consensus-side shortfall fixtures.
+    fn body_with_votes(blk: &BlockV03, votes: Vec<tnet_core::v03::SealVoteV03>) -> BlockV03 {
+        BlockV03 {
+            header: blk.header.clone(),
+            body: BodyV03 {
+                service_vouches: vec![],
+                txs: vec![],
+                seals: vec![],
+                vouches: vec![],
+                seal_votes: votes,
+            },
+        }
+    }
+
+    /// THE h>=pin e2e the stall demanded (forensics fixes 1+2): with the
+    /// draw plan active, the walk polls EXACTLY the drawn seats' resolved
+    /// endpoints — every drawn seat is contacted, a registered NON-drawn
+    /// leg is never touched (no legacy escape; the EWMA-era top-3 slate
+    /// and its queue are gone) — stops after quorum_for(N) DISTINCT PASS
+    /// votes, never the legacy 2, the splice carries exactly that quota,
+    /// and the sealed block passes the injected-pins state transition.
+    #[test]
+    fn drawn_walk_polls_exactly_the_roster_and_seals_the_drawn_quota() {
+        use std::sync::atomic::Ordering;
+        let h = pin();
+        let seats: Vec<DrawSeat> = (0..DRAW_SEAT_COUNT)
+            .map(|i| draw_seat(0x40 + i as u8))
+            .collect();
+        let blk = dyn_block_at(h, seats[0].addr);
+        let st = draw_state(&seats, h);
+        let plan = draw_plan_at(&st, &blk.header.prev, h);
+        assert_eq!(plan.size, 5, "eligible 18 sizes the committee at N=5");
+        assert_eq!(plan.required, 4, "Q(5)=4");
+        assert_eq!(tnet_core::v03::quorum_for(5), 4, "the quota arithmetic");
+        let drawn_set = plan.drawn.clone().expect("the draw regime governs");
+        let drawn: Vec<&DrawSeat> = seats
+            .iter()
+            .filter(|s| drawn_set.contains(&s.addr))
+            .collect();
+        assert_eq!(drawn.len(), 5);
+        let required = plan.required;
+        // endpoints for EVERY drawn seat, each answering its own key's PASS
+        let mut reg_rows: Vec<([u8; 33], Vec<u8>, String)> = Vec::new();
+        let mut hits: std::collections::HashMap<[u8; 33], Arc<std::sync::atomic::AtomicUsize>> =
+            Default::default();
+        for s in &drawn {
+            let resp = dyn_signed_response(&s.sk, &s.pk, &blk, true, 61_000);
+            let (ep, hit) = verify_listener_counted(&resp, Duration::ZERO);
+            reg_rows.push((s.addr, s.pk.clone(), ep));
+            hits.insert(s.addr, hit);
+        }
+        // a registered NON-drawn leg: the legacy slate would have polled
+        // it; the drawn walk must never touch it
+        let undrawn = seats
+            .iter()
+            .find(|s| !drawn_set.contains(&s.addr))
+            .expect("18 seats draw 5, 13 remain");
+        let (ep_x, hits_x) = verify_listener_counted(
+            &dyn_signed_response(&undrawn.sk, &undrawn.pk, &blk, true, 62_000),
+            Duration::ZERO,
+        );
+        reg_rows.push((undrawn.addr, undrawn.pk.clone(), ep_x));
+        let reg = registry_with(reg_rows);
+        let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+        let faces = run_walk_drawn(
+            &blk,
+            &st,
+            plan,
+            &reg,
+            &metrics,
+            Duration::from_secs(2),
+            Duration::from_secs(30),
+        )
+        .expect("the drawn walk seals");
+        assert_eq!(
+            faces.len(),
+            required,
+            "exactly quorum_for(5) sealing faces, never the legacy 2"
+        );
+        for s in &drawn {
+            assert!(
+                hits[&s.addr].load(Ordering::SeqCst) >= 1,
+                "every drawn seat was polled (order-agnostic)"
+            );
+        }
+        assert_eq!(
+            hits_x.load(Ordering::SeqCst),
+            0,
+            "the walk never escapes to a non-drawn leg"
+        );
+        // the splice carries exactly the drawn quota, hash untouched
+        let votes = sealing_votes_for_body(&blk, &faces);
+        assert_eq!(votes.len(), required);
+        let sealed = splice_seal_votes(&blk, votes, required).expect("assembly gate passes");
+        assert_eq!(sealed.body.seal_votes.len(), required);
+        assert_eq!(
+            block_hash_v03(&sealed).expect("hash"),
+            block_hash_v03(&blk).expect("hash"),
+            "the splice cannot move the block hash"
+        );
+        // the assembled block passes the consensus transition (draw regime)
+        let mut proj = st.clone();
+        state_transition_with_pins(&mut proj, &sealed, Some(h))
+            .expect("the sealed block advances the draw-regime state");
+        let m = lock_ok(&metrics);
+        assert_eq!(m.drawn_seat_unresolved_total(), 0);
+    }
+
+    /// The missing-seat face (forensics fix 1's loud failure): a drawn
+    /// seat with NO registered endpoint loud-fails (the counter is the
+    /// assertable evidence of the dedicated log branch), the walk still
+    /// polls every RESOLVED seat, and when the resolved seats alone cannot
+    /// reach the drawn quota the outcome is the honest Pending — NO legacy
+    /// escape (the untouched non-drawn leg proves it) — and the consensus
+    /// face rejects the shortfall at the same quorum error it produces for
+    /// any other block.
+    #[test]
+    fn drawn_walk_missing_seat_loud_fails_and_stalls_without_legacy_escape() {
+        use std::sync::atomic::Ordering;
+        let h = pin();
+        let seats: Vec<DrawSeat> = (0..DRAW_SEAT_COUNT)
+            .map(|i| draw_seat(0x40 + i as u8))
+            .collect();
+        let blk = dyn_block_at(h, seats[0].addr);
+        let st = draw_state(&seats, h);
+        let plan = draw_plan_at(&st, &blk.header.prev, h);
+        assert_eq!(plan.required, 4, "Q(5)=4 — the drawn quota the stall died short of");
+        let drawn_set = plan.drawn.clone().expect("the draw regime governs");
+        let drawn: Vec<&DrawSeat> = seats
+            .iter()
+            .filter(|s| drawn_set.contains(&s.addr))
+            .collect();
+        assert_eq!(drawn.len(), 5);
+        let (missing, resolved) = (drawn[0], &drawn[1..]);
+        assert_eq!(resolved.len(), 4);
+        let (fast, slow) = (&resolved[..3], &resolved[3]);
+        // three instant PASS seats, one seat slow past its promote window,
+        // one seat with NO registration at all
+        let mut reg_rows: Vec<([u8; 33], Vec<u8>, String)> = Vec::new();
+        let mut hits: std::collections::HashMap<[u8; 33], Arc<std::sync::atomic::AtomicUsize>> =
+            Default::default();
+        for s in fast {
+            let resp = dyn_signed_response(&s.sk, &s.pk, &blk, true, 63_000);
+            let (ep, hit) = verify_listener_counted(&resp, Duration::ZERO);
+            reg_rows.push((s.addr, s.pk.clone(), ep));
+            hits.insert(s.addr, hit);
+        }
+        let (ep_s, _hits_s) = verify_listener_counted(
+            &dyn_signed_response(&slow.sk, &slow.pk, &blk, true, 64_000),
+            Duration::from_secs(4),
+        );
+        reg_rows.push((slow.addr, slow.pk.clone(), ep_s));
+        let undrawn = seats
+            .iter()
+            .find(|s| !drawn_set.contains(&s.addr))
+            .expect("an undrawn seat exists");
+        let (ep_x, hits_x) = verify_listener_counted(
+            &dyn_signed_response(&undrawn.sk, &undrawn.pk, &blk, true, 62_000),
+            Duration::ZERO,
+        );
+        reg_rows.push((undrawn.addr, undrawn.pk.clone(), ep_x));
+        let reg = registry_with(reg_rows);
+        let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+        let err = run_walk_drawn(
+            &blk,
+            &st,
+            plan,
+            &reg,
+            &metrics,
+            Duration::from_secs(1),
+            Duration::from_secs(30),
+        )
+        .expect_err("3 distinct PASS cannot seat the 4-vote drawn quota");
+        match err {
+            VerifyOutcome::Pending(e) => {
+                assert!(e.contains("3/4 quorum"), "the honest stall names the count: {e}");
+            }
+            VerifyOutcome::FinalReject(e) => panic!("a shortfall must stall, not reject: {e}"),
+        }
+        let m = lock_ok(&metrics);
+        assert_eq!(
+            m.drawn_seat_unresolved_total(),
+            1,
+            "the missing seat loud-failed exactly once"
+        );
+        for s in fast {
+            assert!(
+                hits[&s.addr].load(Ordering::SeqCst) >= 1,
+                "the walk still polls every resolved seat"
+            );
+        }
+        assert_eq!(hits_x.load(Ordering::SeqCst), 0, "no legacy escape pull");
+        let _ = missing; // its absence IS the fixture (no endpoint, no poll)
+        // the consensus face rejects the SAME shortfall with the SAME
+        // quorum error it produces for any other block
+        let votes3: Vec<tnet_core::v03::SealVoteV03> = fast
+            .iter()
+            .map(|s| {
+                sealing_votes_for_body(&blk, &[dyn_signed_response(&s.sk, &s.pk, &blk, true, 63_000)])
+                    .pop()
+                    .expect("the PASS face converts")
+            })
+            .collect();
+        assert_eq!(votes3.len(), 3);
+        let short = body_with_votes(&blk, votes3);
+        let mut proj = st.clone();
+        let e = state_transition_with_pins(&mut proj, &short, Some(h))
+            .expect_err("the shortfall body is refused by the drawn quorum rule");
+        assert!(e.contains("seal-vote quorum not met"), "the typed refusal: {e}");
+        assert!(
+            e.contains("3 distinct valid drawn votes") && e.contains("4 required of the N=5"),
+            "the same numbers the stall printed at h2150: {e}"
+        );
+    }
+
+    /// THE quota arithmetic that died at h2150 (forensics fix 2): with
+    /// N=5 the drawn quota is 4 — two distinct PASS votes are NOT a
+    /// quorum. The walk does not stop at the legacy 2 (it stalls honestly
+    /// at 2/4), the splice belt refuses the shortfall face, and the
+    /// consensus transition names the exact mismatch: "2 distinct valid
+    /// drawn votes, 4 required of the N=5 drawn committee".
+    #[test]
+    fn drawn_quota_arithmetic_two_pass_votes_cannot_seal() {
+        let h = pin();
+        let seats: Vec<DrawSeat> = (0..DRAW_SEAT_COUNT)
+            .map(|i| draw_seat(0x40 + i as u8))
+            .collect();
+        let blk = dyn_block_at(h, seats[0].addr);
+        let st = draw_state(&seats, h);
+        let plan = draw_plan_at(&st, &blk.header.prev, h);
+        assert_eq!(tnet_core::v03::committee_size_for(18), 5);
+        assert_eq!(tnet_core::v03::quorum_for(5), 4);
+        assert_eq!(plan.required, 4, "the walk consumes quorum_for(N), not the constant");
+        let required = plan.required;
+        let drawn_set = plan.drawn.clone().expect("the draw regime governs");
+        let drawn: Vec<&DrawSeat> = seats
+            .iter()
+            .filter(|s| drawn_set.contains(&s.addr))
+            .collect();
+        let (fast, slow) = (&drawn[..2], &drawn[2..]);
+        assert_eq!(fast.len(), 2);
+        assert_eq!(slow.len(), 3);
+        let mut reg_rows: Vec<([u8; 33], Vec<u8>, String)> = Vec::new();
+        for s in fast {
+            let resp = dyn_signed_response(&s.sk, &s.pk, &blk, true, 65_000);
+            let (ep, _hit) = verify_listener_counted(&resp, Duration::ZERO);
+            reg_rows.push((s.addr, s.pk.clone(), ep));
+        }
+        for s in slow {
+            let resp = dyn_signed_response(&s.sk, &s.pk, &blk, true, 66_000);
+            let (ep, _hit) = verify_listener_counted(&resp, Duration::from_secs(4));
+            reg_rows.push((s.addr, s.pk.clone(), ep));
+        }
+        let reg = registry_with(reg_rows);
+        let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+        let err = run_walk_drawn(
+            &blk,
+            &st,
+            plan,
+            &reg,
+            &metrics,
+            Duration::from_secs(1),
+            Duration::from_secs(30),
+        )
+        .expect_err("two distinct PASS votes are NOT the drawn quorum");
+        match err {
+            VerifyOutcome::Pending(e) => {
+                assert!(e.contains("2/4 quorum"), "no stop at the legacy 2: {e}");
+            }
+            VerifyOutcome::FinalReject(e) => panic!("a shortfall must stall, not reject: {e}"),
+        }
+        // the splice belt refuses the 2-vote face against the drawn quota
+        let votes2: Vec<tnet_core::v03::SealVoteV03> = fast
+            .iter()
+            .map(|s| {
+                sealing_votes_for_body(&blk, &[dyn_signed_response(&s.sk, &s.pk, &blk, true, 65_000)])
+                    .pop()
+                    .expect("the PASS face converts")
+            })
+            .collect();
+        assert_eq!(votes2.len(), 2);
+        let gate = splice_seal_votes(&blk, votes2.clone(), required)
+            .expect_err("the assembly gate refuses the shortfall");
+        assert!(
+            gate.contains("2 carried face(s), 4 required"),
+            "the gate names the same-source quota: {gate}"
+        );
+        // the consensus face: the exact numbers the h2150 stall printed
+        let short = body_with_votes(&blk, votes2);
+        let mut proj = st.clone();
+        let e = state_transition_with_pins(&mut proj, &short, Some(h))
+            .expect_err("two drawn votes cannot advance the state");
+        assert!(
+            e.contains("2 distinct valid drawn votes, 4 required of the N=5 drawn committee"),
+            "the h2150 death line, now enforced end to end: {e}"
+        );
     }
 }
 
@@ -24321,5 +25060,378 @@ mod real_chain_replay_tests {
         assert_eq!(booted.tip_height(), FIXTURE_RECORDS as u64, "boot reached the end clean");
         assert_eq!(booted.hashes.last(), c.hashes.last(), "boot reproduces the same spine");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Template/accept draw-regime e2e (doc 61 fix ③): the h2150 stall regression.
+// The template projection is gate-DEFERRED (a template EXISTS at the draw
+// pin with zero real votes anywhere), while the accept path stays STRICT
+// byte-identical (0 valid drawn votes = the exact h2150 refusal; the Q(h)
+// happy path is not degraded). The draw schedule these tests arm is the
+// cfg(test) thread-local seam ([`arm_test_transition_pins`]) — production
+// reads the shipped constants and the seam is not even compiled there.
+#[cfg(test)]
+mod template_deferred_gate_tests {
+    use super::*;
+    use tnet_core::START_BITS;
+    use tnet_core::committee::select_committee;
+    use tnet_core::keys;
+    use tnet_core::state_v03::eligible_table_at_lock_from;
+    use tnet_core::v03::{LOCK_AGE_MIN, SealVoteV03, addr_bytes_of_pk, decode_block_v03, encode_block_v03, seal_vote_sign};
+
+    /// The synthetic draw pin for these tests (same-window triple through
+    /// the thread-local seam). At/after the shipped verify-committee pin
+    /// (750) so the seal-vote SEGMENT gate and the STRICT quorum gate are
+    /// live — the exact regime the h2150 stall died in — while the DRAW
+    /// window itself (roster, lock-age, admission) comes from the injected
+    /// schedule, not from any shipped constant. The fixture's lock
+    /// establishments sit at height 0, so the lock-age gate has full
+    /// seniority at the pin.
+    const P: u64 = 760;
+    /// 18 locked legs: eligible 18 -> N = committee_size_for(18) = 5 ->
+    /// Q(5) = quorum_for(5) = 4 — the production committee shape the
+    /// h2150 stall died on.
+    const LEGS: usize = 18;
+    /// Atoms per leg — orders above the MIN_LOCK ladder cap
+    /// (VERIFIER_MIN_LOCK_BASE << 5 = 512G), so no wholesale fallback
+    /// (8.2#1) ever governs these blocks.
+    const LEG_LOCK: u64 = 1_000_000_000_000_000_000;
+
+    struct Leg {
+        sk: Vec<u8>,
+        pk: Vec<u8>,
+        addr: [u8; 33],
+    }
+
+    fn legs() -> Vec<Leg> {
+        (0x81u8..0x81u8 + LEGS as u8)
+            .map(|t| {
+                let (sk, pk) = keys::keypair_from_seed(&[t; 32]);
+                let addr = addr_bytes_of_pk(&pk);
+                Leg { sk, pk, addr }
+            })
+            .collect()
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tmpl_gate_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn ctx_for(chain: Chain, dir: &Path) -> GossipCtx {
+        GossipCtx {
+            chain: Arc::new(Mutex::new(chain)),
+            data: dir.to_path_buf(),
+            mode: Mode::Ordering,
+            miner_rpc: "127.0.0.1:1".to_string(),
+            verify_pool: vec![],
+            verify_allow_hosts: vec![],
+            verify_map: Default::default(),
+            verify_committee: 2,
+            verify_registry: Arc::new(Mutex::new(verify_registry::VerifyRegistry::load(dir))),
+            wal: Arc::new(MempoolWal::new(dir.join("wal.jsonl"))),
+            uplink: Arc::new(Mutex::new(None)),
+            fans: Arc::new(Mutex::new(Vec::new())),
+            tls_server: None,
+            tls_client: None,
+            gossip_addr: None,
+            scores: Arc::new(Mutex::new(peer_score::PeerScore::new())),
+            metrics: Arc::new(Mutex::new(metrics::NodeMetrics::new())),
+            uplink_peer: Arc::new(Mutex::new(None)),
+            gossip_conns: Arc::new(AtomicUsize::new(0)),
+            gossip_conns_per_addr: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// A chain of P-1 empty replay rows plus the draw-armed state: every
+    /// leg locked at LEG_LOCK (eligible at any floor the ladder can
+    /// produce) with its lock established at height 0 (age P >=
+    /// LOCK_AGE_MIN at the pin, so the lock-age admission gate passes),
+    /// and the whole leg set armed duty-active (one duty_log entry at
+    /// P-1 whose served face carries every leg) so the draw plan's
+    /// active-pool filter keeps the pool at the full eligible table and
+    /// the pin holds the N=5/Q=4 arithmetic the h2150 stall died on.
+    /// Rows from the shipped verify pin (750) on carry exactly the legacy
+    /// quorum — two well-formed filler votes — because the shipped strict
+    /// gate is LIVE there and the injected draw window only OPENS at P:
+    /// those rows run the legacy counting face, byte-identical to what the
+    /// real chain carried between the verify pin and the draw pin. All
+    /// rows are pre-pin, so the replay itself writes no duty_log entry and
+    /// the armed one is the only one.
+    fn draw_chain() -> (Chain, Vec<Leg>) {
+        assert!(
+            P >= LOCK_AGE_MIN + 6,
+            "the fixture's lock establishments are senior at the pin"
+        );
+        let gate = tnet_core::v03::VERIFY_COMMITTEE_ACTIVATION_HEIGHT
+            .expect("the shipped verify pin ships Some");
+        assert!(P > gate, "the draw window opens after the shipped gate");
+        let the_legs = legs();
+        let fillers = [&the_legs[0], &the_legs[1]];
+        let anchor = genesis_anchor().expect("anchor");
+        let mut c = fresh_replay_chain();
+        let mut hashes = vec![anchor];
+        for h in 1..P {
+            let base = expected_base_fee(
+                h,
+                c.rows.last().map(|r| r.header.base_fee).unwrap_or(0),
+                c.rows.last().map(|r| r.body_weight).unwrap_or(0),
+            );
+            let mut body = empty_body();
+            if h >= gate {
+                body.seal_votes = fillers.iter().map(|l| drawn_vote(l, h)).collect();
+            }
+            let params = AssembleParams {
+                height: h,
+                prev: hashes[(h - 1) as usize],
+                ts: 1_700_000_000 + h,
+                bits: START_BITS as u8,
+                miner: [1u8; 33],
+                state_root: None,
+                base_fee: base,
+                fee_burned: 0,
+            };
+            let mut blk = assemble_block(&params, &body).expect("assemble replay block");
+            blk.header.unit.seed =
+                pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
+            let hash = block_hash_v03(&blk).expect("hash");
+            let face = encode_block_v03(&blk).expect("face");
+            replay_row(&mut c, blk, hash, false, 0, &face).expect("replay");
+            hashes.push(hash);
+        }
+        for l in &the_legs {
+            c.state.locked.insert(l.addr, LEG_LOCK);
+            c.state.locked_since.insert(l.addr, 0);
+        }
+        // Arm the draw plan's activity signal for the WHOLE leg set (the
+        // doc-61 active-pool filter admits drawn seats only from the
+        // locked ∩ duty-active(W) pool; the served face is the fixture's
+        // cheapest honest activity, mirroring the core fixture's
+        // arm_activity shape): the pool stays the whole eligible table,
+        // so every pin keeps its original N/Q arithmetic under the
+        // filtered contract.
+        c.state.duty_log.insert(
+            P - 1,
+            tnet_core::state_v03::DutyBlock {
+                drawn: std::collections::BTreeSet::new(),
+                vouched: std::collections::BTreeSet::new(),
+                served: the_legs.iter().map(|l| l.addr).collect(),
+            },
+        );
+        (c, the_legs)
+    }
+
+    /// The drawn roster at h=P over the armed state, derived through the
+    /// SAME faces the draw plan runs inside the transition (parent floor =
+    /// the state-carried carry default, the eligible table at h-1 under
+    /// the same status predicate, N = committee_size_for, threshold = the
+    /// floor) — so votes minted from it are drawn votes by construction.
+    /// The transition's draw additionally filters the candidate table
+    /// down to the duty-active pool; the fixture arms the WHOLE leg set
+    /// duty-active, so that pool IS the full eligible table and this
+    /// unfiltered derivation matches the filtered plan draw for draw.
+    fn drawn_roster(c: &Chain, prev: [u8; 32]) -> std::collections::BTreeSet<[u8; 33]> {
+        let floor = c.state.min_lock_carry.value;
+        let candidates = eligible_table_at_lock_from(&c.state, floor, P - 1, Some(P));
+        let n = tnet_core::v03::committee_size_for(candidates.len());
+        select_committee(&candidates, &prev, P, n, floor as u64)
+            .expect("the draw resolves")
+            .into_iter()
+            .collect()
+    }
+
+    /// A ver-valid miner identity (0x01 ver byte — the wire face demands
+    /// it on decode, and the fixture mirrors a real miner everywhere).
+    fn ver_miner(tag: u8) -> [u8; 33] {
+        let mut m = [0u8; 33];
+        m[0] = 0x01;
+        m[1] = tag;
+        m
+    }
+
+    /// Schedule-correct params for h=P over the armed chain.
+    fn params_at(c: &Chain) -> AssembleParams {
+        let base = expected_base_fee(
+            P,
+            c.rows.last().map(|r| r.header.base_fee).unwrap_or(0),
+            c.rows.last().map(|r| r.body_weight).unwrap_or(0),
+        );
+        let bits = bits_for_height_v03(P, |hh| {
+            row_at(c, hh).map(|r| r.header.ts).unwrap_or(0)
+        }) as u8;
+        AssembleParams {
+            height: P,
+            prev: c.tip_hash(),
+            ts: 1_700_000_000 + P,
+            bits,
+            miner: ver_miner(0x09),
+            state_root: None,
+            base_fee: base,
+            fee_burned: 0,
+        }
+    }
+
+    fn empty_body() -> BodyV03 {
+        BodyV03 { service_vouches: vec![],
+            txs: vec![],
+            seals: vec![],
+            vouches: vec![],
+            seal_votes: vec![],
+        }
+    }
+
+    /// One honest ok=true drawn vote cast by `l` for height `h`.
+    fn drawn_vote(l: &Leg, h: u64) -> SealVoteV03 {
+        seal_vote_sign(
+            &l.sk,
+            &l.pk,
+            [l.addr[1]; 32],
+            l.addr[1] as u64,
+            h,
+            ver_miner(0x40),
+            true,
+            [1, 2, 3, 4],
+            [l.addr[1]; 32],
+            [l.addr[1]; 32],
+            [l.addr[1]; 32],
+            vec![],
+            3_000,
+        )
+        .expect("the drawn vote signs")
+    }
+
+    /// (a) THE h2150 stall regression, end to end through the template
+    /// face: draw plan active, ZERO real votes available anywhere —
+    /// build_template now returns a template. Before the deferred-gate fix
+    /// every request died here: the template_seal_check probe ran the
+    /// preview-vote draft into the drawn-only admission filter, the filter
+    /// zeroed the throwaway keys, and the node answered
+    /// {"err": "seal-vote quorum not met: 0 distinct valid drawn votes, 4
+    /// required of the N=5 drawn committee at/after the draw pin"} — the
+    /// miner had no work, the walk never started, the chain sat at 0/4
+    /// votes. The projection must also stay pure: the chain state is a
+    /// clone, no attendance residue, tip unmoved.
+    #[test]
+    fn template_exists_at_the_draw_pin_with_zero_real_votes() {
+        arm_test_transition_pins(Some((Some(P), Some(P), Some(P))));
+        let (c, _legs) = draw_chain();
+        let dir = temp_dir("green");
+        let ctx = ctx_for(c, &dir);
+        let resp = build_template(&ctx, template_placeholder_miner(), vec![]);
+        assert!(
+            resp.get("err").is_none(),
+            "the h2150 stall regression: the old face refused every draft at the draw \
+             pin with \"template: seal rejected at h=2150: seal-vote quorum not met: 0 \
+             distinct valid drawn votes, 4 required of the N=5 drawn committee at/after \
+             the draw pin\" — got: {resp}"
+        );
+        let t = &resp["template"];
+        assert_eq!(t["height"].as_u64(), Some(P));
+        assert_eq!(t["seals_echo"].as_array().map(|a| a.len()), Some(0));
+        let c = lock_ok(&ctx.chain);
+        assert!(
+            c.state.miss_log.is_empty(),
+            "the projection ran on a clone — the chain owes no attendance residue"
+        );
+        assert_eq!(c.tip_height(), P - 1, "tip unmoved by the template face");
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (b) The strict path is byte-identical: a vote-free body submitted
+    /// at the same height refuses through the shipped acceptance entry
+    /// with the exact quorum error the h2150 journal carried.
+    #[test]
+    fn vote_free_body_at_the_draw_pin_still_refuses_strict_byte_identical() {
+        arm_test_transition_pins(Some((Some(P), Some(P), Some(P))));
+        let (c, _legs) = draw_chain();
+        let mut blk = assemble_block(&params_at(&c), &empty_body()).expect("assemble");
+        blk.header.unit.seed =
+            pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
+        let mut proj = c.state.clone();
+        let e = state_transition(&mut proj, &blk, &[], &[], &[]).unwrap_err();
+        assert_eq!(
+            e,
+            "seal-vote quorum not met: 0 distinct valid drawn votes, 4 required of the N=5 drawn committee at/after the draw pin",
+            "the strict refusal is byte-identical to the shipped face"
+        );
+        assert!(proj.miss_log.is_empty(), "the refusal leaves zero residue");
+    }
+
+    /// (c) The strict happy path is not degraded: a block carrying
+    /// quorum_for(N)=4 valid drawn votes accepts end to end through the
+    /// SAME acceptance entry, and the attendance face records exactly the
+    /// one absent drawn member's miss.
+    #[test]
+    fn quorum_passing_block_accepts_strict_at_the_draw_pin() {
+        arm_test_transition_pins(Some((Some(P), Some(P), Some(P))));
+        let (c, the_legs) = draw_chain();
+        let prev = c.tip_hash();
+        let roster = drawn_roster(&c, prev);
+        assert_eq!(roster.len(), 5, "the production committee shape N=5");
+        let mut signers: Vec<&Leg> = the_legs
+            .iter()
+            .filter(|l| roster.contains(&l.addr))
+            .collect();
+        assert!(signers.len() >= 4, "the roster is minted from the legs");
+        signers.truncate(4);
+        let votes: Vec<SealVoteV03> = signers.iter().map(|l| drawn_vote(l, P)).collect();
+        let mut body = empty_body();
+        body.seal_votes = votes;
+        let mut blk = assemble_block(&params_at(&c), &body).expect("assemble");
+        blk.header.unit.seed =
+            pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
+        let mut proj = c.state.clone();
+        state_transition(&mut proj, &blk, &[], &[], &[])
+            .expect("the strict happy path accepts Q(5)=4 drawn votes");
+        assert_eq!(
+            proj.miss_log.len(),
+            1,
+            "exactly the absent drawn member missed one duty"
+        );
+        assert_eq!(
+            proj.pending_verifier_pay.len(),
+            4,
+            "the four attendees recorded their work (the weighted payout face)"
+        );
+    }
+
+    /// (d) The wire selects no gate: the SAME vote-free wire face runs the
+    /// strict entry to the byte-identical refusal and the template entry
+    /// through — the verdict is a function of the entry the caller chose,
+    /// never of any input the wire carries. Compile-time complement:
+    /// SealGateMode's payload field is private to tnet-core::state_v03, so
+    /// no decoded value can BE a mode (an external construction attempt is
+    /// a compile error), and SealGateMode::DEFERRED is named only by this
+    /// crate's template projection entry — no verb dispatch arm references
+    /// it.
+    #[test]
+    fn the_wire_face_selects_no_seal_gate() {
+        arm_test_transition_pins(Some((Some(P), Some(P), Some(P))));
+        let (c, _legs) = draw_chain();
+        let mut blk = assemble_block(&params_at(&c), &empty_body()).expect("assemble");
+        blk.header.unit.seed =
+            pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
+        let wire = encode_block_v03(&blk).expect("wire face");
+        let decoded = decode_block_v03(&wire).expect("decode");
+        let mut proj = c.state.clone();
+        let e = state_transition(&mut proj, &decoded, &[], &[], &[]).unwrap_err();
+        assert_eq!(
+            e,
+            "seal-vote quorum not met: 0 distinct valid drawn votes, 4 required of the N=5 drawn committee at/after the draw pin",
+            "the strict verdict off the decoded wire face"
+        );
+        let mut proj2 = c.state.clone();
+        state_transition_template(&mut proj2, &decoded, &[], &[], &[])
+            .expect("the deferred face projects the same wire face");
     }
 }

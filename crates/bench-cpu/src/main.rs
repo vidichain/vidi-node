@@ -41,7 +41,7 @@ mod first_spend;
 use first_spend::verify_block_tx_signatures;
 
 use tnet_core::keys;
-use tnet_core::state_v03::{state_root_v03, StateV03};
+use tnet_core::state_v03::{state_root_v03, state_root_v03_at, StateV03};
 use tnet_core::validate::{check_target_v2, pow_digest_of};
 use tnet_core::v03::{
     addr_bytes_of_pk, assemble_block, bits_for_height_v03, block_hash_v03, decode_block_v03,
@@ -228,7 +228,7 @@ fn build_bv_fixture() -> BvFixture {
             vouches: vec![],
         };
         let sroot = if h % STATE_ROOT_EVERY == 0 {
-            Some(state_root_v03(&st))
+            Some(state_root_v03_at(&st, h))
         } else {
             None
         };
@@ -330,7 +330,7 @@ fn build_bv_fixture() -> BvFixture {
     let mut proj = st.clone();
     proj.advance_block_v03(150, miner, &txs, 0, &[release])
         .expect("fixture block-150 advance");
-    let sroot = state_root_v03(&proj);
+    let sroot = state_root_v03_at(&proj, 150);
 
     let body = BodyV03 { service_vouches: vec![],
         seal_votes: vec![],
@@ -502,7 +502,7 @@ fn bv_verify(fx: &BvFixture) -> Result<[u8; 32], String> {
         &releases,
     )?;
     if let Some(claimed) = b.header.state_root {
-        if state_root_v03(&proj) != claimed {
+        if state_root_v03_at(&proj, b.header.height) != claimed {
             return Err("state_root mismatch".into());
         }
     }
@@ -550,7 +550,7 @@ fn build_sync_fixture(n: u64) -> SyncFixture {
             .collect();
         st.advance_block_v03(h, miner, &txs, 0, &[]).expect("fixture advance");
         let sroot = if h % STATE_ROOT_EVERY == 0 {
-            Some(state_root_v03(&st))
+            Some(state_root_v03_at(&st, h))
         } else {
             None
         };
@@ -601,7 +601,7 @@ fn sync_replay(fx: &SyncFixture, root_every_block: bool) -> u64 {
         )
         .unwrap_or_else(|e| panic!("replay advance h={}: {e}", b.header.height));
         if let Some(claimed) = b.header.state_root {
-            let actual = state_root_v03(&st);
+            let actual = state_root_v03_at(&st, b.header.height);
             assert_eq!(
                 actual, claimed,
                 "checkpoint state_root mismatch at h={}",
@@ -609,7 +609,7 @@ fn sync_replay(fx: &SyncFixture, root_every_block: bool) -> u64 {
             );
             checkpoints += 1;
         } else if root_every_block {
-            black_box(state_root_v03(&st));
+            black_box(state_root_v03_at(&st, b.header.height));
         }
     }
     checkpoints

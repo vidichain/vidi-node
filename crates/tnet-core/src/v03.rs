@@ -672,7 +672,7 @@ pub fn verify_committee_active_from(activation: Option<u64>, height: u64) -> boo
 /// convention as [`VERIFY_COMMITTEE_ACTIVATION_HEIGHT`]); the exact
 /// height may still move before rollout — a constant-value change only.
 /// Changing the constant after launch is a hard fork.
-pub const VERIFY_DRAW_HEIGHT: Option<u64> = None;
+pub const VERIFY_DRAW_HEIGHT: Option<u64> = Some(2400);
 /// Height-gated draw activation: `false` at every height while
 /// [`VERIFY_DRAW_HEIGHT`] is `None`; from `Some(a)` on, `height >= a`.
 pub fn verify_draw_active_at(height: u64) -> bool {
@@ -811,7 +811,7 @@ pub const MAX_SEAL_CHALLENGE_WITNESSES: usize = 8;
 /// face. `None` ships tonight (code-first; the owner pins the height at
 /// the phase-1 rebuild window). Changing the constant after launch is a
 /// hard fork.
-pub const VERIFIER_MIN_LOCK_HEIGHT: Option<u64> = None;
+pub const VERIFIER_MIN_LOCK_HEIGHT: Option<u64> = Some(2400);
 /// Height-gated dynamic-ladder activation: `false` at every height while
 /// [`VERIFIER_MIN_LOCK_HEIGHT`] is `None`; from `Some(a)` on, `height >= a`.
 pub fn min_lock_ladder_active_at(height: u64) -> bool {
@@ -837,7 +837,7 @@ pub fn min_lock_ladder_active_from(activation: Option<u64>, height: u64) -> bool
 /// `None` ships tonight (code-first; the owner pins the height at the
 /// phase-3 rebuild window). Changing the constant after launch is a hard
 /// fork.
-pub const VERIFY_DISPUTE_HEIGHT: Option<u64> = None;
+pub const VERIFY_DISPUTE_HEIGHT: Option<u64> = Some(2400);
 /// Height-gated dispute-face activation: `false` at every height while
 /// [`VERIFY_DISPUTE_HEIGHT`] is `None`; from `Some(a)` on, `height >= a`.
 pub fn verify_dispute_active_at(height: u64) -> bool {
@@ -5887,8 +5887,13 @@ pub fn genesis_header() -> HeaderV03 {
         miner: zero_miner,
         tx_count: 0,
         tx_root: [0u8; 32],
-        state_root: Some(crate::state_v03::state_root_v03(
+        // the genesis root is pin-invariant by the migration-gate ruling:
+        // height 0 precedes any pin, so the height-aware face must see 0
+        // (the heightless tip-posture face would move the anchor once the
+        // draw pin arms — replay would break at record 1)
+        state_root: Some(crate::state_v03::state_root_v03_at(
             &crate::state_v03::StateV03::default(),
+            0,
         )),
         seals_count: 0,
         seals_root: [0u8; 32],
@@ -10762,17 +10767,16 @@ mod seal_vote_wire_tests {
 
     #[test]
     fn seal_segment_cap_and_budget_step_with_the_draw_pin() {
-        // shipped faces: cap 8 inside the shipped 64 KiB at EVERY height
-        // while the draw pin is dormant (byte-identical doctrine)
-        assert_eq!(VERIFY_DRAW_HEIGHT, None);
+        // shipped faces: the draw pin is armed at h2400
+        assert_eq!(VERIFY_DRAW_HEIGHT, Some(2400));
         assert_eq!(max_seal_votes_from(None, 0), MAX_SEAL_VOTES);
         assert_eq!(max_seal_votes_from(None, u64::MAX), MAX_SEAL_VOTES);
         assert_eq!(
             seal_segment_budget_from(None, u64::MAX),
             SEAL_SEGMENT_BUDGET_BYTES
         );
-        assert_eq!(max_seal_votes_at(u64::MAX), MAX_SEAL_VOTES);
-        assert_eq!(seal_segment_budget_at(u64::MAX), SEAL_SEGMENT_BUDGET_BYTES);
+        assert_eq!(max_seal_votes_at(u64::MAX), MAX_SEAL_VOTES_DRAW);
+        assert_eq!(seal_segment_budget_at(u64::MAX), SEAL_SEGMENT_BUDGET_BYTES_DRAW);
         // Some(a) semantics mirror verify_committee_active_from: inclusive
         // boundary, the old face strictly below
         assert_eq!(max_seal_votes_from(Some(800), 799), MAX_SEAL_VOTES);
@@ -11364,35 +11368,51 @@ mod min_lock_ladder_tests {
         assert_eq!(carry.value, 32_000_000_000);
     }
 
-    /// Dormant carry: while the shipped pin is `None` every step resets
-    /// the carry to the static legacy face — no dynamic residue survives a
-    /// regime switch (wholesale per block).
+    /// The shipped carry face: below the ladder pin every step resets the
+    /// carry to the static legacy face — no dynamic residue below the pin
+    /// (wholesale per block) — and the pin block itself starts the ratchet.
     #[test]
-    fn dormant_carry_holds_the_static_legacy_floor() {
+    fn carry_below_the_ladder_pin_holds_the_static_floor() {
         let st = parent(VERIFIER_MIN_LOCK, 60, 0);
+        let pin = VERIFIER_MIN_LOCK_HEIGHT.unwrap();
         let mut carry = MinLockCarry { value: 123 };
         carry.step(&st, 0);
         assert_eq!(carry.value, VERIFIER_MIN_LOCK as u128);
-        carry.step(&st, u64::MAX);
+        carry.step(&st, pin - 1);
         assert_eq!(carry.value, VERIFIER_MIN_LOCK as u128);
+        // the pin block: 60 eligible at the static floor -> shift 1 -> 32G
+        carry.step(&st, pin);
+        assert_eq!(carry.value, 32_000_000_000);
     }
 
-    /// Pre-pin heights return the static 10G face no matter how fat the
-    /// parent table is; the shipped `None` pin agrees at every height.
+    /// Below the shipped ladder pin heights return the static 10G face no
+    /// matter how fat the parent table is; from the pin on the shipped
+    /// walk rides the ladder (500 eligible at the floor -> shift 5 ->
+    /// 512G, ratchet-held to the tip).
     #[test]
-    fn pre_pin_heights_return_the_static_legacy_floor() {
+    fn min_lock_at_straddles_the_ladder_pin() {
         let st = parent(VERIFIER_MIN_LOCK, 500, 0);
+        let pin = VERIFIER_MIN_LOCK_HEIGHT.unwrap();
         assert_eq!(min_lock_at(&st, 0), VERIFIER_MIN_LOCK as u128);
-        assert_eq!(min_lock_at(&st, 999_999), VERIFIER_MIN_LOCK as u128);
+        assert_eq!(
+            min_lock_at(&st, pin - 1),
+            VERIFIER_MIN_LOCK as u128,
+            "one below the shipped pin is still pre-pin"
+        );
         assert_eq!(
             min_lock_at_from(Some(1_000), &st, 999),
             VERIFIER_MIN_LOCK as u128,
-            "one below the pin is still pre-pin"
+            "one below the injected pin is still pre-pin"
         );
         assert_eq!(
             min_lock_at_from(Some(1_000), &st, 0),
             VERIFIER_MIN_LOCK as u128
         );
+        // at/after the shipped pin: the first pin block reads the parent
+        // table at the previous floor (500 eligible -> shift 5, capped)
+        // and the only-up ratchet holds 512G against the emptied set
+        assert_eq!(min_lock_at(&st, pin), 512_000_000_000);
+        assert_eq!(min_lock_at(&st, 999_999), 512_000_000_000);
     }
 
     /// The pin-boundary block judges the PARENT table at the PREVIOUS
@@ -11417,12 +11437,13 @@ mod min_lock_ladder_tests {
         );
     }
 
-    /// Below the dispute pin the eligible set is the pure locked-threshold
-    /// count: status leaves filled with suspensions/blacklist entries do
-    /// not exist semantically yet and exclude nobody (both via the
-    /// parameterized core and the shipped-`None` wrapper).
+    /// Below the dispute pin (the explicit `None` face) the eligible set
+    /// is the pure locked-threshold count: status leaves filled with
+    /// suspensions/blacklist entries do not exist semantically yet and
+    /// exclude nobody; the shipped dispute pin is ARMED, so its wrapper at
+    /// the tip posture applies them wholesale.
     #[test]
-    fn eligible_set_is_pure_threshold_below_the_dispute_pin() {
+    fn eligible_set_pure_threshold_below_the_pin_status_leaves_at_it() {
         let mut st = StateV03::default();
         st.locked.insert(addr(0, 1), 20_000_000_000);
         st.locked.insert(addr(1, 1), 10_000_000_000);
@@ -11434,7 +11455,9 @@ mod min_lock_ladder_tests {
             2,
             "the two 10G+ addresses count; the 9999999999-atom address does not"
         );
-        assert_eq!(eligible_count_at_lock(&st, 10_000_000_000, u64::MAX), 2);
+        // the shipped dispute pin is armed: at the tip posture the
+        // suspension (until > h) and the blacklist entry exclude wholesale
+        assert_eq!(eligible_count_at_lock(&st, 10_000_000_000, u64::MAX), 1);
         // Threshold faces: >= is inclusive at the boundary, and a u128
         // threshold above the u64 value range excludes everyone.
         assert_eq!(eligible_count_at_lock(&st, 9_999_999_999, 0), 3);
@@ -11515,8 +11538,9 @@ mod min_lock_ladder_tests {
         assert_eq!(stake_gate_roster_eligible_from(None, None, &st, 5_000), 9);
         assert_eq!(
             stake_gate_roster_eligible_at(&st, 5_000),
-            9,
-            "shipped None pins: the legacy face at every height"
+            7,
+            "shipped pins armed: the carried floor 10G (this unit state never \
+             stepped the carry) counts the seven 10G+ rows; the 1G dust drops"
         );
         assert_eq!(
             stake_gate_roster_eligible_from(Some(PIN), None, &st, PIN - 1),
@@ -11561,11 +11585,13 @@ mod min_lock_ladder_tests {
         assert_eq!(
             stake_gate_roster_floor_from(None, None, &st, 5_000).unwrap(),
             STAKE_GATE_MIN_STAKE,
-            "shipped None pin: the legacy 1G floor"
+            "explicit None ladder: the legacy 1G floor"
         );
         assert_eq!(
             stake_gate_roster_floor_at(&st, 5_000).unwrap(),
-            STAKE_GATE_MIN_STAKE
+            10_000_000_000,
+            "shipped pins armed: the carried floor 10G stands — ten rows clear \
+             it (>= 3), so no fallback and the pool floor is the carry"
         );
         assert_eq!(
             stake_gate_roster_floor_from(Some(PIN), None, &st, PIN - 1).unwrap(),
@@ -11791,13 +11817,11 @@ mod lock_age_gate_tests {
             assert!(seal_vote_admissible_at_from(None, None, None,&st, v, h));
             assert!(seal_vote_admissible_at_from(Some(PIN + 1), None, None,&st, v, h));
         }
-        // the shipped wrapper is the dormant face tonight (regression):
-        // the production quorum counter must be byte-identical to the
-        // structural counter until the owner pins the draw height
-        assert_eq!(
-            distinct_admissible_seal_vote_keys(&st, &votes, h),
-            distinct_valid_seal_vote_keys(&votes, h)
-        );
+        // the shipped draw pin is armed and h = 10_000 sits at/after it:
+        // the gate rejects young (no locked_since entry), fresh (age 0)
+        // and ripe (age 63 < 64) — the extension is visible exactly
+        // at/after the shipped pin, wholesale
+        assert_eq!(distinct_admissible_seal_vote_keys(&st, &votes, h), 0);
     }
 
     /// The gate extends — never replaces — the structural face: a vote
@@ -12859,14 +12883,14 @@ mod verifier_mirror_capability_tests {
         a
     }
 
-    /// The shipped dials (doc 61): every pin dormant tonight, the ladder
-    /// constants, the seat ceiling, the graded bps faces and the lock-age
-    /// floor pinned at their exact values.
+    /// The shipped dials (doc 61): the three pins armed at h2400, the
+    /// ladder constants, the seat ceiling, the graded bps faces and the
+    /// lock-age floor pinned at their exact values.
     #[test]
-    fn shipped_pins_are_dormant_and_dials_match_doc61() {
-        assert_eq!(VERIFIER_MIN_LOCK_HEIGHT, None);
-        assert_eq!(VERIFY_DRAW_HEIGHT, None);
-        assert_eq!(VERIFY_DISPUTE_HEIGHT, None);
+    fn armed_pins_match_doc61() {
+        assert_eq!(VERIFIER_MIN_LOCK_HEIGHT, Some(2400));
+        assert_eq!(VERIFY_DRAW_HEIGHT, Some(2400));
+        assert_eq!(VERIFY_DISPUTE_HEIGHT, Some(2400));
         assert_eq!(VERIFIER_MIN_LOCK_BASE, 16_000_000_000u128);
         assert_eq!(MIN_LOCK_STEP, 50);
         assert_eq!(MIN_LOCK_STEP_MAX, 5);

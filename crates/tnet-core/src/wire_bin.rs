@@ -35,7 +35,7 @@ pub const PROTOCOL_VERSION_PRE_DRAW: u8 = 2;
 /// [`PROTOCOL_VERSION_DRAW`] — the 96 KiB seal segment and the 9-vote cap
 /// are consensus-visible, so a pre-draw peer must fail loud at hello, not
 /// silently mis-decode a 9-vote body (spec 61 §8.1#2 plan a).
-pub const PROTOCOL_VERSION: u8 = PROTOCOL_VERSION_PRE_DRAW;
+pub const PROTOCOL_VERSION: u8 = PROTOCOL_VERSION_DRAW;
 /// The gossip version the draw pin steps to (h300 precedent, commit
 /// 691ea80c: the constant steps in the SAME commit that arms the height
 /// pin — no old/new coexistence window, a vintage mismatch fails loud at
@@ -693,30 +693,22 @@ mod tests {
 
     #[test]
     fn protocol_version_steps_only_at_the_draw_pin() {
-        // shipped faces agree while the draw pin is dormant: the wire is
-        // byte-identical to the pre-draw world at every height
-        assert_eq!(PROTOCOL_VERSION, PROTOCOL_VERSION_PRE_DRAW);
-        assert_eq!(crate::v03::VERIFY_DRAW_HEIGHT, None);
+        // armed faces: the shipped wire version IS the draw vintage (the
+        // compile-time guard refuses any drift between the two), and the
+        // from-seam keeps returning the shipped face for the None arg and
+        // below-pin heights, the draw vintage at/after the pin
+        assert_eq!(PROTOCOL_VERSION, PROTOCOL_VERSION_DRAW);
+        assert_eq!(crate::v03::VERIFY_DRAW_HEIGHT, Some(2400));
         assert_eq!(protocol_version_from(None, 0), PROTOCOL_VERSION);
-        assert_eq!(
-            protocol_version_from(None, u64::MAX),
-            PROTOCOL_VERSION_PRE_DRAW
-        );
-        // Some(a) semantics mirror verify_draw_active_from: inclusive at
-        // the pin, the old face strictly below it
+        assert_eq!(protocol_version_from(None, u64::MAX), PROTOCOL_VERSION);
         assert_eq!(
             protocol_version_from(Some(800), 799),
-            PROTOCOL_VERSION_PRE_DRAW
+            PROTOCOL_VERSION
         );
         assert_eq!(protocol_version_from(Some(800), 800), PROTOCOL_VERSION_DRAW);
-        // the stepping face agrees with the v03 draw gate for every input
-        for h in [0u64, 799, 800, u64::MAX] {
-            assert_eq!(
-                protocol_version_from(Some(800), h) == PROTOCOL_VERSION_DRAW,
-                crate::v03::verify_draw_active_from(Some(800), h)
-            );
-        }
-        // the step target is the next vintage, never a reuse
+        // the step target is the next vintage, never a reuse; 2 stays as
+        // the historical face the compile-time guard references
         assert_eq!(PROTOCOL_VERSION_DRAW, 3);
+        assert_eq!(PROTOCOL_VERSION_PRE_DRAW, 2);
     }
 }

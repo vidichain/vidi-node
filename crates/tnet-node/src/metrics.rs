@@ -344,6 +344,13 @@ pub struct NodeMetrics {
     /// Slate legs dropped for producing no verdict inside the promote
     /// window (TN_VERIFY_PROMOTE_SECS).
     verify_promote_timeouts_total: u64,
+    /// Drawn-regime seats that could NOT be polled (forensics fix ①'s
+    /// loud-failure face): a drawn address with no registered endpoint, or
+    /// a registered pk that derives to a foreign address. The walk shrinks
+    /// to the resolved seats and stalls honestly short of the quorum — a
+    /// non-zero reading means the registry and the chain's drawn roster
+    /// have drifted apart.
+    drawn_seat_unresolved_total: u64,
     /// sha256(sig)[:16] of the most recent received receipt, for
     /// the status face. None until the first receipt.
     verify_receipt_last_digest: Option<String>,
@@ -385,6 +392,7 @@ impl NodeMetrics {
             verify_registry_size: 0,
             verify_promotions_total: 0,
             verify_promote_timeouts_total: 0,
+            drawn_seat_unresolved_total: 0,
             verify_receipt_last_digest: None,
             verify: VerifyHistogram::new(),
             peer_count: 0,
@@ -509,6 +517,16 @@ impl NodeMetrics {
 
     pub fn verify_promote_timeouts_total(&self) -> u64 {
         self.verify_promote_timeouts_total
+    }
+
+    /// One drawn seat that could not be resolved to a pollable endpoint
+    /// (no registration, or a registered pk deriving to a foreign address).
+    pub fn drawn_seat_unresolved(&mut self) {
+        bump(&mut self.drawn_seat_unresolved_total);
+    }
+
+    pub fn drawn_seat_unresolved_total(&self) -> u64 {
+        self.drawn_seat_unresolved_total
     }
 
     // -- counters: reads ----------------------------------------------------
@@ -700,6 +718,9 @@ impl NodeMetrics {
                 "registry_size": self.verify_registry_size,
                 "promotions_total": self.verify_promotions_total,
                 "promote_timeouts_total": self.verify_promote_timeouts_total,
+                // Drawn-regime seats with no pollable endpoint binding
+                // (additive, always present — zero is the healthy baseline).
+                "drawn_seat_unresolved_total": self.drawn_seat_unresolved_total,
             },
             // Recompute-receipt coverage. Additive, always present
             // (zero/None rendered, never omitted). Pure observation.
@@ -727,6 +748,7 @@ impl NodeMetrics {
         self.verify_receipt_received_total = u64::MAX;
         self.verify_receipt_missing_total = u64::MAX;
         self.verify_liveness_degraded_total = u64::MAX;
+        self.drawn_seat_unresolved_total = u64::MAX;
         self.verify_receipt_last_digest = Some("ff".repeat(32));
         self.verify = VerifyHistogram {
             counts: [u64::MAX; VERIFY_BUCKETS],

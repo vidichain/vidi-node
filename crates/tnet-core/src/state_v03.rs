@@ -1336,7 +1336,10 @@ pub struct VerifierDraw {
     /// votes count. `None` = a legacy block: every carried vote keeps the
     /// pre-draw face (first-come admission, quorum 2, 8-cap).
     pub drawn: Option<std::collections::BTreeSet<[u8; 33]>>,
-    /// N(h) — committee_size_for(eligible); 0 on a legacy block.
+    /// N(h) — min(committee_size_for(eligible), |active_pool|): the
+    /// committee formula capped by the duty-active pool (doc-61 redo
+    /// ruling, pool-shrink math); 0 on a legacy block. A pool of one or
+    /// zero makes Q > seats unreachable — the ruling's honest halt.
     pub size: usize,
     /// Q(h) — the required distinct valid seal-vote keys: quorum_for(N)
     /// in the draw regime, the legacy [`crate::v03::VERIFY_SEAL_QUORUM`]
@@ -1355,6 +1358,46 @@ pub struct VerifierDraw {
     /// only reports the verdict; every reverted face consumes the
     /// canonical face itself.
     pub fallback: bool,
+}
+
+/// Seal-quorum gate mode for the internal transition entry (doc 61 fix ③,
+/// the template/preview decoupling — the 2026-12-20 h2150 template stall:
+/// every draft at/after the draw pin died in the quorum gate before the
+/// miner ever saw work).
+///
+/// [`SealGateMode::STRICT`] is the shipped admission face: the seal-vote
+/// quorum gate runs on the block's admitted slice exactly as always —
+/// byte-identical verdicts at every height, draw regime armed or not.
+///
+/// [`SealGateMode::DEFERRED`] is the TEMPLATE-PROJECTION-only face: the
+/// draft body carries no seal votes (under the draw regime a locally
+/// minted preview vote is filtered to zero by the drawn-only admission
+/// face, and minting quorum-substitute votes for a real committee is
+/// fabrication, not projection), so the quorum gate is skipped for the
+/// projection alone. Every other transition face — tx validity, ledger
+/// math, emission, the lock gates, the drawn-roster settlement faces —
+/// runs identically in both modes, and the REAL block still passes the
+/// STRICT gate in acceptance before it can exist on chain.
+///
+/// REACHABILITY GUARD (compile-time): the payload field is private to this
+/// module, so no code outside `tnet_core::state_v03` can construct a mode
+/// — the only values in existence are the two associated constants. No
+/// wire, RPC, or decoded type produces or carries a `SealGateMode` (no
+/// `Deserialize`/`From` impls exist), and the ONLY deferred introduction
+/// site is the node's template draft projection (its
+/// `state_transition_template`) — never a verb dispatch arm. An external
+/// `SealGateMode(true)` attempt is a compile error (E0074-style private
+/// field construction).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SealGateMode(bool);
+
+impl SealGateMode {
+    /// Real admission: the quorum gate applies exactly as shipped.
+    pub const STRICT: SealGateMode = SealGateMode(false);
+    /// Template draft projection only: the gate is deferred to the real
+    /// block's STRICT acceptance.
+    #[doc(hidden)]
+    pub const DEFERRED: SealGateMode = SealGateMode(true);
 }
 
 impl StateV03 {
@@ -1433,8 +1476,10 @@ impl StateV03 {
     /// (the parent read point the count and the candidate table weight
     /// against), `own_min_lock` = MIN_LOCK(h) (the floor the fallback
     /// verdict judges h at — the A4 face, the transition's own stepped
-    /// carry). No walk face exists in this path.
-    fn verifier_draw_plan_from(
+    /// carry). No walk face exists in this path. `pub` so the NODE-side
+    /// drawn-walk tests (tnet-node) derive the SAME plan the injected
+    /// transition will judge against — one roster, one quota, no drift.
+    pub fn verifier_draw_plan_from(
         &self,
         prev_hash: &[u8; 32],
         h: u64,
@@ -1502,18 +1547,43 @@ impl StateV03 {
                 "verifier draw: candidate set ({counted}) and eligible count ({eligible}) disagree on the shared predicate (fail-closed)"
             ));
         }
-        let n = crate::v03::committee_size_for(eligible);
+        // ACTIVE-POOL FILTER (doc-61 redo ruling, owner decision
+        // 2026-12-20): the drawn seats come ONLY from addresses with
+        // verification activity history — locked ∩ duty-active(W). The
+        // signal is the trailing STAKE_GATE_WINDOW_W duty window of chain
+        // state ([`Self::duty_active_within_window`]), the same w-face the
+        // node-local registry attendance gate recomputes; the filter arms
+        // ONLY here, where the draw regime governs — the pre-pin None arm
+        // above and the 8.2#1 fallback arm above keep the plain
+        // locked-roster input, and there is deliberately NO legacy escape
+        // at this layer (owner: prefer an honest halt over breaking the
+        // rule).
+        let pool_table: std::collections::BTreeMap<[u8; 33], u64> = candidates
+            .into_iter()
+            .filter(|(addr, _)| self.duty_active_within_window(addr, h))
+            .collect();
+        // POOL-SHRINK MATH (owner ruling): N = min(committee_size_for(
+        // eligible), |active_pool|), Q = quorum_for(N) unchanged. The
+        // shrink tail is the ruling's HONEST HALT, an intended consequence
+        // and NOT a bug: |pool| = 1 seats N=1 against Q(1)=2 — unreachable,
+        // every such block refuses — and |pool| = 0 keeps the quorum floor
+        // at 2 over an empty roster and refuses the same way. The
+        // state-level eligible<3 wholesale fallback (the arm above) stays
+        // the ONLY fallback: nothing here hands a legacy path back to a
+        // shrunken pool.
+        let pool = pool_table.len();
+        let n = crate::v03::committee_size_for(eligible).min(pool);
         // select_committee's weight face is u64; the ladder caps at
         // BASE << STEP_MAX so the conversion cannot fail in consensus
         // use, and an overflow refuses the block instead of truncating.
         let threshold = u64::try_from(min_lock).map_err(|_| {
             "verifier draw: MIN_LOCK(h-1) exceeds the u64 weight face (fail-closed)".to_string()
         })?;
-        let roster = crate::committee::select_committee(&candidates, prev_hash, h, n, threshold)?;
-        // n <= eligible (committee_size_for) and the draw returns the
-        // whole table when k >= members, so the roster is exactly N(h);
-        // its size is also the ADMISSION cap (distinct drawn keys can
-        // never exceed N) — no separate cap face.
+        let roster = crate::committee::select_committee(&pool_table, prev_hash, h, n, threshold)?;
+        // n <= pool (the min above) and the draw returns the whole table
+        // when k >= members, so the roster is exactly N(h); its size is
+        // also the ADMISSION cap (distinct drawn keys can never exceed N)
+        // — no separate cap face.
         debug_assert_eq!(roster.len(), n, "the drawn roster is exactly N(h)");
         Ok(VerifierDraw {
             drawn: Some(roster.into_iter().collect()),
@@ -1539,6 +1609,26 @@ impl StateV03 {
         log.push(h);
         let keep_from = h.saturating_sub(crate::v03::STAKE_GATE_WINDOW_W - 1);
         log.retain(|&missed| missed >= keep_from);
+    }
+
+    /// The windowed duty-activity face behind the draw plan's active-pool
+    /// filter (doc-61 redo ruling, owner decision 2026-12-20: drawn seats
+    /// come only from addresses with verification activity history). The
+    /// address is duty-active when the trailing
+    /// [`crate::v03::STAKE_GATE_WINDOW_W`] duty window records at least one
+    /// vouched or served face for it — the SAME w-face the node-local
+    /// registry attendance gate recomputes over `duty_log`, consumed here
+    /// from CHAIN STATE as a pure predicate over committed leaves, so the
+    /// draw plan's pool input stays a pure function of the parent state.
+    /// `h` bounds the scan to `[h-W, h-1]` — exactly the window the parent
+    /// state's own settlement trim guarantees — as defense in depth, not a
+    /// second source of truth. Read-only: the filter never writes.
+    pub fn duty_active_within_window(&self, addr: &[u8; 33], h: u64) -> bool {
+        let keep_from = h.saturating_sub(crate::v03::STAKE_GATE_WINDOW_W);
+        self.duty_log
+            .range(keep_from..)
+            .take_while(|(&hh, _)| hh < h)
+            .any(|(_, duty)| duty.vouched.contains(addr) || duty.served.contains(addr))
     }
 }
 
@@ -1962,8 +2052,12 @@ impl StateV03 {
     /// The transition with the verifier-regime verdicts INJECTED (TEST
     /// SEAM, the gov_lifecycle_tick_with convention): the shipped entry
     /// passes the shipped pins, so the draw-regime faces are unit-tested
-    /// here without touching the shipped constants.
-    fn advance_block_v03_duty_with_pins(
+    /// here without touching the shipped constants. `pub` so the NODE-side
+    /// drawn-walk tests (tnet-node) drive the exact same injected face —
+    /// the walk seam and the transition must run ONE draw regime, not two.
+    /// STRICT seal gate — the deferred-projection face lives on
+    /// [`Self::advance_block_v03_duty_seam`].
+    pub fn advance_block_v03_duty_with_pins(
         &mut self,
         h: u64,
         miner: [u8; 33],
@@ -1974,6 +2068,46 @@ impl StateV03 {
         min_lock_pin: Option<u64>,
         draw_pin: Option<u64>,
         dispute_pin: Option<u64>,
+    ) -> Result<(), String> {
+        self.advance_block_v03_duty_seam(
+            h,
+            miner,
+            txs,
+            base_fee,
+            seal_releases,
+            duty,
+            min_lock_pin,
+            draw_pin,
+            dispute_pin,
+            SealGateMode::STRICT,
+        )
+    }
+
+    /// THE injected-pins + seal-gate seam (doc 61 fix ③, the
+    /// template/preview decoupling): the full transition body behind
+    /// [`Self::advance_block_v03_duty`] and
+    /// [`Self::advance_block_v03_duty_with_pins`], with the seal-quorum
+    /// gate mode EXPLICIT. `SealGateMode::STRICT` is the shipped face,
+    /// byte-identical at every height; `SealGateMode::DEFERRED` is the
+    /// template draft projection's face only — the quorum gate is skipped
+    /// for the projection, every other face runs identically, and the real
+    /// block still passes STRICT acceptance (see [`SealGateMode`]). The
+    /// mode is an in-process value: no wire, RPC, or decoded input
+    /// produces or carries one (compile-time guard on the type), so no
+    /// verb can select the deferred face.
+    #[allow(clippy::too_many_arguments)]
+    pub fn advance_block_v03_duty_seam(
+        &mut self,
+        h: u64,
+        miner: [u8; 33],
+        txs: &[crate::v03::TxV03],
+        base_fee: u64,
+        seal_releases: &[SealRelease],
+        duty: &BlockDuty,
+        min_lock_pin: Option<u64>,
+        draw_pin: Option<u64>,
+        dispute_pin: Option<u64>,
+        seal_gate: SealGateMode,
     ) -> Result<(), String> {
         // CARRY STEP (doc 61 face 1, the G1 ruling — the FIRST statement
         // of the transition): the state-carried MinLockCarry advances one
@@ -2259,7 +2393,14 @@ impl StateV03 {
         // by construction); a legacy or fallback block keeps the shipped
         // constant-2 face verbatim (its slice is the unfiltered carried
         // votes).
-        if crate::v03::verify_committee_active_at(h) {
+        //
+        // The gate runs in STRICT mode only (see [`SealGateMode`]): the
+        // template draft projection (DEFERRED) carries no seal votes by
+        // construction, so the quorum verdict belongs to the REAL block's
+        // STRICT acceptance — the projection never fabricates a pass, and
+        // every face above (admission slice, settlement, emission, ledger
+        // math) runs identically in both modes.
+        if seal_gate == SealGateMode::STRICT && crate::v03::verify_committee_active_at(h) {
             let keys = crate::v03::distinct_valid_seal_vote_keys(&seal_admitted, h);
             if keys < draw.required {
                 if draw.drawn.is_some() {
@@ -5173,7 +5314,9 @@ mod tests {
                 pk: Some(vec![2u8; 2592]),
             }],
         );
-        let root = state_root_v03(&st);
+        // the freeze row is the explicit dormant face (None never folds the
+        // fifth leaf) — the heightless call would be the armed tip posture
+        let root = state_root_v03_from(&st, None, 0);
         {
             let r = &mut st.sealed_ranges.get_mut(&miner).unwrap()[0];
             r.count = 99;
@@ -5181,7 +5324,7 @@ mod tests {
             r.pk = None;
         }
         assert_eq!(
-            state_root_v03(&st),
+            state_root_v03_from(&st, None, 0),
             root,
             "count/sig/pk must stay out of the state leaf"
         );
@@ -5248,7 +5391,7 @@ mod tests {
         // PRE-pin row (the shipped-None world): the old-canonical derivation,
         // frozen — the empty trigger_count map mints NOTHING below the pin
         // (this is the value the live chain's checkpoints carry).
-        let legacy = state_root_v03(&st);
+        let legacy = state_root_v03_from(&st, None, 0);
         assert_eq!(
             hexs(&legacy),
             "2e31dadb34b90054edc7c6db3bc6d7e983f7d0109b947661ad9aa697352606c6",
@@ -5271,16 +5414,16 @@ mod tests {
         // each filled map moves the root off the legacy face
         let mut probe = st.clone();
         probe.suspended_until.insert(a, 1_000);
-        assert_ne!(state_root_v03(&probe), legacy, "suspension witnessed");
+        assert_ne!(state_root_v03_from(&probe, None, 0), legacy, "suspension witnessed");
         let mut probe = st.clone();
         probe.strikes.insert(a, 1);
-        assert_ne!(state_root_v03(&probe), legacy, "strike witnessed");
+        assert_ne!(state_root_v03_from(&probe, None, 0), legacy, "strike witnessed");
         let mut probe = st.clone();
         probe.blacklist.insert(b);
-        assert_ne!(state_root_v03(&probe), legacy, "blacklist witnessed");
+        assert_ne!(state_root_v03_from(&probe, None, 0), legacy, "blacklist witnessed");
         let mut probe = st.clone();
         probe.miss_log.insert(a, vec![990, 992]);
-        assert_ne!(state_root_v03(&probe), legacy, "miss log witnessed");
+        assert_ne!(state_root_v03_from(&probe, None, 0), legacy, "miss log witnessed");
         // the fifth leaf is COMMITTED (A-case) — in the ARMED world: an
         // entry moves the armed root and the count value is load-bearing;
         // below the pin the gate keeps the fifth leaf INERT (the same
@@ -5289,7 +5432,7 @@ mod tests {
         let mut probe = st.clone();
         probe.trigger_count.insert(a, 1);
         assert_eq!(
-            state_root_v03(&probe), legacy,
+            state_root_v03_from(&probe, None, 0), legacy,
             "pre-pin: the fifth leaf is inert (the gate is closed)"
         );
         assert_ne!(
@@ -5312,16 +5455,16 @@ mod tests {
         p1.suspended_until.insert(a, 1_000);
         let mut p2 = st.clone();
         p2.suspended_until.insert(a, 1_001);
-        assert_ne!(state_root_v03(&p1), state_root_v03(&p2));
+        assert_ne!(state_root_v03_from(&p1, None, 0), state_root_v03_from(&p2, None, 0));
         let mut m1 = st.clone();
         m1.miss_log.insert(a, vec![990, 992]);
         let mut m2 = st.clone();
         m2.miss_log.insert(a, vec![990, 993]);
-        assert_ne!(state_root_v03(&m1), state_root_v03(&m2));
+        assert_ne!(state_root_v03_from(&m1, None, 0), state_root_v03_from(&m2, None, 0));
         // the fold is insensitive to the writer's in-memory vec order
         let mut mo = st.clone();
         mo.miss_log.insert(a, vec![992, 990]);
-        assert_eq!(state_root_v03(&mo), state_root_v03(&m1));
+        assert_eq!(state_root_v03_from(&mo, None, 0), state_root_v03_from(&m1, None, 0));
         // exact encoding face: legacy leaves + 5 (1 suspension + 1 strike
         // + 1 blacklist + 2 misses, deduped) = the filled leaf vector; one
         // leaf per entry, never a packed leaf. (The pre-pin fold — the
@@ -5337,7 +5480,7 @@ mod tests {
             base_len + 5,
             "dedup folds the repeated miss into one leaf; each face is its own leaf"
         );
-        assert_ne!(state_root_v03(&filled), legacy);
+        assert_ne!(state_root_v03_from(&filled, None, 0), legacy);
         // the fifth leaf's encoding face (ARMED fold): one entry leaf per
         // address on top of the component scalar, and the LEGACY audit
         // face keeps its frozen derivation — trigger_count never enters
@@ -5836,16 +5979,26 @@ mod gov_state_tests {
     /// decision 2026-12-20) beside it.)
     #[test]
     fn default_state_root_is_pinned() {
-        let root = state_root_v03(&StateV03::default());
+        // Tip-posture contract: the heightless face evaluates the shipped
+        // pins at u64::MAX (the tip posture — old-canonical while the pin
+        // is None, armed once it ships), so tonight it returns the ARMED
+        // default root. The genesis header roots HEIGHT-AWARE at h=0
+        // (height 0 precedes any pin), so the anchor's feed stays the
+        // old-canonical constant. Both faces are pinned here.
         assert_eq!(
-            hexs(&root),
+            hexs(&state_root_v03_at(&StateV03::default(), 0)),
             "3241af1dbd0649f9f0db525cb57bfb6fb1a46d357398b70ee5d110dc8a28020b",
-            "pre-pin: the genesis anchor's feed is the old-canonical default root"
+            "height-aware at h=0: the genesis anchor's feed is the old-canonical default root"
+        );
+        assert_eq!(
+            hexs(&state_root_v03(&StateV03::default())),
+            "6bdadf808673d8043e14a587b97fca79717b0ccfd1209b3bf1206372198d9520",
+            "heightless (tip posture): the armed default root moves by the fifth-leaf component scalar"
         );
         assert_eq!(
             hexs(&state_root_v03_from(&StateV03::default(), Some(1_000), 1_000)),
             "6bdadf808673d8043e14a587b97fca79717b0ccfd1209b3bf1206372198d9520",
-            "armed: the default root moves by the fifth-leaf component scalar"
+            "armed: the same fifth-leaf world at any (activation, height >= activation)"
         );
     }
 }
@@ -10925,13 +11078,33 @@ mod verify_committee_tests {
         st
     }
 
+    /// Arms the draw plan's activity signal for the given actors: one
+    /// duty_log entry at h-1 whose served face carries exactly their
+    /// addresses (the active-pool filter reads served|vouched within the
+    /// trailing W window; served = worked, the fixture's cheapest honest
+    /// face). The pre-redesign draw-regime fixtures arm the WHOLE set so
+    /// the pool stays the whole eligible table and each pin keeps its
+    /// original N/Q arithmetic under the filtered contract; the
+    /// filter-pinning tests arm subsets.
+    fn arm_activity(st: &mut StateV03, actors: &[Actor], h: u64) {
+        st.duty_log.insert(
+            h - 1,
+            DutyBlock {
+                drawn: std::collections::BTreeSet::new(),
+                vouched: std::collections::BTreeSet::new(),
+                served: actors.iter().map(|a| a.addr).collect(),
+            },
+        );
+    }
+
     /// Same state + same prev_hash -> the same drawn committee twice;
     /// eligible 12 sizes N=3 and Q(3)=2 (8.1 ruling 1 vectors).
     #[test]
     fn draw_plan_is_deterministic_and_sizes_n3_q2() {
         let actors: Vec<Actor> = (1..=12).map(actor).collect();
         let refs: Vec<&Actor> = actors.iter().collect();
-        let st = vc_state(&refs);
+        let mut st = vc_state(&refs);
+        arm_activity(&mut st, &actors, PIN);
         let p1 = plan_for(&st, h32(7), PIN, Some(PIN), None);
         let p2 = plan_for(&st, h32(7), PIN, Some(PIN), None);
         assert_eq!(
@@ -10955,7 +11128,8 @@ mod verify_committee_tests {
     fn draw_plan_scales_the_committee_and_the_quorum() {
         let actors: Vec<Actor> = (1..=20).map(actor).collect();
         let refs: Vec<&Actor> = actors.iter().collect();
-        let st = vc_state(&refs);
+        let mut st = vc_state(&refs);
+        arm_activity(&mut st, &actors, PIN);
         let p = plan_for(&st, h32(7), PIN, Some(PIN), None);
         assert_eq!(p.eligible, 20);
         assert_eq!(p.size, 5, "eligible 20 -> N=5");
@@ -10982,6 +11156,7 @@ mod verify_committee_tests {
         let mut st = vc_state(&refs);
         st.suspended_until.insert(actors[3].addr, 5_000);
         st.blacklist.insert(actors[4].addr);
+        arm_activity(&mut st, &actors, PIN);
 
         let p = plan_for(&st, h32(7), PIN, Some(PIN), Some(400));
         assert_eq!(
@@ -11107,7 +11282,8 @@ mod verify_committee_tests {
     #[test]
     fn blacklisted_signers_vote_refuses_the_draw_regime_block() {
         let actors: Vec<Actor> = (1..=12).map(actor).collect();
-        let st0 = aged_fixture(&actors);
+        let mut st0 = aged_fixture(&actors);
+        arm_activity(&mut st0, &actors, PIN);
         let plan = plan_for(&st0, h32(7), PIN, Some(PIN), None);
         let drawn = plan.drawn.as_ref().expect("drawn").clone();
         let drawn_actors: Vec<&Actor> = actors.iter().filter(|a| drawn.contains(&a.addr)).collect();
@@ -11123,6 +11299,7 @@ mod verify_committee_tests {
         ];
         let mut st = aged_fixture(&actors);
         st.blacklist.insert(outsider[0].addr);
+        arm_activity(&mut st, &actors, PIN);
         let e = st
             .advance_block_v03_duty_with_pins(
                 PIN,
@@ -11152,6 +11329,7 @@ mod verify_committee_tests {
         // the same block, blacklist removed: accepts, the undrawn vote
         // ignored (admission filter), the two drawn signers recorded
         let mut clean = aged_fixture(&actors);
+        arm_activity(&mut clean, &actors, PIN);
         clean
             .advance_block_v03_duty_with_pins(
                 PIN,
@@ -11171,6 +11349,7 @@ mod verify_committee_tests {
         // the blacklist entry carried accepts (the pre-pin posture)
         let mut pred = aged_fixture(&actors);
         pred.blacklist.insert(outsider[0].addr);
+        arm_activity(&mut pred, &actors, PIN);
         pred.advance_block_v03_duty_with_pins(
             PIN,
             vc_addr(9),
@@ -11193,7 +11372,8 @@ mod verify_committee_tests {
     #[test]
     fn drawn_only_admission_in_the_transition() {
         let actors: Vec<Actor> = (1..=12).map(actor).collect();
-        let st0 = aged_fixture(&actors);
+        let mut st0 = aged_fixture(&actors);
+        arm_activity(&mut st0, &actors, PIN);
         let plan = plan_for(&st0, h32(7), PIN, Some(PIN), None);
         assert_eq!(plan.size, 3);
         let drawn = plan.drawn.as_ref().expect("drawn").clone();
@@ -11210,6 +11390,7 @@ mod verify_committee_tests {
             vote(undrawn[0], PIN),
         ];
         let mut st = aged_fixture(&actors);
+        arm_activity(&mut st, &actors, PIN);
         st.advance_block_v03_duty_with_pins(
             PIN,
             vc_addr(9),
@@ -11243,6 +11424,7 @@ mod verify_committee_tests {
             vote(undrawn[1], PIN),
         ];
         let mut st = aged_fixture(&actors);
+        arm_activity(&mut st, &actors, PIN);
         let e = st
             .advance_block_v03_duty_with_pins(
                 PIN,
@@ -11268,7 +11450,8 @@ mod verify_committee_tests {
     #[test]
     fn quorum_scales_with_the_drawn_committee_in_the_transition() {
         let actors: Vec<Actor> = (1..=20).map(actor).collect();
-        let st0 = aged_fixture(&actors);
+        let mut st0 = aged_fixture(&actors);
+        arm_activity(&mut st0, &actors, PIN);
         let plan = plan_for(&st0, h32(7), PIN, Some(PIN), None);
         assert_eq!(plan.size, 5);
         assert_eq!(plan.required, 4);
@@ -11278,6 +11461,7 @@ mod verify_committee_tests {
 
         let three: Vec<SealVoteV03> = drawn_actors[..3].iter().map(|a| vote(a, PIN)).collect();
         let mut st = aged_fixture(&actors);
+        arm_activity(&mut st, &actors, PIN);
         let e = st
             .advance_block_v03_duty_with_pins(
                 PIN,
@@ -11295,6 +11479,7 @@ mod verify_committee_tests {
 
         let four: Vec<SealVoteV03> = drawn_actors[..4].iter().map(|a| vote(a, PIN)).collect();
         let mut st = aged_fixture(&actors);
+        arm_activity(&mut st, &actors, PIN);
         st.advance_block_v03_duty_with_pins(
             PIN,
             vc_addr(9),
@@ -11308,6 +11493,360 @@ mod verify_committee_tests {
         )
         .expect("four drawn votes meet Q(5)=4");
         assert_eq!(st.pending_verifier_pay.len(), 4);
+    }
+
+    // ---- doc 61 redo ruling (owner decision 2026-12-20): the
+    // active-pool filter — drawn seats only from addresses with
+    // verification activity history. ----
+
+    /// The filter's core: a big-lock address with NO duty activity inside
+    /// the trailing W window is never seated, however much it locks; the
+    /// small-lock addresses that worked inside the window are. The
+    /// state-level eligible count and the N formula keep reading the full
+    /// locked table — only the POOL shrinks.
+    #[test]
+    fn active_pool_excludes_the_inactive_and_seats_the_active() {
+        let actors: Vec<Actor> = (1..=4).map(actor).collect();
+        let mut st = aged_fixture(&actors);
+        // the whale locks 10x and holds no duty face at all
+        st.locked.insert(actors[0].addr, VERIFIER_MIN_LOCK * 10);
+        arm_activity(&mut st, &actors[1..], PIN);
+
+        let p = plan_for(&st, h32(7), PIN, Some(PIN), None);
+        assert_eq!(p.eligible, 4, "the state-level count keeps the whale");
+        assert!(!p.fallback);
+        let drawn = p.drawn.as_ref().expect("drawn");
+        assert!(
+            !drawn.contains(&actors[0].addr),
+            "the inactive whale is never seated"
+        );
+        assert_eq!(
+            drawn.len(), 3,
+            "pool 3 >= formula N(4)=3: the roster is exactly the pool"
+        );
+        for a in &actors[1..] {
+            assert!(drawn.contains(&a.addr), "the active member is seated");
+        }
+        assert_eq!(p.size, 3);
+        assert_eq!(p.required, 2, "Q(3)=2");
+
+        // determinism survives the filter: same inputs, same pool draw
+        let p2 = plan_for(&st, h32(7), PIN, Some(PIN), None);
+        assert_eq!(
+            p.drawn, p2.drawn,
+            "same state + prev_hash draws the same filtered pool twice"
+        );
+    }
+
+    /// Activity is WINDOWED: a served face 2W blocks back — outside the
+    /// trailing STAKE_GATE_WINDOW_W window — is no activity and the pool
+    /// is empty; sliding the face inside the window seats the worker
+    /// again through the shrink math (N = min(3, 1) = 1 against Q(1)=2 —
+    /// the honest-halt shape, asserted numerically).
+    #[test]
+    fn active_pool_window_is_trailing_w() {
+        let actors: Vec<Actor> = (1..=3).map(actor).collect();
+        let mut st = aged_fixture(&actors);
+        let w = crate::v03::STAKE_GATE_WINDOW_W;
+        let duty_face = |h: u64| DutyBlock {
+            drawn: std::collections::BTreeSet::new(),
+            vouched: std::collections::BTreeSet::new(),
+            served: vec![actors[0].addr].into_iter().collect(),
+        };
+        st.duty_log.insert(PIN - 2 * w, duty_face(PIN - 2 * w));
+        let p = plan_for(&st, h32(7), PIN, Some(PIN), None);
+        assert_eq!(p.eligible, 3);
+        assert!(
+            p.drawn.as_ref().expect("drawn").is_empty(),
+            "a stale face outside the trailing W window is no activity"
+        );
+        assert_eq!(p.size, 0);
+
+        st.duty_log.remove(&(PIN - 2 * w));
+        st.duty_log.insert(PIN - 1, duty_face(PIN - 1));
+        let p2 = plan_for(&st, h32(7), PIN, Some(PIN), None);
+        let drawn2 = p2.drawn.as_ref().expect("drawn");
+        assert_eq!(drawn2.len(), 1, "an in-window face seats exactly the worker");
+        assert!(drawn2.contains(&actors[0].addr));
+        assert_eq!(p2.size, 1, "N shrinks to the pool: min(3, 1)");
+        assert_eq!(p2.required, 2, "Q(1)=2 > 1: the honest-halt shape");
+    }
+
+    /// The all-inactive edge: an empty pool keeps the state-level count
+    /// and the draw regime (NO fallback escape) — an empty roster with
+    /// the quorum floor at 2 refuses the block outright, and the refusal
+    /// text names the drawn committee, not the legacy face.
+    #[test]
+    fn all_inactive_pool_honest_halts_with_no_legacy_escape() {
+        let actors: Vec<Actor> = (1..=5).map(actor).collect();
+        let st0 = aged_fixture(&actors);
+        let p = plan_for(&st0, h32(7), PIN, Some(PIN), None);
+        assert_eq!(p.eligible, 5, "the state-level count is untouched");
+        assert!(
+            !p.fallback,
+            "eligible 5 >= 3: the draw regime governs — a shrunken pool is NOT the fallback arm"
+        );
+        assert!(
+            p.drawn.as_ref().expect("drawn").is_empty(),
+            "an empty pool draws an empty roster"
+        );
+        assert_eq!(p.size, 0);
+        assert_eq!(p.required, 2, "the quorum floor holds at 2 over an empty roster");
+
+        let votes: Vec<SealVoteV03> = Vec::new();
+        let mut st = aged_fixture(&actors);
+        let e = st
+            .advance_block_v03_duty_with_pins(
+                PIN,
+                vc_addr(9),
+                &[],
+                0,
+                &[],
+                &duty(h32(7), &votes),
+                None,
+                Some(PIN),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            e.contains("seal-vote quorum not met"),
+            "the honest halt refuses the block: {e}"
+        );
+        assert!(
+            e.contains("drawn committee"),
+            "the refusal names the DRAWN regime — no legacy escape: {e}"
+        );
+    }
+
+    /// |pool| = 1: the exact ruling consequence — N shrinks to 1 against
+    /// Q(1)=2, so even the pool's ONLY member casting a valid drawn vote
+    /// cannot seal the block. The refusal is the drawn-committee error:
+    /// the honest halt, no fallback escape (owner: prefer halting over
+    /// breaking the rule).
+    #[test]
+    fn single_member_pool_is_the_rulings_honest_halt() {
+        let actors: Vec<Actor> = (1..=4).map(actor).collect();
+        let mut st0 = aged_fixture(&actors);
+        arm_activity(&mut st0, &actors[..1], PIN);
+        let p = plan_for(&st0, h32(7), PIN, Some(PIN), None);
+        assert_eq!(p.eligible, 4);
+        assert!(!p.fallback);
+        let drawn = p.drawn.as_ref().expect("drawn");
+        assert_eq!(drawn.len(), 1);
+        assert!(drawn.contains(&actors[0].addr));
+        assert_eq!(p.size, 1, "N = min(3, 1)");
+        assert_eq!(p.required, 2);
+
+        let votes = vec![vote(&actors[0], PIN)];
+        let mut st = aged_fixture(&actors);
+        arm_activity(&mut st, &actors[..1], PIN);
+        let e = st
+            .advance_block_v03_duty_with_pins(
+                PIN,
+                vc_addr(9),
+                &[],
+                0,
+                &[],
+                &duty(h32(7), &votes),
+                None,
+                Some(PIN),
+                None,
+            )
+            .unwrap_err();
+        assert!(e.contains("seal-vote quorum not met"), "the halt: {e}");
+        assert!(
+            e.contains("1 distinct valid drawn votes"),
+            "the pool's only vote counted and still refuses (Q=2>1): {e}"
+        );
+        assert!(e.contains("N=1 drawn committee"), "{e}");
+    }
+
+    /// Pool 2 is NOT a halt: N = min(3, 2) = 2 and Q(2) = 2 — the
+    /// smallest live committee; the block seals when both pool members
+    /// sign.
+    #[test]
+    fn pool_shrink_keeps_quorum_reachable_at_two_members() {
+        let actors: Vec<Actor> = (1..=4).map(actor).collect();
+        let mut st0 = aged_fixture(&actors);
+        arm_activity(&mut st0, &actors[..2], PIN);
+        let p = plan_for(&st0, h32(7), PIN, Some(PIN), None);
+        assert_eq!(p.eligible, 4);
+        assert!(!p.fallback);
+        let drawn = p.drawn.as_ref().expect("drawn");
+        assert_eq!(drawn.len(), 2);
+        assert!(drawn.contains(&actors[0].addr) && drawn.contains(&actors[1].addr));
+        assert_eq!(p.size, 2);
+        assert_eq!(p.required, 2, "Q(2)=2");
+
+        let votes = vec![vote(&actors[0], PIN), vote(&actors[1], PIN)];
+        let mut st = aged_fixture(&actors);
+        arm_activity(&mut st, &actors[..2], PIN);
+        st.advance_block_v03_duty_with_pins(
+            PIN,
+            vc_addr(9),
+            &[],
+            0,
+            &[],
+            &duty(h32(7), &votes),
+            None,
+            Some(PIN),
+            None,
+        )
+        .expect("both pool members' votes meet Q(2)=2");
+        assert_eq!(st.pending_verifier_pay.len(), 2);
+    }
+
+    /// Below the draw pin the pool filter is dormant: the plan face is
+    /// byte-identical with and without duty activity (the wholesale
+    /// answer — no roster, shipped quorum), and the armed state advances
+    /// below the pin exactly like its activity-less twin.
+    #[test]
+    fn below_the_pin_the_pool_filter_is_dormant() {
+        let actors: Vec<Actor> = (1..=4).map(actor).collect();
+        let mut armed = aged_fixture(&actors);
+        arm_activity(&mut armed, &actors, PIN);
+        let bare = aged_fixture(&actors);
+
+        let pa = plan_for(&armed, h32(7), PIN, None, None);
+        let pb = plan_for(&bare, h32(7), PIN, None, None);
+        assert!(pa.drawn.is_none() && pb.drawn.is_none(), "wholesale: no roster");
+        assert_eq!(pa.size, 0);
+        assert_eq!(pb.size, 0);
+        assert_eq!(pa.required, VERIFY_SEAL_QUORUM);
+        assert_eq!(pb.required, VERIFY_SEAL_QUORUM);
+        assert!(!pa.fallback && !pb.fallback);
+        assert_eq!(pa.eligible, pb.eligible);
+        assert_eq!(
+            pa.min_lock, pb.min_lock,
+            "byte-identical plan face with and without duty activity"
+        );
+
+        // two carried votes meet the shipped legacy quorum on both twins
+        let votes = vec![vote(&actors[0], PIN), vote(&actors[1], PIN)];
+        let mut a2 = armed.clone();
+        a2.advance_block_v03_duty_with_pins(
+            PIN,
+            vc_addr(9),
+            &[],
+            0,
+            &[],
+            &duty(h32(7), &votes),
+            None,
+            None,
+            None,
+        )
+        .expect("the armed state advances below the pin like the bare twin");
+        let mut b2 = bare.clone();
+        b2.advance_block_v03_duty_with_pins(
+            PIN,
+            vc_addr(9),
+            &[],
+            0,
+            &[],
+            &duty(h32(7), &votes),
+            None,
+            None,
+            None,
+        )
+        .expect("the bare state advances below the pin");
+    }
+
+    /// THE h2150 stall regression, seam-level (doc 61 fix ③): at armed
+    /// draw pins with an EMPTY vote slice — exactly what the template
+    /// draft body carries once the preview votes are dropped (locally
+    /// minted preview votes are zeroed by the drawn-only admission filter,
+    /// and the real votes do not exist at template time) — the STRICT gate
+    /// refuses with the h2150 journal line byte-exact, while the DEFERRED
+    /// projection (the template's face) runs the SAME transition through.
+    /// The template can always be BUILT; the real block still needs the
+    /// quorum. The projection carries the settlement faces the transition
+    /// owes (attendance misses for the drawn roster), and the refusing
+    /// STRICT clone keeps zero residue.
+    #[test]
+    fn deferred_seal_gate_projects_a_vote_less_draft_through_the_draw_regime() {
+        let actors: Vec<Actor> = (1..=20).map(actor).collect();
+        let mut st0 = aged_fixture(&actors);
+        arm_activity(&mut st0, &actors, PIN);
+        let plan = plan_for(&st0, h32(7), PIN, Some(PIN), None);
+        assert_eq!(plan.size, 5);
+        assert_eq!(plan.required, 4);
+
+        // STRICT (the real admission face): the h2150 stall, byte-exact
+        let mut strict = aged_fixture(&actors);
+        arm_activity(&mut strict, &actors, PIN);
+        let e = strict
+            .advance_block_v03_duty_seam(
+                PIN,
+                vc_addr(9),
+                &[],
+                0,
+                &[],
+                &duty(h32(7), &[]),
+                None,
+                Some(PIN),
+                None,
+                SealGateMode::STRICT,
+            )
+            .unwrap_err();
+        assert_eq!(
+            e,
+            "seal-vote quorum not met: 0 distinct valid drawn votes, 4 required of the N=5 drawn committee at/after the draw pin",
+            "the h2150 journal line, byte-exact: {e}"
+        );
+        assert!(
+            strict.miss_log.is_empty(),
+            "the refusal leaves zero residue"
+        );
+
+        // DEFERRED (the template projection face): the same transition
+        // runs through — every other face identical
+        let mut deferred = aged_fixture(&actors);
+        arm_activity(&mut deferred, &actors, PIN);
+        deferred
+            .advance_block_v03_duty_seam(
+                PIN,
+                vc_addr(9),
+                &[],
+                0,
+                &[],
+                &duty(h32(7), &[]),
+                None,
+                Some(PIN),
+                None,
+                SealGateMode::DEFERRED,
+            )
+            .expect("the vote-less draft projects through the deferred gate");
+
+        // the projection is a real transition: the drawn roster's
+        // attendance misses land exactly as the draw regime owes them
+        let drawn = plan.drawn.as_ref().expect("drawn").clone();
+        for addr in &drawn {
+            assert_eq!(
+                deferred.miss_log.get(addr).map(|v| v.len()),
+                Some(1),
+                "the drawn member's projection miss is recorded"
+            );
+        }
+        assert!(deferred.pending_verifier_pay.is_empty());
+    }
+
+    /// The reachability guard, type level (doc 61 fix ③): the mode is a
+    /// constructor-only value — the payload field is private to this
+    /// module, so no caller (the node crate included) can mint a third
+    /// mode or forge one from raw parts (an external `SealGateMode(true)`
+    /// is a compile error); the two consts are the only values in
+    /// existence and no wire/RPC type decodes into one. The node-side
+    /// dispatch test pins the same guarantee from the wire face.
+    #[test]
+    fn seal_gate_mode_is_constructor_only() {
+        assert_ne!(SealGateMode::STRICT, SealGateMode::DEFERRED);
+        assert_eq!(SealGateMode::STRICT, SealGateMode::STRICT);
+        assert_eq!(SealGateMode::DEFERRED, SealGateMode::DEFERRED);
+        // Copy + the two consts exhaust the space by construction: a mode
+        // outside these two cannot be named, let alone dispatched.
+        let shipped: [SealGateMode; 2] = [SealGateMode::STRICT, SealGateMode::DEFERRED];
+        assert_eq!(shipped[0], SealGateMode::STRICT);
+        assert_eq!(shipped[1], SealGateMode::DEFERRED);
     }
 
     /// 8.2 ruling 1 wholesale: a fallback block (ladder + draw pins
@@ -11442,6 +11981,7 @@ mod verify_committee_tests {
             for a in &actors {
                 s.locked.insert(a.addr, 20_000_000_000);
             }
+            arm_activity(&mut s, &actors, PIN);
             s
         };
         let st = fixture();
@@ -11527,7 +12067,8 @@ mod verify_committee_tests {
     #[test]
     fn lock_age_gate_refuses_a_fresh_drawn_signer_in_the_transition() {
         let actors: Vec<Actor> = (1..=12).map(actor).collect();
-        let st0 = aged_fixture(&actors);
+        let mut st0 = aged_fixture(&actors);
+        arm_activity(&mut st0, &actors, PIN);
         let plan = plan_for(&st0, h32(7), PIN, Some(PIN), None);
         let drawn = plan.drawn.as_ref().expect("drawn").clone();
         let drawn_actors: Vec<&Actor> = actors.iter().filter(|a| drawn.contains(&a.addr)).collect();
@@ -11538,6 +12079,7 @@ mod verify_committee_tests {
         let votes = vec![vote(drawn_actors[0], PIN), vote(drawn_actors[1], PIN)];
         let mut fresh = aged_fixture(&actors);
         fresh.locked_since.insert(drawn_actors[0].addr, PIN - 1);
+        arm_activity(&mut fresh, &actors, PIN);
         let e = fresh
             .advance_block_v03_duty_with_pins(
                 PIN,
@@ -11557,6 +12099,7 @@ mod verify_committee_tests {
         let mut aged = aged_fixture(&actors);
         aged.locked_since
             .insert(drawn_actors[0].addr, PIN - crate::v03::LOCK_AGE_MIN);
+        arm_activity(&mut aged, &actors, PIN);
         aged.advance_block_v03_duty_with_pins(
             PIN,
             vc_addr(9),
@@ -11826,7 +12369,8 @@ mod verify_committee_tests {
     fn draw_regime_transition_records_weights_and_settles_next_block() {
         let actors: Vec<Actor> = (1..=12).map(actor).collect();
         let unit_lock = 16_000_000_000u64;
-        let st0 = aged_locked_fixture(&actors, unit_lock);
+        let mut st0 = aged_locked_fixture(&actors, unit_lock);
+        arm_activity(&mut st0, &actors, PIN);
         let plan = plan_for(&st0, h32(7), PIN, Some(PIN), None);
         assert_eq!(plan.size, 3, "eligible 12 -> N=3");
         assert_eq!(plan.required, 2, "Q(3)=2");
@@ -11838,6 +12382,7 @@ mod verify_committee_tests {
         // voters' weights
         let votes = vec![vote(drawn_actors[0], PIN), vote(drawn_actors[1], PIN)];
         let mut st = aged_locked_fixture(&actors, unit_lock);
+        arm_activity(&mut st, &actors, PIN);
         st.advance_block_v03_duty_with_pins(
             PIN,
             vc_addr(9),
@@ -11950,8 +12495,10 @@ mod verifier_dynamics_tests {
     #[test]
     fn legacy_state_root_pins_with_the_fifth_leaf_marker() {
         let st = legacy_fixture();
+        // the pre-pin row is the explicit dormant face (the heightless call
+        // would be the armed tip posture once the pin ships)
         assert_eq!(
-            hexs(&state_root_v03(&st)),
+            hexs(&state_root_v03_from(&st, None, 0)),
             "625f11b9e05ae25ced58803a6cc909232a937ed57967799caa83f69a621ef7dc",
             "pre-pin: the old-canonical legacy-fixture root (13 leaves)"
         );
@@ -11976,23 +12523,25 @@ mod verifier_dynamics_tests {
     #[test]
     fn status_leaf_hooks_move_the_root() {
         let base = legacy_fixture();
-        let root = state_root_v03(&base);
+        // the whole chain rides the explicit dormant face (the four status
+        // leaves fold at every height; only the fifth leaf is gate-gated)
+        let root = state_root_v03_from(&base, None, 0);
 
         let mut st = base.clone();
         st.suspended_until.insert(fx_addr(0xA1), 500);
-        assert_ne!(state_root_v03(&st), root, "suspended_until witnessed");
+        assert_ne!(state_root_v03_from(&st, None, 0), root, "suspended_until witnessed");
 
         let mut st = base.clone();
         st.strikes.insert(fx_addr(0xA1), 1);
-        assert_ne!(state_root_v03(&st), root, "strikes witnessed");
+        assert_ne!(state_root_v03_from(&st, None, 0), root, "strikes witnessed");
 
         let mut st = base.clone();
         st.blacklist.insert(fx_addr(0xA1));
-        assert_ne!(state_root_v03(&st), root, "blacklist witnessed");
+        assert_ne!(state_root_v03_from(&st, None, 0), root, "blacklist witnessed");
 
         let mut st = base.clone();
         st.miss_log.insert(fx_addr(0xA1), vec![100, 130]);
-        assert_ne!(state_root_v03(&st), root, "miss_log witnessed");
+        assert_ne!(state_root_v03_from(&st, None, 0), root, "miss_log witnessed");
 
         let mut st = base.clone();
         st.trigger_count.insert(fx_addr(0xA1), 2);
@@ -12000,7 +12549,7 @@ mod verifier_dynamics_tests {
         // (the pre-pin root stays byte-identical), armed it is witnessed
         // like the four status maps
         assert_eq!(
-            state_root_v03(&st), root,
+            state_root_v03_from(&st, None, 0), root,
             "pre-pin: trigger_count is inert (the gate is closed)"
         );
         assert_ne!(
@@ -12010,15 +12559,25 @@ mod verifier_dynamics_tests {
         );
     }
 
-    /// shipped pins are None: the ladder is the legacy floor at every
-    /// height whatever the locked table holds; a carry stepped at a
-    /// pre-pin height resets to the floor wholesale.
+    /// the shipped ladder pin splits the faces: below it min_lock_at is
+    /// the legacy floor whatever the locked table holds (wholesale), from
+    /// the pin on the walk rides the ladder — 500 rows at 1000G keep the
+    /// first pin block's shift-5 rung (512G) ratchet-held.
     #[test]
-    fn min_lock_at_is_the_legacy_floor_while_the_pin_is_none() {
+    fn min_lock_at_follows_the_ladder_pin_faces() {
         let mut st = legacy_fixture();
         spread_locked(&mut st, 0x40, 500, 1_000 * BASE);
-        for h in [0u64, 1, 99, 100, 5_000, u64::MAX] {
+        let pin = crate::v03::VERIFIER_MIN_LOCK_HEIGHT.unwrap();
+        for h in [0u64, 1, 99, 100, pin - 1] {
             assert_eq!(crate::v03::min_lock_at(&st, h), LEGACY, "h={h}");
+        }
+        for h in [pin, 5_000u64] {
+            assert_eq!(
+                crate::v03::min_lock_at(&st, h),
+                32 * BASE,
+                "h={h}: 500 eligible at the previous floor -> shift 5 (BASE << 5 \
+                 = 512G), ratchet-held"
+            );
         }
         let mut carry = crate::v03::MinLockCarry { value: 512 * BASE };
         carry.step(&st, 7);
@@ -12137,10 +12696,18 @@ mod verifier_dynamics_tests {
     /// block's OWN admission floor counts below the committee floor of 3.
     #[test]
     fn verifier_fallback_faces() {
-        // shipped (None ladder pin): governs is false at every height,
-        // wholesale — even while the raw predicate fires
+        // the shipped pins are armed: at the tip posture the ladder is
+        // active and the legacy fixture (holdings under the walked rung)
+        // IS governed — while the explicit None ladder face stays
+        // wholesale-vacuous at the same height
         assert!(crate::v03::verifier_fallback_active(&legacy_fixture(), 100_000));
-        assert!(!crate::v03::verifier_fallback_governs(&legacy_fixture(), 100_000));
+        assert!(crate::v03::verifier_fallback_governs(&legacy_fixture(), 100_000));
+        assert!(!crate::v03::verifier_fallback_governs_from(
+            None,
+            None,
+            &legacy_fixture(),
+            100_000
+        ));
 
         let mut small = StateV03::default();
         spread_locked(&mut small, 0xD1, 2, BASE);
@@ -12349,6 +12916,23 @@ mod verifier_attendance_tests {
             }
         }
         st
+    }
+
+    /// Arms the draw plan's activity signal for the given actors (one
+    /// duty_log entry at h-1 whose served face carries exactly their
+    /// addresses) so the active-pool filter keeps the whole set drawable
+    /// in these draw-regime segments. NEVER used on the legacy-path
+    /// fixture: below the pin the filter is dormant and the segment's
+    /// root stays pinned to the captured literal.
+    fn arm_activity(st: &mut StateV03, actors: &[Actor], h: u64) {
+        st.duty_log.insert(
+            h - 1,
+            DutyBlock {
+                drawn: std::collections::BTreeSet::new(),
+                vouched: std::collections::BTreeSet::new(),
+                served: actors.iter().map(|a| a.addr).collect(),
+            },
+        );
     }
 
     fn roster(actors: &[&Actor]) -> std::collections::BTreeSet<[u8; 33]> {
@@ -12697,7 +13281,8 @@ mod verifier_attendance_tests {
     fn draw_regime_records_misses_and_pre_pin_writes_nothing() {
         let actors: Vec<Actor> = (1..=12).map(actor).collect();
         let refs: Vec<&Actor> = actors.iter().collect();
-        let st0 = aged_state(&refs, Some(100_000_000_000));
+        let mut st0 = aged_state(&refs, Some(100_000_000_000));
+        arm_activity(&mut st0, &actors, PIN);
         let mut own0 = st0.min_lock_carry;
         own0.step_from(None, &st0, PIN);
         let plan = st0
@@ -12720,6 +13305,7 @@ mod verifier_attendance_tests {
         // (a) two drawn votes meet Q(3)=2; the third drawn member missed
         let votes = vec![vote(drawn_actors[0], PIN), vote(drawn_actors[1], PIN)];
         let mut st = aged_state(&refs, Some(100_000_000_000));
+        arm_activity(&mut st, &actors, PIN);
         st.advance_block_v03_duty_with_pins(
             PIN,
             fx_addr(9),
@@ -12776,15 +13362,17 @@ mod verifier_attendance_tests {
             "pre-pin: no lifetime count writes (and the fifth leaf's scalar is gate-excluded below the pin)"
         );
         assert_eq!(
-            hexs(&state_root_v03(&leg)),
+            hexs(&state_root_v03_from(&leg, None, 0)),
             LEGACY_ADVANCE_ROOT,
-            "the pre-pin root stays byte-identical (regression pin)"
+            "the legacy path's root stays byte-identical on the dormant face \
+             (regression pin — the heightless call would be the armed fold)"
         );
 
         // (c) a quorum-refused draw-regime block writes nothing — the
         // ladder runs only after block validity
         let one = vec![vote(drawn_actors[0], PIN)];
         let mut refused = aged_state(&refs, Some(100_000_000_000));
+        arm_activity(&mut refused, &actors, PIN);
         let e = refused
             .advance_block_v03_duty_with_pins(
                 PIN,
@@ -12812,6 +13400,7 @@ mod verifier_attendance_tests {
         ];
         let mut fresh = aged_state(&refs, Some(100_000_000_000));
         fresh.locked_since.insert(absent.addr, PIN - 1);
+        arm_activity(&mut fresh, &actors, PIN);
         fresh
             .advance_block_v03_duty_with_pins(
                 PIN,
@@ -12931,10 +13520,10 @@ mod verifier_redesign_prelude {
             "6bdadf808673d8043e14a587b97fca79717b0ccfd1209b3bf1206372198d9520";
         const ARMED_LEGACY_ROOT: &str =
             "cd7cb31d0049d6ab7bd8c43ea68daa02237765ceae2630d8a651b2beadf1f20a";
-        let d = hexs(&state_root_v03(&StateV03::default()));
-        assert_eq!(d, PRISTINE_DEFAULT_ROOT, "pre-pin default-state root drifted");
-        let f = hexs(&state_root_v03(&legacy_root_fixture()));
-        assert_eq!(f, PRISTINE_LEGACY_ROOT, "pre-pin legacy-fixture root drifted");
+        let d = hexs(&state_root_v03_from(&StateV03::default(), None, 0));
+        assert_eq!(d, PRISTINE_DEFAULT_ROOT, "dormant-face default-state root drifted");
+        let f = hexs(&state_root_v03_from(&legacy_root_fixture(), None, 0));
+        assert_eq!(f, PRISTINE_LEGACY_ROOT, "dormant-face legacy-fixture root drifted");
         assert_eq!(
             hexs(&state_root_v03_from(&StateV03::default(), Some(1_000), 1_000)),
             ARMED_DEFAULT_ROOT,
@@ -12987,12 +13576,23 @@ mod verifier_redesign_prelude {
 
         st.trigger_count.insert(fixed_addr(0xA5), 3);
         let with_count = hexs(&state_root_v03(&st));
-        // the migration gate: below the pin the fifth leaf is inert (the
-        // pre-pin root does not move), armed it is witnessed like the four
-        // status maps
+        // the migration gate: on the explicit dormant face the fifth leaf
+        // is inert (the root does not move), on the shipped armed face it
+        // is witnessed like the four status maps
         assert_eq!(
-            with_count, with_miss,
-            "pre-pin: trigger_count is inert (the gate is closed)"
+            hexs(&state_root_v03_from(&st, None, 0)),
+            hexs(&state_root_v03_from(
+                // the same fixture one mutation earlier: rebuild it by
+                // dropping the trigger entry
+                &{
+                    let mut m = st.clone();
+                    m.trigger_count.clear();
+                    m
+                },
+                None,
+                0
+            )),
+            "dormant face: trigger_count is inert (the gate is closed)"
         );
         assert_ne!(
             hexs(&state_root_v03_from(&st, Some(1_000), 1_000)),
@@ -13290,7 +13890,10 @@ mod verifier_redesign_prelude {
     /// The fallback gate (§8.2#1): fewer than 3 eligible at the block's
     /// own admission floor falls the block back to the
     /// first-come-first-served path; at 3 it stands down. The caller owns
-    /// the read point (the parent snapshot — the h-1 discipline).
+    /// the read point (the parent snapshot — the h-1 discipline). The
+    /// boundary rows ride the explicit None-ladder face (static 10G floor);
+    /// the shipped armed walk starts at the pin block, whose shift-0 step
+    /// lifts the bar to BASE — the tip posture fires on the emptied set.
     #[test]
     fn verifier_fallback_fires_below_three_eligible() {
         let mut st = StateV03::default();
@@ -13298,18 +13901,31 @@ mod verifier_redesign_prelude {
             st.locked.insert(fixed_addr(0xF0 + t), VERIFIER_MIN_LOCK);
         }
         let h = 3_000;
-        assert_eq!(eligible_count(&st, h), 3);
-        assert!(!verifier_fallback_active(&st, h + 1), "3 eligible: no fallback");
+        assert_eq!(crate::v03::eligible_count_from(None, None, &st, h), 3);
+        assert!(
+            !crate::v03::verifier_fallback_active_from(None, None, &st, h + 1),
+            "3 eligible: no fallback"
+        );
         // h's own machinery asks about h-1 — two eligible at h means the
         // h+1 block falls back
         st.locked.remove(&fixed_addr(0xF0));
         st.locked.remove(&fixed_addr(0xF1));
-        assert_eq!(eligible_count(&st, h), 1);
+        assert_eq!(crate::v03::eligible_count_from(None, None, &st, h), 1);
         assert!(
-            verifier_fallback_active(&st, h + 1),
+            crate::v03::verifier_fallback_active_from(None, None, &st, h + 1),
             "1 eligible at the h-1 read point: the h+1 block falls back"
         );
-        assert!(verifier_fallback_active(&st, h), "h itself reads h-1 = empty");
+        assert!(
+            crate::v03::verifier_fallback_active_from(None, None, &st, h),
+            "h itself reads h-1 = empty"
+        );
+        // shipped armed face: 3 eligible at the walked 16G floor is 0 —
+        // the walked bar clears the stripped table and the fallback fires
+        assert_eq!(eligible_count(&st, h), 0, "the walked BASE floor clears nobody");
+        assert!(
+            verifier_fallback_active(&st, h + 1),
+            "0 eligible at the walked floor: the tip posture falls back"
+        );
         // empty state falls back too
         assert!(verifier_fallback_active(&StateV03::default(), h));
     }
