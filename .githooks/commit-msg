@@ -1,0 +1,222 @@
+#!/bin/sh
+# VIDI commit-msg hook: clean message, strip AI attribution, enforce conciseness,
+# and reject AI-related author identities. Python body is embedded below so the
+# hook runs reliably under Git for Windows' bundled sh.
+if command -v python3 >/dev/null 2>&1; then
+    VIDI_PY=python3
+elif command -v python >/dev/null 2>&1; then
+    VIDI_PY=python
+else
+    echo "commit-msg hook: REJECTED: python3/python not found in PATH" >&2
+    exit 1
+fi
+exec "$VIDI_PY" - "$@" <<'VIDI_COMMIT_MSG_HOOK_PY'
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+SUBJECT_MAX = 72
+TOTAL_MAX = 20
+
+# === AI RULE MODE SWITCH (owner flip point) ===
+# narrow = False (default): only standalone AI/LLM/GPT attribution is removed/rejected;
+# wide   = True: any standalone AI/LLM/GPT token anywhere is removed/rejected.
+WIDE_AI_MODE = False  # <-- one-line switch point: flip to True for wide mode
+
+HARD_AI_WORD_RE = re.compile(
+    r"(?i)\b(?:claude|anthropic|openai|chatgpt|codex|copilot|gemini)\b|🤖"
+)
+GENERATED_WITH_BY_RE = re.compile(r"(?i)\bgenerated\s+(?:with|by)\b")
+COAUTHOR_LINE_RE = re.compile(r"(?i)^\s*co-authored-by\s*:")
+COAUTHOR_ANY_RE = re.compile(r"(?i)\bco-authored-by\b")
+
+TOKEN = r"(?:AI|LLM|GPT)"
+TOKEN_STANDALONE = r"(?<![A-Za-z0-9_/-])" + TOKEN + r"(?![A-Za-z0-9_/-])"
+WIDE_TOKEN_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_/-])" + TOKEN + r"(?![A-Za-z0-9_/-])"
+)
+
+# Narrow attribution only: standalone token as the line's label/ending, or
+# by/with ... AI forms. Normal prose such as "LLM inference" or "AI-assisted"
+# does not match these patterns.
+NARROW_ATTRIBUTION_RES = [
+    re.compile(r"(?i)^\s*[\[(]?\s*" + TOKEN + r"\s*[\])]?\s*[.!]?\s*$"),
+    re.compile(r"(?i)^\s*" + TOKEN + r"\s*(?::|=|[-–—](?=\s))"),
+    re.compile(r"(?i)" + TOKEN_STANDALONE + r"\s*[.!?]?\s*$"),
+    re.compile(
+        r"(?i)\b(?:by|with)\b[^\n]{0,40}?"
+        + TOKEN_STANDALONE
+        + r"(?=\s*(?:[.,;:!?)\]]|\s*$))"
+    ),
+]
+
+# Attribution traces that are rejected loudly instead of silently deleted.
+EXTRA_RESIDUAL_RES = [
+    (
+        "AI-generated/written attribution",
+        re.compile(
+            r"(?i)(?<![A-Za-z0-9_/-])"
+            + TOKEN
+            + r"[- ](?:generated|written|authored|created|powered|made)\b"
+        ),
+    ),
+    (
+        "written/authored by AI",
+        re.compile(
+            r"(?i)\b(?:written|authored|created|generated|assisted|powered|made)\s+"
+            r"(?:by|with)\s+(?:an?\s+|the\s+|our\s+)?"
+            + r"(?<![A-Za-z0-9_/-])"
+            + TOKEN
+            + r"(?![A-Za-z0-9_/-])(?=\s*(?:[.,;:!?)]|\s*$|(?:assistant|tool|model|bot|agent)\b))"
+        ),
+    ),
+    (
+        "AI wrote/authored",
+        re.compile(
+            r"(?i)^\s*(?:AI|LLM|GPT)\s+(?:wrote|authored|generated|created|assisted|helped|made|built)\b"
+        ),
+    ),
+]
+
+# Author identity boundary words (ASCII boundaries keep vidichain/dev@vidichain.com safe).
+AUTHOR_AI_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])"
+    r"(?:claude|anthropic|openai|chatgpt|gpt|codex|copilot|gemini|"
+    r"bot|chatbot|assistant|llm|ai|deepseek|mistral|grok|qwen)"
+    r"(?![A-Za-z0-9])"
+)
+
+
+def reject(reason):
+    try:
+        sys.stderr.write("commit-msg hook: REJECTED: " + reason + "\n")
+    except Exception:
+        sys.stderr.write("commit-msg hook: REJECTED: (reason contains unprintable characters)\n")
+    sys.exit(1)
+
+
+def get_git_config(key):
+    try:
+        proc = subprocess.run(
+            ["git", "config", "--get", key],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError:
+        return ""
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout.strip()
+
+
+def is_auto_removed_line(line):
+    if HARD_AI_WORD_RE.search(line):
+        return True
+    if GENERATED_WITH_BY_RE.search(line):
+        return True
+    if COAUTHOR_LINE_RE.search(line):
+        return True
+    if WIDE_AI_MODE:
+        return bool(WIDE_TOKEN_RE.search(line))
+    return any(rx.search(line) for rx in NARROW_ATTRIBUTION_RES)
+
+
+def residual_ai_reason(line):
+    if HARD_AI_WORD_RE.search(line):
+        return "AI vendor/model attribution word"
+    if COAUTHOR_ANY_RE.search(line):
+        return "Co-Authored-By trailer"
+    if GENERATED_WITH_BY_RE.search(line):
+        return "Generated with/by line"
+    if WIDE_AI_MODE and WIDE_TOKEN_RE.search(line):
+        return "AI/LLM/GPT token (wide mode)"
+    for rx in NARROW_ATTRIBUTION_RES:
+        if rx.search(line):
+            return "standalone AI/LLM/GPT attribution"
+    for label, rx in EXTRA_RESIDUAL_RES:
+        if rx.search(line):
+            return label
+    return None
+
+
+def main():
+    if len(sys.argv) < 2:
+        reject("missing commit message file argument")
+    msg_path = Path(sys.argv[1])
+    try:
+        raw = msg_path.read_bytes().decode("utf-8")
+    except Exception as exc:
+        reject("cannot read message file %s: %s" % (msg_path, exc))
+
+    # 1) Normalize line endings, strip trailing whitespace, drop '#' comments.
+    text = raw.replace("\r\n", "\n").replace("\r", "\n")
+    lines = [re.sub(r"[ \t]+$", "", ln) for ln in text.split("\n")]
+    lines = [ln for ln in lines if not ln.startswith("#")]
+
+    # 2) Auto-remove AI attribution lines.
+    lines = [ln for ln in lines if not is_auto_removed_line(ln)]
+
+    # Collapse extra blank lines and trim leading/trailing blanks.
+    cleaned_lines = []
+    for ln in lines:
+        if ln.strip() == "":
+            if not cleaned_lines or cleaned_lines[-1] == "":
+                continue
+            cleaned_lines.append("")
+        else:
+            cleaned_lines.append(ln)
+    while cleaned_lines and cleaned_lines[-1] == "":
+        cleaned_lines.pop()
+
+    if not cleaned_lines:
+        reject("empty commit message after cleaning")
+
+    # Residual AI attribution check (after cleaning).
+    for idx, ln in enumerate(cleaned_lines, 1):
+        reason = residual_ai_reason(ln)
+        if reason:
+            reject(
+                "residual AI attribution trace (%s) at cleaned line %d: %r"
+                % (reason, idx, ln)
+            )
+
+    # 3) Conciseness checks.
+    non_empty = [ln for ln in cleaned_lines if ln.strip() != ""]
+    subject = non_empty[0]
+    if len(subject) > SUBJECT_MAX:
+        reject(
+            "subject is %d chars (max %d): %r"
+            % (len(subject), SUBJECT_MAX, subject)
+        )
+    if len(non_empty) > TOTAL_MAX:
+        reject(
+            "message has %d non-empty lines (max %d)"
+            % (len(non_empty), TOTAL_MAX)
+        )
+
+    # 4) Author identity check (effective git config).
+    for key in ("user.name", "user.email"):
+        value = get_git_config(key)
+        match = AUTHOR_AI_RE.search(value)
+        if match:
+            reject(
+                "author %s contains AI-related word %r: %r"
+                % (key, match.group(0), value)
+            )
+
+    # 5) Write cleaned message back (already-clean messages stay unchanged).
+    cleaned = "\n".join(cleaned_lines) + "\n"
+    try:
+        msg_path.write_bytes(cleaned.encode("utf-8"))
+    except OSError as exc:
+        reject("cannot write message file %s: %s" % (msg_path, exc))
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()
+VIDI_COMMIT_MSG_HOOK_PY
