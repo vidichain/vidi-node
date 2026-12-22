@@ -4,6 +4,22 @@ Notable milestones of the vidi node lineage. Releases carry full
 notes on the releases page; this file records the line's activation
 history and durable behavior changes in one place.
 
+## 2026-12-22 — v0.4.5.1: gossip accept loop and verify walk hardening
+
+- Gossip TLS handshakes move off the accept thread to per-connection
+  threads; the handshake read timeout drops to 3 seconds.
+- Verify delegate legs use a 12-second quiet budget with fresh-dial
+  retries (36-second idle cap), early-exit on quorum when not packing
+  all votes, and a 180-second zero-verdict watchdog that reopens the
+  height.
+- Duplicate-seal probe rejects are permanently evicted from the seal
+  pool; stale seals are swept on tip advance; seal-pool log lines carry
+  the submitting peer IP.
+- Regression tests cover flapped legs, quorum early exit, the
+  no-verdict watchdog, seal poison eviction, tip sweeps, and
+  silent-probe storms.
+- Crate manifests move to 0.4.5.1.
+
 ## 2026-12-22 — v0.4.5: armed draw at block 6000 on wire v3
 
 - Arms the verifier draw at block height 6000. From that height, block

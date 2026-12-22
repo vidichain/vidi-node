@@ -46,7 +46,14 @@ pub const CERT_FILE: &str = "tls-cert.der";
 pub const KEY_FILE: &str = "tls-key.der";
 /// Read timeout applied around the TLS handshake itself; the caller's own
 /// HELLO timeout takes over afterwards (same socket, same semantics).
-pub const HANDSHAKE_TIMEOUT_SECS: u64 = 10;
+/// v0.4.5.1: 10s -> 3s. The per-read timeout resets on every progress
+/// byte, so this bounds ONE silent stall, not the whole handshake (the
+/// 60s total budget still governs it). The pre-hotfix 10s stall was the
+/// dial-side half of the probe storm: a wedged peer pinned every
+/// follower redial for 10s before the read-error verdict (mirror
+/// diagnosis 2026-12-22); 3s keeps the redial loop turning and stays
+/// generous for real handshake flights.
+pub const HANDSHAKE_TIMEOUT_SECS: u64 = 3;
 
 // ---------------- pin enforcement policy (pure, unit-pinned) ----------------
 
@@ -553,6 +560,42 @@ mod tests {
         let (first, second) = srv.join().unwrap();
         assert!(first, "right-pin server handshake completes");
         assert!(!second, "wrong-pin server side also fails (alert)");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// v0.4.5.1 hotfix pin (mirror diagnosis, client face): against a
+    /// server that accepts TCP and then goes silent, the dial-side
+    /// handshake must reach its verdict within the handshake budget —
+    /// the pre-hotfix shape held the follower for the full 10s read
+    /// timeout on every redial against a wedged peer. The per-read
+    /// timeout (HANDSHAKE_TIMEOUT_SECS) bounds ONE silent stall; the
+    /// 60s total budget still governs the whole handshake.
+    #[test]
+    fn client_handshake_verdict_lands_within_budget_against_silent_server() {
+        let dir = std::env::temp_dir().join(format!("vidi-tls-silent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = server_face(&dir).expect("server face");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().unwrap();
+        // the maximally slow server: accept, then never send a byte
+        std::thread::spawn(move || {
+            let (_sock, _) = listener.accept().expect("accept");
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        });
+        let client = client_face(&[server.fingerprint.clone()], "vidi/test").expect("client face");
+        let sock = std::net::TcpStream::connect(addr).expect("connect");
+        let started = std::time::Instant::now();
+        let verdict = client_handshake(sock, &client.config);
+        let elapsed = started.elapsed();
+        assert!(
+            verdict.is_err(),
+            "a silent server can never complete a handshake"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "dial verdict must land within the handshake budget \
+             (HANDSHAKE_TIMEOUT_SECS + scheduling), took {elapsed:?}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

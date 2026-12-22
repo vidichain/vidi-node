@@ -377,6 +377,48 @@ const VERIFY_QUIET_SECS: u64 = 90;
 /// 300s+ observed with both miners saturating their cards) must fit here.
 /// The old 300s cap cut healthy votes at the wire.
 const VERIFY_TOTAL_SECS: u64 = 600;
+/// v0.4.5.1 fix 4: per-leg delegate quiet (the half-open tunnel face — a
+/// wedged leg must fail fast and re-dispatch on a fresh dial, never pin the
+/// window; the 2026-12-22 mirror showed a fresh connection works instantly).
+/// The 10-15s band is the workflow ruling; 12s ships. Env-overridable for
+/// drills (same read-once contract as the other verify budgets).
+const VERIFY_DELEGATE_QUIET_SECS: u64 = 12;
+fn verify_delegate_quiet() -> Duration {
+    std::env::var("TN_VERIFY_DELEGATE_QUIET_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&s: &u64| s > 0)
+        .map(Duration::from_secs)
+        .unwrap_or_else(|| Duration::from_secs(VERIFY_DELEGATE_QUIET_SECS))
+}
+/// v0.4.5.1 fix 4: the idle cap for silent legs inside one sweep — total
+/// silence beyond this abandons the leg for the round (inside the ruling's
+/// 30-60s band; three shipped quiet windows = 36s). The EWMA sink plus the
+/// queue promotion take over from there.
+const VERIFY_DELEGATE_IDLE_SECS: u64 = 36;
+/// v0.4.5.1 fix 5: how long a verify walk may sit with ZERO verdicts before
+/// it is abandoned and the height reopened (the in-flight watchdog; the
+/// 4225 face — silent delegates pinned the height for 10+ minutes while
+/// every re-send bounced off the duplicate-height gate). The owner ruling
+/// bands 120-180s and demands the reset land well before the promote
+/// window (600s): 180s ships so the observed 2-3min slow recompute
+/// completes inside the budget. Env-overridable for drills.
+const VERIFY_WATCHDOG_SECS: u64 = 180;
+fn verify_watchdog_budget() -> Duration {
+    std::env::var("TN_VERIFY_WATCHDOG_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&s: &u64| s > 0)
+        .map(Duration::from_secs)
+        .unwrap_or_else(|| Duration::from_secs(VERIFY_WATCHDOG_SECS))
+}
+/// The watchdog predicate (unit-pinned): fire only on a walk with ZERO
+/// verdicts past the budget. Any landed vote — including a slow vote that
+/// lands inside the budget — keeps it dormant for the rest of the walk
+/// (the total budget governs partial progress).
+fn verify_watchdog_fired(zero_votes: bool, elapsed: Duration, budget: Duration) -> bool {
+    zero_votes && elapsed > budget
+}
 const GOSSIP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Fan-out write timeout (2026-12-12 audit): broadcast writers share the
 /// global fans mutex, so one zero-window reader blocking in write_all would
@@ -4772,6 +4814,11 @@ fn commit_row(
     });
     // The face rides into the tail cache at commit (block in hand)
     push_body_cache(c, b.header.height, face);
+    // v0.4.5.1 fix 6: the tip advance sweeps stale seals out of the pool
+    // HERE (the live commit choke point), not only inside build_template —
+    // a pooled seal whose escrow window died under a quiet tip would
+    // otherwise ride every future template request as dead weight.
+    c.seal_pool.sweep(c.tip_height());
     // The compaction runs after the pushes — see the checkpoint
     // block above for the ordering rationale (the reproduce check plus the
     // in-flight offset remap)
@@ -4882,6 +4929,37 @@ fn reserve_height(height: u64) -> Result<HeightReservation, String> {
         }
     }
     Ok(HeightReservation { height })
+}
+
+/// v0.4.5.1 fix 6: permanent duplicate-seal eviction table. A seal the
+/// template probe rejected as a duplicate (same root overlapping an
+/// existing sealed range) can never ride any future template — the overlap
+/// is an immutable property of the face against the chain — so ONE
+/// rejection is conclusive (owner ruling 2026-12-22 11:01; the 80cf50d1
+/// case: pooled 01:53:34, wedged by repeated probe rejections until
+/// 02:05:02). Process-local transport state: a restart starts clean, the
+/// same posture as the pool itself.
+static SEAL_POISON: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<[u8; 32]>>,
+> = std::sync::OnceLock::new();
+
+fn seal_poison_set() -> &'static std::sync::Mutex<std::collections::HashSet<[u8; 32]>> {
+    SEAL_POISON.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn note_seal_poison(id: &[u8; 32]) {
+    let mut set = match seal_poison_set().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    set.insert(*id);
+}
+
+fn seal_admit_blocked(id: &[u8; 32]) -> bool {
+    match seal_poison_set().lock() {
+        Ok(g) => g.contains(id),
+        Err(p) => p.into_inner().contains(id),
+    }
 }
 
 /// The single choke point for chain mutation on ANY accepting mode (contract §5:
@@ -5237,6 +5315,8 @@ fn gpu_recompute(
             verify_map,
             verify_promote_window(),
             verify_walk_total_budget(),
+            verify_delegate_quiet(),
+            verify_watchdog_budget(),
         );
     }
     let endpoints = if verify_committee <= 1 {
@@ -5729,6 +5809,8 @@ fn dyn_committee_verify(
     verify_map: &std::collections::HashMap<[u8; 33], VerifyMapEntry>,
     promote: Duration,
     total: Duration,
+    quiet: Duration,
+    watchdog: Duration,
 ) -> Result<Vec<serde_json::Value>, VerifyOutcome> {
     // THE draw plan — the canonical face the consensus admission derives
     // the drawn roster and the quota from, computed here on the PARENT
@@ -5755,6 +5837,8 @@ fn dyn_committee_verify(
         draw,
         promote,
         total,
+        quiet,
+        watchdog,
     )
 }
 
@@ -5779,6 +5863,8 @@ fn dyn_committee_verify_plan(
     draw: tnet_core::state_v03::VerifierDraw,
     promote: Duration,
     total: Duration,
+    quiet: Duration,
+    watchdog: Duration,
 ) -> Result<Vec<serde_json::Value>, VerifyOutcome> {
     let height = b.header.height;
     // THE QUOTA (forensics fix ②, same-source): the walk's stop condition
@@ -5847,6 +5933,26 @@ fn dyn_committee_verify_plan(
         if votes.len() >= required {
             break;
         }
+        // v0.4.5.1 fix 5 (in-flight watchdog): a walk with ZERO verdicts
+        // past the budget is wedged — abandon the round (the Pending return
+        // drops the caller's HeightReservation), reopen the height for the
+        // re-send, and leave the typed line in journald. A landed vote
+        // keeps it dormant: partial progress is governed by the total
+        // budget below.
+        if verify_watchdog_fired(votes.is_empty(), walk_started.elapsed(), watchdog) {
+            println!(
+                "VERIFY WATCHDOG: h={height} zero verdicts for {}s (budget {}s) — abandoning the round, reopening the height; last: {last_err}",
+                walk_started.elapsed().as_secs(),
+                watchdog.as_secs()
+            );
+            return Err(VerifyOutcome::Pending(format!(
+                "verify committee incomplete: {}/{} quorum — the no-verdict watchdog ({}s) fired, height reopened; last: {}",
+                votes.len(),
+                required,
+                watchdog.as_secs(),
+                last_err
+            )));
+        }
         if walk_started.elapsed() > total {
             return Err(VerifyOutcome::Pending(format!(
                 "verify committee incomplete: {}/{} quorum — the whole-walk budget ({:?}) expired; last: {}",
@@ -5876,33 +5982,80 @@ fn dyn_committee_verify_plan(
                 last_err
             )));
         }
-        // One parallel sweep over the ACTIVE slate, one promote window
-        // each: the recompute cost is max(slate), not sum(slate).
+        // One parallel sweep over the ACTIVE slate. v0.4.5.1 fixes 4/5
+        // (per-leg budget decoupling + quorum early-exit): each leg dials on
+        // its own SHORT quiet — a half-open tunnel fails fast instead of
+        // pinning the window — and re-dispatches on a FRESH dial whenever it
+        // goes silent (the 2026-12-22 mirror: fresh connections worked
+        // instantly; the frozen one never spoke). Results arrive on a
+        // channel and are processed as they land; the walk returns the
+        // moment the sealing quota is seated instead of joining every
+        // handle (the join-all shape held the height in-flight for a
+        // wedged leg's whole window). Pack-all keeps collecting: the
+        // extras ride the body for h+1 settlement credit.
         type SweepOutcome = ([u8; 33], Vec<u8>, String, Duration, Result<serde_json::Value, String>);
         let round: Vec<verify_registry::RegistryLeg> = slate.clone();
-        let results: Vec<SweepOutcome> =
-            std::thread::scope(|s| {
-                let handles: Vec<_> = round
-                    .iter()
-                    .map(|leg| {
-                        let addr = leg.addr;
-                        let pk = leg.pk.clone();
-                        let ep = leg.endpoint.clone();
-                        let req = req.clone();
-                        s.spawn(move || {
-                            let t0 = Instant::now();
-                            let r = rpc_call_verify_budget(&ep, &req, promote, promote);
-                            (addr, pk, ep, t0.elapsed(), r)
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("verify delegate thread"))
-                    .collect()
+        let idle_cap = Duration::from_secs(VERIFY_DELEGATE_IDLE_SECS);
+        let (tx, rx) = std::sync::mpsc::channel::<SweepOutcome>();
+        for leg in &round {
+            let addr = leg.addr;
+            let pk = leg.pk.clone();
+            let ep = leg.endpoint.clone();
+            let req = req.clone();
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let t0 = Instant::now();
+                let mut r = rpc_call_verify_budget(&ep, &req, quiet, promote);
+                // The silence budget: bounded fresh-dial re-dispatch inside
+                // the window; past the idle cap the leg is abandoned for
+                // this round (the EWMA sink and the queue promotion take
+                // over from there).
+                let max_attempts = (idle_cap.as_secs() / quiet.as_secs().max(1)).max(1) as u32;
+                let mut attempts = 0u32;
+                while r.is_err() && attempts + 1 < max_attempts && t0.elapsed() < promote {
+                    if r.as_ref().unwrap_err().contains("total verify budget") {
+                        break; // the window wall fired — the leg is done
+                    }
+                    attempts += 1;
+                    eprintln!(
+                        "verify delegate: {ep} silent/flapped — fresh-dial re-dispatch (attempt {}/{}, {:?} left in window)",
+                        attempts + 1,
+                        max_attempts,
+                        promote.saturating_sub(t0.elapsed())
+                    );
+                    let remaining = promote.saturating_sub(t0.elapsed());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    r = rpc_call_verify_budget(&ep, &req, quiet, remaining);
+                }
+                let _ = tx.send((addr, pk, ep, t0.elapsed(), r));
             });
+        }
+        drop(tx);
+        let sweep_started = Instant::now();
+        let pack_all = draw.drawn.is_some();
         let mut dropped: Vec<[u8; 33]> = Vec::new();
-        for (addr, leg_pk, ep, elapsed, r) in results {
+        let mut pending: std::collections::HashSet<[u8; 33]> =
+            round.iter().map(|leg| leg.addr).collect();
+        let mut sweep_timed_out = false;
+        loop {
+            let remaining = promote.saturating_sub(sweep_started.elapsed());
+            if remaining.is_zero() {
+                sweep_timed_out = true;
+                break;
+            }
+            let (addr, leg_pk, ep, elapsed, r) = match rx.recv_timeout(remaining) {
+                Ok(outcome) => outcome,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    break; // all senders done — nothing left in flight
+                }
+                Err(_) => {
+                    sweep_timed_out = true;
+                    break; // the sweep wall fired with outcomes still in flight
+                }
+            };
+            pending.remove(&addr);
             match r {
                 Err(e) => {
                     // No verdict inside the window. The round-trip still
@@ -6018,6 +6171,28 @@ fn dyn_committee_verify_plan(
                         dropped.push(addr);
                     }
                 }
+            }
+            // v0.4.5.1 fix 5 (quorum early-exit): the quota is seated —
+            // return without waiting for the slow legs (pack-all keeps
+            // collecting: extras ride the body for h+1 credit).
+            if !pack_all && votes.len() >= required {
+                break;
+            }
+        }
+        // v0.4.5.1 fix 5: outcomes still in flight when the sweep wall fired
+        // did not deliver inside their window — dropped for this round, the
+        // same accounting the base shape's join-all applied (it waited them
+        // out; the channel shape marks them here so the slate advances and
+        // the walk cannot grind on a never-answering leg).
+        if sweep_timed_out {
+            for addr in &pending {
+                lock_ok(registry).note_latency(addr, promote.as_millis() as f64, false);
+                lock_ok(metrics).verify_promote_timeout();
+                println!(
+                    "verify delegate: peer {} no verdict inside the promote window — dropped for this round (sweep wall)",
+                    hexs(addr)
+                );
+                dropped.push(*addr);
             }
         }
         // Drop the dead candidates and promote the queue in order.
@@ -7259,10 +7434,10 @@ impl Drop for FanGuard {
 }
 
 /// An accepted gossip connection's admission slot — total and
-/// per-IP. RAII like FanGuard: a handshake failure drops the guard in the
-/// listener iteration; a live connection releases the slot when its
-/// connection thread ends (clean exit or panic unwind). Same accounting
-/// paradigm as the rpc face's per-IP table.
+/// per-IP. RAII like FanGuard: since v0.4.5.1 the guard moves onto the
+/// per-connection thread at spawn, so EVERY path — handshake failure,
+/// clean exit, panic unwind — releases the slot when that thread ends.
+/// Same accounting paradigm as the rpc face's per-IP table.
 struct GossipConnGuard {
     total: Arc<AtomicUsize>,
     per_addr: Arc<Mutex<HashMap<IpAddr, usize>>>,
@@ -8120,6 +8295,18 @@ fn seal_admit_locked(c: &mut Chain, face: &[u8]) -> SealAdmitOutcome {
         Ok(v) => v,
         Err(e) => return rej(e),
     };
+    if seal_admit_blocked(&id) {
+        // v0.4.5.1 fix 6: a permanently evicted seal is refused BEFORE any
+        // pooling — the resubmission loop (the slow-down attack face) dies
+        // here, typed.
+        return SealAdmitOutcome::Rejected(
+            format!(
+                "seal {} is permanently evicted (duplicate-seal poison guard) — resubmission refused",
+                hexs(&id)
+            ),
+            Some(hexs(&id)),
+        );
+    }
     if c.seal_pool.contains(&id) {
         return SealAdmitOutcome::Duplicate(hexs(&id));
     }
@@ -8546,6 +8733,16 @@ fn merge_seal_pool(
     let mut added: HashSet<[u8; 32]> =
         merged.iter().filter_map(|s| seal_id_v03(s).ok()).collect();
     for entry in c.seal_pool.candidates() {
+        if seal_admit_blocked(&entry.id) {
+            // v0.4.5.1 fix 6: an evicted seal is skipped outright — the
+            // ⑤⑥ reopen face (a watchdog reopen must not re-probe history-
+            // rejected poison) and the no-retry face in one gate.
+            println!(
+                "seal pool: skipping permanently evicted seal {} (poison guard)",
+                hexs(&entry.id)
+            );
+            continue;
+        }
         if merged.len() >= MAX_SEALS {
             // the binding cap (see the doc): nothing pooled can join
             break;
@@ -8582,6 +8779,20 @@ fn merge_seal_pool(
                     hexs(&entry.id)
                 );
                 drops.push(entry.id);
+                // v0.4.5.1 fix 6: a DUPLICATE-SEAL rejection is conclusive —
+                // the overlap can never un-seal, so the id is permanently
+                // evicted instead of cycling admit→probe→drop on every
+                // re-submission (the slow-down attack face).
+                if e.contains("duplicate seal")
+                    || e.contains("DoubleSeal")
+                    || e.contains("overlapping ranges")
+                {
+                    note_seal_poison(&entry.id);
+                    println!(
+                        "seal pool: seal {} PERMANENTLY EVICTED (duplicate-seal probe rejection — poison guard)",
+                        hexs(&entry.id)
+                    );
+                }
             }
         }
     }
@@ -9265,54 +9476,67 @@ fn run_gossip_listener(ctx: GossipCtx, listener: TcpListener) {
             ip: Some(ip),
         };
         let ctx = ctx.clone();
-        // TLS mode wraps the accepted socket BEFORE the hello
-        // handshake (transport first, protocol gate unchanged). A TLS
-        // failure drops the connection — there is no plaintext fallback;
-        // the conn_guard below returns the slot on either path.
-        let link = match ctx.tls_server.as_ref() {
-            Some(cfg) => match transport_tls::server_handshake(sock, cfg) {
-                Ok(s) => transport_tls::GossipLink::Server(Arc::new(Mutex::new(s))),
+        // v0.4.5.1 probe-storm hardening: everything below the admission
+        // gate runs on the per-connection thread, NOT the accept thread.
+        // The pre-hotfix shape handshaked inline in the accept loop, so one
+        // silent probe pinned the whole listener for a handshake read
+        // timeout and a probe storm filled the kernel backlog (mirror
+        // diagnosis 2026-12-22: seed0 gossip Recv-Q 129/128, legit dials
+        // starved). The accept loop now only scores, admits and spawns.
+        std::thread::spawn(move || {
+            let _conn = conn_guard; // slot returns when this thread ends
+            // This per-connection thread doubles as the dumb-probe pen
+            // (minimal tarpit, peer-score expansion deliberately not done):
+            // a probe that never speaks TLS — silent or plaintext junk — is
+            // isolated here under bounded handshake timeouts
+            // (HANDSHAKE_TIMEOUT_SECS per read, HANDSHAKE_TOTAL_SECS total),
+            // holds exactly its one admitted slot, and is dropped with zero
+            // accept-thread occupancy. No hold-past-failure: a probe parked
+            // WITH its slot would hand the storm the same starvation
+            // through conn_admit instead.
+            // TLS mode wraps the accepted socket BEFORE the hello
+            // handshake (transport first, protocol gate unchanged). A TLS
+            // failure drops the connection — there is no plaintext fallback;
+            // the conn_guard above returns the slot on either path.
+            let link = match ctx.tls_server.as_ref() {
+                Some(cfg) => match transport_tls::server_handshake(sock, cfg) {
+                    Ok(s) => transport_tls::GossipLink::Server(Arc::new(Mutex::new(s))),
+                    Err(e) => {
+                        eprintln!("gossip: {e}");
+                        return;
+                    }
+                },
+                None => transport_tls::GossipLink::Plain(sock),
+            };
+            // the fan writer rides the same session (TLS cannot try_clone — the
+            // handle shares the Arc<Mutex> with the reader loop). A failed
+            // writer handle ends only THIS thread — it cannot take the
+            // listener down.
+            let writer = match link.writer_handle() {
+                Ok(w) => Arc::new(Mutex::new(w)),
+                Err(e) => {
+                    eprintln!("gossip: peer {peer} dropped: fan writer handle failed: {e}");
+                    return;
+                }
+            };
+            match gossip_handshake(link, ctx.mode.role()) {
                 Err(e) => {
                     eprintln!("gossip: {e}");
-                    continue;
+                    // conn_guard drops here — the slot is returned
                 }
-            },
-            None => transport_tls::GossipLink::Plain(sock),
-        };
-        // the fan writer rides the same session (TLS cannot try_clone — the
-        // handle shares the Arc<Mutex> with the reader loop)
-        let writer = match link.writer_handle() {
-            Ok(w) => Arc::new(Mutex::new(w)),
-            Err(e) => {
-                eprintln!("gossip: peer {peer} dropped: fan writer handle failed: {e}");
-                continue;
-            }
-        };
-        match gossip_handshake(link, ctx.mode.role()) {
-            Err(e) => {
-                eprintln!("gossip: {e}");
-                continue; // conn_guard drops here — the slot is returned
-            }
-            Ok((r, _, _, peer_role)) => {
-                println!("gossip: peer {peer} connected role={peer_role}");
-                // A failed writer handle must not take
-                // the listener down — the handle is extracted BEFORE the
-                // handshake above and a failure `continue`s there, so this
-                // arm only runs with a live writer in hand.
-                // Registration rides a RAII guard owned by the
-                // connection thread — a panic in the loop (or anywhere below)
-                // unwinds through the guard and the fan slot is released.
-                // Without it, every panic permanently leaks a slot and 16
-                // dead peers weld the gossip listener shut.
-                let fan_guard = FanGuard::register(&ctx, peer, writer.clone());
-                refresh_gauges(&ctx);
-                std::thread::spawn(move || {
-                    let _fan = fan_guard;
-                    let _conn = conn_guard; // slot returns at thread end
+                Ok((r, _, _, peer_role)) => {
+                    println!("gossip: peer {peer} connected role={peer_role}");
+                    // Registration rides a RAII guard owned by this
+                    // connection thread — a panic in the loop (or anywhere
+                    // below) unwinds through the guard and the fan slot is
+                    // released. Without it, every panic permanently leaks a
+                    // slot and dead peers weld the gossip listener shut.
+                    let _fan = FanGuard::register(&ctx, peer, writer.clone());
+                    refresh_gauges(&ctx);
                     ordering_conn_loop(r, peer, ctx);
-                });
+                }
             }
-        }
+        });
     }
 }
 
@@ -11246,7 +11470,13 @@ fn handle_seal(
         SealAdmitOutcome::Rejected(e, id) => (ack(false, &id.unwrap_or_default(), Some(&e)), None),
     };
     if let Some(id) = fresh {
-        println!("seal {id} pooled ({} entries)", c.seal_pool.len());
+        println!(
+            "seal {id} pooled ({} entries) peer={}",
+            c.seal_pool.len(),
+            peer_ip
+                .map(|i| i.to_string())
+                .unwrap_or_else(|| "unknown".to_string())
+        );
     }
     resp
 }
@@ -23767,6 +23997,8 @@ mod verify_committee_dynamic_tests {
         metrics: &Arc<Mutex<metrics::NodeMetrics>>,
         promote: Duration,
         total: Duration,
+        quiet: Duration,
+        watchdog: Duration,
     ) -> Result<Vec<serde_json::Value>, VerifyOutcome> {
         let mut pack_sink: Vec<PackObservation> = Vec::new();
         let mut evictions: Vec<([u8; 32], [u8; 33])> = Vec::new();
@@ -23787,6 +24019,8 @@ mod verify_committee_dynamic_tests {
             &empty_map,
             promote,
             total,
+            quiet,
+            watchdog,
         )
     }
 
@@ -23807,7 +24041,7 @@ mod verify_committee_dynamic_tests {
             (addr_d, pk_d.clone(), ep_d),
         ]);
         let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
-        let faces = run_walk(&blk, &st, &reg, &metrics, Duration::from_secs(2), Duration::from_secs(30))
+        let faces = run_walk(&blk, &st, &reg, &metrics, Duration::from_secs(2), Duration::from_secs(30), Duration::from_secs(2), Duration::from_secs(3600))
             .expect("the walk seals");
         assert_eq!(faces.len(), VERIFY_SEAL_QUORUM, "exactly the 2 sealing faces");
         let pk0 = faces[0]["vr"]["pk"].as_str().expect("pk face");
@@ -23856,7 +24090,7 @@ mod verify_committee_dynamic_tests {
             r.note_latency(&addr_e, 400.0, true);
         }
         let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
-        let faces = run_walk(&blk, &st, &reg, &metrics, Duration::from_secs(1), Duration::from_secs(30))
+        let faces = run_walk(&blk, &st, &reg, &metrics, Duration::from_secs(1), Duration::from_secs(30), Duration::from_secs(1), Duration::from_secs(3600))
             .expect("promotion seals the block");
         assert_eq!(faces.len(), VERIFY_SEAL_QUORUM);
         let m = lock_ok(&metrics);
@@ -23884,7 +24118,7 @@ mod verify_committee_dynamic_tests {
         ]);
         lock_ok(&reg).note_latency(&addr_b, 100.0, true); // the reject leg goes FIRST
         let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
-        let err = run_walk(&blk, &st, &reg, &metrics, Duration::from_secs(2), Duration::from_secs(30))
+        let err = run_walk(&blk, &st, &reg, &metrics, Duration::from_secs(2), Duration::from_secs(30), Duration::from_secs(2), Duration::from_secs(3600))
             .expect_err("the signed reject vetoes");
         match err {
             VerifyOutcome::FinalReject(e) => assert!(e.contains("simulated rejection"), "got: {e}"),
@@ -23914,7 +24148,7 @@ mod verify_committee_dynamic_tests {
             (addr_d, pk_d.clone(), ep_d),
         ]);
         let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
-        let err = run_walk(&blk, &st, &reg, &metrics, Duration::from_secs(1), Duration::from_secs(30))
+        let err = run_walk(&blk, &st, &reg, &metrics, Duration::from_secs(1), Duration::from_secs(30), Duration::from_secs(1), Duration::from_secs(3600))
             .expect_err("one distinct key cannot seal");
         match err {
             VerifyOutcome::Pending(e) => {
@@ -23979,6 +24213,531 @@ mod verify_committee_dynamic_tests {
     /// on this very unit → the splice seals the face (hash unchanged,
     /// binding enforced, faces carried verbatim) → the transition ACCEPTS
     /// the sealed face and CONSTRUCTIVELY REJECTS the vote-free candidate.
+    // ---------------- v0.4.5.1 hotfix faces (fixes 4/5/6) ----------------
+
+    struct EnvGuard(&'static str);
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            std::env::remove_var(self.0);
+        }
+    }
+
+    /// A verifier leg that accepts, reads the request line and then HOLDS
+    /// the connection open without ever answering — the half-open tunnel
+    /// face (a fresh connection works, the frozen one never speaks).
+    fn silent_leg_listener() -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind silent leg");
+        let addr = l.local_addr().expect("silent leg addr").to_string();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(s) = s else { continue };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+                let mut line = String::new();
+                let _ = std::io::BufReader::new(&s).read_line(&mut line);
+                // hold silent for longer than any test window
+                std::thread::sleep(Duration::from_secs(300));
+                drop(s);
+            }
+        });
+        addr
+    }
+
+    /// A flaky verifier leg: the FIRST connection is accepted and closed
+    /// without an answer (the transient transport face — reset/EOF family);
+    /// every later connection gets the signed verdict.
+    fn flaky_then_honest_listener(resp: &serde_json::Value) -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind flaky leg");
+        let addr = l.local_addr().expect("flaky leg addr").to_string();
+        let resp = resp.to_string();
+        std::thread::spawn(move || {
+            let mut flapped = false;
+            for s in l.incoming() {
+                let Ok(mut s) = s else { continue };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+                let mut line = String::new();
+                let _ = std::io::BufReader::new(&s).read_line(&mut line);
+                if flapped {
+                    use std::io::Write;
+                    let _ = s.write_all(resp.as_bytes());
+                    let _ = s.flush();
+                } else {
+                    flapped = true;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                drop(s);
+            }
+        });
+        addr
+    }
+
+    /// v0.4.5.1 fix 4: a half-open silent leg must NOT pin the round — the
+    /// per-leg budget is decoupled (short quiet, fresh-dial re-dispatch on
+    /// silence) so a leg whose tunnel went silent is re-dispatched on a NEW
+    /// connection and its verdict lands (the 4225 face, 2026-12-22: the
+    /// half-open tunnel froze the sweep; a fresh connection worked
+    /// instantly).
+    #[test]
+    fn delegate_transient_retry_recovers_a_flapped_leg() {
+        let (_, _pk_a, addr_hit) = leg_key(0xE1);
+        let (sk_b, pk_b, addr_b) = leg_key(0xE2);
+        let (sk_c, pk_c, addr_c) = leg_key(0xE3);
+        let blk = dyn_block(addr_hit);
+        // leg B flaps ONCE, then serves the signed verdict; leg C is straight
+        let ep_b = flaky_then_honest_listener(&dyn_signed_response(
+            &sk_b, &pk_b, &blk, true, 61_000,
+        ));
+        let ep_c = verify_listener(
+            &dyn_signed_response(&sk_c, &pk_c, &blk, true, 62_000),
+            Duration::ZERO,
+        );
+        let st = state_admitting(&[addr_b, addr_c]);
+        let reg = registry_with(vec![
+            (addr_b, pk_b.clone(), ep_b),
+            (addr_c, pk_c.clone(), ep_c),
+        ]);
+        let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+        let faces = run_walk(&blk, &st, &reg, &metrics, Duration::from_secs(5), Duration::from_secs(30), Duration::from_secs(5), Duration::from_secs(3600))
+            .expect("the flapped leg must recover on the fresh-dial retry and seat the quorum");
+        assert_eq!(faces.len(), 2, "both legs' verdicts must land: {faces:?}");
+    }
+
+    /// v0.4.5.1 fix 5: quorum early-exit kills the join-all sweep (the
+    /// :5883-5903 shape). Once the sealing quota is seated the walk must
+    /// return WITHOUT waiting for a slow/silent leg's whole window — the
+    /// pre-hotfix shape joined every handle, so one half-open leg held the
+    /// height in-flight for its full promote window after the quorum was
+    /// already on the table. Pack-all (the drawn regime) keeps collecting:
+    /// extras ride the body for h+1 settlement credit.
+    #[test]
+    fn quorum_early_exit_does_not_wait_for_slow_legs() {
+        let (_, _pk_a, addr_hit) = leg_key(0xEA);
+        let (sk_b, pk_b, addr_b) = leg_key(0xEB);
+        let (sk_c, pk_c, addr_c) = leg_key(0xEC);
+        let (_sk_d, pk_d, addr_d) = leg_key(0xED);
+        let blk = dyn_block(addr_hit);
+        let ep_b = verify_listener(
+            &dyn_signed_response(&sk_b, &pk_b, &blk, true, 61_000),
+            Duration::ZERO,
+        );
+        let ep_c = verify_listener(
+            &dyn_signed_response(&sk_c, &pk_c, &blk, true, 62_000),
+            Duration::ZERO,
+        );
+        let ep_d = silent_leg_listener();
+        let st = state_admitting(&[addr_b, addr_c, addr_d]);
+        let reg = registry_with(vec![
+            (addr_b, pk_b.clone(), ep_b),
+            (addr_c, pk_c.clone(), ep_c),
+            (addr_d, pk_d.clone(), ep_d),
+        ]);
+        let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+        let started = std::time::Instant::now();
+        let faces = run_walk(&blk, &st, &reg, &metrics, Duration::from_secs(30), Duration::from_secs(900), Duration::from_secs(30), Duration::from_secs(3600))
+            .expect("quorum 2 must seat from the fast legs without waiting for the silent one");
+        let elapsed = started.elapsed();
+        assert_eq!(faces.len(), 2, "the quorum seats two votes: {faces:?}");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "the walk must return as soon as the quorum is seated, took {elapsed:?}"
+        );
+    }
+
+    /// v0.4.5.1 fix 5 red face (the 4225 shape, 2026-12-22): delegates that
+    /// go silent mid-recompute pin the height in-flight while every re-send
+    /// bounces off the duplicate-height gate — the no-verdict watchdog must
+    /// abandon the wedged round early (before the promote window), type the
+    /// abandonment (the journald line rides the same branch), and let the
+    /// height reopen.
+    #[test]
+    fn no_verdict_watchdog_abandons_a_wedged_height() {
+        let (_, _pk_a, addr_hit) = leg_key(0xE4);
+        let (_sk_b, pk_b, addr_b) = leg_key(0xE5);
+        let (_sk_c, pk_c, addr_c) = leg_key(0xE6);
+        let blk = dyn_block(addr_hit);
+        // both legs hold the sweep SILENT (mid-recompute silence)
+        let ep_b = silent_leg_listener();
+        let ep_c = silent_leg_listener();
+        let st = state_admitting(&[addr_b, addr_c]);
+        let reg = registry_with(vec![
+            (addr_b, pk_b.clone(), ep_b),
+            (addr_c, pk_c.clone(), ep_c),
+        ]);
+        let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+        let started = std::time::Instant::now();
+        let err = run_walk(&blk, &st, &reg, &metrics, Duration::from_secs(5), Duration::from_secs(900), Duration::from_secs(1), Duration::from_secs(2))
+            .expect_err("a wedged zero-verdict round must be abandoned");
+        let elapsed = started.elapsed();
+        match err {
+            VerifyOutcome::Pending(e) => {
+                assert!(
+                    e.contains("no-verdict watchdog"),
+                    "the abandonment must be typed with the watchdog face: {e}"
+                );
+            }
+            other => panic!("expected Pending with the watchdog face, got {other:?}"),
+        }
+        // the reset lands BEFORE the promote window (the ruling's bar) and
+        // promptly after the 2s budget (+ sweep slack)
+        assert!(
+            elapsed < Duration::from_secs(20),
+            "the watchdog must reset well before the 30s promote window, took {elapsed:?}"
+        );
+    }
+
+    /// v0.4.5.1 fix 5 companion pin: a slow verdict that lands INSIDE the
+    /// watchdog budget still counts, and a walk with ANY landed vote is
+    /// never abandoned by the watchdog (the total budget governs it) — the
+    /// no-false-kill face for the 2-3.5min slow-recompute band.
+    #[test]
+    fn slow_vote_inside_the_watchdog_budget_still_counts() {
+        let (_, _pk_a, addr_hit) = leg_key(0xE7);
+        let (sk_b, pk_b, addr_b) = leg_key(0xE8);
+        let (_sk_c, pk_c, addr_c) = leg_key(0xE9);
+        let blk = dyn_block(addr_hit);
+        // leg B answers SLOWLY (1.5s — inside the 2s budget); leg C silent
+        let ep_b = verify_listener(
+            &dyn_signed_response(&sk_b, &pk_b, &blk, true, 61_000),
+            Duration::from_millis(1500),
+        );
+        let ep_c = silent_leg_listener();
+        let st = state_admitting(&[addr_b, addr_c]);
+        let reg = registry_with(vec![
+            (addr_b, pk_b.clone(), ep_b),
+            (addr_c, pk_c.clone(), ep_c),
+        ]);
+        let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+        let err = run_walk(&blk, &st, &reg, &metrics, Duration::from_secs(30), Duration::from_secs(900), Duration::from_secs(2), Duration::from_secs(2))
+            .expect_err("quorum 2 with one silent leg stalls honestly");
+        match err {
+            VerifyOutcome::Pending(e) => {
+                assert!(
+                    e.contains("1/2 quorum"),
+                    "the slow vote must count and the stall must be the honest quorum face: {e}"
+                );
+                assert!(
+                    !e.contains("no-verdict watchdog"),
+                    "a landed vote must keep the watchdog dormant: {e}"
+                );
+            }
+            other => panic!("expected the honest Pending stall, got {other:?}"),
+        }
+    }
+
+    /// v0.4.5.1 fix 5: the watchdog predicate pins — a landed vote keeps
+    /// the watchdog dormant forever (slow votes inside the budget count,
+    /// and partial progress is governed by the total budget), silence
+    /// inside the budget keeps waiting, silence past the budget fires.
+    #[test]
+    fn watchdog_predicate_zero_votes_only() {
+        assert!(!verify_watchdog_fired(
+            false,
+            Duration::from_secs(999),
+            Duration::from_secs(2)
+        ));
+        assert!(!verify_watchdog_fired(
+            true,
+            Duration::from_secs(1),
+            Duration::from_secs(2)
+        ));
+        assert!(verify_watchdog_fired(
+            true,
+            Duration::from_secs(3),
+            Duration::from_secs(2)
+        ));
+    }
+
+    /// A light chain whose rows are ALL mined by one known keypair — the
+    /// fixture basis for a fully valid escrow seal (the recount can pass).
+    fn seal_fixture_chain(miner: [u8; 33]) -> (Chain, Vec<[u8; 32]>) {
+        let anchor = genesis_anchor().expect("anchor");
+        let mut c = Chain {
+            rows: vec![],
+            hashes: vec![],
+            body_cache: Default::default(),
+            state: StateV03::default(),
+            mempool: vec![],
+            mempool_ids: HashSet::new(),
+            seal_pool: Default::default(),
+            snapshot_at: None,
+            snapshot_anchor: None,
+            pruned: false,
+            pruned_before: 0,
+            prunable_body_bytes: 0,
+            prunable_pending: None,
+            vouch_buffer: Default::default(),
+            claim_verified: Default::default(),
+            claim_poisoned: Default::default(),
+            fee_prev_base: 0,
+            fee_prev_weight: 0,
+            expected_committees: BTreeMap::new(),
+            vouch_participation: BTreeMap::new(),
+            pack_reports: BTreeMap::new(),
+            hash_to_height: HashMap::new(),
+            catchup: Default::default(),
+        };
+        let mut hashes = vec![anchor];
+        let mut prev_base = 0u64;
+        for h in 1..=4u64 {
+            let params = AssembleParams {
+                height: h,
+                prev: hashes[(h - 1) as usize],
+                ts: 1_700_000_000 + h,
+                bits: tnet_core::START_BITS as u8,
+                miner,
+                state_root: None,
+                base_fee: expected_base_fee(h, prev_base, 0),
+                fee_burned: 0,
+            };
+            let mut blk = assemble_block(
+                &params,
+                &BodyV03 {
+                    service_vouches: vec![],
+                    txs: vec![],
+                    seals: vec![],
+                    vouches: vec![],
+                    seal_votes: vec![],
+                },
+            )
+            .expect("assemble fixture block");
+            blk.header.unit.seed =
+                pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
+            let hash = block_hash_v03(&blk).expect("hash");
+            let face = encode_block_v03(&blk).expect("face");
+            replay_row(&mut c, blk, hash, false, 0, &face).expect("replay");
+            hashes.push(hash);
+            prev_base = params.base_fee;
+        }
+        (c, hashes)
+    }
+
+    /// v0.4.5.1 fix 6 red face (the 80cf50d1 case: pooled 01:53:34, wedged
+    /// by template-probe rejections until 02:05:02 — the eviction landed 12
+    /// minutes late): a fully valid seal whose range ALREADY sits in the
+    /// sealed set passes the admit gate (shapes, window, signature — no
+    /// overlap check there), is probed out of the pool by every template
+    /// build, and the miner re-submits it in a loop. Each cycle re-pays a
+    /// template_transition probe under the chain lock (the slow-down attack
+    /// face). The poison guard must permanently evict the id on the FIRST
+    /// duplicate-seal probe rejection: the overlap can never un-seal, so
+    /// one rejection is conclusive — the next submission is refused typed
+    /// instead of re-pooling.
+    #[test]
+    fn poison_seal_resubmission_loop_is_permanently_evicted() {
+        let (sk, pk) = keys::keypair_from_seed(&[0x6Du8; 32]);
+        let miner = addr_bytes_of_pk(&pk);
+        let (mut c, hashes) = seal_fixture_chain(miner);
+        // the honest basis: rows 1..=3 mined by this very miner
+        let leaves: Vec<[u8; 32]> =
+            (1..=3u64).map(|h| tnet_core::v03::seal_leaf(h, &hashes[h as usize])).collect();
+        let honest_root = merkle_root(&leaves);
+        let mut poison = tnet_core::v03::SealV03 {
+            carries_pk: true,
+            miner,
+            first_height: 1,
+            last_height: 3,
+            count: 3,
+            block_root: honest_root,
+            pk: Some(pk.clone()),
+            sig: vec![],
+        };
+        tnet_core::v03::sign_seal(&sk, &pk, &mut poison).expect("sign the poison seal");
+        let face = tnet_core::v03::encode_seal_v03(&poison).expect("encode");
+        let id = tnet_core::v03::seal_id_v03(&poison).expect("seal id");
+        // the chain has already sealed exactly this range (the duplicate face)
+        c.state.sealed_ranges.insert(
+            miner,
+            vec![tnet_core::v03::SealedRange {
+                first: 1,
+                last: 3,
+                block_root: honest_root,
+                count: 3,
+                sig: poison.sig.clone(),
+                pk: Some(pk.clone()),
+            }],
+        );
+
+        // cycle 1: the poison seal PASSES admission (no overlap check there)
+        match seal_admit_locked(&mut c, &face) {
+            SealAdmitOutcome::Fresh(_) => {}
+            other => panic!(
+                "the poison seal must pass the admit gate (shapes/window/signature only), got {other:?}"
+            ),
+        }
+        // the template probe rejects it as a duplicate seal
+        let view = ChainView {
+            anchor: c.anchor(),
+            rows: &c.rows,
+            pubkeys: &c.state.pubkeys,
+            sealed_ranges: &c.state.sealed_ranges,
+            escrow: &c.state.escrow,
+            horizon: c.snapshot_at.unwrap_or(0),
+        };
+        let h = c.tip_height() + 1;
+        let prev = c.tip_hash();
+        let bits = bits_for_height_v03(h, |hh| {
+            row_at(&c, hh).map(|r| r.header.ts).unwrap_or(0)
+        }) as u8;
+        let (_, drops) = merge_seal_pool(
+            &c,
+            &view,
+            h,
+            prev,
+            bits,
+            miner,
+            Vec::new(),
+            &[],
+        );
+        assert!(
+            drops.contains(&id),
+            "the template probe must reject the duplicate seal"
+        );
+        // build_template's deferred drop
+        assert!(c.seal_pool.remove(&id), "the probe drop must remove it");
+
+        // the miner loop re-submits: the poison guard must have permanently
+        // evicted the id on that first duplicate-seal rejection — the
+        // resubmission is refused typed, never re-pooled
+        match seal_admit_locked(&mut c, &face) {
+            SealAdmitOutcome::Rejected(e, _) => {
+                assert!(
+                    e.contains("permanently evicted"),
+                    "the resubmission must be refused with the eviction face: {e}"
+                );
+            }
+            other => panic!(
+                "the resubmitted poison seal must be permanently evicted, got {other:?}"
+            ),
+        }
+    }
+
+    /// v0.4.5.1 fix 6 companion pin: the tip advance sweeps stale seals out
+    /// of the pool at COMMIT time (the hook rides commit_row). The
+    /// pre-hotfix shape only swept inside build_template, so a pooled seal
+    /// whose escrow window died sat in the pool until the next miner
+    /// request (the 80cf50d1 family: stale weight riding every tip advance).
+    #[test]
+    fn tip_advance_sweeps_stale_seals_from_the_pool() {
+        let (sk, pk) = keys::keypair_from_seed(&[0x6Eu8; 32]);
+        let miner = addr_bytes_of_pk(&pk);
+        let (mut c, mut hashes) = seal_fixture_chain(miner);
+        // an honest seal over row 1 (producible at tip 4) — pooled
+        let mut seal = tnet_core::v03::SealV03 {
+            carries_pk: true,
+            miner,
+            first_height: 1,
+            last_height: 1,
+            count: 1,
+            block_root: merkle_root(&[tnet_core::v03::seal_leaf(1, &hashes[1])]),
+            pk: Some(pk.clone()),
+            sig: vec![],
+        };
+        tnet_core::v03::sign_seal(&sk, &pk, &mut seal).expect("sign the seal");
+        let face = tnet_core::v03::encode_seal_v03(&seal).expect("encode");
+        match seal_admit_locked(&mut c, &face) {
+            SealAdmitOutcome::Fresh(_) => {}
+            other => panic!("the honest seal must pool at tip 4, got {other:?}"),
+        }
+        assert_eq!(c.seal_pool.len(), 1);
+        // advance the tip past the escrow window (last=1 goes stale at h=66):
+        // rows 5..=65 land by REPLAY (schedule-correct, no commit hooks), then
+        // h=66 is the FIRST live commit since the pool insertion — the
+        // tip-advance sweep hook fires there and must clear the stale seal
+        let dir = std::env::temp_dir().join(format!(
+            "vidi-seal-sweep-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("seal-sweep temp dir");
+        let wal = MempoolWal::new(dir.join("mempool.wal"));
+        for h in 5..=65u64 {
+            let (pb, pw) = match c.rows.last() {
+                Some(r) => (r.header.base_fee, r.body_weight),
+                None => (0, 0),
+            };
+            let params = AssembleParams {
+                height: h,
+                prev: c.tip_hash(),
+                ts: 1_700_000_000 + h,
+                bits: tnet_core::START_BITS as u8,
+                miner,
+                state_root: None,
+                base_fee: expected_base_fee(h, pb, pw),
+                fee_burned: 0,
+            };
+            let mut blk = assemble_block(
+                &params,
+                &BodyV03 {
+                    service_vouches: vec![],
+                    txs: vec![],
+                    seals: vec![],
+                    vouches: vec![],
+                    seal_votes: vec![],
+                },
+            )
+            .expect("assemble replay block");
+            blk.header.unit.seed =
+                pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
+            let hash = block_hash_v03(&blk).expect("hash");
+            let face = encode_block_v03(&blk).expect("face");
+            replay_row(&mut c, blk, hash, false, 0, &face).expect("replay");
+            hashes.push(hash);
+        }
+        let h = 66u64;
+        let ts = c.rows.last().map(|r| r.header.ts).unwrap_or(now_s()) + 1;
+        let bits = bits_for_height_v03(h, |hh| {
+            row_at(&c, hh).map(|r| r.header.ts).unwrap_or(0)
+        }) as u8;
+        let (prev_base2, prev_weight) = match c.rows.last() {
+            Some(r) => (r.header.base_fee, r.body_weight),
+            None => (0, 0),
+        };
+        let params = AssembleParams {
+            height: h,
+            prev: c.tip_hash(),
+            ts,
+            bits,
+            miner,
+            state_root: None,
+            base_fee: expected_base_fee(h, prev_base2, prev_weight),
+            fee_burned: 0,
+        };
+        let mut blk = assemble_block(
+            &params,
+            &BodyV03 {
+                service_vouches: vec![],
+                txs: vec![],
+                seals: vec![],
+                vouches: vec![],
+                seal_votes: vec![],
+            },
+        )
+        .expect("assemble live block");
+        blk.header.unit.seed =
+            pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
+        let (releases, offenders, vouch_face) = accept_phase1_with(
+            &c,
+            &blk,
+            false,
+            vouches_active_at(h),
+        )
+        .expect("phase1");
+        let mut proj = c.state.clone();
+        state_transition(&mut proj, &blk, &releases, &offenders, &vouch_face.duty_pairs)
+            .expect("transition");
+        commit_row(&mut c, &dir, &wal, &blk, proj, false, &VouchBatchFace::default())
+            .expect("commit");
+        assert_eq!(c.tip_height(), 66);
+        assert!(
+            c.seal_pool.is_empty(),
+            "the tip-advance sweep must clear the stale seal, {} left",
+            c.seal_pool.len()
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn sealed_face_e2e_verify_splice_transition_accepts_and_rejects_vote_free() {
         let h = pin() + 1; // at-pin, non-checkpoint: no state_root claim rides
@@ -24000,7 +24759,7 @@ mod verify_committee_dynamic_tests {
             (addr_c, pk_c.clone(), ep_c),
         ]);
         let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
-        let faces = run_walk(&blk, &st, &reg, &metrics, Duration::from_secs(2), Duration::from_secs(30))
+        let faces = run_walk(&blk, &st, &reg, &metrics, Duration::from_secs(2), Duration::from_secs(30), Duration::from_secs(2), Duration::from_secs(3600))
             .expect("the walk seals");
         // ruling ③, explicit: every carried vote binds THIS block's unit
         let votes = sealing_votes_for_body(&blk, &faces);
@@ -24381,7 +25140,7 @@ mod verify_committee_dynamic_tests {
             (addr_c, pk_c.clone(), ep_c),
         ]);
         let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
-        let faces = run_walk(&cand, &st, &reg, &metrics, Duration::from_secs(2), Duration::from_secs(30))
+        let faces = run_walk(&cand, &st, &reg, &metrics, Duration::from_secs(2), Duration::from_secs(30), Duration::from_secs(2), Duration::from_secs(3600))
             .expect("the walk seals");
         let votes = sealing_votes_for_body(&cand, &faces);
         let sealed = splice_seal_votes(&cand, votes, VERIFY_SEAL_QUORUM).expect("assembly gate passes");
@@ -24521,6 +25280,8 @@ mod verify_committee_dynamic_tests {
         metrics: &Arc<Mutex<metrics::NodeMetrics>>,
         promote: Duration,
         total: Duration,
+        quiet: Duration,
+        watchdog: Duration,
     ) -> Result<Vec<serde_json::Value>, VerifyOutcome> {
         let mut pack_sink: Vec<PackObservation> = Vec::new();
         let mut evictions: Vec<([u8; 32], [u8; 33])> = Vec::new();
@@ -24542,6 +25303,8 @@ mod verify_committee_dynamic_tests {
             plan,
             promote,
             total,
+            quiet,
+            watchdog,
         )
     }
 
@@ -24649,6 +25412,8 @@ mod verify_committee_dynamic_tests {
             &metrics,
             Duration::from_secs(2),
             Duration::from_secs(30),
+        Duration::from_secs(2),
+        Duration::from_secs(3600),
         )
         .expect("the drawn walk seals");
         assert_eq!(
@@ -24749,6 +25514,8 @@ mod verify_committee_dynamic_tests {
             &metrics,
             Duration::from_secs(1),
             Duration::from_secs(30),
+        Duration::from_secs(1),
+        Duration::from_secs(3600),
         )
         .expect_err("3 distinct PASS cannot seat the 4-vote drawn quota");
         match err {
@@ -24834,6 +25601,8 @@ mod verify_committee_dynamic_tests {
             &metrics,
             Duration::from_secs(2),
             Duration::from_secs(30),
+        Duration::from_secs(2),
+        Duration::from_secs(3600),
         )
         .expect("the drawn walk seals");
         assert_eq!(
@@ -24951,6 +25720,8 @@ mod verify_committee_dynamic_tests {
             &metrics,
             Duration::from_secs(1),
             Duration::from_secs(30),
+        Duration::from_secs(1),
+        Duration::from_secs(3600),
         )
         .expect_err("two distinct PASS votes are NOT the drawn quorum");
         match err {
