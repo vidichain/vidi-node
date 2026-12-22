@@ -50,6 +50,9 @@ use tnet_core::state_v03::{state_root_v03_at, DutyBlock, StateV03};
 use tnet_core::state_v03::state_root_v03;
 use tnet_core::v03::{
     SealedRange, VouchClaimRecordV03, STATE_ROOT_EVERY, VOUCH_BATCH_K,
+    addr_bytes_of_pk, MAX_SEAL_VOTES_DRAW, MIN_LOCK_STEP_MAX,
+    SERVICE_VOUCH_MAX_EXTRAS, VERIFIER_MIN_LOCK_BASE, VERIFY_COMMITTEE_N_MAX,
+    min_lock_ladder_active_at, verify_dispute_active_at, verify_draw_active_at,
 };
 
 /// Envelope magic — domain tag + format version in one constant.
@@ -89,7 +92,7 @@ fn root_of_hex(s: &str) -> Result<[u8; 32], String> {
 /// Every [`StateV03`] field, byte slices as strict-length hex. Field order
 /// and shape are part of the format: `deny_unknown_fields` plus the
 /// canonical re-encode check pin the payload to exactly this rendering.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StateWire {
     balances: Vec<(String, u64)>,
@@ -143,6 +146,15 @@ struct StateWire {
     /// cannot be reproduced from an empty log.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     duty_log: Vec<(u64, Vec<String>, Vec<String>)>,
+    /// The per-height SERVED rosters the duty_log tuples above do not
+    /// carry (doc 39 §6.3 service evidence — the attendance faces read
+    /// it): `(height, served addresses)` ascending, each set in address
+    /// byte order. PRESENCE-GATED side map, the same convention: skipped
+    /// while every entry's served set is empty (byte-identical to the
+    /// pre-extension format), an unknown field to every pre-extension
+    /// reader otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    duty_log_served: Vec<(u64, Vec<String>)>,
     /// The node-local verified-claim records still carriable at this
     /// checkpoint — `(claim_digest, signer, anchor_hash, anchor_height,
     /// first_seen_height)`, ascending digest byte order. PRESENCE-GATED
@@ -199,9 +211,65 @@ struct StateWire {
     /// typed, exactly like today) and never a guess.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pre_anchor_hashes: Vec<String>,
+    // --- the arming-batch extension (the draw-era committed families and
+    // the fold-excluded carries): every key below is PRESENCE-GATED
+    // (skipped while empty/zero/none, defaulted on decode), so a payload
+    // whose state carries none of them is byte-identical to the
+    // pre-extension format, and a payload carrying any of them is an
+    // unknown field to every pre-extension reader — the old binary fails
+    // loudly instead of mis-decoding. The decode-side root re-verify and
+    // the encode-side round-trip belt keep any strip from passing.
+    /// Live HTLCs: `(h, entry)`, ascending key byte order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    htlc: Vec<(String, HtlcWire)>,
+    /// HTLC conservation counters (htlc_conservation_v03).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    htlc_created: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    htlc_claimed: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    htlc_refunded: u64,
+    /// Applied seal-vote challenges: `(signer, pow digest, amount)`,
+    /// ascending key order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    slashed_vote: Vec<(String, String, u64)>,
+    /// Miss-ladder suspensions: `(addr, suspension end height)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    suspended_until: Vec<(String, u64)>,
+    /// Adjudication strikes: `(addr, strike count)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    strikes: Vec<(String, u8)>,
+    /// Adjudicated-off addresses (verifier-registry removal, not a funds
+    /// freeze), ascending byte order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    blacklist: Vec<String>,
+    /// Missed-duty heights: `(addr, [heights])`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    miss_log: Vec<(String, Vec<u64>)>,
+    /// The LIFETIME suspension-trigger count (the A-case fifth committed
+    /// leaf): `(addr, count)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    trigger_count: Vec<(String, u64)>,
+    /// The replay-ratcheted admission floor MIN_LOCK(h), decimal u128;
+    /// the default (static-floor) face is skipped.
+    #[serde(default, skip_serializing_if = "is_default_carry_str")]
+    min_lock_carry: String,
+    /// Pending verifier-pay weights (settle-at-h+1): `(addr, weight)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_verifier_pay: Vec<(String, u64)>,
+    /// The previous block's drawn verifier roster, ascending byte order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    drawn_carry: Vec<String>,
+    /// The previous block's admitted sealing votes (the settle-at-h+1
+    /// vote carry), canonical face-for-face.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    seal_carry: Vec<SealVoteWire>,
+    /// The deferred expanded-adjudication round inputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dispute_carry: Option<DisputeCarryWire>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProposalWire {
     param_id: u8,
@@ -211,7 +279,7 @@ struct ProposalWire {
     voters: Vec<(String, bool)>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SealedRangeWire {
     first: u64,
@@ -221,6 +289,110 @@ struct SealedRangeWire {
     sig: String,
     /// inline pk iff the original seal carried one (carries_pk)
     pk: Option<String>,
+}
+
+/// One live HTLC (the [`tnet_core::state_v03::HtlcEntry`] wire face).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HtlcWire {
+    from: String,
+    to: String,
+    amount: u64,
+    timeout: u64,
+    created_h: u64,
+}
+
+/// One carried seal vote (the [`tnet_core::v03::SealVoteV03`] wire face,
+/// byte slices strict-length hex — the same binding fields the seal
+/// segment commits, rendered canonical so the decode re-encode equality
+/// check pins it).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SealVoteWire {
+    pk: String,
+    seed: String,
+    nonce: u64,
+    height: u64,
+    miner: String,
+    ok: bool,
+    toks: [i64; 4],
+    logits_digest: String,
+    pow_digest: String,
+    prompt_sha: String,
+    extras: Vec<(String, String)>,
+    duration_ms: u64,
+    sig: String,
+}
+
+/// The deferred expanded-adjudication round inputs (the
+/// [`tnet_core::state_v03::DisputeCarry`] wire face).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DisputeCarryWire {
+    prev_hash: String,
+    disputed_height: u64,
+    standing_drawn: Vec<String>,
+    votes: Vec<SealVoteWire>,
+    /// the ride floor at capture, decimal u128
+    min_lock: String,
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
+/// The carry's DEFAULT face (the static floor — see
+/// `MinLockCarry::default`): skipping it keeps every pre-ratchet payload
+/// byte-identical to the pre-extension format, and the decode side
+/// reconstructs the same default from `StateV03::default()`.
+fn is_default_carry_str(s: &str) -> bool {
+    s.is_empty()
+        || s == "0"
+        || s == tnet_core::v03::VERIFIER_MIN_LOCK.to_string()
+}
+
+fn seal_vote_wire(v: &tnet_core::v03::SealVoteV03) -> SealVoteWire {
+    SealVoteWire {
+        pk: hex_encode(&v.pk),
+        seed: hex_encode(&v.seed),
+        nonce: v.nonce,
+        height: v.height,
+        miner: hex_encode(&v.miner),
+        ok: v.ok,
+        toks: v.toks,
+        logits_digest: hex_encode(&v.logits_digest),
+        pow_digest: hex_encode(&v.pow_digest),
+        prompt_sha: hex_encode(&v.prompt_sha),
+        extras: v
+            .extras
+            .iter()
+            .map(|(s, l)| (hex_encode(s), hex_encode(l)))
+            .collect(),
+        duration_ms: v.duration_ms,
+        sig: hex_encode(&v.sig),
+    }
+}
+
+fn seal_vote_of_wire(v: SealVoteWire) -> Result<tnet_core::v03::SealVoteV03, String> {
+    Ok(tnet_core::v03::SealVoteV03 {
+        pk: hex_decode_fixed(&v.pk, 2592, "seal vote pk (ML-DSA-87)")?,
+        seed: root_of_hex(&v.seed)?,
+        nonce: v.nonce,
+        height: v.height,
+        miner: addr_of_hex(&v.miner)?,
+        ok: v.ok,
+        toks: v.toks,
+        logits_digest: root_of_hex(&v.logits_digest)?,
+        pow_digest: root_of_hex(&v.pow_digest)?,
+        prompt_sha: root_of_hex(&v.prompt_sha)?,
+        extras: v
+            .extras
+            .into_iter()
+            .map(|(s, l)| Ok((root_of_hex(&s)?, root_of_hex(&l)?)))
+            .collect::<Result<Vec<_>, String>>()?,
+        duration_ms: v.duration_ms,
+        sig: hex_decode_fixed(&v.sig, 4627, "seal vote signature (ML-DSA-87)")?,
+    })
 }
 
 fn state_to_wire(
@@ -332,6 +504,15 @@ fn state_to_wire(
                 )
             })
             .collect(),
+        // the served rosters the duty tuples above do not carry (doc 39
+        // §6.3 — the attendance faces read them); only heights with a
+        // non-empty served set are written
+        duty_log_served: st
+            .duty_log
+            .iter()
+            .filter(|(_, d)| !d.served.is_empty())
+            .map(|(h, d)| (*h, d.served.iter().map(|a| hex_encode(a)).collect::<Vec<_>>()))
+            .collect(),
         // Still-carriable verified claims, digest-ascending (canonical:
         // independent of the table's internal map order). The filter is the
         // same window predicate the table's own trim uses — a claim whose
@@ -347,6 +528,62 @@ fn state_to_wire(
             .iter()
             .map(|h| hex_encode(h))
             .collect(),
+        htlc: st
+            .htlc
+            .iter()
+            .map(|(h, e)| {
+                (
+                    hex_encode(h),
+                    HtlcWire {
+                        from: hex_encode(&e.from),
+                        to: hex_encode(&e.to),
+                        amount: e.amount,
+                        timeout: e.timeout,
+                        created_h: e.created_h,
+                    },
+                )
+            })
+            .collect(),
+        htlc_created: st.htlc_created,
+        htlc_claimed: st.htlc_claimed,
+        htlc_refunded: st.htlc_refunded,
+        slashed_vote: st
+            .slashed_vote
+            .iter()
+            .map(|((a, d), v)| (hex_encode(a), hex_encode(d), *v))
+            .collect(),
+        suspended_until: st
+            .suspended_until
+            .iter()
+            .map(|(a, v)| (hex_encode(a), *v))
+            .collect(),
+        strikes: st.strikes.iter().map(|(a, v)| (hex_encode(a), *v)).collect(),
+        blacklist: st.blacklist.iter().map(|a| hex_encode(a)).collect(),
+        miss_log: st
+            .miss_log
+            .iter()
+            .map(|(a, v)| (hex_encode(a), v.clone()))
+            .collect(),
+        trigger_count: st
+            .trigger_count
+            .iter()
+            .map(|(a, v)| (hex_encode(a), *v))
+            .collect(),
+        min_lock_carry: st.min_lock_carry.value.to_string(),
+        pending_verifier_pay: st
+            .pending_verifier_pay
+            .iter()
+            .map(|(a, v)| (hex_encode(a), *v))
+            .collect(),
+        drawn_carry: st.drawn_carry.iter().map(|a| hex_encode(a)).collect(),
+        seal_carry: st.seal_carry.iter().map(seal_vote_wire).collect(),
+        dispute_carry: st.dispute_carry.as_ref().map(|d| DisputeCarryWire {
+            prev_hash: hex_encode(&d.prev_hash),
+            disputed_height: d.disputed_height,
+            standing_drawn: d.standing_drawn.iter().map(|a| hex_encode(a)).collect(),
+            votes: d.votes.iter().map(seal_vote_wire).collect(),
+            min_lock: d.min_lock.to_string(),
+        }),
     }
 }
 
@@ -481,6 +718,90 @@ fn wire_to_state(w: StateWire) -> Result<StateV03, String> {
             vouched.insert(a);
         }
         st.duty_log.insert(h, DutyBlock { served: Default::default(), drawn, vouched });
+    }
+    // the served side map merges into the duty entries decoded above
+    // (fail-closed: a served height with no duty entry names a face the
+    // write path can never produce)
+    for (h, served_hex) in w.duty_log_served {
+        let entry = st.duty_log.get_mut(&h).ok_or_else(|| {
+            format!("duty_log_served height {h}: no duty entry to merge into")
+        })?;
+        for a in &served_hex {
+            entry.served.insert(addr_of_hex(a)?);
+        }
+    }
+    // --- the arming-batch families: strict hex faces on the way in, the
+    // BTree rebuild sorts itself (the canonical re-encode check pins the
+    // payload order)
+    for (h_hex, e) in w.htlc {
+        let entry = tnet_core::state_v03::HtlcEntry {
+            from: addr_of_hex(&e.from)?,
+            to: addr_of_hex(&e.to)?,
+            amount: e.amount,
+            timeout: e.timeout,
+            created_h: e.created_h,
+        };
+        st.htlc.insert(root_of_hex(&h_hex)?, entry);
+    }
+    st.htlc_created = w.htlc_created;
+    st.htlc_claimed = w.htlc_claimed;
+    st.htlc_refunded = w.htlc_refunded;
+    for (a, d, v) in w.slashed_vote {
+        st.slashed_vote.insert((addr_of_hex(&a)?, root_of_hex(&d)?), v);
+    }
+    for (a, v) in w.suspended_until {
+        st.suspended_until.insert(addr_of_hex(&a)?, v);
+    }
+    for (a, v) in w.strikes {
+        st.strikes.insert(addr_of_hex(&a)?, v);
+    }
+    for a in w.blacklist {
+        st.blacklist.insert(addr_of_hex(&a)?);
+    }
+    for (a, v) in w.miss_log {
+        st.miss_log.insert(addr_of_hex(&a)?, v);
+    }
+    for (a, v) in w.trigger_count {
+        st.trigger_count.insert(addr_of_hex(&a)?, v);
+    }
+    if !w.min_lock_carry.is_empty() {
+        st.min_lock_carry = tnet_core::v03::MinLockCarry {
+            value: w.min_lock_carry.parse::<u128>().map_err(|_| {
+                format!(
+                    "min_lock_carry: {} is not a decimal u128",
+                    w.min_lock_carry
+                )
+            })?,
+        };
+    }
+    for (a, v) in w.pending_verifier_pay {
+        st.pending_verifier_pay.insert(addr_of_hex(&a)?, v);
+    }
+    for a in w.drawn_carry {
+        st.drawn_carry.insert(addr_of_hex(&a)?);
+    }
+    for v in w.seal_carry {
+        st.seal_carry.push(seal_vote_of_wire(v)?);
+    }
+    if let Some(d) = w.dispute_carry {
+        let mut standing_drawn = std::collections::BTreeSet::new();
+        for a in d.standing_drawn {
+            standing_drawn.insert(addr_of_hex(&a)?);
+        }
+        let mut votes = Vec::with_capacity(d.votes.len());
+        for v in d.votes {
+            votes.push(seal_vote_of_wire(v)?);
+        }
+        let min_lock = d.min_lock.parse::<u128>().map_err(|_| {
+            format!("dispute_carry.min_lock: {} is not a decimal u128", d.min_lock)
+        })?;
+        st.dispute_carry = Some(tnet_core::state_v03::DisputeCarry {
+            prev_hash: root_of_hex(&d.prev_hash)?,
+            disputed_height: d.disputed_height,
+            standing_drawn,
+            votes,
+            min_lock,
+        });
     }
     Ok(st)
 }
@@ -644,8 +965,103 @@ fn canonical_payload(
     claim_table: &tnet_core::v03::VouchClaimTableV03,
     pre_anchor_hashes: &[[u8; 32]],
 ) -> Result<Vec<u8>, String> {
-    serde_json::to_vec(&state_to_wire(st, height, claim_table, pre_anchor_hashes))
-        .map_err(|e| format!("payload serialize: {e}"))
+    let wire = state_to_wire(st, height, claim_table, pre_anchor_hashes);
+    // the ENCODE belt (the arming hard gate): the wire must reconstruct
+    // the state it is about to ship. A committed family missing from the
+    // wire face used to surface only as an implicit root mismatch at
+    // decode; this refuses at the door and names the family.
+    if let Some(e) = belt_round_trip_error(st, &wire) {
+        return Err(e);
+    }
+    serde_json::to_vec(&wire).map_err(|e| format!("payload serialize: {e}"))
+}
+
+/// The encode-side belt: rebuild the state FROM the wire about to ship
+/// and diff it against the source, naming the first family that does not
+/// survive the round trip (decode-side, the root re-verify keeps the
+/// same strip from ever passing). The fast path is the wholesale
+/// PartialEq; the named diff runs only on a mismatch.
+fn belt_round_trip_error(st: &StateV03, w: &StateWire) -> Option<String> {
+    let r = match wire_to_state(w.clone()) {
+        Ok(r) => r,
+        Err(e) => return Some(format!("encode belt: the wire face cannot decode back: {e}")),
+    };
+    if st == &r {
+        return None;
+    }
+    let families: [(&str, bool); 34] = [
+        ("balances", st.balances != r.balances),
+        ("locked", st.locked != r.locked),
+        ("unlocking", st.unlocking != r.unlocking),
+        ("pool", st.pool != r.pool),
+        ("burned", st.burned != r.burned),
+        ("nonces", st.nonces != r.nonces),
+        ("escrow", st.escrow != r.escrow),
+        ("escrow_claimed", st.escrow_claimed != r.escrow_claimed),
+        ("escrow_burned", st.escrow_burned != r.escrow_burned),
+        ("htlc", st.htlc != r.htlc),
+        ("htlc_created", st.htlc_created != r.htlc_created),
+        ("htlc_claimed", st.htlc_claimed != r.htlc_claimed),
+        ("htlc_refunded", st.htlc_refunded != r.htlc_refunded),
+        (
+            "coinbase_miner_total",
+            st.coinbase_miner_total != r.coinbase_miner_total,
+        ),
+        (
+            "coinbase_stake_total",
+            st.coinbase_stake_total != r.coinbase_stake_total,
+        ),
+        ("pubkeys", st.pubkeys != r.pubkeys),
+        ("sealed_ranges", st.sealed_ranges != r.sealed_ranges),
+        ("slashed", st.slashed != r.slashed),
+        (
+            "slashed_double_seal",
+            st.slashed_double_seal != r.slashed_double_seal,
+        ),
+        ("fee_pool", st.fee_pool != r.fee_pool),
+        ("fee_burned_total", st.fee_burned_total != r.fee_burned_total),
+        ("gov_params", st.gov_params != r.gov_params),
+        ("proposals", st.proposals != r.proposals),
+        ("locked_since", st.locked_since != r.locked_since),
+        ("scheduled", st.scheduled != r.scheduled),
+        ("slashed_vouch", st.slashed_vouch != r.slashed_vouch),
+        ("duty_log", st.duty_log != r.duty_log),
+        ("slashed_vote", st.slashed_vote != r.slashed_vote),
+        (
+            "pending_verifier_pay",
+            st.pending_verifier_pay != r.pending_verifier_pay,
+        ),
+        ("suspended_until", st.suspended_until != r.suspended_until),
+        ("strikes", st.strikes != r.strikes),
+        ("blacklist", st.blacklist != r.blacklist),
+        ("miss_log", st.miss_log != r.miss_log),
+        ("trigger_count", st.trigger_count != r.trigger_count),
+    ];
+    for (name, differs) in families {
+        if differs {
+            return Some(format!(
+                "encode belt: the {name} family does not survive the wire round trip — refusing to emit a lying envelope"
+            ));
+        }
+    }
+    // the fold-excluded carry faces (not committed by the root, but a
+    // boot that loses them mis-settles the next boundary)
+    let carries: [(&str, bool); 4] = [
+        ("min_lock_carry", st.min_lock_carry != r.min_lock_carry),
+        ("drawn_carry", st.drawn_carry != r.drawn_carry),
+        ("seal_carry", st.seal_carry != r.seal_carry),
+        ("dispute_carry", st.dispute_carry != r.dispute_carry),
+    ];
+    for (name, differs) in carries {
+        if differs {
+            return Some(format!(
+                "encode belt: the {name} carry does not survive the wire round trip — refusing to emit a lying envelope"
+            ));
+        }
+    }
+    Some(
+        "encode belt: the wire round trip differs from the source state in an unnamed family — refusing to emit a lying envelope".into(),
+    )
 }
 
 /// A decoded, fully verified snapshot: height, the root it is anchored by,
@@ -696,10 +1112,192 @@ pub fn encode_snapshot(
     Ok(assemble_envelope(height, root, &payload))
 }
 
+/// Sanity cap for the presence-gated families whose size is bounded by
+/// chain activity rather than by a consensus constant. The content of
+/// these families is bound by the state root; the cap only stops
+/// transport-scale junk from burning boot time and memory — two orders of
+/// magnitude above any plausible honest face.
+const COMMITTED_FAMILY_MAX_ENTRIES: usize = 1_000_000;
+
+/// The pending-pay map is replaced every block with one block's distinct
+/// vote signers (bounded by the seal-vote cap); the cap keeps several
+/// times that headroom while still refusing map-sized junk.
+const PENDING_PAY_MAX_ENTRIES: usize = 32;
+
+/// Decode-side validation of the presence-gated families: length caps,
+/// regime pins and cross-face consistency, run after the canonical
+/// re-encode check and before any map is built. Well-formed payloads —
+/// anything the write face can produce — pass unchanged; every refused
+/// face is one the writer cannot produce.
+///
+/// The COMMITTED families (htlc, slashed_vote, suspended_until, strikes,
+/// blacklist, miss_log, trigger_count) are bound by the state root, so
+/// here they only get the length cap.
+///
+/// The FOLD-EXCLUDED carries (min_lock_carry, pending_verifier_pay,
+/// drawn_carry, seal_carry, dispute_carry) sit outside the state root by
+/// design (the root must stay template-predictable), so the root check
+/// cannot bind them. Decode enforces instead every invariant the write
+/// face provably holds: the pins (a carry is empty below the regime that
+/// writes it), the writer bounds (committee cap, post-draw vote cap, one
+/// block's distinct signers, ladder rungs only), and the cross-face
+/// bindings (the admitted slice is the checkpoint block's own and signed
+/// by the carried roster; the dispute round names the checkpoint's
+/// parent).
+///
+/// RESIDUAL BOUNDARY, accepted and documented: a fully self-consistent
+/// forgery — pins respected, bounds respected, roster/vote bindings
+/// coherent — still passes, because the fold-excluded family is anchored
+/// by the envelope's transport trust (the same honest-peer boundary the
+/// module doc states for the whole envelope), not by the state root. A
+/// stripped or forged carry surfaces downstream as a settlement
+/// divergence the replay refuses at the next block boundary, never as a
+/// silently miscounted boot state.
+fn validate_carry_shapes(w: &StateWire, height: u64) -> Result<(), String> {
+    let cap = |name: &str, n: usize, max: usize| -> Result<(), String> {
+        if n > max {
+            return Err(format!("{name}: {n} entries exceed the sanity cap {max}"));
+        }
+        Ok(())
+    };
+    cap("htlc", w.htlc.len(), COMMITTED_FAMILY_MAX_ENTRIES)?;
+    cap(
+        "slashed_vote",
+        w.slashed_vote.len(),
+        COMMITTED_FAMILY_MAX_ENTRIES,
+    )?;
+    cap(
+        "suspended_until",
+        w.suspended_until.len(),
+        COMMITTED_FAMILY_MAX_ENTRIES,
+    )?;
+    cap("strikes", w.strikes.len(), COMMITTED_FAMILY_MAX_ENTRIES)?;
+    cap("blacklist", w.blacklist.len(), COMMITTED_FAMILY_MAX_ENTRIES)?;
+    cap("miss_log", w.miss_log.len(), COMMITTED_FAMILY_MAX_ENTRIES)?;
+    cap(
+        "trigger_count",
+        w.trigger_count.len(),
+        COMMITTED_FAMILY_MAX_ENTRIES,
+    )?;
+    cap(
+        "pending_verifier_pay",
+        w.pending_verifier_pay.len(),
+        PENDING_PAY_MAX_ENTRIES,
+    )?;
+    cap("drawn_carry", w.drawn_carry.len(), VERIFY_COMMITTEE_N_MAX)?;
+    cap("seal_carry", w.seal_carry.len(), MAX_SEAL_VOTES_DRAW)?;
+    // regime pins: a carry is empty below the regime that writes it (the
+    // write face clears them wholesale there)
+    if !verify_draw_active_at(height) {
+        if !w.drawn_carry.is_empty() {
+            return Err(format!(
+                "drawn_carry below the draw pin: {} roster entries at a height the draw regime never governed",
+                w.drawn_carry.len()
+            ));
+        }
+        if !w.seal_carry.is_empty() {
+            return Err(format!(
+                "seal_carry below the draw pin: {} carried votes at a height the draw regime never governed",
+                w.seal_carry.len()
+            ));
+        }
+    }
+    if !min_lock_ladder_active_at(height) && !is_default_carry_str(&w.min_lock_carry) {
+        return Err(format!(
+            "min_lock_carry below the ladder pin: {} at a height the ladder never governed",
+            w.min_lock_carry
+        ));
+    }
+    if !verify_dispute_active_at(height) && w.dispute_carry.is_some() {
+        return Err(
+            "dispute_carry below the dispute pin: a round at a height the dispute regime never governed"
+                .into(),
+        );
+    }
+    // admitted votes without a roster are unwritable (the transition
+    // writes and clears the carry pair together)
+    if !w.seal_carry.is_empty() && w.drawn_carry.is_empty() {
+        return Err(
+            "seal_carry with an empty drawn_carry: the admitted slice is the roster's own, a face the transition cannot write"
+                .into(),
+        );
+    }
+    // the vote carry binds to THIS envelope: the checkpoint block's own
+    // slice, signed by the carried roster
+    let mut roster = std::collections::HashSet::new();
+    for a in &w.drawn_carry {
+        roster.insert(addr_of_hex(a)?);
+    }
+    for (i, v) in w.seal_carry.iter().enumerate() {
+        if v.height != height {
+            return Err(format!(
+                "seal_carry[{i}]: vote height {} != envelope height {height} (the carry is the checkpoint block's admitted slice)",
+                v.height
+            ));
+        }
+        if v.extras.len() > SERVICE_VOUCH_MAX_EXTRAS {
+            return Err(format!(
+                "seal_carry[{i}]: {} extras exceed the shipped forward cap {SERVICE_VOUCH_MAX_EXTRAS}",
+                v.extras.len()
+            ));
+        }
+        let signer =
+            addr_bytes_of_pk(&hex_decode_fixed(&v.pk, 2592, "seal vote pk (ML-DSA-87)")?);
+        if !roster.contains(&signer) {
+            return Err(format!(
+                "seal_carry[{i}]: signer {} is not in the carried drawn_carry roster",
+                hex_encode(&signer)
+            ));
+        }
+    }
+    if let Some(d) = &w.dispute_carry {
+        if d.standing_drawn.len() > VERIFY_COMMITTEE_N_MAX {
+            return Err(format!(
+                "dispute_carry.standing_drawn: {} entries exceed the committee cap {VERIFY_COMMITTEE_N_MAX}",
+                d.standing_drawn.len()
+            ));
+        }
+        if d.votes.len() > MAX_SEAL_VOTES_DRAW {
+            return Err(format!(
+                "dispute_carry.votes: {} entries exceed the post-draw vote cap {MAX_SEAL_VOTES_DRAW}",
+                d.votes.len()
+            ));
+        }
+        if d.disputed_height != height.saturating_sub(1) {
+            return Err(format!(
+                "dispute_carry.disputed_height {} != the checkpoint's parent height {}",
+                d.disputed_height,
+                height.saturating_sub(1)
+            ));
+        }
+        // the round's votes are the RAW body slice (invalid votes may ride a
+        // body uncounted), so no per-vote face is asserted here — only the
+        // slice cap above
+    }
+    // the ladder carry: only rungs the step face can write (the static
+    // floor is the skipped default face, so a wire-present value is a rung)
+    if !w.min_lock_carry.is_empty() {
+        let value: u128 = w.min_lock_carry.parse().map_err(|_| {
+            format!(
+                "min_lock_carry: {} is not a decimal u128",
+                w.min_lock_carry
+            )
+        })?;
+        let is_rung = (0u32..=MIN_LOCK_STEP_MAX).any(|s| VERIFIER_MIN_LOCK_BASE << s == value);
+        if !is_rung {
+            return Err(format!(
+                "min_lock_carry: {value} is not a ladder rung (BASE << 0..={MIN_LOCK_STEP_MAX})"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Decode + verify an envelope. Checks, in order: shape, magic, checksum,
 /// height rule, strict payload parse, canonical re-encode equality,
-/// `state_root_v03_at(state, height) == root`, and — when supplied — `root ==
-/// expected_root` (the replica pins this to the checkpoint header value).
+/// carry shape/pin/consistency validation, `state_root_v03_at(state,
+/// height) == root`, and — when supplied — `root == expected_root` (the
+/// replica pins this to the checkpoint header value).
 pub fn decode_snapshot(
     bytes: &[u8],
     expected_root: Option<&[u8; 32]>,
@@ -720,8 +1318,18 @@ pub fn decode_snapshot(
     let height = u64::from_le_bytes(bytes[6..14].try_into().expect("height 8B"));
     let mut root = [0u8; 32];
     root.copy_from_slice(&bytes[14..46]);
-    let plen = u64::from_le_bytes(bytes[46..54].try_into().expect("plen 8B")) as usize;
-    if bytes.len() != 54 + plen + 32 {
+    let plen_u64 = u64::from_le_bytes(bytes[46..54].try_into().expect("plen 8B"));
+    // the declared length is attacker-controlled wire: every arithmetic
+    // step is checked and every failure is a typed error, so no build
+    // profile can overflow-panic or slice out of bounds here
+    let plen = usize::try_from(plen_u64).map_err(|_| {
+        format!("payload length {plen_u64} does not fit this platform's address space")
+    })?;
+    let envelope_len = 54usize
+        .checked_add(plen)
+        .and_then(|body| body.checked_add(32))
+        .ok_or_else(|| format!("payload length overflow: declared {plen}"))?;
+    if bytes.len() != envelope_len {
         return Err(format!(
             "payload length mismatch: declared {plen}, envelope holds {}",
             bytes.len() - 54 - 32
@@ -739,6 +1347,9 @@ pub fn decode_snapshot(
     if re.as_slice() != payload {
         return Err("payload is not canonical (re-encode differs)".into());
     }
+    // the presence-gated families get their shape/cap/consistency
+    // validation before anything is built (see validate_carry_shapes)
+    validate_carry_shapes(&wire, height)?;
     // the node-local claim records and the pre-checkpoint spine anchors
     // come off the wire BEFORE it moves into the state reconstruction
     // (they are NOT consensus state — see the fields' contracts); the
@@ -920,10 +1531,137 @@ mod tests {
         let enc = encode_snapshot(50, &st, &Default::default(), &[]).expect("encode");
         let dec = decode_snapshot(&enc, None).expect("decode");
         assert_eq!(dec.height, 50);
-        assert_eq!(dec.state_root, state_root_v03(&st));
+        assert_eq!(dec.state_root, state_root_v03_at(&st, 50));
         assert_eq!(dec.state, st, "all 22 fields must survive the roundtrip");
         // deterministic: a second encode is byte-identical
         assert_eq!(encode_snapshot(50, &st, &Default::default(), &[]).expect("encode 2"), enc);
+    }
+
+    /// The presence-gate byte guard: a state carrying NONE of the
+    /// extension families encodes to the LEGACY payload — none of the new
+    /// keys appears in the canonical bytes, so a pre-extension reader
+    /// accepts the envelope unchanged (and an old payload decodes here
+    /// with every new family defaulted).
+    #[test]
+    fn extension_families_absent_keep_the_legacy_bytes() {
+        let st = rich_state();
+        let payload = canonical_payload(&st, 50, &Default::default(), &[]).expect("payload");
+        let text = String::from_utf8(payload).expect("json");
+        for key in [
+            "\"htlc\"",
+            "\"htlc_created\"",
+            "\"htlc_claimed\"",
+            "\"htlc_refunded\"",
+            "\"slashed_vote\"",
+            "\"suspended_until\"",
+            "\"strikes\"",
+            "\"blacklist\"",
+            "\"miss_log\"",
+            "\"trigger_count\"",
+            "\"min_lock_carry\"",
+            "\"pending_verifier_pay\"",
+            "\"drawn_carry\"",
+            "\"seal_carry\"",
+            "\"dispute_carry\"",
+            "\"duty_log_served\"",
+        ] {
+            assert!(
+                !text.contains(key),
+                "presence gate leaked {key} into a legacy-shaped payload"
+            );
+        }
+        // and the envelope still decodes on the extension reader
+        let enc = encode_snapshot(50, &st, &Default::default(), &[]).expect("encode");
+        decode_snapshot(&enc, None).expect("decode");
+    }
+
+    /// D (the arming-batch hard gate): a checkpoint whose state carries
+    /// NON-EMPTY committed root-leaf maps beyond the wire's families —
+    /// the HTLC map with its conservation counter, slashed_vote, the four
+    /// status maps and the fifth leaf — encodes and decodes back to the
+    /// SAME state, so the root re-verify passes on reproduced leaves.
+    /// RED today: the wire silently drops every one of these maps, the
+    /// decoded state hashes elsewhere, and the envelope dies at its own
+    /// root check.
+    #[test]
+    fn non_empty_root_leaf_maps_round_trip_through_the_snapshot() {
+        let mut st = rich_state();
+        st.htlc.insert(
+            [0xC7u8; 32],
+            tnet_core::state_v03::HtlcEntry {
+                from: addr(1),
+                to: addr(2),
+                amount: 500,
+                timeout: 900,
+                created_h: 40,
+            },
+        );
+        st.htlc_created = 500;
+        st.slashed_vote.insert((addr(4), [0xD1u8; 32]), 250);
+        st.suspended_until.insert(addr(2), 1_000);
+        st.strikes.insert(addr(2), 1);
+        st.blacklist.insert(addr(5));
+        st.miss_log.insert(addr(1), vec![990, 992]);
+        st.trigger_count.insert(addr(1), 3);
+        let enc = encode_snapshot(50, &st, &Default::default(), &[]).expect("encode");
+        let dec = decode_snapshot(&enc, None)
+            .expect("the envelope decodes: the wire carries every committed leaf");
+        assert_eq!(dec.state, st, "leaf-for-leaf equality after the round trip");
+    }
+
+    /// D (the carry half): the fold-EXCLUDED carry faces — the min-lock
+    /// floor, the drawn roster, the admitted vote slice, the pending
+    /// verifier-pay weights and the deferred dispute round — are NOT
+    /// committed by the root but MUST survive a checkpoint boot verbatim
+    /// (a boot node that loses them mis-settles the next boundary: the
+    /// reboot-continuity face). RED today: the wire drops every carry,
+    /// the root still re-verifies (they fold nowhere), and the decoded
+    /// state quietly differs from the encoded one.
+    #[test]
+    fn non_empty_carries_round_trip_through_the_snapshot() {
+        // draw-era face: the fold-excluded carries are written only at or
+        // above their pins, and decode enforces the writer invariants
+        // (roster-bound vote at the envelope height, parent-named dispute
+        // round, ladder rungs), so the fixture encodes at a draw-era
+        // checkpoint with the carried vote bound to its roster
+        let mut st = rich_state();
+        st.min_lock_carry = tnet_core::v03::MinLockCarry {
+            value: 512_000_000_000,
+        };
+        st.drawn_carry.insert(addr(1));
+        st.drawn_carry.insert(addr(2));
+        st.drawn_carry
+            .insert(tnet_core::v03::addr_bytes_of_pk(&pk(7)));
+        st.seal_carry = vec![tnet_core::v03::SealVoteV03 {
+            pk: vec![7u8; 2592],
+            seed: [0x11u8; 32],
+            nonce: 4242,
+            height: 6000,
+            miner: addr(1),
+            ok: true,
+            toks: [7, 100, 200, 151_935],
+            logits_digest: [0x22u8; 32],
+            pow_digest: [0x33u8; 32],
+            prompt_sha: [0x44u8; 32],
+            extras: vec![],
+            duration_ms: 61_000,
+            sig: vec![9u8; 4627],
+        }];
+        st.pending_verifier_pay.insert(addr(3), 4);
+        st.dispute_carry = Some(tnet_core::state_v03::DisputeCarry {
+            prev_hash: [0x55u8; 32],
+            disputed_height: 5999,
+            standing_drawn: {
+                let mut s = std::collections::BTreeSet::new();
+                s.insert(addr(1));
+                s
+            },
+            votes: vec![],
+            min_lock: 16_000_000_000,
+        });
+        let enc = encode_snapshot(6000, &st, &Default::default(), &[]).expect("encode");
+        let dec = decode_snapshot(&enc, None).expect("decode (the carries fold nowhere)");
+        assert_eq!(dec.state, st, "the carries survive the boot verbatim");
     }
 
     /// The governance state rides the envelope and the decoded
@@ -974,9 +1712,9 @@ mod tests {
         hit.vouched.insert(addr(2));
         st.duty_log.insert(250, hit);
         let enc = encode_snapshot(250, &st, &Default::default(), &[]).expect("encode");
-        let dec = decode_snapshot(&enc, Some(&state_root_v03(&st))).expect("decode");
+        let dec = decode_snapshot(&enc, Some(&state_root_v03_at(&st, 250))).expect("decode");
         assert_eq!(dec.height, 250);
-        assert_eq!(dec.state_root, state_root_v03(&st), "root re-verifies");
+        assert_eq!(dec.state_root, state_root_v03_at(&st, 250), "root re-verifies");
         assert_eq!(dec.state.duty_log, st.duty_log, "duty_log equality");
         assert_eq!(dec.state, st, "full state equality incl. duty_log");
         // deterministic: a second encode is byte-identical
@@ -1008,7 +1746,7 @@ mod tests {
         );
         // the full envelope round-trips with the pinned root
         let enc = encode_snapshot(50, &st, &Default::default(), &[]).expect("encode");
-        let dec = decode_snapshot(&enc, Some(&state_root_v03(&st))).expect("decode");
+        let dec = decode_snapshot(&enc, Some(&state_root_v03_at(&st, 50))).expect("decode");
         assert_eq!(
             dec.state, st,
             "pre-duty payload decodes under the extended wire"
@@ -1019,7 +1757,7 @@ mod tests {
             "{},\"duty_log\":[]}}",
             &pre_duty_payload[..pre_duty_payload.len() - 1]
         );
-        let raw = assemble_envelope(50, state_root_v03(&st), patched.as_bytes());
+        let raw = assemble_envelope(50, state_root_v03_at(&st, 50), patched.as_bytes());
         let err = decode_snapshot(&raw, None).unwrap_err();
         assert!(
             err.contains("canonical"),
@@ -1118,8 +1856,8 @@ mod tests {
     fn expected_root_pin_is_enforced() {
         let st = rich_state();
         let enc = encode_snapshot(100, &st, &Default::default(), &[]).expect("encode");
-        decode_snapshot(&enc, Some(&state_root_v03(&st))).expect("pinned ok");
-        let mut wrong = state_root_v03(&st);
+        decode_snapshot(&enc, Some(&state_root_v03_at(&st, 100))).expect("pinned ok");
+        let mut wrong = state_root_v03_at(&st, 100);
         wrong[0] ^= 0xff;
         let err = decode_snapshot(&enc, Some(&wrong)).unwrap_err();
         assert!(err.contains("pinned header root"), "got: {err}");
@@ -1159,7 +1897,7 @@ mod tests {
         );
         let height = 250;
         let enc = encode_snapshot(height, &st, &table, &[]).expect("encode");
-        let dec = decode_snapshot(&enc, Some(&state_root_v03(&st))).expect("decode");
+        let dec = decode_snapshot(&enc, Some(&state_root_v03_at(&st, height))).expect("decode");
         assert_eq!(dec.claim_table.len(), 1, "only the carriable record rides");
         let (digest, rec) = &dec.claim_table[0];
         assert_eq!(*digest, live_digest);
@@ -1167,7 +1905,7 @@ mod tests {
         assert_eq!(rec.anchor_height, 249);
         assert_eq!(rec.first_seen_height, 250);
         // root face untouched by the increment
-        assert_eq!(dec.state_root, state_root_v03(&st));
+        assert_eq!(dec.state_root, state_root_v03_at(&st, height));
         // the payload names the key exactly once (canonical JSON, presence-gated)
         let payload = String::from_utf8(enc[54..enc.len() - 32].to_vec()).expect("utf8");
         assert_eq!(payload.matches("claim_table").count(), 1);
@@ -1217,7 +1955,7 @@ mod tests {
         let enc = encode_snapshot(height, &st, &Default::default(), &pins).expect("encode");
         let payload = String::from_utf8(enc[54..enc.len() - 32].to_vec()).expect("utf8");
         assert_eq!(payload.matches("pre_anchor_hashes").count(), 1);
-        let dec = decode_snapshot(&enc, Some(&state_root_v03(&st))).expect("decode");
+        let dec = decode_snapshot(&enc, Some(&state_root_v03_at(&st, height))).expect("decode");
         assert_eq!(dec.pre_anchor_hashes, pins, "descending order preserved");
         // determinism
         let enc2 = encode_snapshot(height, &st, &Default::default(), &pins).expect("encode 2");
@@ -1242,7 +1980,7 @@ mod tests {
             .map(|i| hex_encode(&[i as u8; 32]))
             .collect();
         let err = decode_snapshot(
-            &assemble_envelope(height, state_root_v03(&st), &mk(too_many)),
+            &assemble_envelope(height, state_root_v03_at(&st, height), &mk(too_many)),
             None,
         )
         .unwrap_err();
@@ -1258,7 +1996,7 @@ mod tests {
         let err = decode_snapshot(
             &assemble_envelope(
                 height,
-                state_root_v03(&st),
+                state_root_v03_at(&st, height),
                 &mk(vec!["zz".repeat(32)]),
             ),
             None,
@@ -1308,21 +2046,21 @@ mod tests {
         };
         // expired at the checkpoint
         let err = decode_snapshot(
-            &assemble_envelope(height, state_root_v03(&st), &mk(vec![rec_row(10, 11, addr(1))])),
+            &assemble_envelope(height, state_root_v03_at(&st, height), &mk(vec![rec_row(10, 11, addr(1))])),
             Some(&state_root_v03(&st)),
         )
         .unwrap_err();
         assert!(err.contains("expired at the checkpoint"), "got: {err}");
         // anchor after the checkpoint
         let err = decode_snapshot(
-            &assemble_envelope(height, state_root_v03(&st), &mk(vec![rec_row(251, 251, addr(1))])),
+            &assemble_envelope(height, state_root_v03_at(&st, height), &mk(vec![rec_row(251, 251, addr(1))])),
             Some(&state_root_v03(&st)),
         )
         .unwrap_err();
         assert!(err.contains("after the checkpoint"), "got: {err}");
         // first sighting at or before the anchor
         let err = decode_snapshot(
-            &assemble_envelope(height, state_root_v03(&st), &mk(vec![rec_row(249, 249, addr(1))])),
+            &assemble_envelope(height, state_root_v03_at(&st, height), &mk(vec![rec_row(249, 249, addr(1))])),
             Some(&state_root_v03(&st)),
         )
         .unwrap_err();
@@ -1333,10 +2071,10 @@ mod tests {
         let err = decode_snapshot(
             &assemble_envelope(
                 height,
-                state_root_v03(&st),
+                state_root_v03_at(&st, height),
                 &mk(vec![rec_row(249, 250, bad_signer)]),
             ),
-            Some(&state_root_v03(&st)),
+            Some(&state_root_v03_at(&st, height)),
         )
         .unwrap_err();
         assert!(err.contains("signer ver byte"), "got: {err}");
@@ -1345,8 +2083,8 @@ mod tests {
         let mut r2 = rec_row(249, 250, addr(2));
         r2.0 = r1.0.clone(); // equal digest: not strictly ascending
         let err = decode_snapshot(
-            &assemble_envelope(height, state_root_v03(&st), &mk(vec![r1, r2])),
-            Some(&state_root_v03(&st)),
+            &assemble_envelope(height, state_root_v03_at(&st, height), &mk(vec![r1, r2])),
+            Some(&state_root_v03_at(&st, height)),
         )
         .unwrap_err();
         assert!(err.contains("digest order"), "got: {err}");
@@ -1397,6 +2135,250 @@ mod tests {
             err.contains("canonical") || err.contains("parse"),
             "got: {err}"
         );
+    }
+
+    // ---- snapshot hardening faces (red-green) ----
+    //
+    // These tests pin the decode-side hardening of the attacker-controlled
+    // faces: the envelope's declared payload length (wire arithmetic must
+    // stay checked and answer typed errors, never overflow-panic) and the
+    // presence-gated carry families (shape, writer bounds, pin and height
+    // consistency). On the pre-hardening decode the carry faces decode
+    // clean (the fold-excluded family is invisible to the state root), so
+    // this block runs red until the hardening lands.
+
+    /// Hand-built envelope for the hardening faces: a rich state at the
+    /// given checkpoint height, the wire mutated by the test, the envelope
+    /// root taken height-aware (the same face decode re-verifies). Carry
+    /// mutations never move the fold-excluded family out of root
+    /// agreement, so decode reaches the carry checks these tests pin.
+    fn envelope_with_wire(height: u64, mutate: impl FnOnce(&mut StateWire)) -> Vec<u8> {
+        let st = rich_state();
+        let root = state_root_v03_at(&st, height);
+        let mut wire = state_to_wire(&st, height, &Default::default(), &[]);
+        mutate(&mut wire);
+        let payload = serde_json::to_vec(&wire).expect("wire json");
+        assemble_envelope(height, root, &payload)
+    }
+
+    /// A minimal well-formed carried vote whose signer derives from the
+    /// given pk tag.
+    fn carried_vote(tag: u8, height: u64) -> tnet_core::v03::SealVoteV03 {
+        tnet_core::v03::SealVoteV03 {
+            pk: pk(tag),
+            seed: [0u8; 32],
+            nonce: 0,
+            height,
+            miner: addr(tag + 1),
+            ok: true,
+            toks: [1, 2, 3, 4],
+            logits_digest: [0u8; 32],
+            pow_digest: [0u8; 32],
+            prompt_sha: [0u8; 32],
+            extras: vec![],
+            duration_ms: 0,
+            sig: vec![0u8; 4627],
+        }
+    }
+
+    /// The declared payload length is attacker-controlled wire: every
+    /// arithmetic step on it must be checked and every failure must be a
+    /// typed error — never an overflow panic on checked builds, never a
+    /// wrapped out-of-bounds slice on release builds.
+    #[test]
+    fn snapshot_hardening_length_overflow_is_a_typed_error() {
+        let st = rich_state();
+        let enc = encode_snapshot(50, &st, &Default::default(), &[]).expect("encode");
+        let rebuild = |plen: u64| -> Vec<u8> {
+            let mut env = enc[..46].to_vec();
+            env.extend_from_slice(&plen.to_le_bytes());
+            let mut h = Sha256::new();
+            h.update(&env);
+            env.extend_from_slice(&h.finalize());
+            env
+        };
+        // u64::MAX overflows the header arithmetic; decode owes a typed error
+        let err = decode_snapshot(&rebuild(u64::MAX), None).unwrap_err();
+        assert!(err.contains("payload length"), "got: {err}");
+        // a huge but representable declared length misses the envelope
+        // bounds and lands the same typed face
+        let err = decode_snapshot(&rebuild(1u64 << 40), None).unwrap_err();
+        assert!(err.contains("payload length"), "got: {err}");
+    }
+
+    /// The writer clears every fold-excluded carry below the regime that
+    /// writes it (draw, ladder, dispute — wholesale, every pre-pin root
+    /// stays bit-identical), so a pre-pin payload carrying any of them is
+    /// a face consensus can never produce: decode refuses it instead of
+    /// booting the forged state.
+    #[test]
+    fn snapshot_hardening_carries_below_their_pins_are_refused() {
+        let signer = tnet_core::v03::addr_bytes_of_pk(&pk(7));
+        // vote and roster below the draw pin
+        let raw = envelope_with_wire(50, |w| {
+            w.drawn_carry = vec![hex_encode(&signer)];
+            w.seal_carry = vec![seal_vote_wire(&carried_vote(7, 50))];
+        });
+        let err = decode_snapshot(&raw, None).unwrap_err();
+        assert!(err.contains("draw pin"), "got: {err}");
+        // the ladder carry rides only at or above its pin
+        let raw = envelope_with_wire(50, |w| {
+            w.min_lock_carry = "512000000000".to_string();
+        });
+        let err = decode_snapshot(&raw, None).unwrap_err();
+        assert!(err.contains("ladder pin"), "got: {err}");
+        // the dispute round rides only at or above its pin
+        let raw = envelope_with_wire(50, |w| {
+            w.dispute_carry = Some(DisputeCarryWire {
+                prev_hash: hex_encode(&[0x55u8; 32]),
+                disputed_height: 49,
+                standing_drawn: vec![hex_encode(&signer)],
+                votes: vec![],
+                min_lock: "16000000000".to_string(),
+            });
+        });
+        let err = decode_snapshot(&raw, None).unwrap_err();
+        assert!(err.contains("dispute pin"), "got: {err}");
+    }
+
+    /// Fold-excluded carry sizes sit inside the writer's own bounds: the
+    /// committee cap for the roster, the post-draw vote cap for the
+    /// admitted slice and the dispute round, one block's distinct signers
+    /// for the pending pay. A larger slice is transport junk decode
+    /// refuses before it builds any map.
+    #[test]
+    fn snapshot_hardening_carry_rosters_and_slices_are_capped() {
+        let signer = tnet_core::v03::addr_bytes_of_pk(&pk(7));
+        let signer_hex = hex_encode(&signer);
+        // roster over the committee cap
+        let raw = envelope_with_wire(6000, |w| {
+            w.drawn_carry = (0..tnet_core::v03::VERIFY_COMMITTEE_N_MAX + 1)
+                .map(|i| {
+                    let mut a = [0u8; 33];
+                    a[0] = 0x01;
+                    a[1] = i as u8;
+                    hex_encode(&a)
+                })
+                .collect();
+        });
+        let err = decode_snapshot(&raw, None).unwrap_err();
+        assert!(err.contains("drawn_carry"), "got: {err}");
+        // admitted slice over the post-draw vote cap
+        let raw = envelope_with_wire(6000, |w| {
+            w.drawn_carry = vec![signer_hex.clone()];
+            w.seal_carry = (0..tnet_core::v03::MAX_SEAL_VOTES_DRAW + 1)
+                .map(|_| seal_vote_wire(&carried_vote(7, 6000)))
+                .collect();
+        });
+        let err = decode_snapshot(&raw, None).unwrap_err();
+        assert!(err.contains("seal_carry"), "got: {err}");
+        // dispute round over the same vote cap
+        let raw = envelope_with_wire(6000, |w| {
+            w.drawn_carry = vec![signer_hex.clone()];
+            w.dispute_carry = Some(DisputeCarryWire {
+                prev_hash: hex_encode(&[0x55u8; 32]),
+                disputed_height: 5999,
+                standing_drawn: vec![signer_hex.clone()],
+                votes: (0..tnet_core::v03::MAX_SEAL_VOTES_DRAW + 1)
+                    .map(|_| seal_vote_wire(&carried_vote(7, 6000)))
+                    .collect(),
+                min_lock: "16000000000".to_string(),
+            });
+        });
+        let err = decode_snapshot(&raw, None).unwrap_err();
+        assert!(err.contains("dispute_carry"), "got: {err}");
+        // pending pay: one block's distinct signers at most
+        let raw = envelope_with_wire(50, |w| {
+            w.pending_verifier_pay = (0..33)
+                .map(|i| {
+                    let mut a = [0u8; 33];
+                    a[0] = 0x01;
+                    a[1] = i as u8;
+                    (hex_encode(&a), 1u64)
+                })
+                .collect();
+        });
+        let err = decode_snapshot(&raw, None).unwrap_err();
+        assert!(err.contains("pending_verifier_pay"), "got: {err}");
+    }
+
+    /// The vote carry binds to THIS envelope: the admitted slice is the
+    /// checkpoint block's own (vote height == envelope height) and every
+    /// signer sits in the carried roster; the dispute round names the
+    /// checkpoint's parent and rides the checkpoint height.
+    #[test]
+    fn snapshot_hardening_carried_votes_bind_to_height_and_roster() {
+        let signer = tnet_core::v03::addr_bytes_of_pk(&pk(7));
+        let other = tnet_core::v03::addr_bytes_of_pk(&pk(8));
+        // a vote at a foreign height inside the carry
+        let raw = envelope_with_wire(6000, |w| {
+            w.drawn_carry = vec![hex_encode(&signer)];
+            w.seal_carry = vec![seal_vote_wire(&carried_vote(7, 5999))];
+        });
+        let err = decode_snapshot(&raw, None).unwrap_err();
+        assert!(err.contains("height"), "got: {err}");
+        // a signer the carried roster never drew
+        let raw = envelope_with_wire(6000, |w| {
+            w.drawn_carry = vec![hex_encode(&other)];
+            w.seal_carry = vec![seal_vote_wire(&carried_vote(7, 6000))];
+        });
+        let err = decode_snapshot(&raw, None).unwrap_err();
+        assert!(err.contains("drawn_carry"), "got: {err}");
+        // admitted votes without any roster: unwritable at any height
+        let raw = envelope_with_wire(6000, |w| {
+            w.seal_carry = vec![seal_vote_wire(&carried_vote(7, 6000))];
+        });
+        let err = decode_snapshot(&raw, None).unwrap_err();
+        assert!(err.contains("drawn_carry"), "got: {err}");
+        // the round's disputed height is the checkpoint's parent
+        let raw = envelope_with_wire(6000, |w| {
+            w.drawn_carry = vec![hex_encode(&signer)];
+            w.dispute_carry = Some(DisputeCarryWire {
+                prev_hash: hex_encode(&[0x55u8; 32]),
+                disputed_height: 4000,
+                standing_drawn: vec![hex_encode(&signer)],
+                votes: vec![seal_vote_wire(&carried_vote(7, 6000))],
+                min_lock: "16000000000".to_string(),
+            });
+        });
+        let err = decode_snapshot(&raw, None).unwrap_err();
+        assert!(err.contains("disputed_height"), "got: {err}");
+    }
+
+    /// The ladder carry only ever holds what the step face can write: the
+    /// static floor is the skipped default face, so a wire-present value
+    /// must be a ladder rung — an off-rung decimal names a floor no
+    /// transition stepped to.
+    #[test]
+    fn snapshot_hardening_min_lock_carry_only_rides_ladder_rungs() {
+        let raw = envelope_with_wire(6000, |w| {
+            w.min_lock_carry = "999000000000".to_string();
+        });
+        let err = decode_snapshot(&raw, None).unwrap_err();
+        assert!(err.contains("min_lock_carry"), "got: {err}");
+        // the top rung (BASE << MIN_LOCK_STEP_MAX) rides clean
+        let raw = envelope_with_wire(6000, |w| {
+            w.min_lock_carry = "512000000000".to_string();
+        });
+        assert!(decode_snapshot(&raw, None).is_ok());
+    }
+
+    /// A carried vote's extras section stays inside the shipped forward
+    /// cap — the body segment can only carry capped entries, so a longer
+    /// extras list is transport junk.
+    #[test]
+    fn snapshot_hardening_carried_vote_extras_are_capped() {
+        let signer = tnet_core::v03::addr_bytes_of_pk(&pk(7));
+        let mut vote = carried_vote(7, 6000);
+        vote.extras = (0..=tnet_core::v03::SERVICE_VOUCH_MAX_EXTRAS)
+            .map(|i| ([i as u8; 32], [i as u8; 32]))
+            .collect();
+        let raw = envelope_with_wire(6000, |w| {
+            w.drawn_carry = vec![hex_encode(&signer)];
+            w.seal_carry = vec![seal_vote_wire(&vote)];
+        });
+        let err = decode_snapshot(&raw, None).unwrap_err();
+        assert!(err.contains("extras"), "got: {err}");
     }
 
     // ------------ transport chunking ------------

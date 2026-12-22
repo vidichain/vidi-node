@@ -34,6 +34,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::net::IpAddr;
 
 // ---------------------------------------------------------------------------
 // Suggested defaults
@@ -149,6 +150,36 @@ pub fn conn_admit(
         return Err(DenyReason::PerAddr);
     }
     Ok(())
+}
+
+/// Resolve one connection-cap value from an env-var payload, falling back
+/// to `default` when the variable is unset or unparseable. `raw` is the
+/// ALREADY-READ env value (`std::env::var(NAME).ok()` at the boot site) —
+/// nothing here touches the process environment, keeping the module pure.
+/// The chain mirrors the rpc-face env parse verbatim (`TN_RPC_MAX_CONNS` /
+/// `TN_RPC_MAX_CONNS_PER_IP`, genesis.rs:11042-11049): same
+/// `.ok().and_then(|v| v.parse().ok()).unwrap_or(default)` shape, same
+/// read-once-at-boot contract.
+///
+/// WIRING STATUS: wired — the gossip accept loop consumes this once at
+/// boot; tests pin the parse face (env payload -> cap value).
+pub fn parse_cap_from_env(raw: Option<String>, default: usize) -> usize {
+    raw.and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+/// Build the loud deny line both accept faces print. Preserves the shipped
+/// `"{face}: connection refused ({reason})"` prefix (existing log greps
+/// stay valid) and appends ` from {ip}`; a face that cannot map the peer
+/// address (rpc `peer_ip == None`, rare on a bound TCP stream) prints
+/// `unknown` in its place. Pure formatting — no I/O, no locks.
+///
+/// WIRING STATUS: wired — both deny sites (gossip accept loop, rpc accept
+/// loop) print through this; tests pin the shape.
+pub fn conn_refused_line(face: &str, reason: DenyReason, ip: Option<IpAddr>) -> String {
+    let peer = ip
+        .map(|i| i.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    format!("{face}: connection refused ({reason}) from {peer}")
 }
 
 // ---------------------------------------------------------------------------

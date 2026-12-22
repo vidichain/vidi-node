@@ -481,13 +481,15 @@ pub fn stake_gate_roster_size(eligible: usize) -> usize {
 /// [`VERIFIER_MIN_LOCK_HEIGHT`] (or while it is `None`) the floor is the
 /// legacy [`STAKE_GATE_MIN_STAKE`] — byte-for-byte the predicate the
 /// settlement has always drawn with. At/above the pin the floor is
-/// the dynamic admission floor — so the draw pool and
-/// the eligible COUNT behind [`stake_gate_roster_eligible_at`] are the
-/// same set: a block never mixes a dynamic size with a legacy pool
-/// (wholesale regime). A fallback-governed block (doc 61 §8.2#1,
-/// [`verifier_fallback_governs`]) reverts the floor to the legacy 1G face
-/// together with the count — the WHOLE admission face steps aside for the
-/// block, never one face alone. `st` is the caller's read point (the
+/// the dynamic admission floor and the draw pool
+/// ([`stake_gate_roster_pool_at`]) is the gated eligible table — pool
+/// and eligible COUNT behind [`stake_gate_roster_eligible_at`] are the
+/// same set, walked from one predicate: a block never mixes a dynamic
+/// size with a legacy pool (wholesale regime). A fallback-governed
+/// block (doc 61 §8.2#1, [`verifier_fallback_governs`]) reverts the
+/// floor to the legacy 1G face together with the count — the WHOLE
+/// admission face steps aside for the block, never one face alone.
+/// `st` is the caller's read point (the
 /// settlement passes its own post-tx locked table — the same table the
 /// legacy face always read). The floor VALUE is the state-carried
 /// [`MinLockCarry`] (the G1 ruling, discharged: the apply loop hands this
@@ -500,6 +502,7 @@ pub fn stake_gate_roster_floor_at(
     stake_gate_roster_floor_at_floor(
         VERIFIER_MIN_LOCK_HEIGHT,
         VERIFY_DISPUTE_HEIGHT,
+        VERIFY_DRAW_HEIGHT,
         st,
         h,
         st.min_lock_carry.value,
@@ -514,6 +517,7 @@ pub fn stake_gate_roster_floor_at(
 pub fn stake_gate_roster_floor_at_floor(
     ladder_activation: Option<u64>,
     dispute_activation: Option<u64>,
+    draw_activation: Option<u64>,
     st: &crate::state_v03::StateV03,
     h: u64,
     min_lock: u128,
@@ -523,7 +527,14 @@ pub fn stake_gate_roster_floor_at_floor(
     // admission face, so the draw pool returns to the legacy predicate
     // together with the roster count, never one alone.
     if !min_lock_ladder_active_from(ladder_activation, h)
-        || verifier_fallback_governs_at_floor(ladder_activation, dispute_activation, st, min_lock, h)
+        || verifier_fallback_governs_at_floor(
+            ladder_activation,
+            dispute_activation,
+            draw_activation,
+            st,
+            min_lock,
+            h,
+        )
     {
         return Ok(STAKE_GATE_MIN_STAKE);
     }
@@ -540,11 +551,19 @@ pub fn stake_gate_roster_floor_at_floor(
 pub fn stake_gate_roster_floor_from(
     ladder_activation: Option<u64>,
     dispute_activation: Option<u64>,
+    draw_activation: Option<u64>,
     st: &crate::state_v03::StateV03,
     h: u64,
 ) -> Result<u64, String> {
     let floor = min_lock_at_from(ladder_activation, st, h);
-    stake_gate_roster_floor_at_floor(ladder_activation, dispute_activation, st, h, floor)
+    stake_gate_roster_floor_at_floor(
+        ladder_activation,
+        dispute_activation,
+        draw_activation,
+        st,
+        h,
+        floor,
+    )
 }
 
 /// The attendance-roster eligible COUNT that feeds [`stake_gate_roster_size`],
@@ -560,13 +579,14 @@ pub fn stake_gate_roster_floor_from(
 /// — the legacy predicate carries no status exclusions, so a fallback
 /// block counts exactly what the pre-pin chain counted (wholesale: the
 /// draw pool that pairs with it reverts through
-/// [`stake_gate_roster_floor_at`]). The two regimes never mix inside one
-/// block. The floor VALUE is the state-carried [`MinLockCarry`] (the G1
-/// ruling) — never a walk re-derivation.
+/// [`stake_gate_roster_pool_at`] on the same gate). The two regimes
+/// never mix inside one block. The floor VALUE is the state-carried
+/// [`MinLockCarry`] (the G1 ruling) — never a walk re-derivation.
 pub fn stake_gate_roster_eligible_at(st: &crate::state_v03::StateV03, h: u64) -> usize {
     stake_gate_roster_eligible_at_floor(
         VERIFIER_MIN_LOCK_HEIGHT,
         VERIFY_DISPUTE_HEIGHT,
+        VERIFY_DRAW_HEIGHT,
         st,
         h,
         st.min_lock_carry.value,
@@ -579,6 +599,7 @@ pub fn stake_gate_roster_eligible_at(st: &crate::state_v03::StateV03, h: u64) ->
 pub fn stake_gate_roster_eligible_at_floor(
     ladder_activation: Option<u64>,
     dispute_activation: Option<u64>,
+    draw_activation: Option<u64>,
     st: &crate::state_v03::StateV03,
     h: u64,
     min_lock: u128,
@@ -590,7 +611,14 @@ pub fn stake_gate_roster_eligible_at_floor(
     // empty below the dispute pin anyway, and the regime is wholesale: no
     // status residue ever joins this count.
     if !min_lock_ladder_active_from(ladder_activation, h)
-        || verifier_fallback_governs_at_floor(ladder_activation, dispute_activation, st, min_lock, h)
+        || verifier_fallback_governs_at_floor(
+            ladder_activation,
+            dispute_activation,
+            draw_activation,
+            st,
+            min_lock,
+            h,
+        )
     {
         return st
             .locked
@@ -598,7 +626,10 @@ pub fn stake_gate_roster_eligible_at_floor(
             .filter(|&&amt| amt >= STAKE_GATE_MIN_STAKE)
             .count();
     }
-    eligible_count_at_lock_from(dispute_activation, st, min_lock, h)
+    // One eligible definition (doc 94 §1): the age arm arms with the
+    // draw regime here exactly as it arms the draw plan's own count.
+    let age_gate = verify_draw_active_from(draw_activation, h);
+    eligible_count_at_lock_from(dispute_activation, st, min_lock, h, age_gate)
 }
 /// The walk-derived form of [`stake_gate_roster_eligible_at_floor`] —
 /// TEST-ONLY (the G1 ruling: production consumers take the state-carried
@@ -608,11 +639,104 @@ pub fn stake_gate_roster_eligible_at_floor(
 pub fn stake_gate_roster_eligible_from(
     ladder_activation: Option<u64>,
     dispute_activation: Option<u64>,
+    draw_activation: Option<u64>,
     st: &crate::state_v03::StateV03,
     h: u64,
 ) -> usize {
     let floor = min_lock_at_from(ladder_activation, st, h);
-    stake_gate_roster_eligible_at_floor(ladder_activation, dispute_activation, st, h, floor)
+    stake_gate_roster_eligible_at_floor(
+        ladder_activation,
+        dispute_activation,
+        draw_activation,
+        st,
+        h,
+        floor,
+    )
+}
+
+/// The attendance-roster DRAW POOL — the table twin of
+/// [`stake_gate_roster_eligible_at`]: the map
+/// [`crate::committee::select_committee`] draws the duty roster from,
+/// selected by the SAME regime gate the count runs and, in the armed
+/// arm, MATERIALIZED through the same one predicate the count walks
+/// (doc 94 §1, the same-set discipline). Below
+/// [`VERIFIER_MIN_LOCK_HEIGHT`] (or while it is `None`) it is the
+/// legacy 1G locked table — byte-for-byte the pool the settlement has
+/// always drawn with, no status/age exclusions. At/above the pin it is
+/// the gated eligible table
+/// ([`crate::state_v03::eligible_table_at_lock_maps`]) walked with the
+/// same floor VALUE, the same height, the same age-gate signal and the
+/// same suspended/blacklist/locked_since leaves as the count — so a
+/// lock-age-young, suspended or blacklisted address the size excluded
+/// cannot be sampled either (a floor filter over the raw table cannot
+/// see those arms). A fallback-governed block (doc 61 §8.2#1,
+/// [`verifier_fallback_governs`]) reverts the pool to the legacy 1G
+/// face on the same wholesale gate, pairing the reverted count. `st`
+/// is the caller's read point — the settlement passes its own post-tx
+/// locked table, the same table the legacy face always read.
+pub fn stake_gate_roster_pool_at(
+    st: &crate::state_v03::StateV03,
+    h: u64,
+) -> std::collections::BTreeMap<[u8; 33], u64> {
+    stake_gate_roster_pool_at_floor(
+        VERIFIER_MIN_LOCK_HEIGHT,
+        VERIFY_DISPUTE_HEIGHT,
+        VERIFY_DRAW_HEIGHT,
+        st,
+        h,
+        st.min_lock_carry.value,
+    )
+}
+/// The carry-floor core of the attendance-roster draw pool (the G1
+/// ruling shape, the twin of [`stake_gate_roster_eligible_at_floor`]):
+/// the floor VALUE is caller-supplied — the state-carried
+/// [`MinLockCarry`] the transition stepped — and the regime gate is
+/// byte-for-byte the count's: dormant or fallback-governed reverts the
+/// pool to the legacy 1G table wholesale, the armed arm walks the one
+/// predicate closure.
+pub fn stake_gate_roster_pool_at_floor(
+    ladder_activation: Option<u64>,
+    dispute_activation: Option<u64>,
+    draw_activation: Option<u64>,
+    st: &crate::state_v03::StateV03,
+    h: u64,
+    min_lock: u128,
+) -> std::collections::BTreeMap<[u8; 33], u64> {
+    // Dormant OR fallback-governed — the legacy 1G attendance table,
+    // exactly the set the legacy arm of the count counts (wholesale
+    // reversion, doc 61 §8.2#1 — no status exclusions inside a
+    // fallback block).
+    if !min_lock_ladder_active_from(ladder_activation, h)
+        || verifier_fallback_governs_at_floor(
+            ladder_activation,
+            dispute_activation,
+            draw_activation,
+            st,
+            min_lock,
+            h,
+        )
+    {
+        return st
+            .locked
+            .iter()
+            .filter(|&(_, &amt)| amt >= STAKE_GATE_MIN_STAKE)
+            .map(|(a, &amt)| (*a, amt))
+            .collect();
+    }
+    // One eligible definition (doc 94 §1): the pool is the count's set
+    // through the ONE predicate closure — same floor value, same age
+    // gate, same status leaves; the count and the table cannot drift.
+    let age_gate = verify_draw_active_from(draw_activation, h);
+    crate::state_v03::eligible_table_at_lock_maps(
+        &st.locked,
+        min_lock,
+        h,
+        dispute_activation,
+        age_gate,
+        &st.suspended_until,
+        &st.blacklist,
+        &st.locked_since,
+    )
 }
 
 /// VERIFY COMMITTEE activation (owner parameter-locked ruling; GOV/HTLC
@@ -665,14 +789,15 @@ pub fn verify_committee_active_from(activation: Option<u64>, height: u64) -> boo
 /// version 2 -> 3 — the h300 one-commit convention (commit 691ea80c
 /// stepped PROTOCOL_VERSION 1 -> 2 together with the batch gates);
 /// wire_bin carries a const assertion that refuses to compile if the two
-/// ever drift apart. `None` ships tonight (code-first; the owner pins the
-/// height at the phase-2 rebuild window, only after the fleet fully rolls
-/// the release that carries it, with the owner sign-off and a sha256
-/// fingerprint of the constants section recorded in the pin commit (same
-/// convention as [`VERIFY_COMMITTEE_ACTIVATION_HEIGHT`]); the exact
-/// height may still move before rollout — a constant-value change only.
+/// ever drift apart. Armed at h6000 by owner ruling (2026-12-21); it
+/// ships in the SAME commit that steps the gossip protocol version, after
+/// the fleet fully rolls the release that carries it, with the owner
+/// sign-off and a sha256 fingerprint of the constants section recorded in
+/// the pin commit (same convention as
+/// [`VERIFY_COMMITTEE_ACTIVATION_HEIGHT`]). The exact height is now
+/// fixed — changing the constant after launch is a hard fork.
 /// Changing the constant after launch is a hard fork.
-pub const VERIFY_DRAW_HEIGHT: Option<u64> = Some(2400);
+pub const VERIFY_DRAW_HEIGHT: Option<u64> = Some(6000);
 /// Height-gated draw activation: `false` at every height while
 /// [`VERIFY_DRAW_HEIGHT`] is `None`; from `Some(a)` on, `height >= a`.
 pub fn verify_draw_active_at(height: u64) -> bool {
@@ -808,10 +933,10 @@ pub const MAX_SEAL_CHALLENGE_WITNESSES: usize = 8;
 /// [`VERIFIER_MIN_LOCK`]; from `Some(a)` on, every height >= a derives its
 /// floor from [`min_lock_at`]'s stepped ladder. The regime switches
 /// WHOLESALE per block — a block never mixes the static and the dynamic
-/// face. `None` ships tonight (code-first; the owner pins the height at
-/// the phase-1 rebuild window). Changing the constant after launch is a
-/// hard fork.
-pub const VERIFIER_MIN_LOCK_HEIGHT: Option<u64> = Some(2400);
+/// face. Armed at h6000 in the same commit as the sibling pins (the
+/// one-window discipline). Changing the constant after launch is a hard
+/// fork.
+pub const VERIFIER_MIN_LOCK_HEIGHT: Option<u64> = Some(6000);
 /// Height-gated dynamic-ladder activation: `false` at every height while
 /// [`VERIFIER_MIN_LOCK_HEIGHT`] is `None`; from `Some(a)` on, `height >= a`.
 pub fn min_lock_ladder_active_at(height: u64) -> bool {
@@ -834,10 +959,9 @@ pub fn min_lock_ladder_active_from(activation: Option<u64>, height: u64) -> bool
 /// expanded-adjudication draw and verdicts, the graded penalties); from
 /// `Some(a)` on the status leaves join the eligible predicate (the leaves
 /// exist structurally from tonight, empty) and the machinery arms.
-/// `None` ships tonight (code-first; the owner pins the height at the
-/// phase-3 rebuild window). Changing the constant after launch is a hard
-/// fork.
-pub const VERIFY_DISPUTE_HEIGHT: Option<u64> = Some(2400);
+/// Armed at h6000 in the same commit as the sibling pins. Changing the
+/// constant after launch is a hard fork.
+pub const VERIFY_DISPUTE_HEIGHT: Option<u64> = Some(6000);
 /// Height-gated dispute-face activation: `false` at every height while
 /// [`VERIFY_DISPUTE_HEIGHT`] is `None`; from `Some(a)` on, `height >= a`.
 pub fn verify_dispute_active_at(height: u64) -> bool {
@@ -1038,8 +1162,15 @@ pub fn min_lock_at_from(
         // Eligibility read point: the parent table (end of hh-1) judged at
         // the PREVIOUS floor, under the regime of hh-1 itself. At
         // hh == pin this reads the pre-pin block: static threshold,
-        // pre-pin regime.
-        let eligible = eligible_count_at_lock(st, floor, hh.saturating_sub(1));
+        // pre-pin regime. The age arm tracks the shipped draw pin — the
+        // same signal the production carry steps with (doc 94 §1: one
+        // eligible definition; shipped-None keeps the walk legacy).
+        let eligible = eligible_count_at_lock(
+            st,
+            floor,
+            hh.saturating_sub(1),
+            verify_draw_active_at(hh.saturating_sub(1)),
+        );
         // `eligible / MIN_LOCK_STEP` is floor division; the shift is
         // capped at MIN_LOCK_STEP_MAX (5) BEFORE the cast, so the shift is
         // always < 128 and `16e9 << 5 = 512e9` cannot overflow u128 — no
@@ -1051,20 +1182,29 @@ pub fn min_lock_at_from(
     }
     floor
 }
-/// Eligible-set size for admission/committee arithmetic (doc 61 §8.2#3):
-/// addresses whose locked amount is at least `min_lock` on the snapshot
-/// `st`, counted under the eligibility regime of height `h`. `h` decides
-/// ONLY the regime and the suspension-expiry comparison — the locked table
-/// is whatever the snapshot holds (the caller owns the read point: the
-/// parent state at the end of the previous block).
+/// Eligible-set size for admission/committee arithmetic (doc 61 §8.2#3 +
+/// doc 94 §1): addresses whose locked amount is at least `min_lock` on
+/// the snapshot `st`, counted under the eligibility regime of height `h`.
+/// `h` decides ONLY the regime and the suspension-expiry comparison — the
+/// locked table is whatever the snapshot holds (the caller owns the read
+/// point: the parent state at the end of the previous block).
 ///
-/// Two regimes, wholesale per block: below the [`VERIFY_DISPUTE_HEIGHT`]
-/// pin the set is the pure locked-threshold count; at/above it an address
-/// additionally counts only while it is neither blacklisted nor serving a
-/// suspension (`suspended_until[addr] > h` — an entry at or below `h` has
-/// already served out and the address is eligible again).
-pub fn eligible_count_at_lock(st: &crate::state_v03::StateV03, min_lock: u128, h: u64) -> usize {
-    eligible_count_at_lock_from(VERIFY_DISPUTE_HEIGHT, st, min_lock, h)
+/// Regimes, wholesale per block: `age_gate` arms the doc 94 §1 lock-age
+/// admission (the draw regime's signal — derived from the draw pin at
+/// the caller's read height; below it the gate is absent and every
+/// establishment passes, byte-identical pre-pin); below the
+/// [`VERIFY_DISPUTE_HEIGHT`] pin the set is the pure locked-threshold
+/// count; at/above it an address additionally counts only while it is
+/// neither blacklisted nor serving a suspension (`suspended_until[addr]
+/// > h` — an entry at or below `h` has already served out and the
+/// address is eligible again).
+pub fn eligible_count_at_lock(
+    st: &crate::state_v03::StateV03,
+    min_lock: u128,
+    h: u64,
+    age_gate: bool,
+) -> usize {
+    eligible_count_at_lock_from(VERIFY_DISPUTE_HEIGHT, st, min_lock, h, age_gate)
 }
 /// The two-branch core of [`eligible_count_at_lock`], separately
 /// addressable so the `Some(a)` semantics are unit-testable without
@@ -1075,19 +1215,25 @@ pub fn eligible_count_at_lock_from(
     st: &crate::state_v03::StateV03,
     min_lock: u128,
     h: u64,
+    age_gate: bool,
 ) -> usize {
     // THE one eligible-set filter closure: the count, the draw-weight
-    // table and every set built on them walk this single predicate —
-    // no count/set drift anywhere (the map-taking core lives in
-    // [`crate::state_v03::eligible_count_at_lock_maps`; the auditor's
-    // replay books consume the same closure over its own leaf maps]).
+    // table, the fallback verdict and the ladder carry all walk this
+    // single predicate — no count/set drift anywhere, and NO second
+    // eligible definition in the draw regime (doc 94 §1: the age arm
+    // arms and de-arms with the draw pin everywhere) (the map-taking
+    // core lives in [`crate::state_v03::eligible_count_at_lock_maps`;
+    // the auditor's replay books consume the same closure over its own
+    // leaf maps]).
     crate::state_v03::eligible_count_at_lock_maps(
         &st.locked,
         min_lock,
         h,
         dispute_activation,
+        age_gate,
         &st.suspended_until,
         &st.blacklist,
+        &st.locked_since,
     ) as usize
 }
 /// Eligible-set size for the floor block `h` itself runs: addresses locked
@@ -1098,7 +1244,7 @@ pub fn eligible_count_at_lock_from(
 /// directly).
 #[cfg(test)]
 pub fn eligible_count(st: &crate::state_v03::StateV03, h: u64) -> usize {
-    eligible_count_from(VERIFIER_MIN_LOCK_HEIGHT, VERIFY_DISPUTE_HEIGHT, st, h)
+    eligible_count_from(VERIFIER_MIN_LOCK_HEIGHT, VERIFY_DISPUTE_HEIGHT, VERIFY_DRAW_HEIGHT, st, h)
 }
 /// The two-branch core of [`eligible_count`], separately addressable so
 /// the `Some(a)` semantics are unit-testable without touching the shipped
@@ -1109,11 +1255,13 @@ pub fn eligible_count(st: &crate::state_v03::StateV03, h: u64) -> usize {
 pub fn eligible_count_from(
     ladder_activation: Option<u64>,
     dispute_activation: Option<u64>,
+    draw_activation: Option<u64>,
     st: &crate::state_v03::StateV03,
     h: u64,
 ) -> usize {
     let min_lock = min_lock_at_from(ladder_activation, st, h);
-    eligible_count_at_lock_from(dispute_activation, st, min_lock, h)
+    let age_gate = verify_draw_active_from(draw_activation, h);
+    eligible_count_at_lock_from(dispute_activation, st, min_lock, h, age_gate)
 }
 /// Incremental carry of the admission floor for the sequential apply loop
 /// (doc 61 face 1 + §8.2#2, the G1 ruling). A block-by-block apply loop
@@ -1157,15 +1305,25 @@ impl MinLockCarry {
     /// runs: the eligible read counts the parent table at the floor
     /// currently in force (the carry's own value — the new floor never
     /// self-references), and the result is the only-up ratchet
-    /// `max(ladder, carry)`.
+    /// `max(ladder, carry)`. The count is the SHARED age-gated eligible
+    /// count (doc 94 §1: the ladder bands step on the qualified set —
+    /// `draw_activation` arms the age face exactly as it arms the draw
+    /// plan's own count; below the draw pin the gate is absent and the
+    /// count keeps the phase-1 face, byte-identical pre-pin).
     pub fn step(&mut self, st: &crate::state_v03::StateV03, h: u64) {
-        self.step_from(VERIFIER_MIN_LOCK_HEIGHT, st, h);
+        self.step_from(VERIFIER_MIN_LOCK_HEIGHT, VERIFY_DRAW_HEIGHT, st, h);
     }
     /// The two-branch core of [`MinLockCarry::step`], separately
     /// addressable so the `Some(a)` semantics are unit-testable without
     /// touching the shipped constant — same convention as
     /// [`verify_committee_active_from`].
-    pub fn step_from(&mut self, activation: Option<u64>, st: &crate::state_v03::StateV03, h: u64) {
+    pub fn step_from(
+        &mut self,
+        activation: Option<u64>,
+        draw_activation: Option<u64>,
+        st: &crate::state_v03::StateV03,
+        h: u64,
+    ) {
         if !min_lock_ladder_active_from(activation, h) {
             // Dormant: the floor is the static legacy face regardless of
             // what the carry held (wholesale regime — no dynamic residue).
@@ -1176,8 +1334,12 @@ impl MinLockCarry {
         // the floor in force (the carry) — the same read [`min_lock_at`]
         // performs at hh == h; the carry just never re-derives the earlier
         // heights. `h.saturating_sub(1)` covers a pin at height 0 (the
-        // parent of the genesis block is genesis itself).
-        let eligible = eligible_count_at_lock(st, self.value, h.saturating_sub(1));
+        // parent of the genesis block is genesis itself). The age gate
+        // arms with the draw regime (doc 94 §1: ONE eligible definition —
+        // the ladder, the fallback verdict and the draw plan share it).
+        let age_gate = verify_draw_active_from(draw_activation, h);
+        let eligible =
+            eligible_count_at_lock(st, self.value, h.saturating_sub(1), age_gate);
         let shift = (eligible / MIN_LOCK_STEP).min(MIN_LOCK_STEP_MAX as usize) as u32;
         let ladder = VERIFIER_MIN_LOCK_BASE << shift;
         self.value = ladder.max(self.value); // only-up ratchet (doc 61 §8.2#2)
@@ -1222,11 +1384,18 @@ pub const VERIFIER_FALLBACK_MIN_ELIGIBLE: usize = 3;
 /// (floor -> count -> compare) lives ONCE, here.
 pub fn verifier_fallback_active_at_floor(
     dispute_activation: Option<u64>,
+    draw_activation: Option<u64>,
     st: &crate::state_v03::StateV03,
     min_lock: u128,
     h: u64,
 ) -> bool {
-    eligible_count_at_lock_from(dispute_activation, st, min_lock, h)
+    // The verdict consumes the SAME eligible definition as the draw plan
+    // (doc 94 §1, observer ruling: no second eligible definition exists
+    // in the draw regime) — the age gate arms with the draw pin here
+    // exactly as it arms the plan's count, so the verdict and the sizing
+    // face can never disagree on what "eligible" means.
+    let age_gate = verify_draw_active_from(draw_activation, h);
+    eligible_count_at_lock_from(dispute_activation, st, min_lock, h, age_gate)
         < VERIFIER_FALLBACK_MIN_ELIGIBLE
 }
 
@@ -1236,7 +1405,7 @@ pub fn verifier_fallback_active_at_floor(
 /// reference walk over `st` at height `h`'s own admission floor.
 #[cfg(test)]
 pub fn verifier_fallback_active(st: &crate::state_v03::StateV03, h: u64) -> bool {
-    verifier_fallback_active_from(VERIFIER_MIN_LOCK_HEIGHT, VERIFY_DISPUTE_HEIGHT, st, h)
+    verifier_fallback_active_from(VERIFIER_MIN_LOCK_HEIGHT, VERIFY_DISPUTE_HEIGHT, VERIFY_DRAW_HEIGHT, st, h)
 }
 /// The two-branch core of [`verifier_fallback_active`], separately
 /// addressable so the `Some(a)` semantics are unit-testable without
@@ -1246,11 +1415,12 @@ pub fn verifier_fallback_active(st: &crate::state_v03::StateV03, h: u64) -> bool
 pub fn verifier_fallback_active_from(
     ladder_activation: Option<u64>,
     dispute_activation: Option<u64>,
+    draw_activation: Option<u64>,
     st: &crate::state_v03::StateV03,
     h: u64,
 ) -> bool {
     let floor = min_lock_at_from(ladder_activation, st, h);
-    verifier_fallback_active_at_floor(dispute_activation, st, floor, h)
+    verifier_fallback_active_at_floor(dispute_activation, draw_activation, st, floor, h)
 }
 
 /// Whether the wholesale fallback GOVERNS block `h`'s admission face, at
@@ -1264,12 +1434,19 @@ pub fn verifier_fallback_active_from(
 pub fn verifier_fallback_governs_at_floor(
     ladder_activation: Option<u64>,
     dispute_activation: Option<u64>,
+    draw_activation: Option<u64>,
     st: &crate::state_v03::StateV03,
     min_lock: u128,
     h: u64,
 ) -> bool {
     min_lock_ladder_active_from(ladder_activation, h)
-        && verifier_fallback_active_at_floor(dispute_activation, st, min_lock, h)
+        && verifier_fallback_active_at_floor(
+            dispute_activation,
+            draw_activation,
+            st,
+            min_lock,
+            h,
+        )
 }
 
 /// The walk-derived form of [`verifier_fallback_governs_at_floor`] —
@@ -1277,7 +1454,7 @@ pub fn verifier_fallback_governs_at_floor(
 /// [`MinLockCarry`] floor).
 #[cfg(test)]
 pub fn verifier_fallback_governs(st: &crate::state_v03::StateV03, h: u64) -> bool {
-    verifier_fallback_governs_from(VERIFIER_MIN_LOCK_HEIGHT, VERIFY_DISPUTE_HEIGHT, st, h)
+    verifier_fallback_governs_from(VERIFIER_MIN_LOCK_HEIGHT, VERIFY_DISPUTE_HEIGHT, VERIFY_DRAW_HEIGHT, st, h)
 }
 /// The two-branch core of [`verifier_fallback_governs`], separately
 /// addressable so the `Some(a)` semantics are unit-testable without
@@ -1287,11 +1464,19 @@ pub fn verifier_fallback_governs(st: &crate::state_v03::StateV03, h: u64) -> boo
 pub fn verifier_fallback_governs_from(
     ladder_activation: Option<u64>,
     dispute_activation: Option<u64>,
+    draw_activation: Option<u64>,
     st: &crate::state_v03::StateV03,
     h: u64,
 ) -> bool {
     let floor = min_lock_at_from(ladder_activation, st, h);
-    verifier_fallback_governs_at_floor(ladder_activation, dispute_activation, st, floor, h)
+    verifier_fallback_governs_at_floor(
+        ladder_activation,
+        dispute_activation,
+        draw_activation,
+        st,
+        floor,
+        h,
+    )
 }
 
 /// The transition's per-block fallback consult (doc 61 §8.2#1), at an
@@ -1311,6 +1496,7 @@ pub fn verifier_fallback_governs_from(
 pub fn verifier_fallback_alert_at_floor(
     ladder_activation: Option<u64>,
     dispute_activation: Option<u64>,
+    draw_activation: Option<u64>,
     st: &crate::state_v03::StateV03,
     min_lock: u128,
     h: u64,
@@ -1322,11 +1508,20 @@ pub fn verifier_fallback_alert_at_floor(
     // zero state in production builds.
     #[cfg(test)]
     FALLBACK_ALERT_CONSULTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    if !verifier_fallback_governs_at_floor(ladder_activation, dispute_activation, st, min_lock, h)
-    {
+    if !verifier_fallback_governs_at_floor(
+        ladder_activation,
+        dispute_activation,
+        draw_activation,
+        st,
+        min_lock,
+        h,
+    ) {
         return;
     }
-    let eligible = eligible_count_at_lock_from(dispute_activation, st, min_lock, h);
+    // The reported eligible is the SAME aged count the verdict judged
+    // (doc 94 §1: one eligible definition in the draw regime).
+    let age_gate = verify_draw_active_from(draw_activation, h);
+    let eligible = eligible_count_at_lock_from(dispute_activation, st, min_lock, h, age_gate);
     #[cfg(test)]
     FALLBACK_ALERT_EMISSIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     eprintln!(
@@ -1340,7 +1535,7 @@ pub fn verifier_fallback_alert_at_floor(
 /// reference walk over `st`).
 #[cfg(test)]
 pub fn verifier_fallback_alert_at(st: &crate::state_v03::StateV03, h: u64) {
-    verifier_fallback_alert_from(VERIFIER_MIN_LOCK_HEIGHT, VERIFY_DISPUTE_HEIGHT, st, h)
+    verifier_fallback_alert_from(VERIFIER_MIN_LOCK_HEIGHT, VERIFY_DISPUTE_HEIGHT, VERIFY_DRAW_HEIGHT, st, h)
 }
 /// The two-branch core of [`verifier_fallback_alert_at`], separately
 /// addressable so the `Some(a)` semantics are unit-testable without
@@ -1350,11 +1545,19 @@ pub fn verifier_fallback_alert_at(st: &crate::state_v03::StateV03, h: u64) {
 pub fn verifier_fallback_alert_from(
     ladder_activation: Option<u64>,
     dispute_activation: Option<u64>,
+    draw_activation: Option<u64>,
     st: &crate::state_v03::StateV03,
     h: u64,
 ) {
     let floor = min_lock_at_from(ladder_activation, st, h);
-    verifier_fallback_alert_at_floor(ladder_activation, dispute_activation, st, floor, h)
+    verifier_fallback_alert_at_floor(
+        ladder_activation,
+        dispute_activation,
+        draw_activation,
+        st,
+        floor,
+        h,
+    )
 }
 
 /// Test-only counter of the transition's fallback consults (cfg(test):
@@ -3430,7 +3633,14 @@ pub fn seal_vote_lock_age_ok_at_floor(
     // the supplied carry; the eligible count reads the caller's own
     // snapshot (the applied block-h state at the admission pass — the
     // read point this face has always used).
-    if verifier_fallback_governs_at_floor(ladder_activation, dispute_activation, st, min_lock, h) {
+    if verifier_fallback_governs_at_floor(
+        ladder_activation,
+        dispute_activation,
+        draw_activation,
+        st,
+        min_lock,
+        h,
+    ) {
         return true;
     }
     lock_age_floor_ok(st, &addr_bytes_of_pk(pk), h)
@@ -3460,26 +3670,35 @@ pub fn seal_vote_lock_age_ok_from(
     )
 }
 
-/// The RAW lock-age arithmetic — the gate's final arm, pin-free: a
-/// `locked_since` entry with `h - since >= LOCK_AGE_MIN`. A missing entry
-/// fails CLOSED (a locked address without an establishment row is corrupt
-/// state) and a `since` above `h` (a snapshot the apply machine cannot
-/// produce) fails through the checked subtraction the same way. The pin and
+/// The RAW lock-age arithmetic at the MAP level — the gate's final arm,
+/// pin-free: `h - since >= LOCK_AGE_MIN` for an established address; a
+/// missing establishment row fails CLOSED (a locked address without an
+/// establishment row is corrupt state) and a `since` above `h` (a
+/// snapshot the apply machine cannot produce) fails through the checked
+/// subtraction the same way. THE one age implementation: the state-level
+/// vote-admission face ([`lock_age_floor_ok`]) and the draw regime's
+/// shared eligible predicate (doc 94 §1 — the admission predicate's age
+/// arm) both consume it, so the age boundary has one implementation.
+pub fn lock_age_ok_at(h: u64, since: Option<u64>) -> bool {
+    match since {
+        Some(since) => match h.checked_sub(since) {
+            Some(age) => age >= LOCK_AGE_MIN,
+            None => false,
+        },
+        None => false,
+    }
+}
+
+/// The state-aware lock-age face: the raw arithmetic of
+/// [`lock_age_ok_at`] over the state's establishment book. The pin and
 /// fallback GATING lives in [`seal_vote_lock_age_ok_from`]; this face is
-/// what both it and the auditor's replay mirror consume, so the age
-/// boundary has one implementation.
+/// what both it and the auditor's replay mirror consume.
 pub fn lock_age_floor_ok(
     st: &crate::state_v03::StateV03,
     addr: &[u8; 33],
     h: u64,
 ) -> bool {
-    let Some(since) = st.locked_since.get(addr).copied() else {
-        return false;
-    };
-    match h.checked_sub(since) {
-        Some(age) => age >= LOCK_AGE_MIN,
-        None => false,
-    }
+    lock_age_ok_at(h, st.locked_since.get(addr).copied())
 }
 
 /// The state-aware vote admission face: the structural validity of
@@ -10767,16 +10986,23 @@ mod seal_vote_wire_tests {
 
     #[test]
     fn seal_segment_cap_and_budget_step_with_the_draw_pin() {
-        // shipped faces: the draw pin is armed at h2400
-        assert_eq!(VERIFY_DRAW_HEIGHT, Some(2400));
+        // shipped faces: the draw pin is armed at h6000 — cap 8 inside the
+        // shipped 64 KiB strictly below it, cap 9 and the 96 KiB draw
+        // budget at/after it
+        assert_eq!(VERIFY_DRAW_HEIGHT, Some(6000));
         assert_eq!(max_seal_votes_from(None, 0), MAX_SEAL_VOTES);
         assert_eq!(max_seal_votes_from(None, u64::MAX), MAX_SEAL_VOTES);
         assert_eq!(
             seal_segment_budget_from(None, u64::MAX),
             SEAL_SEGMENT_BUDGET_BYTES
         );
-        assert_eq!(max_seal_votes_at(u64::MAX), MAX_SEAL_VOTES_DRAW);
-        assert_eq!(seal_segment_budget_at(u64::MAX), SEAL_SEGMENT_BUDGET_BYTES_DRAW);
+        assert_eq!(max_seal_votes_at(5_999), MAX_SEAL_VOTES);
+        assert_eq!(max_seal_votes_at(6_000), MAX_SEAL_VOTES_DRAW);
+        assert_eq!(seal_segment_budget_at(5_999), SEAL_SEGMENT_BUDGET_BYTES);
+        assert_eq!(
+            seal_segment_budget_at(6_000),
+            SEAL_SEGMENT_BUDGET_BYTES_DRAW
+        );
         // Some(a) semantics mirror verify_committee_active_from: inclusive
         // boundary, the old face strictly below
         assert_eq!(max_seal_votes_from(Some(800), 799), MAX_SEAL_VOTES);
@@ -11354,48 +11580,68 @@ mod min_lock_ladder_tests {
             value: VERIFIER_MIN_LOCK as u128,
         };
         let rich = parent(VERIFIER_MIN_LOCK, 60, 0);
-        // Pre-pin steps keep the static face untouched.
-        carry.step_from(Some(PIN), &rich, PIN - 1);
+        // Pre-pin steps keep the static face untouched (the pin is set
+        // but the height is below it: dormant-equivalent).
+        carry.step_from(Some(PIN), None, &rich, PIN - 1);
         assert_eq!(carry.value, VERIFIER_MIN_LOCK as u128);
         // Pin block: 60 eligible at the static floor -> shift 1 -> 32G.
-        carry.step_from(Some(PIN), &rich, PIN);
+        carry.step_from(Some(PIN), None, &rich, PIN);
         assert_eq!(carry.value, 32_000_000_000);
         // Eligible set collapses to 10: ladder says 16G, ratchet holds 32G.
         let thin = parent(VERIFIER_MIN_LOCK, 10, 0);
-        carry.step_from(Some(PIN), &thin, PIN + 1);
+        carry.step_from(Some(PIN), None, &thin, PIN + 1);
         assert_eq!(carry.value, 32_000_000_000);
-        carry.step_from(Some(PIN), &thin, PIN + 2);
+        carry.step_from(Some(PIN), None, &thin, PIN + 2);
         assert_eq!(carry.value, 32_000_000_000);
     }
 
     /// The shipped carry face: below the ladder pin every step resets the
-    /// carry to the static legacy face — no dynamic residue below the pin
-    /// (wholesale per block) — and the pin block itself starts the ratchet.
+    /// carry to the static floor — no ratchet below the pin (wholesale
+    /// per block) — and the pin block itself starts the ratchet over the
+    /// AGE-GATED eligible set (doc-94: one eligible definition
+    /// everywhere): rows whose establishment is on file count, rows
+    /// without one fail closed to the floor.
     #[test]
     fn carry_below_the_ladder_pin_holds_the_static_floor() {
-        let st = parent(VERIFIER_MIN_LOCK, 60, 0);
-        let pin = VERIFIER_MIN_LOCK_HEIGHT.unwrap();
+        let mut st = parent(VERIFIER_MIN_LOCK, 60, 0);
+        // the armed step counts the AGE-GATED set: the rows establish at
+        // h0, so the pin block's read point (h-1) sees senior locks
+        for i in 0..60 {
+            st.locked_since.insert(addr(i, 1), 0);
+        }
         let mut carry = MinLockCarry { value: 123 };
         carry.step(&st, 0);
         assert_eq!(carry.value, VERIFIER_MIN_LOCK as u128);
-        carry.step(&st, pin - 1);
+        carry.step(&st, 5_999);
         assert_eq!(carry.value, VERIFIER_MIN_LOCK as u128);
-        // the pin block: 60 eligible at the static floor -> shift 1 -> 32G
-        carry.step(&st, pin);
+        // the shipped pin block starts the ratchet: 60 aged eligible at
+        // the previous floor -> shift 1 -> 32G
+        carry.step(&st, 6_000);
+        assert_eq!(carry.value, 32_000_000_000);
+        // fail-closed contrast: the same table WITHOUT establishment rows
+        // counts nobody under the armed age gate — the shift-0 walked
+        // floor is the ladder BASE, not the static reset floor
+        let bare = parent(VERIFIER_MIN_LOCK, 60, 0);
+        let mut c2 = MinLockCarry { value: 123 };
+        c2.step(&bare, 6_000);
+        assert_eq!(c2.value, VERIFIER_MIN_LOCK_BASE);
+        // the injected seam keeps its own straddle rows (draw None: the
+        // pure threshold face, the gate is off on that seam)
+        carry.step_from(Some(1_000), None, &st, 1_000);
         assert_eq!(carry.value, 32_000_000_000);
     }
 
-    /// Below the shipped ladder pin heights return the static 10G face no
-    /// matter how fat the parent table is; from the pin on the shipped
-    /// walk rides the ladder (500 eligible at the floor -> shift 5 ->
-    /// 512G, ratchet-held to the tip).
+    /// Below the shipped ladder pin the static 10G face holds no matter
+    /// how fat the parent table is; from the pin on the shipped walk
+    /// rides the ladder (500 eligible at the floor -> shift 5 -> 512G,
+    /// ratchet-held to the tip); the injected seam straddles the same
+    /// way around its own pin.
     #[test]
     fn min_lock_at_straddles_the_ladder_pin() {
         let st = parent(VERIFIER_MIN_LOCK, 500, 0);
-        let pin = VERIFIER_MIN_LOCK_HEIGHT.unwrap();
         assert_eq!(min_lock_at(&st, 0), VERIFIER_MIN_LOCK as u128);
         assert_eq!(
-            min_lock_at(&st, pin - 1),
+            min_lock_at(&st, 5_999),
             VERIFIER_MIN_LOCK as u128,
             "one below the shipped pin is still pre-pin"
         );
@@ -11411,8 +11657,13 @@ mod min_lock_ladder_tests {
         // at/after the shipped pin: the first pin block reads the parent
         // table at the previous floor (500 eligible -> shift 5, capped)
         // and the only-up ratchet holds 512G against the emptied set
-        assert_eq!(min_lock_at(&st, pin), 512_000_000_000);
+        assert_eq!(min_lock_at(&st, 6_000), 512_000_000_000);
         assert_eq!(min_lock_at(&st, 999_999), 512_000_000_000);
+        assert_eq!(min_lock_at_from(Some(1_000), &st, 1_000), 512_000_000_000);
+        assert_eq!(
+            min_lock_at_from(Some(1_000), &st, 999_999),
+            512_000_000_000
+        );
     }
 
     /// The pin-boundary block judges the PARENT table at the PREVIOUS
@@ -11451,18 +11702,24 @@ mod min_lock_ladder_tests {
         st.suspended_until.insert(addr(0, 1), u64::MAX);
         st.blacklist.insert(addr(1, 1));
         assert_eq!(
-            eligible_count_at_lock_from(None, &st, 10_000_000_000, 5_000),
+            eligible_count_at_lock_from(None, &st, 10_000_000_000, 5_000, false),
             2,
             "the two 10G+ addresses count; the 9999999999-atom address does not"
         );
         // the shipped dispute pin is armed: at the tip posture the
-        // suspension (until > h) and the blacklist entry exclude wholesale
-        assert_eq!(eligible_count_at_lock(&st, 10_000_000_000, u64::MAX), 1);
+        // populated status leaves apply — the u64::MAX suspension lifts
+        // exactly at h (value > h is the window) and the blacklist
+        // excludes, so only the 20G address counts
+        assert_eq!(
+            eligible_count_at_lock(&st, 10_000_000_000, u64::MAX, false),
+            1,
+            "the armed dispute wrapper applies the status leaves at the tip"
+        );
         // Threshold faces: >= is inclusive at the boundary, and a u128
         // threshold above the u64 value range excludes everyone.
-        assert_eq!(eligible_count_at_lock(&st, 9_999_999_999, 0), 3);
+        assert_eq!(eligible_count_at_lock(&st, 9_999_999_999, 0, false), 3);
         assert_eq!(
-            eligible_count_at_lock(&st, u64::MAX as u128 + 1, 0),
+            eligible_count_at_lock(&st, u64::MAX as u128 + 1, 0, false),
             0,
             "no u64 locked amount can pass a u64::MAX+1 threshold"
         );
@@ -11484,12 +11741,12 @@ mod min_lock_ladder_tests {
         st.suspended_until.insert(addr(1, 1), 4_999);
         st.blacklist.insert(addr(2, 1));
         assert_eq!(
-            eligible_count_at_lock_from(Some(PIN), &st, 10_000_000_000, 5_000),
+            eligible_count_at_lock_from(Some(PIN), &st, 10_000_000_000, 5_000, false),
             3,
             "addr0 served out exactly at h (5000 > 5000 is false); addr2 stays out"
         );
         assert_eq!(
-            eligible_count_at_lock_from(Some(PIN), &st, 10_000_000_000, 4_999),
+            eligible_count_at_lock_from(Some(PIN), &st, 10_000_000_000, 4_999, false),
             2,
             "one block earlier addr0 is still suspended (5000 > 4999)"
         );
@@ -11504,7 +11761,7 @@ mod min_lock_ladder_tests {
         let st = parent(VERIFIER_MIN_LOCK, 17, 4);
         assert_eq!(eligible_count(&st, 42), 17, "shipped pins: 10G floor");
         assert_eq!(
-            eligible_count_from(Some(1_000), None, &st, 1_000),
+            eligible_count_from(Some(1_000), None, None, &st, 1_000),
             0,
             "at the pinned boundary the floor is BASE 16G; the 10G table passes nobody"
         );
@@ -11535,37 +11792,37 @@ mod min_lock_ladder_tests {
             st.locked.insert(addr(i, 4), 1_000_000_000);
         }
         // Legacy face: the pure 1G attendance count — all nine funded rows.
-        assert_eq!(stake_gate_roster_eligible_from(None, None, &st, 5_000), 9);
+        assert_eq!(stake_gate_roster_eligible_from(None, None, None, &st, 5_000), 9);
         assert_eq!(
             stake_gate_roster_eligible_at(&st, 5_000),
-            7,
-            "shipped pins armed: the carried floor 10G (this unit state never \
-             stepped the carry) counts the seven 10G+ rows; the 1G dust drops"
+            9,
+            "shipped pins None: the wrapper IS the legacy 1G count — all nine \
+             funded rows (the same face the explicit-None row pins)"
         );
         assert_eq!(
-            stake_gate_roster_eligible_from(Some(PIN), None, &st, PIN - 1),
+            stake_gate_roster_eligible_from(Some(PIN), None, None, &st, PIN - 1),
             9,
             "one below the pin is still the legacy face"
         );
         // At the pin the floor is BASE 16G (7 rows clear the pre-pin 10G =
         // shift 0): only the 20G + 16G bands count.
-        assert_eq!(stake_gate_roster_eligible_from(Some(PIN), None, &st, PIN), 5);
+        assert_eq!(stake_gate_roster_eligible_from(Some(PIN), None, None, &st, PIN), 5);
         // Status joins only with the dispute pin on, and wholesale: the
         // same filled leaves are invisible to the pre-dispute regime.
         st.suspended_until.insert(addr(0, 1), PIN + 1);
         st.blacklist.insert(addr(0, 2));
         assert_eq!(
-            stake_gate_roster_eligible_from(Some(PIN), None, &st, PIN),
+            stake_gate_roster_eligible_from(Some(PIN), None, None, &st, PIN),
             5,
             "below the dispute pin the filled leaves exclude nobody"
         );
         assert_eq!(
-            stake_gate_roster_eligible_from(Some(PIN), Some(PIN), &st, PIN),
+            stake_gate_roster_eligible_from(Some(PIN), Some(PIN), None, &st, PIN),
             3,
             "the serving suspension (until PIN+1 > PIN) and the blacklist entry drop out"
         );
         assert_eq!(
-            stake_gate_roster_eligible_from(Some(PIN), Some(PIN), &st, PIN + 1),
+            stake_gate_roster_eligible_from(Some(PIN), Some(PIN), None, &st, PIN + 1),
             4,
             "one block later the suspension has served out (until PIN+1 > PIN+1 is false)"
         );
@@ -11583,18 +11840,18 @@ mod min_lock_ladder_tests {
         // 10 rows at the legacy 10G + 6 rows of 1G dust.
         let st = parent(VERIFIER_MIN_LOCK, 10, 6);
         assert_eq!(
-            stake_gate_roster_floor_from(None, None, &st, 5_000).unwrap(),
+            stake_gate_roster_floor_from(None, None, None, &st, 5_000).unwrap(),
             STAKE_GATE_MIN_STAKE,
             "explicit None ladder: the legacy 1G floor"
         );
         assert_eq!(
             stake_gate_roster_floor_at(&st, 5_000).unwrap(),
-            10_000_000_000,
-            "shipped pins armed: the carried floor 10G stands — ten rows clear \
-             it (>= 3), so no fallback and the pool floor is the carry"
+            STAKE_GATE_MIN_STAKE,
+            "shipped pins None: the wrapper IS the legacy 1G floor (the same \
+             face the explicit-None row pins)"
         );
         assert_eq!(
-            stake_gate_roster_floor_from(Some(PIN), None, &st, PIN - 1).unwrap(),
+            stake_gate_roster_floor_from(Some(PIN), None, None, &st, PIN - 1).unwrap(),
             STAKE_GATE_MIN_STAKE,
             "one below the pin is still the legacy floor"
         );
@@ -11603,18 +11860,18 @@ mod min_lock_ladder_tests {
         // §8.2#1 fallback governs and the pool reverts to the legacy 1G
         // floor wholesale — the un-wired face would have drawn from an
         // empty pool.
-        assert!(verifier_fallback_governs_from(Some(PIN), None, &st, PIN));
+        assert!(verifier_fallback_governs_from(Some(PIN), None, None, &st, PIN));
         assert_eq!(
-            stake_gate_roster_floor_from(Some(PIN), None, &st, PIN).unwrap(),
+            stake_gate_roster_floor_from(Some(PIN), None, None, &st, PIN).unwrap(),
             STAKE_GATE_MIN_STAKE,
             "eligible-at-floor 0 < 3: the fallback reverts the pool"
         );
         // A fat eligible set clears the trigger and takes the dynamic
         // floor: the fallback stays out of a healthy block.
         let fat = parent(40_000_000_000, 10, 6);
-        assert!(!verifier_fallback_governs_from(Some(PIN), None, &fat, PIN));
+        assert!(!verifier_fallback_governs_from(Some(PIN), None, None, &fat, PIN));
         assert_eq!(
-            stake_gate_roster_floor_from(Some(PIN), None, &fat, PIN).unwrap(),
+            stake_gate_roster_floor_from(Some(PIN), None, None, &fat, PIN).unwrap(),
             16_000_000_000,
             "10 eligible at 16G >= 3: the dynamic floor stands"
         );
@@ -11629,8 +11886,8 @@ mod min_lock_ladder_tests {
         const PIN: u64 = 1_000;
         // 60 rows at 40G (clears even the doubled floor) + 6 rows of 1G dust.
         let st = parent(40_000_000_000, 60, 6);
-        let eligible = stake_gate_roster_eligible_from(Some(PIN), None, &st, PIN);
-        let floor = stake_gate_roster_floor_from(Some(PIN), None, &st, PIN).unwrap();
+        let eligible = stake_gate_roster_eligible_from(Some(PIN), None, None, &st, PIN);
+        let floor = stake_gate_roster_floor_from(Some(PIN), None, None, &st, PIN).unwrap();
         assert_eq!(eligible, 60, "60 legacy rows clear the pre-pin 10G: shift 1");
         assert_eq!(floor, 32_000_000_000, "shift 1 doubles BASE to 32G");
         let size = stake_gate_roster_size(eligible);
@@ -11817,11 +12074,9 @@ mod lock_age_gate_tests {
             assert!(seal_vote_admissible_at_from(None, None, None,&st, v, h));
             assert!(seal_vote_admissible_at_from(Some(PIN + 1), None, None,&st, v, h));
         }
-        // the shipped draw pin is armed and h = 10_000 sits at/after it:
-        // the gate rejects young (no locked_since entry), fresh (age 0)
-        // and ripe (age 63 < 64) — the extension is visible exactly
-        // at/after the shipped pin, wholesale
-        assert_eq!(distinct_admissible_seal_vote_keys(&st, &votes, h), 0);
+        // the shipped draw pin is None: the shipped wrapper IS the dormant
+        // face — the gate is invisible at every height, wholesale
+        assert_eq!(distinct_admissible_seal_vote_keys(&st, &votes, h), 3);
     }
 
     /// The gate extends — never replaces — the structural face: a vote
@@ -11954,12 +12209,12 @@ mod verifier_fallback_tests {
             "50 eligible at the pre-pin 10G = shift 1 = 32G"
         );
         assert_eq!(
-            eligible_count_from(Some(PIN), None, &st, PIN),
+            eligible_count_from(Some(PIN), None, None, &st, PIN),
             2,
             "the eligible set is judged at the block's own 32G floor"
         );
         assert!(
-            verifier_fallback_active_from(Some(PIN), None, &st, PIN),
+            verifier_fallback_active_from(Some(PIN), None, None, &st, PIN),
             "2 < 3: the predicate fires"
         );
         // The shipped-None pins judge the same snapshot at the static 10G
@@ -11972,9 +12227,9 @@ mod verifier_fallback_tests {
         let mut st3 = st.clone();
         st3.locked.insert(addr(9, 4), 40_000_000_000);
         assert_eq!(min_lock_at_from(Some(PIN), &st3, PIN), 32_000_000_000);
-        assert_eq!(eligible_count_from(Some(PIN), None, &st3, PIN), 3);
+        assert_eq!(eligible_count_from(Some(PIN), None, None, &st3, PIN), 3);
         assert!(
-            !verifier_fallback_active_from(Some(PIN), None, &st3, PIN),
+            !verifier_fallback_active_from(Some(PIN), None, None, &st3, PIN),
             "3 is not below 3 - the new regime applies"
         );
     }
@@ -11994,17 +12249,17 @@ mod verifier_fallback_tests {
             !verifier_fallback_governs(&st, PIN),
             "shipped None pins never govern: pre-pin unaffected"
         );
-        assert!(!verifier_fallback_governs_from(None, None, &st, PIN));
+        assert!(!verifier_fallback_governs_from(None, None, None, &st, PIN));
         assert!(
-            !verifier_fallback_governs_from(Some(PIN), None, &st, PIN - 1),
+            !verifier_fallback_governs_from(Some(PIN), None, None, &st, PIN - 1),
             "one below the pin is wholesale dormant"
         );
         assert!(
-            verifier_fallback_governs_from(Some(PIN), None, &st, PIN),
+            verifier_fallback_governs_from(Some(PIN), None, None, &st, PIN),
             "at the pin the ladder walks to 16G and 0 rows clear it: governed"
         );
         assert!(
-            !verifier_fallback_governs_from(None, Some(PIN), &st, PIN),
+            !verifier_fallback_governs_from(None, Some(PIN), None, &st, PIN),
             "the dispute pin alone never governs: the fallback is a phase-1 face"
         );
     }
@@ -12028,13 +12283,13 @@ mod verifier_fallback_tests {
         for i in 0..2 {
             st.locked.insert(addr(i, 3), STAKE_GATE_MIN_STAKE);
         }
-        assert!(verifier_fallback_governs_from(Some(PIN), None, &st, PIN));
+        assert!(verifier_fallback_governs_from(Some(PIN), None, None, &st, PIN));
         // Legacy faces (pins None) vs fallback-governed faces (ladder
         // pinned): both are the pure 1G attendance arithmetic.
-        let legacy_floor = stake_gate_roster_floor_from(None, None, &st, PIN).unwrap();
-        let legacy_count = stake_gate_roster_eligible_from(None, None, &st, PIN);
-        let fb_floor = stake_gate_roster_floor_from(Some(PIN), None, &st, PIN).unwrap();
-        let fb_count = stake_gate_roster_eligible_from(Some(PIN), None, &st, PIN);
+        let legacy_floor = stake_gate_roster_floor_from(None, None, None, &st, PIN).unwrap();
+        let legacy_count = stake_gate_roster_eligible_from(None, None, None, &st, PIN);
+        let fb_floor = stake_gate_roster_floor_from(Some(PIN), None, None, &st, PIN).unwrap();
+        let fb_count = stake_gate_roster_eligible_from(Some(PIN), None, None, &st, PIN);
         assert_eq!(legacy_floor, STAKE_GATE_MIN_STAKE);
         assert_eq!(legacy_count, 6, "all six funded rows clear the 1G floor");
         assert_eq!(
@@ -12062,7 +12317,7 @@ mod verifier_fallback_tests {
         // roster (mixing inside one block, exactly what §8.2#1 refuses).
         let unwired_floor = min_lock_at_from(Some(PIN), &st, PIN);
         let unwired_count =
-            eligible_count_at_lock_from(None, &st, unwired_floor, PIN);
+            eligible_count_at_lock_from(None, &st, unwired_floor, PIN, false);
         assert_eq!(unwired_floor, 16_000_000_000);
         assert_eq!(unwired_count, 2);
         assert_ne!(
@@ -12076,16 +12331,16 @@ mod verifier_fallback_tests {
         let mut st3 = st;
         st3.locked.insert(addr(9, 4), 20_000_000_000);
         assert!(
-            !verifier_fallback_governs_from(Some(PIN), None, &st3, PIN),
+            !verifier_fallback_governs_from(Some(PIN), None, None, &st3, PIN),
             "3 eligible at the 16G floor: no fallback"
         );
         assert_eq!(
-            stake_gate_roster_floor_from(Some(PIN), None, &st3, PIN).unwrap(),
+            stake_gate_roster_floor_from(Some(PIN), None, None, &st3, PIN).unwrap(),
             16_000_000_000,
             "the dynamic floor stands"
         );
         assert_eq!(
-            stake_gate_roster_eligible_from(Some(PIN), None, &st3, PIN),
+            stake_gate_roster_eligible_from(Some(PIN), None, None, &st3, PIN),
             3,
             "the dynamic count stands (the 1G face would have said 7)"
         );
@@ -12113,11 +12368,11 @@ mod verifier_fallback_tests {
         st.locked_since.insert(b.addr, PIN - 63);
         st.locked_since.insert(c.addr, PIN - LOCK_AGE_MIN);
         assert_eq!(
-            eligible_count_from(Some(PIN), None, &st, PIN),
+            eligible_count_from(Some(PIN), None, None, &st, PIN),
             2,
             "c's 10G is below the 16G floor: exactly two eligible"
         );
-        assert!(verifier_fallback_governs_from(Some(PIN), None, &st, PIN));
+        assert!(verifier_fallback_governs_from(Some(PIN), None, None, &st, PIN));
         let votes = vec![vote(&a, PIN), vote(&b, PIN), vote(&c, PIN)];
         // Legacy path (draw pin None): everyone passes.
         let legacy: Vec<bool> = votes
@@ -12146,27 +12401,36 @@ mod verifier_fallback_tests {
             ),
             3
         );
-        // eligible=3 -> the new regime applies: c locks 20G instead, the
-        // eligible set is {a, b, c} = 3, the fallback stands down and the
-        // gate rejects a (age 0) and b (age 63) - the surviving distinct
-        // keys (1) would MISS the quorum without the fallback's rescue.
+        // eligible=3 -> the new regime applies: c locks 20G instead AND
+        // a/b age past the gate (doc 94: a fresh address would drop out
+        // of the POOL before the roster ever forms, so the gate-vs-
+        // fallback standoff above is unreachable in the draw regime —
+        // the roster face IS the admission face). With {a, b, c} aged
+        // and locked at 20G the fallback stands down and every drawn
+        // member is gate-clean: the vote face adds nothing on top of
+        // the roster face (defense in depth, byte-equal).
         st.locked.insert(c.addr, 20_000_000_000);
-        assert!(!verifier_fallback_governs_from(Some(PIN), None, &st, PIN));
-        assert!(!seal_vote_admissible_at_from(
-            Some(PIN), Some(PIN), None, &st, &votes[0], PIN
-        ));
-        assert!(!seal_vote_admissible_at_from(
-            Some(PIN), Some(PIN), None, &st, &votes[1], PIN
-        ));
-        assert!(seal_vote_admissible_at_from(
-            Some(PIN), Some(PIN), None, &st, &votes[2], PIN
-        ));
+        st.locked_since.insert(a.addr, PIN - LOCK_AGE_MIN);
+        st.locked_since.insert(b.addr, PIN - LOCK_AGE_MIN);
+        assert!(!verifier_fallback_governs_from(Some(PIN), None, None, &st, PIN));
+        assert_eq!(
+            eligible_count_from(Some(PIN), None, Some(PIN), &st, PIN),
+            3,
+            "the aged view the draw plan sizes with: exactly the three aged rows"
+        );
+        let adm: Vec<bool> = votes
+            .iter()
+            .map(|v| {
+                seal_vote_admissible_at_from(Some(PIN), Some(PIN), None, &st, v, PIN)
+            })
+            .collect();
+        assert_eq!(adm, legacy, "aged members are gate-clean: byte-equal");
         assert_eq!(
             distinct_admissible_seal_vote_keys_from(
                 Some(PIN), Some(PIN), None, &st, &votes, PIN
             ),
-            1,
-            "the young and unripe votes drop from the quorum"
+            3,
+            "all aged drawn members count: the quorum face is byte-equal too"
         );
         // The shipped wrappers stay byte-dormant tonight (production
         // regression): draw pin None passes everyone at every height.
@@ -12188,7 +12452,7 @@ mod verifier_fallback_tests {
         let st = parent(VERIFIER_MIN_LOCK, 2, 5);
         FALLBACK_ALERT_CONSULTS.store(0, SeqCst);
         FALLBACK_ALERT_EMISSIONS.store(0, SeqCst);
-        verifier_fallback_alert_from(Some(PIN), None, &st, PIN);
+        verifier_fallback_alert_from(Some(PIN), None, None, &st, PIN);
         assert_eq!(FALLBACK_ALERT_CONSULTS.load(SeqCst), 1);
         assert_eq!(
             FALLBACK_ALERT_EMISSIONS.load(SeqCst), 1,
@@ -12197,20 +12461,20 @@ mod verifier_fallback_tests {
         // A second call is a second evaluation: the once-per-block
         // discipline lives in the transition's single call site, the
         // helper emits once per governed call.
-        verifier_fallback_alert_from(Some(PIN), None, &st, PIN);
+        verifier_fallback_alert_from(Some(PIN), None, None, &st, PIN);
         assert_eq!(FALLBACK_ALERT_EMISSIONS.load(SeqCst), 2);
         // Non-governed (3 x 20G clears the dynamic 16G floor three times):
         // consulted, silent.
         let st3 = parent(20_000_000_000, 3, 5);
-        assert!(!verifier_fallback_governs_from(Some(PIN), None, &st3, PIN));
-        verifier_fallback_alert_from(Some(PIN), None, &st3, PIN);
+        assert!(!verifier_fallback_governs_from(Some(PIN), None, None, &st3, PIN));
+        verifier_fallback_alert_from(Some(PIN), None, None, &st3, PIN);
         assert_eq!(FALLBACK_ALERT_CONSULTS.load(SeqCst), 3);
         assert_eq!(
             FALLBACK_ALERT_EMISSIONS.load(SeqCst), 2,
             "no emission without the trigger"
         );
         // Dormant pins: consulted, silent (pre-pin unaffected).
-        verifier_fallback_alert_from(None, None, &st3, PIN);
+        verifier_fallback_alert_from(None, None, None, &st3, PIN);
         assert_eq!(FALLBACK_ALERT_CONSULTS.load(SeqCst), 4);
         assert_eq!(FALLBACK_ALERT_EMISSIONS.load(SeqCst), 2);
         FALLBACK_ALERT_CONSULTS.store(0, SeqCst);
@@ -12883,14 +13147,15 @@ mod verifier_mirror_capability_tests {
         a
     }
 
-    /// The shipped dials (doc 61): the three pins armed at h2400, the
-    /// ladder constants, the seat ceiling, the graded bps faces and the
-    /// lock-age floor pinned at their exact values.
+    /// The shipped dials (doc 61 + the owner-ruled height): the three
+    /// pins armed at h6000, the ladder constants, the seat ceiling, the
+    /// graded bps faces and the lock-age floor pinned at their exact
+    /// values.
     #[test]
     fn armed_pins_match_doc61() {
-        assert_eq!(VERIFIER_MIN_LOCK_HEIGHT, Some(2400));
-        assert_eq!(VERIFY_DRAW_HEIGHT, Some(2400));
-        assert_eq!(VERIFY_DISPUTE_HEIGHT, Some(2400));
+        assert_eq!(VERIFIER_MIN_LOCK_HEIGHT, Some(6000));
+        assert_eq!(VERIFY_DRAW_HEIGHT, Some(6000));
+        assert_eq!(VERIFY_DISPUTE_HEIGHT, Some(6000));
         assert_eq!(VERIFIER_MIN_LOCK_BASE, 16_000_000_000u128);
         assert_eq!(MIN_LOCK_STEP, 50);
         assert_eq!(MIN_LOCK_STEP_MAX, 5);
@@ -12975,7 +13240,7 @@ mod verifier_mirror_capability_tests {
             value: 512_000_000_000,
         };
         let st = crate::state_v03::StateV03::default();
-        carry.step_from(Some(0), &st, 1);
+        carry.step_from(Some(0), None, &st, 1);
         assert_eq!(
             carry.value, 512_000_000_000,
             "empty table: shift 0 (16G) loses to the carried 512G"
@@ -12987,7 +13252,7 @@ mod verifier_mirror_capability_tests {
         let mut low = MinLockCarry {
             value: VERIFIER_MIN_LOCK as u128,
         };
-        low.step_from(Some(0), &rich, 1);
+        low.step_from(Some(0), None, &rich, 1);
         assert_eq!(
             low.value,
             VERIFIER_MIN_LOCK_BASE << 5,
@@ -13183,13 +13448,32 @@ mod verifier_mirror_capability_tests {
         suspended.insert(a, 110u64);
         let mut blacklist = BTreeSet::new();
         blacklist.insert(c);
+        let locked_since = BTreeMap::new();
         let pin = Some(100u64);
         for at in [100u64, 109, 110, 500] {
             let table =
-                eligible_table_at_lock_maps(&locked, 16_000_000_000, at, pin, &suspended, &blacklist);
+                eligible_table_at_lock_maps(
+                &locked,
+                16_000_000_000,
+                at,
+                pin,
+                false,
+                &suspended,
+                &blacklist,
+                &locked_since,
+            );
             assert_eq!(
                 table.len() as u64,
-                eligible_count_at_lock_maps(&locked, 16_000_000_000, at, pin, &suspended, &blacklist),
+                eligible_count_at_lock_maps(
+                &locked,
+                16_000_000_000,
+                at,
+                pin,
+                false,
+                &suspended,
+                &blacklist,
+                &locked_since,
+            ),
                 "count must be the table's length at height {at}"
             );
             assert!(!table.contains_key(&b));
@@ -13204,7 +13488,16 @@ mod verifier_mirror_capability_tests {
         // the two-regime reduction at the caller's pin: a dormant dispute
         // pin reads NO leaf — the pure threshold count despite non-empty maps
         assert_eq!(
-            eligible_count_at_lock_maps(&locked, 16_000_000_000, 500, None, &suspended, &blacklist),
+            eligible_count_at_lock_maps(
+                &locked,
+                16_000_000_000,
+                500,
+                None,
+                false,
+                &suspended,
+                &blacklist,
+                &locked_since,
+            ),
             2
         );
     }

@@ -303,7 +303,7 @@ use tnet_core::fork_choice::{
     chain_work, plan_reorg, plan_rollback, requeue_txs, PlanError, MAX_REORG_DEPTH,
 };
 use tnet_core::gov::gov_active_at;
-use tnet_core::state_v03::{state_root_v03, state_root_v03_at, StateV03};
+use tnet_core::state_v03::{state_root_v03_at, StateV03};
 use tnet_core::v03::{
     assemble_block, bits_for_height_v03, block_hash_v03, check_header_fee_burned,
     check_vouch_entry_batch_gated, check_vouch_set, claim_digest_of_full,
@@ -3608,6 +3608,12 @@ struct VouchBatchFace {
     /// Commit installs exactly these into the claim table (a verified
     /// sighting exists only where a committee PASS landed).
     forwards: Vec<VouchFirstSightingV03>,
+    /// First sightings deferred past the forward cap this face saw (the
+    /// overflow tail — zero duty credit, re-presented by later bodies). The
+    /// operator line for the budget cap prints ONCE per acceptance at the
+    /// caller, never inside this face: the template probes re-derive the
+    /// face per candidate and would repeat the line per probe.
+    deferred_first_sightings: usize,
 }
 
 /// Acceptance phase 1 (cheap layer, pure with respect to the chain): continuity,
@@ -3886,6 +3892,18 @@ fn accept_phase1_with_batch_poison(
     if vouch_active && !b.body.vouches.is_empty() {
         if batch_active {
             vouch_face = batch_acceptance_face(c, b, poison_enforced)?;
+            // operator face for the budget cap: the overflow claims stay
+            // unjudged this window (no seed, no duty credit) and re-present
+            // in later bodies. Printed ONCE per acceptance here — never in
+            // the face itself, which the template probes re-derive per
+            // candidate (the line would repeat per probe).
+            if vouch_face.deferred_first_sightings > 0 {
+                println!(
+                    "batch vouch: {} first sighting(s) deferred past the forward cap at h={} (ride later bodies)",
+                    vouch_face.deferred_first_sightings,
+                    b.header.height
+                );
+            }
         } else {
             let grandparent_prev = c
                 .rows
@@ -4100,19 +4118,13 @@ fn batch_acceptance_face(
             }
         }
     }
-    if !outcome.deferred.is_empty() {
-        // operator face for the budget cap: the overflow claims stay
-        // unjudged this window (no seed, no duty credit) and re-present in
-        // later bodies — see the deferral contract above
-        println!(
-            "batch vouch: {} first sighting(s) deferred past the forward cap at h={} (ride later bodies)",
-            outcome.deferred.len(),
-            h
-        );
-    }
+    // (the deferral contract above; the operator line rides the FACE as a
+    // count — the acceptance caller prints it once, the template probes
+    // never do)
     Ok(VouchBatchFace {
         duty_pairs: outcome.duty_pairs,
         forwards: outcome.first_sightings,
+        deferred_first_sightings: outcome.deferred.len(),
     })
 }
 
@@ -5933,13 +5945,17 @@ fn dyn_committee_verify_plan(
                                 vouch_poisoned,
                             )
                             .map_err(VerifyOutcome::FinalReject)?;
-                            // Quorum already seated inside this sweep? A
-                            // parallel round can return MORE distinct-key
-                            // PASS votes than the seal needs — extras are
-                            // honest delivered verdicts (the leg's EWMA
-                            // credits them) but NOT sealing votes: the body
-                            // carries exactly the quorum the plan fixes.
-                            if votes.len() >= required {
+                            // Quorum already seated inside this sweep? In
+                            // the draw regime the walk packs EVERY
+                            // distinct-key honest PASS — the extras are
+                            // honest delivered verdicts and the body must
+                            // carry them, so the h+1 settlement credits
+                            // their duty instead of punishing it (doc-94
+                            // fix ②). The legacy arm (pre-pin and the
+                            // wholesale fallback) keeps the exact-quorum
+                            // body, byte-identical.
+                            let pack_all = draw.drawn.is_some();
+                            if votes.len() >= required && !pack_all {
                                 println!(
                                     "verify delegate: {ep} SIGNED PASS after the quorum was seated — not a sealing vote"
                                 );
@@ -5955,9 +5971,10 @@ fn dyn_committee_verify_plan(
                                 dropped.push(addr);
                             } else {
                                 println!(
-                                    "verify delegate: {ep} SIGNED PASS vote ({}/{})",
+                                    "verify delegate: {ep} SIGNED PASS vote ({}/{}){}",
                                     votes.len() + 1,
-                                    required
+                                    required,
+                                    if pack_all { " — pack-all" } else { "" }
                                 );
                                 // Attribution passed inside classify_vote —
                                 // lift the pack claim and the receipt
@@ -7408,7 +7425,7 @@ fn face_of_height(data: &Path, c: &Chain, h: u64) -> Result<Vec<u8>, String> {
     }
     if row.ledger_offset == NO_LEDGER_OFFSET {
         return Err(format!(
-            "block h={h} body is not on disk (snapshot-booted node holds no              ledger; only the last {TAIL_WINDOW} faces are served)"
+            "block h={h} body is not on disk (snapshot-booted node holds no ledger; only the last {TAIL_WINDOW} faces are served)"
         ));
     }
     read_face_at_offset(data, row.ledger_offset)
@@ -8400,17 +8417,34 @@ fn template_transition(
             seal_votes: Vec::new(),
         },
     )?;
-    // The duty face rides the same entries — the (signer, anchor_height)
-    // pairs resolved off the held spine (the same resolution the live
-    // acceptance proves). The face is ignored while the gate constant is
-    // None, so the pre-gate template preview stays bit-identical.
-    let vouch_pairs: Vec<([u8; 33], u64)> = vouches
-        .iter()
-        .filter_map(|e| {
-            resolve_claim_anchor(c, h, e.anchor_hash())
-                .map(|ah| (*e.signer(), ah))
-        })
-        .collect();
+    // The duty face rides the SAME batch outcome the acceptance machine
+    // derives (the 2026-12-21 h2450 ruling — the preview-vs-accept second
+    // instance): the template used to resolve every entry uncapped while
+    // acceptance forwards only the capped first-sighting subset, so any
+    // body carrying more fresh FULL vouches than the cap projected duty
+    // leaves the real block would never commit (11 FULL / 7 deferred at
+    // h2450 — the checkpoint root refused). The draft flows through
+    // batch_acceptance_face itself: first-seen FULL entries forward up to
+    // the cap, tabled duplicates and REF faces resolve as before, deferred
+    // entries carry zero duty credit — ONE implementation, two faces. The
+    // face is read-only on the chain; a draft the node cannot accept fails
+    // here (never served). At legacy (vouch-active, pre-batch) heights the
+    // uncapped spine resolution IS the shared face — the same pairs the
+    // legacy acceptance branch derives. The duty face is ignored while the
+    // stake-gate constant is None, so the pre-gate template preview stays
+    // bit-identical.
+    let vouch_pairs: Vec<([u8; 33], u64)> =
+        if tnet_core::v03::vouch_batch_active_at(h) {
+            batch_acceptance_face(c, &draft, true)?.duty_pairs
+        } else {
+            vouches
+                .iter()
+                .filter_map(|e| {
+                    resolve_claim_anchor(c, h, e.anchor_hash())
+                        .map(|ah| (*e.signer(), ah))
+                })
+                .collect()
+        };
     // Byte truth: the body must actually ENCODE under
     // MAX_BLOCK_BYTES (encode_body enforces the cap; assemble alone does
     // not). Seals and vouches are pinned, txs yield — the existing prefix
@@ -9154,6 +9188,18 @@ fn run_gossip_listener(ctx: GossipCtx, listener: TcpListener) {
         .map(|a| a.to_string())
         .unwrap_or_else(|_| "unknown".to_string());
     println!("gossip listening on {addr}");
+    // Gossip admission caps are env-tunable with the shipped constants as
+    // defaults (same shape and read-once-at-boot contract as the rpc face):
+    // TN_GOSSIP_MAX_CONNS lifts the node-wide cap, TN_GOSSIP_MAX_CONNS_PER_ADDR
+    // the per-address one. Unset or unparseable values keep the defaults.
+    let gossip_max_conns = limits::parse_cap_from_env(
+        std::env::var("TN_GOSSIP_MAX_CONNS").ok(),
+        MAX_CONNECTIONS,
+    );
+    let gossip_max_per_addr = limits::parse_cap_from_env(
+        std::env::var("TN_GOSSIP_MAX_CONNS_PER_ADDR").ok(),
+        limits::DEFAULT_MAX_CONNECTIONS_PER_ADDR,
+    );
     for st in listener.incoming() {
         let Ok(sock) = st else { continue };
         let peer = match sock.peer_addr() {
@@ -9198,10 +9244,7 @@ fn run_gossip_listener(ctx: GossipCtx, listener: TcpListener) {
             let verdict = limits::conn_admit(
                 ctx.gossip_conns.load(Ordering::SeqCst),
                 from,
-                &limits::ConnectionLimits::new(
-                    MAX_CONNECTIONS,
-                    limits::DEFAULT_MAX_CONNECTIONS_PER_ADDR,
-                ),
+                &limits::ConnectionLimits::new(gossip_max_conns, gossip_max_per_addr),
             );
             if verdict.is_ok() {
                 ctx.gossip_conns.fetch_add(1, Ordering::SeqCst);
@@ -9210,7 +9253,10 @@ fn run_gossip_listener(ctx: GossipCtx, listener: TcpListener) {
             verdict
         };
         if let Err(reason) = admit {
-            eprintln!("gossip: connection refused ({reason})");
+            eprintln!(
+                "{}",
+                limits::conn_refused_line("gossip", reason, Some(ip))
+            );
             continue;
         }
         let conn_guard = GossipConnGuard {
@@ -11067,12 +11113,15 @@ static REGISTER_RATE: std::sync::OnceLock<Mutex<limits::RateLimiter>> = std::syn
 /// node-local dynamic registry. Fail-closed at every step — ML-DSA-87
 /// over `vidi/mainnet/v0.3/register/v1 || pk || endpoint_utf8`, the addr
 /// DERIVED from the pk (never carried on the wire), then LIVE admission
-/// under the chain lock (verifier-minimum lock + the trailing-window
-/// attendance bar) — before an idempotent registry upsert with an atomic
-/// persist. Success answers `{"register":{"ok":true,"addr":"<66hex>"}}`;
-/// every failure answers ok:false with the typed reason and mutates
-/// nothing. The face is always-on and harmless below the verify pin: the
-/// registry is only CONSULTED by selection at/after the pin.
+/// under the chain lock — before an idempotent registry upsert with an
+/// atomic persist. The admission gate is the TRANSPORT face (doc-94 fix
+/// ③): the verifier-minimum lock only; the trailing-window attendance
+/// bar is a SELECTION face ([`verify_registry::admitted_legs`]) applied
+/// when the legacy slate picks legs, never at this door. Success answers
+/// `{"register":{"ok":true,"addr":"<66hex>"}}`; every failure answers
+/// ok:false with the typed reason and mutates nothing. The face is
+/// always-on and harmless below the verify pin: the registry is only
+/// CONSULTED by selection at/after the pin.
 fn handle_register(
     ctx: &GossipCtx,
     req: &serde_json::Value,
@@ -11115,18 +11164,13 @@ fn handle_register(
         Err(e) => return fail(e),
     };
     // Live admission against THIS node's own chain state, read under the
-    // chain lock (a short key+window read; no expensive work holds it).
+    // chain lock (a short key read; no expensive work holds it). The
+    // TRANSPORT gate is the verifier-minimum lock only (doc-94 fix ③):
+    // the trailing 3-in-4 duty bar is a SELECTION face — admitted_legs
+    // applies it when the legacy slate picks legs, never at this door.
     {
         let c = lock_ok(&ctx.chain);
-        // Bootstrap entry policy: the first N registered legs skip the
-        // attendance gate (the locked gate below stays strict for every
-        // leg). N is the count of legs ALREADY registered, so this
-        // registration joins ranks 1..=N under the exemption.
-        let attendance_exempt = lock_ok(&ctx.verify_registry).size()
-            < verify_registry::BOOTSTRAP_ATTENDANCE_EXEMPT_LEGS;
-        if let Err(e) =
-            verify_registry::registration_admission_entry(&c.state, &addr, attendance_exempt)
-        {
+        if let Err(e) = verify_registry::registration_transport_admission(&c.state, &addr) {
             return fail(format!("admission refused: {e}"));
         }
     }
@@ -11290,7 +11334,10 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
             verdict
         };
         if let Err(reason) = admit {
-            eprintln!("rpc: connection refused ({reason})");
+            eprintln!(
+                "{}",
+                limits::conn_refused_line("rpc", reason, peer_ip)
+            );
             drop(s);
             continue;
         }
@@ -13590,6 +13637,588 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
     }
 }
 
+// ---------------------------------------------------------------------------
+// next-draw-plan: the read-only draw-plan rider (the gate-2 shadow drill and
+// the T-0 prediction face). Purely diagnostic: it derives the plan the
+// consensus faces will judge through the SHIPPED faces only — the snapshot
+// decode, the MinLockCarry step, `verifier_draw_plan`, and the seat
+// resolution are the production implementations, never a second copy — and
+// prints one JSON line per height. It touches no chain state, no network
+// listener and no existing code path.
+//
+// Modes:
+// - TRUE STATE: `--snapshot <file-or-tcp://host:port> --tip <hex32>
+//   --height <h> [--registry <verify_registry.json>]` — the served snapshot
+//   envelope decodes through the production face, the carry projects to
+//   h-1 through the shipped carry step, and the plan at h is the shipped
+//   wrapper. Exact when h = checkpoint+1 (the snapshot IS the parent
+//   state); for a later h the locked table stays the checkpoint's face —
+//   a documented projection, so serve the checkpoint nearest h-1. The
+//   `tcp://host:port` form fetches the envelope through the node's
+//   `{"snapshot":{"height":C}}` verb (C = the checkpoint at or before
+//   h-1) and accepts the same response the replication flow serves.
+// - SYNTHETIC: `--weights <csv> --height <h> [--drill-heights <n>]
+//   [--registry <file>]` — the weight table (addr,tVIDI,...) synthesizes
+//   the pool state (senior locks, no status leaves, the default carry;
+//   1 tVIDI = 1e9 atoms = the ladder BASE convention); the drill evolves
+//   the carry sequentially across h..h+n and derives each height's plan
+//   through the shipped injected seam (the same face the node-side tests
+//   drive — one roster, one quota, no drift). Synthetic registry rows
+//   cannot carry real key material, so mode B's resolved/unresolved is
+//   the membership half of the seat predicate (a documented overlay).
+//   Mode A resolves through the production `resolve_drawn_seats`: a seat
+//   with no registry row OR a row whose pk derives to a foreign address
+//   comes out unresolved, with the walk's loud evidence lines.
+//
+// Output: one JSON object per height — height, eligible, size (N),
+// required (Q), fallback_governs, min_lock, the drawn addresses, and the
+// resolved/unresolved split — plus a drill summary tally. Non-JSON log
+// lines (the loud seat-resolution prints) are evidence, not noise.
+fn next_draw_plan_cli(args: &[String]) {
+    let mut snapshot: Option<String> = None;
+    let mut weights: Option<String> = None;
+    let mut tip: Option<String> = None;
+    let mut height: Option<u64> = None;
+    let mut registry: Option<String> = None;
+    let mut drill: Option<u64> = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--snapshot" => snapshot = it.next().cloned(),
+            "--weights" => weights = it.next().cloned(),
+            "--tip" => tip = it.next().cloned(),
+            "--height" => height = it.next().and_then(|v| v.parse().ok()),
+            "--registry" => registry = it.next().cloned(),
+            "--drill-heights" => drill = it.next().and_then(|v| v.parse().ok()),
+            other => {
+                eprintln!("next-draw-plan: unknown argument {other}");
+                return;
+            }
+        }
+    }
+    let Some(h) = height else {
+        eprintln!("next-draw-plan: --height is required");
+        return;
+    };
+    if drill.is_some() && snapshot.is_some() {
+        eprintln!("next-draw-plan: --drill-heights rides the synthetic (--weights) mode only");
+        return;
+    }
+    let reg_path = registry.clone();
+    match (snapshot, weights) {
+        (Some(src), None) => {
+            let Some(tip_hex) = tip else {
+                eprintln!("next-draw-plan: --tip is required in the snapshot mode (the parent hash the draw weighs against)");
+                return;
+            };
+            let Ok(prev_raw) = unhex(&tip_hex) else {
+                eprintln!("next-draw-plan: --tip is not hex");
+                return;
+            };
+            let Ok(prev) = <[u8; 32]>::try_from(prev_raw.as_slice()) else {
+                eprintln!("next-draw-plan: --tip must be 32 bytes of hex (the tip block hash)");
+                return;
+            };
+            let st = match ndp_load_state(&src, h) {
+                Ok(st) => st,
+                Err(e) => {
+                    eprintln!("next-draw-plan: {e}");
+                    return;
+                }
+            };
+            let resolution =
+                reg_path.map(std::path::PathBuf::from).map(NdpResolution::Production);
+            match ndp_plan_line(&st, &prev, h, resolution.as_ref()) {
+                Ok(line) => println!("{line}"),
+                Err(e) => eprintln!("next-draw-plan: {e}"),
+            }
+        }
+        (None, Some(csv)) => {
+            let st = match ndp_load_weights(&csv) {
+                Ok(st) => st,
+                Err(e) => {
+                    eprintln!("next-draw-plan: {e}");
+                    return;
+                }
+            };
+            match drill {
+                Some(n) => ndp_drill(&st, h, n, reg_path.as_deref().map(std::path::Path::new)),
+                None => {
+                    // the single synthetic face: the parent carry is the
+                    // state's own default (the first pin block's face)
+                    let prev: [u8; 32] = {
+                        let d = sha2::Sha256::digest(format!("next-draw-plan single {h}").as_bytes());
+                        d.into()
+                    };
+                    let resolution = match reg_path.as_deref() {
+                        Some(p) => match ndp_registry_members(std::path::Path::new(p)) {
+                            Ok(m) => Some(NdpResolution::Membership(m)),
+                            Err(e) => {
+                                eprintln!("next-draw-plan: {e}");
+                                return;
+                            }
+                        },
+                        None => None,
+                    };
+                    match ndp_plan_line(&st, &prev, h, resolution.as_ref()) {
+                        Ok(line) => println!("{line}"),
+                        Err(e) => eprintln!("next-draw-plan: {e}"),
+                    }
+                }
+            }
+        }
+        _ => {
+            eprintln!("next-draw-plan: give exactly one of --snapshot / --weights");
+        }
+    }
+}
+
+/// The rider's state loader (snapshot mode): a file path holds the raw
+/// envelope bytes; a `tcp://host:port` source fetches the envelope through
+/// the node's own `{"snapshot":{"height":C}}` verb with C = the checkpoint
+/// at or before h-1. The carry projects to h-1 through the shipped step
+/// (the plan at h then reads the projected parent, exactly like the walk).
+fn ndp_load_state(source: &str, h: u64) -> Result<StateV03, String> {
+    let bytes = if let Some(addr) = source.strip_prefix("tcp://") {
+        let c = if h == 0 { 0 } else { (h - 1) / STATE_ROOT_EVERY * STATE_ROOT_EVERY };
+        if c == 0 {
+            return Err(format!("height {h}: no checkpoint at or before h-1 to serve"));
+        }
+        ndp_fetch_envelope(addr, c)?
+    } else {
+        std::fs::read(source).map_err(|e| format!("snapshot file {}: {e}", source))?
+    };
+    let dec = snapshot::decode_snapshot(&bytes, None)?;
+    let c = dec.height;
+    if h <= c {
+        return Err(format!(
+            "snapshot is the state at h={c}; the projected height must be past it (h > {c})"
+        ));
+    }
+    let mut st = dec.state;
+    // the carry walks h-1 exactly as the chain's transitions stepped it
+    for blk in (c + 1)..h {
+        let mut c = st.min_lock_carry;
+        c.step_from(
+            tnet_core::v03::VERIFIER_MIN_LOCK_HEIGHT,
+            tnet_core::v03::VERIFY_DRAW_HEIGHT,
+            &st,
+            blk,
+        );
+        st.min_lock_carry = c;
+    }
+    Ok(st)
+}
+
+/// One line-JSON RPC round trip: `{"snapshot":{"height":h}}` in, the
+/// served envelope hex out (the same verb the replication flow uses).
+fn ndp_fetch_envelope(addr: &str, h: u64) -> Result<Vec<u8>, String> {
+    use std::io::{BufRead, Write};
+    let s = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
+    s.set_read_timeout(Some(std::time::Duration::from_secs(60)))
+        .map_err(|e| format!("rpc timeout: {e}"))?;
+    let mut w = &s;
+    writeln!(w, r#"{{"snapshot":{{"height":{h}}}}}"#).map_err(|e| format!("rpc send: {e}"))?;
+    let mut r = std::io::BufReader::new(s);
+    let mut line = String::new();
+    r.take(256 * 1024 * 1024)
+        .read_line(&mut line)
+        .map_err(|e| format!("rpc read: {e}"))?;
+    let v: serde_json::Value = serde_json::from_str(line.trim()).map_err(|e| format!("rpc json: {e}"))?;
+    let face = &v["snapshot"];
+    if face["ok"].as_bool() != Some(true) {
+        let err = face["err"].as_str().unwrap_or("no ok face");
+        return Err(format!("snapshot verb refused: {err}"));
+    }
+    let hex = face["envelope"].as_str().ok_or("snapshot verb carried no envelope")?;
+    unhex(hex).map_err(|e| format!("envelope hex: {e}"))
+}
+
+/// The rider's synthetic pool state (weights mode): every row locks its
+/// weight at its seniority floor (locked_since 0 — the probe's registered
+/// legs are old), carries no status leaves, and keeps the default carry.
+/// 1 tVIDI = 1e9 atoms (the ladder BASE convention: the 16-tVIDI entry
+/// rung IS VERIFIER_MIN_LOCK_BASE).
+fn ndp_load_weights(csv_path: &str) -> Result<StateV03, String> {
+    let raw = std::fs::read_to_string(csv_path).map_err(|e| format!("weights file {csv_path}: {e}"))?;
+    let mut st = StateV03::default();
+    let mut rows = 0usize;
+    for (i, line) in raw.lines().enumerate() {
+        if i == 0 && line.starts_with("addr,") {
+            continue; // the header row
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = line.split(',').collect();
+        if cols.len() < 2 {
+            return Err(format!("weights row {}: expected addr,tVIDI,...", i + 1));
+        }
+        let raw_addr = unhex(cols[0].trim()).map_err(|e| format!("weights row {} addr: {e}", i + 1))?;
+        let addr = <[u8; 33]>::try_from(raw_addr.as_slice())
+            .map_err(|_| format!("weights row {}: the address is not 33 bytes", i + 1))?;
+        let tvidi: f64 = cols[1]
+            .trim()
+            .parse()
+            .map_err(|_| format!("weights row {}: tVIDI is not a number", i + 1))?;
+        if !(tvidi.is_finite()) || tvidi < 0.0 {
+            return Err(format!("weights row {}: tVIDI out of range", i + 1));
+        }
+        let atoms = (tvidi * 1.0e9) as u64;
+        st.locked.insert(addr, atoms);
+        st.locked_since.insert(addr, 0);
+        rows += 1;
+    }
+    if rows == 0 {
+        return Err("weights file carried no rows".into());
+    }
+    Ok(st)
+}
+
+/// How the rider judges each drawn seat. `Production` (the true-state
+/// mode) loads the registry file through the production face and calls
+/// the production `resolve_drawn_seats` — the no-row AND the
+/// key-mismatch axes both fire, with the loud evidence lines, exactly
+/// like the walk. `Membership` (the synthetic mode) is the membership
+/// half of the predicate only: synthetic registry rows cannot carry real
+/// key material, so the key-integrity axis is structurally inapplicable
+/// there (see the mode doc).
+enum NdpResolution {
+    Production(std::path::PathBuf),
+    Membership(std::collections::HashSet<[u8; 33]>),
+}
+
+/// One plan line through the SHIPPED wrapper, resolved through the
+/// production seat-resolution face (`Production`) or the membership
+/// overlay (`Membership` — synthetic rows carry no key material).
+fn ndp_plan_line(
+    st: &StateV03,
+    prev: &[u8; 32],
+    h: u64,
+    resolution: Option<&NdpResolution>,
+) -> Result<String, String> {
+    let plan = st.verifier_draw_plan(prev, h)?;
+    let drawn: Vec<String> = plan
+        .drawn
+        .as_ref()
+        .map(|d| d.iter().map(|a| hexs(a)).collect())
+        .unwrap_or_default();
+    let mut resolved: Vec<[u8; 33]> = Vec::new();
+    let mut unresolved: Vec<[u8; 33]> = Vec::new();
+    match resolution {
+        None => {
+            if let Some(d) = &plan.drawn {
+                resolved = d.iter().copied().collect();
+            }
+        }
+        Some(NdpResolution::Production(path)) => {
+            let reg = std::sync::Arc::new(std::sync::Mutex::new(
+                verify_registry::VerifyRegistry::load_file(path),
+            ));
+            let metrics =
+                std::sync::Arc::new(std::sync::Mutex::new(metrics::NodeMetrics::new()));
+            if let Some(d) = &plan.drawn {
+                let legs = resolve_drawn_seats(d, st, &reg, &metrics, h);
+                resolved = legs.iter().map(|l| l.addr).collect();
+                unresolved = d
+                    .iter()
+                    .copied()
+                    .filter(|a| !legs.iter().any(|l| &l.addr == a))
+                    .collect();
+            }
+        }
+        Some(NdpResolution::Membership(members)) => {
+            if let Some(d) = &plan.drawn {
+                resolved = d.iter().copied().filter(|a| members.contains(a)).collect();
+                unresolved =
+                    d.iter().copied().filter(|a| !members.contains(a)).collect();
+            }
+        }
+    }
+    let hexs_of = |v: &[[u8; 33]]| -> Vec<String> { v.iter().map(|a| hexs(a)).collect() };
+    Ok(serde_json::json!({
+        "height": h,
+        "eligible": plan.eligible,
+        "size": plan.size,
+        "required": plan.required,
+        "fallback_governs": plan.fallback,
+        "min_lock": plan.min_lock.to_string(),
+        "drawn": drawn,
+        "resolved": hexs_of(&resolved),
+        "unresolved": hexs_of(&unresolved),
+    })
+    .to_string())
+}
+
+/// The registry membership set for the rider: a node-format
+/// verify_registry.json loads through the production face; an accounts
+/// summary (`{"reg":[{addr,...}]}`) contributes its address rows. Both
+/// reduce to the membership half of the seat predicate.
+fn ndp_registry_members(path: &std::path::Path) -> Result<std::collections::HashSet<[u8; 33]>, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("registry file {}: {e}", path.display()))?;
+    let v: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("registry json {}: {e}", path.display()))?;
+    let mut out = std::collections::HashSet::new();
+    let rows = if v.get("reg").and_then(|r| r.as_array()).is_some() {
+        v["reg"].as_array().expect("checked").clone()
+    } else if v.get("legs").and_then(|r| r.as_array()).is_some() {
+        v["legs"].as_array().expect("checked").clone()
+    } else {
+        return Err(format!(
+            "registry file {}: neither the node format nor the accounts summary",
+            path.display()
+        ));
+    };
+    for row in rows {
+        if let Some(a) = row["addr"].as_str() {
+            if let Ok(raw_addr) = unhex(a) {
+                if let Ok(addr) = <[u8; 33]>::try_from(raw_addr.as_slice()) {
+                    out.insert(addr);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The shadow drill: n consecutive heights from h, the carry evolving
+/// sequentially through the shipped step, each height's plan derived
+/// through the shipped injected seam (the same face the node-side drawn
+/// tests drive), prev hashes synthesized deterministically from the
+/// height. One JSON line per height plus a liveness summary.
+fn ndp_drill(st: &StateV03, h0: u64, n: u64, registry: Option<&std::path::Path>) {
+    let members = registry.and_then(|p| ndp_registry_members(p).ok());
+    let mut carry = st.min_lock_carry;
+    let mut live = 0u64;
+    let mut unresolved_total = 0u64;
+    for i in 0..n {
+        let h = h0 + i;
+        let prev: [u8; 32] = {
+            let d = sha2::Sha256::digest(format!("next-draw-plan drill {h}").as_bytes());
+            d.into()
+        };
+        let mut own = carry;
+        own.step_from(
+            tnet_core::v03::VERIFIER_MIN_LOCK_HEIGHT,
+            tnet_core::v03::VERIFY_DRAW_HEIGHT,
+            st,
+            h,
+        );
+        match st.verifier_draw_plan_from(
+            &prev,
+            h,
+            tnet_core::v03::VERIFIER_MIN_LOCK_HEIGHT,
+            tnet_core::v03::VERIFY_DRAW_HEIGHT,
+            tnet_core::v03::VERIFY_DISPUTE_HEIGHT,
+            carry.value,
+            own.value,
+        ) {
+            Err(e) => {
+                println!("{{\"height\":{h},\"error\":\"{e}\"}}");
+            }
+            Ok(plan) => {
+                let drawn = plan.drawn.clone().unwrap_or_default();
+                let unresolved: Vec<[u8; 33]> = match &members {
+                    Some(m) => drawn.iter().copied().filter(|a| !m.contains(a)).collect(),
+                    None => Vec::new(),
+                };
+                let resolved_n = drawn.len() - unresolved.len();
+                let is_live = plan.drawn.is_some() && resolved_n >= plan.required;
+                if plan.drawn.is_some() {
+                    if is_live {
+                        live += 1;
+                    }
+                    unresolved_total += unresolved.len() as u64;
+                }
+                let drawn_hex: Vec<String> = drawn.iter().map(|a| hexs(a)).collect();
+                let unresolved_hex: Vec<String> =
+                    unresolved.iter().map(|a| hexs(a)).collect();
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "height": h,
+                        "eligible": plan.eligible,
+                        "size": plan.size,
+                        "required": plan.required,
+                        "fallback_governs": plan.fallback,
+                        "min_lock": plan.min_lock.to_string(),
+                        "drawn": drawn_hex,
+                        "resolved_n": resolved_n,
+                        "unresolved": unresolved_hex,
+                        "live": is_live,
+                    })
+                );
+            }
+        }
+        carry = own;
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "summary": {
+                "heights": n,
+                "from_height": h0,
+                "live": live,
+                "live_pct": if n == 0 { 0.0 } else { (live as f64) * 100.0 / (n as f64) },
+                "unresolved_seat_total": unresolved_total,
+            }
+        })
+    );
+}
+
+#[cfg(test)]
+mod next_draw_plan_tests {
+    use super::*;
+
+    /// The snapshot face agrees with the direct plan: encode a synthetic
+    /// pool state into a checkpoint envelope, decode it through the
+    /// production face the rider uses, project to the next height, and
+    /// the derived plan must equal the plan the original state derives
+    /// directly — one roster, one quota, no drift through the wire.
+    #[test]
+    fn rider_snapshot_face_matches_the_direct_plan() {
+        let mut st = StateV03::default();
+        for i in 0..40u16 {
+            let mut a = [0u8; 33];
+            a[0] = 0x01;
+            a[1] = 0x9A;
+            a[2..4].copy_from_slice(&i.to_be_bytes());
+            st.locked.insert(a, 20_000_000_000);
+            st.locked_since.insert(a, 0);
+        }
+        let env = snapshot::encode_snapshot(50, &st, &Default::default(), &[]).expect("encode");
+        let dec = snapshot::decode_snapshot(&env, None).expect("decode");
+        assert_eq!(dec.height, 50);
+        let mut proj = dec.state;
+        // h = C+1: no carry steps to project
+        let prev: [u8; 32] = {
+            let d = sha2::Sha256::digest(b"rider-snapshot-test").into();
+            d
+        };
+        let direct = st.verifier_draw_plan(&prev, 51).expect("direct plan");
+        let via_snapshot = proj.verifier_draw_plan(&prev, 51).expect("snapshot plan");
+        assert_eq!(direct.drawn, via_snapshot.drawn, "the drawn roster survives the wire");
+        assert_eq!(direct.required, via_snapshot.required);
+        assert_eq!(direct.eligible, via_snapshot.eligible);
+        assert_eq!(direct.size, via_snapshot.size);
+    }
+
+    /// The synthetic mode is deterministic: the same weight table derives
+    /// the same plan line twice, byte for byte.
+    #[test]
+    fn rider_weights_mode_is_deterministic() {
+        let dir = std::env::temp_dir().join(format!(
+            "ndp_det_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let csv = dir.join("weights.csv");
+        let mut body = String::from("addr,tVIDI,share_pct,cls\n");
+        for i in 0..8u16 {
+            let mut a = [0u8; 33];
+            a[0] = 0x01;
+            a[1] = 0x9B;
+            a[2..4].copy_from_slice(&i.to_be_bytes());
+            body.push_str(&format!("{},100.0,12.5,SYNTH\n", hexs(&a)));
+        }
+        std::fs::write(&csv, &body).expect("write csv");
+        let st1 = ndp_load_weights(csv.to_str().expect("utf8")).expect("weights 1");
+        let st2 = ndp_load_weights(csv.to_str().expect("utf8")).expect("weights 2");
+        let prev: [u8; 32] = sha2::Sha256::digest(b"rider-det-test").into();
+        let line1 = ndp_plan_line(&st1, &prev, 6_000, None).expect("plan 1");
+        let line2 = ndp_plan_line(&st2, &prev, 6_000, None).expect("plan 2");
+        assert_eq!(line1, line2, "same input, same bytes");
+        let v: serde_json::Value = serde_json::from_str(&line1).expect("json");
+        assert_eq!(v["height"], 6_000);
+        assert_eq!(v["size"], 3, "eligible 8 -> N = max(3, ceil(8/4)=2) = the floor 3");
+        assert_eq!(v["required"], tnet_core::v03::quorum_for(3), "Q(3)");
+        assert_eq!(
+            v["drawn"].as_array().map(Vec::len),
+            Some(3),
+            "the committee draws N seats"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The KEY MISMATCH axis (the true-state mode): a registry row whose
+    /// pk derives to a foreign address comes out UNRESOLVED through the
+    /// production seat-resolution face — a corrupted row can never pass
+    /// as a live seat in the prediction face.
+    #[test]
+    fn rider_mode_a_flags_a_key_mismatched_registry_row() {
+        // three senior locks -> the pool is all three, N = the floor 3,
+        // so every eligible address draws
+        let mut st = StateV03::default();
+        let mut addrs: Vec<[u8; 33]> = Vec::new();
+        for i in 0..3u8 {
+            let (_sk, pk) = tnet_core::keys::keypair_from_seed(&[0xD0 + i; 32]);
+            let a = tnet_core::v03::addr_bytes_of_pk(&pk);
+            st.locked.insert(a, 20_000_000_000);
+            st.locked_since.insert(a, 0);
+            addrs.push(a);
+        }
+        // registry file: rows 0 and 1 legit, row 2 carries the pk of a
+        // DIFFERENT keypair (derives to a foreign address)
+        let (_bad_sk, bad_pk) = tnet_core::keys::keypair_from_seed(&[0xEE; 32]);
+        let dir = std::env::temp_dir().join(format!(
+            "ndp_km_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let mut legs = Vec::new();
+        for (i, a) in addrs.iter().enumerate() {
+            let pk_hex = if i == 2 {
+                hexs(&bad_pk)
+            } else {
+                let (_sk, pk) = tnet_core::keys::keypair_from_seed(&[0xD0 + i as u8; 32]);
+                hexs(&pk)
+            };
+            legs.push(serde_json::json!({
+                "addr": hexs(a),
+                "pk": pk_hex,
+                "endpoint": format!("10.9.{i}.1:9221"),
+                "registered_at": 1u64,
+                "ewma_ms": 50.0,
+                "rounds": 0,
+                "votes": 0,
+                "failures": 0,
+                "last_seen": 1,
+            }));
+        }
+        let file = dir.join("verify_registry.json");
+        std::fs::write(
+            &file,
+            serde_json::json!({"version": 1, "legs": legs}).to_string(),
+        )
+        .expect("write registry");
+        let prev: [u8; 32] = sha2::Sha256::digest(b"rider-key-mismatch-test").into();
+        let resolution = NdpResolution::Production(dir.join("verify_registry.json"));
+        let line = ndp_plan_line(&st, &prev, 6_000, Some(&resolution)).expect("plan");
+        let v: serde_json::Value = serde_json::from_str(&line).expect("json");
+        assert_eq!(v["size"], 3, "the pool is all three, N = the floor 3");
+        assert_eq!(
+            v["resolved"].as_array().map(Vec::len),
+            Some(2),
+            "the two honest rows resolve"
+        );
+        assert_eq!(
+            v["unresolved"].as_array().map(Vec::len),
+            Some(1),
+            "the key-mismatched row comes out unresolved"
+        );
+        assert_eq!(v["unresolved"][0], hexs(&addrs[2]), "the mismatched seat is row 2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 fn main() {
     // Three-pin same-window init check (owner A-case ruling, 2026-12-20):
     // the verifier schedule pins must arm together at one height or all
@@ -13642,6 +14271,10 @@ fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if matches!(raw_args.first().map(std::string::String::as_str), Some("--version") | Some("-V")) {
         println!("vidid-genesis {} build={}", env!("CARGO_PKG_VERSION"), build_id);
+        return;
+    }
+    if matches!(raw_args.first().map(std::string::String::as_str), Some("next-draw-plan")) {
+        next_draw_plan_cli(&raw_args[1..]);
         return;
     }
     let mut args = raw_args.into_iter();
@@ -18863,7 +19496,9 @@ mod vouch_participation_tests {
 mod batch_vouch_acceptance_tests {
     use super::*;
     // test-seam only: the production build must not carry this import
-    use tnet_core::v03::{assemble_block_with_vouch_verdict, VouchRefV03, MAX_VOUCHES};
+    use tnet_core::v03::{
+        assemble_block_with_vouch_verdict, VouchRefV03, MAX_VOUCHES, STAKE_GATE_MIN_STAKE,
+    };
     use tnet_core::{keys, START_BITS};
 
     fn batch_chain_empty() -> Chain {
@@ -19124,6 +19759,192 @@ mod batch_vouch_acceptance_tests {
         assert!(
             err.contains("claim reference unknown (no verified first sighting)"),
             "got: {err}"
+        );
+    }
+
+    /// THE h2450 shape (2026-12-21 ruling, the preview-vs-accept second
+    /// instance): a checkpoint-height body carrying MORE fresh FULL vouches
+    /// than the forward cap, signed by duty-roster members. Acceptance
+    /// forwards the FIRST four (the cap) and defers the overflow; the
+    /// template used to resolve every entry uncapped, so the projected
+    /// duty_log leaves diverged from the accepted ones and the committed
+    /// checkpoint root refused the real block. The fix sources the
+    /// template's duty pairs from the SAME batch outcome — one
+    /// implementation, two faces.
+    fn checkpoint_vouch_chain() -> (Chain, Vec<(Vec<u8>, Vec<u8>, [u8; 33])>) {
+        // 349 pre-blocks: the carrying height 350 is a STATE_ROOT_EVERY
+        // checkpoint (50x) past both shipped gates (batch 300, duty 300)
+        let (mut c, _hashes) = chain_with_blocks_pub(349);
+        let mut signers = Vec::new();
+        for i in 0..5u8 {
+            let (sk, pk) = keys::keypair_from_seed(&[0xD0u8 + i; 32]);
+            let addr = tnet_core::v03::addr_bytes_of_pk(&pk);
+            c.state.pubkeys.insert(addr, pk.clone());
+            // the stakers ARE the vouch signers: the duty roster draws the
+            // whole eligible table (roster_size = eligible), so every
+            // deferred signer is in the roster and its credit moves leaves
+            c.state.locked.insert(addr, STAKE_GATE_MIN_STAKE);
+            c.state.locked_since.insert(addr, 0);
+            signers.push((sk, pk, addr));
+        }
+        (c, signers)
+    }
+
+    fn fresh_overflow_entries(c: &Chain, signers: &[(Vec<u8>, Vec<u8>, [u8; 33])]) -> Vec<VouchEntryV03> {
+        let anchor = c.tip_hash();
+        signers
+            .iter()
+            .enumerate()
+            .map(|(i, (sk, pk, _))| {
+                VouchEntryV03::Full(signed_claim(sk, pk, anchor, [i as u8; 32]))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fresh_vouch_overflow_agrees_template_and_accept_at_the_checkpoint() {
+        let (c, signers) = checkpoint_vouch_chain();
+        let entries = fresh_overflow_entries(&c, &signers);
+        let h = c.tip_height() + 1;
+        assert_eq!(h % 50, 0, "the carrying height is a checkpoint");
+        let view = ChainView {
+            anchor: c.anchor(),
+            rows: &c.rows,
+            pubkeys: &c.state.pubkeys,
+            sealed_ranges: &c.state.sealed_ranges,
+            escrow: &c.state.escrow,
+            horizon: c.snapshot_at.unwrap_or(0),
+        };
+        let prev = c.tip_hash();
+
+        // ACCEPT face: the batch outcome's capped duty pairs, the real
+        // acceptance transition on the real carrying block
+        let blk = batch_carrying(&c, entries.clone());
+        let face = batch_acceptance_face(&c, &blk, true).expect("the batch face derives");
+        assert_eq!(
+            face.duty_pairs.len(),
+            4,
+            "acceptance forwards exactly the cap; the fifth defers"
+        );
+        let mut proj = c.state.clone();
+        state_transition(&mut proj, &blk, &[], &[], &face.duty_pairs)
+            .expect("the accept face transitions");
+
+        // TEMPLATE face: the real producer entry over the same entries
+        let (tpl, _, _) = template_transition(
+            &c,
+            &view,
+            h,
+            prev,
+            START_BITS as u8,
+            [h as u8; 33],
+            &[],
+            &[],
+            &entries,
+        )
+        .expect("the template face transitions");
+        assert_eq!(
+            state_root_v03_at(&tpl, h),
+            state_root_v03_at(&proj, h),
+            "template and accept agree at the checkpoint: the duty pairs are single-sourced (5 fresh FULL vouches, cap 4)"
+        );
+    }
+
+    /// THE DEFERRED=0 PATH PIN (byte-unchanged contract): a body within the
+    /// cap forwards every entry on BOTH faces — the roots agree, and the
+    /// shape was identical before and after the single-sourcing fix.
+    #[test]
+    fn fresh_vouch_within_the_cap_agrees_at_the_checkpoint() {
+        let (c, signers) = checkpoint_vouch_chain();
+        let entries = fresh_overflow_entries(&c, &signers[..4]);
+        let h = c.tip_height() + 1;
+        let view = ChainView {
+            anchor: c.anchor(),
+            rows: &c.rows,
+            pubkeys: &c.state.pubkeys,
+            sealed_ranges: &c.state.sealed_ranges,
+            escrow: &c.state.escrow,
+            horizon: c.snapshot_at.unwrap_or(0),
+        };
+        let prev = c.tip_hash();
+        let blk = batch_carrying(&c, entries.clone());
+        let face = batch_acceptance_face(&c, &blk, true).expect("the batch face derives");
+        assert_eq!(face.duty_pairs.len(), 4, "within the cap: all four forward");
+        let mut proj = c.state.clone();
+        state_transition(&mut proj, &blk, &[], &[], &face.duty_pairs)
+            .expect("the accept face transitions");
+        let (tpl, _, _) = template_transition(
+            &c,
+            &view,
+            h,
+            prev,
+            START_BITS as u8,
+            [h as u8; 33],
+            &[],
+            &[],
+            &entries,
+        )
+        .expect("the template face transitions");
+        assert_eq!(
+            state_root_v03_at(&tpl, h),
+            state_root_v03_at(&proj, h),
+            "within the cap both faces always agreed (the unchanged path)"
+        );
+    }
+
+    /// THE PRE-PIN ZERO-DIVERGENCE PIN: below the shipped vouch activation
+    /// a vouch-carrying body cannot exist (fail-closed to zero at both
+    /// faces) — the accept side settles no duty leaves and the template
+    /// side refuses with the same typed face, so every pre-activation root
+    /// is untouched by the defer.
+    #[test]
+    fn pre_pin_vouch_overflow_writes_nothing_and_faces_agree() {
+        // 149 pre-blocks: the carrying height 150 is a checkpoint BELOW the
+        // shipped vouch/batch/duty gates (all 300)
+        let (mut c, _) = chain_with_blocks_pub(149);
+        let mut signers = Vec::new();
+        for i in 0..5u8 {
+            let (sk, pk) = keys::keypair_from_seed(&[0xD0u8 + i; 32]);
+            let addr = tnet_core::v03::addr_bytes_of_pk(&pk);
+            c.state.pubkeys.insert(addr, pk.clone());
+            signers.push((sk, pk, addr));
+        }
+        let entries = fresh_overflow_entries(&c, &signers);
+        let h = c.tip_height() + 1;
+        assert_eq!(h % 50, 0, "a checkpoint height, below every gate");
+        let view = ChainView {
+            anchor: c.anchor(),
+            rows: &c.rows,
+            pubkeys: &c.state.pubkeys,
+            sealed_ranges: &c.state.sealed_ranges,
+            escrow: &c.state.escrow,
+            horizon: c.snapshot_at.unwrap_or(0),
+        };
+        let prev = c.tip_hash();
+        let blk = batch_carrying(&c, entries.clone());
+        // the accept side: the transition runs (the duty branch is dead
+        // below the stake gate) and writes NO duty leaves
+        let mut proj = c.state.clone();
+        state_transition(&mut proj, &blk, &[], &[], &[])
+            .expect("the core transition ignores vouches below the gate");
+        assert!(proj.duty_log.is_empty(), "pre-gate: no duty leaves");
+        // the template side: the fail-closed activation gate refuses the
+        // vouch-carrying draft — the typed face, byte-identical forever
+        let e = template_transition(
+            &c,
+            &view,
+            h,
+            prev,
+            START_BITS as u8,
+            [h as u8; 33],
+            &[],
+            &[],
+            &entries,
+        )
+        .unwrap_err();
+        assert!(
+            e.contains("fail-closed to zero until"),
+            "the typed pre-activation refusal, got: {e}"
         );
     }
 
@@ -20579,7 +21400,9 @@ mod pruned_node_tests {
                 let probe = mk(None);
                 let ph = block_hash_v03(&probe).expect("probe hash");
                 replay_row(&mut scratch, probe, ph, true, 0, &[]).expect("probe replay");
-                mk(Some(tnet_core::state_v03::state_root_v03(&scratch.state)))
+                mk(Some(tnet_core::state_v03::state_root_v03_at(
+                    &scratch.state, h,
+                )))
             } else {
                 mk(None)
             };
@@ -20643,8 +21466,8 @@ mod pruned_node_tests {
         assert_eq!(c.hashes, hashes.to_vec(), "the hash chain is complete");
         let full = pn_replay_upto(&blocks, &faces, 60);
         assert_eq!(
-            tnet_core::state_v03::state_root_v03(&c.state),
-            tnet_core::state_v03::state_root_v03(&full.state),
+            tnet_core::state_v03::state_root_v03_at(&c.state, c.tip_height()),
+            tnet_core::state_v03::state_root_v03_at(&full.state, full.tip_height()),
             "pruned boot state == archive replay state"
         );
         assert_eq!(
@@ -20748,8 +21571,8 @@ mod pruned_node_tests {
         assert_eq!(c2.pruned_before, 72);
         let full = pn_replay_upto(&blocks, &faces, 200);
         assert_eq!(
-            tnet_core::state_v03::state_root_v03(&c2.state),
-            tnet_core::state_v03::state_root_v03(&full.state),
+            tnet_core::state_v03::state_root_v03_at(&c2.state, c2.tip_height()),
+            tnet_core::state_v03::state_root_v03_at(&full.state, full.tip_height()),
             "compacted boot == archive state"
         );
         // and the flip really is a head-only record on disk (the codec's
@@ -20914,8 +21737,8 @@ mod pruned_node_tests {
         assert!(c.pruned);
         assert_eq!(c.snapshot_at, Some(50));
         assert_eq!(
-            tnet_core::state_v03::state_root_v03(&c.state),
-            tnet_core::state_v03::state_root_v03(&at50.state),
+            tnet_core::state_v03::state_root_v03_at(&c.state, 50),
+            tnet_core::state_v03::state_root_v03_at(&at50.state, 50),
             "install state == the writer's state"
         );
         assert!(c.rows.is_empty(), "install rows start empty (catch-up fills)");
@@ -21306,7 +22129,7 @@ mod pruned_node_tests {
                 let probe = mk(None);
                 let ph = block_hash_v03(&probe).expect("probe hash");
                 replay_row(&mut scratch, probe, ph, true, 0, &[]).expect("probe replay");
-                mk(Some(state_root_v03(&scratch.state)))
+                mk(Some(state_root_v03_at(&scratch.state, h)))
             } else {
                 mk(None)
             };
@@ -21554,7 +22377,10 @@ mod pruned_node_tests {
                     let probe = mk(None, Vec::new());
                     let ph = block_hash_v03(&probe).expect("probe hash");
                     replay_row(&mut scratch, probe, ph, true, 0, &[]).expect("probe replay");
-                    mk(Some(tnet_core::state_v03::state_root_v03(&scratch.state)), seals)
+                    mk(
+                        Some(tnet_core::state_v03::state_root_v03_at(&scratch.state, h)),
+                        seals,
+                    )
                 } else {
                     mk(None, seals)
                 };
@@ -21766,7 +22592,7 @@ mod pruned_node_tests {
                 let ph = block_hash_v03(&probe).expect("probe hash");
                 replay_row(&mut scratch, probe, ph, true, 0, &[]).expect("probe replay");
                 mk(
-                    Some(tnet_core::state_v03::state_root_v03(&scratch.state)),
+                    Some(tnet_core::state_v03::state_root_v03_at(&scratch.state, h)),
                     seals,
                     txs,
                 )
@@ -23317,7 +24143,14 @@ mod verify_committee_dynamic_tests {
     /// SETTLE-AT-h+1 makes h's checkpoint root independent of h's own vote
     /// VALUES (the settlement pays h-1's pending work), so the fixture's
     /// root is exact for whatever votes the block ends up carrying.
-    fn chain_at_700() -> Chain {
+    /// A REAL replayed chain whose tip sits ON the verify-committee pin:
+    /// the acceptance faces the pin-era tests drive (v2 verdict dispatch,
+    /// the STRICT seal-quorum gate) are at-pin faces, so the fixture walks
+    /// 1..=pin from the genesis anchor — checkpoint roots projected
+    /// vote-free through the gate-DEFERRED transition (the template
+    /// convention: the carried votes ride fold-free, the quorum refusal
+    /// belongs to the REAL block's STRICT acceptance).
+    fn chain_to_pin() -> Chain {
         let mut c = Chain {
             rows: vec![],
             hashes: vec![],
@@ -23343,12 +24176,14 @@ mod verify_committee_dynamic_tests {
             hash_to_height: HashMap::new(),
             catchup: Default::default(),
         };
-        // the fixture walks the clock from 700s AGO so a candidate mined at
-        // test time fits both walls (ts > prev_ts, ts <= now + future skew)
-        let mut ts = now_s().saturating_sub(700);
+        // the fixture walks the clock from `tip` seconds AGO so a candidate
+        // mined at test time fits both walls (ts > prev_ts, ts <= now +
+        // future skew)
+        let tip = pin();
+        let mut ts = now_s().saturating_sub(tip);
         let mut prev_base = 0u64;
         let mut prev_weight = 0u64;
-        for h in 1..=700u64 {
+        for h in 1..=tip {
             let prev = c.hashes.last().copied().unwrap_or_else(|| {
                 genesis_anchor().expect("genesis anchor")
             });
@@ -23392,36 +24227,17 @@ mod verify_committee_dynamic_tests {
                 blk.header.unit.nonce = h;
                 blk.header.unit.seed =
                     pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
-                let votes: Vec<tnet_core::v03::SealVoteV03> =
-                    if verify_dynamic_active(h) {
-                        let (sk_v, pk_v) = tnet_core::keys::keypair_from_seed(&[0x99u8; 32]);
-                        (0..VERIFY_SEAL_QUORUM as u64)
-                            .map(|n| {
-                                tnet_core::v03::seal_vote_sign(
-                                    &sk_v,
-                                    &pk_v,
-                                    blk.header.unit.seed,
-                                    blk.header.unit.nonce + n,
-                                    h,
-                                    blk.header.miner,
-                                    true,
-                                    [1, 2, 3, 4],
-                                    [0xAA; 32],
-                                    [0xBB; 32],
-                                    [0xCC; 32],
-                                    Vec::new(),
-                                    0,
-                                )
-                                .expect("fixture vote signs")
-                            })
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
+                // the scratch projects the VOTE-FREE draft through the
+                // gate-DEFERRED transition (the template convention): at/after
+                // the pin the STRICT quorum refusal belongs to the REAL
+                // block's acceptance — never the root projection — and the
+                // carried votes ride fold-free (the joint-gate ruling), so
+                // the vote-free projection IS the root the checkpoint header
+                // owes
                 let mut proj = StateV03::default();
-                state_transition(&mut proj, &blk, &[], &[], &[]).ok();
-                let _ = votes;
-                state_root_v03(&proj)
+                state_transition_template(&mut proj, &blk, &[], &[], &[])
+                    .expect("scratch projection");
+                state_root_v03_at(&proj, h)
             } else {
                 [0u8; 32]
             };
@@ -23492,7 +24308,7 @@ mod verify_committee_dynamic_tests {
             prev_base = base_fee;
             prev_weight = 0; // empty body
         }
-        assert_eq!(c.tip_height(), 700);
+        assert_eq!(c.tip_height(), tip);
         c
     }
 
@@ -23503,12 +24319,15 @@ mod verify_committee_dynamic_tests {
     /// transition owns the quorum), and the SEALED face passes phase1 with
     /// its votes riding (the root is fold-free by the joint-gate ruling: a
     /// reintroduced seal-vote fold fails exactly here — the regression
-    /// guard this test exists for).
+    /// guard this test exists for). The walk sits at pin+1: the v2 verdict
+    /// dispatch and the STRICT seal-quorum gate are at-pin faces (below the
+    /// pin the walk verifies the v1 preimage and the quorum rule is absent,
+    /// so the whole sealed-vs-candidate half would be vacuous there).
     #[test]
     fn sealed_face_passes_full_acceptance_chain_roots() {
-        let c = chain_at_700();
+        let c = chain_to_pin();
         let (_, _pk_a, addr_hit) = leg_key(0xFA);
-        let h = 701;
+        let h = pin() + 1;
         let prev = c.tip_hash();
         let bits = bits_for_height_v03(h, |hh| {
             row_at(&c, hh).map(|r| r.header.ts).unwrap_or(0)
@@ -23623,10 +24442,9 @@ mod verify_committee_dynamic_tests {
             st.locked.insert(s.addr, tnet_core::v03::VERIFIER_MIN_LOCK);
             st.locked_since.insert(s.addr, 0);
         }
-        // One `served` duty entry at h-1: the active-pool filter (the
-        // vr-redraw-active package) draws seats ONLY from locked intersect
-        // duty-active(W), and an inactive pool honest-halts the plan — the
-        // fixture arms its seats so the full-roster shapes below hold.
+        // One `served` duty entry at h-1: kept for the settlement faces'
+        // trailing-window reads (the doc 94 pool no longer consults duty
+        // history, but the attendance/miss faces still consume the log).
         st.duty_log.insert(
             h - 1,
             tnet_core::state_v03::DutyBlock {
@@ -23648,7 +24466,7 @@ mod verify_committee_dynamic_tests {
         h: u64,
     ) -> tnet_core::state_v03::VerifierDraw {
         let mut own = st.min_lock_carry;
-        own.step_from(None, st, h);
+        own.step_from(None, None, st, h);
         st.verifier_draw_plan_from(
             prev,
             h,
@@ -23775,9 +24593,11 @@ mod verify_committee_dynamic_tests {
     /// draw plan active, the walk polls EXACTLY the drawn seats' resolved
     /// endpoints — every drawn seat is contacted, a registered NON-drawn
     /// leg is never touched (no legacy escape; the EWMA-era top-3 slate
-    /// and its queue are gone) — stops after quorum_for(N) DISTINCT PASS
-    /// votes, never the legacy 2, the splice carries exactly that quota,
-    /// and the sealed block passes the injected-pins state transition.
+    /// and its queue are gone) — packs EVERY distinct-key honest PASS the
+    /// sweep delivered (doc-94 fix ②: the body is not capped at the
+    /// quorum — the extras are honest verdicts the settlement must
+    /// credit, never punish as miss), and the sealed block passes the
+    /// injected-pins state transition.
     #[test]
     fn drawn_walk_polls_exactly_the_roster_and_seals_the_drawn_quota() {
         use std::sync::atomic::Ordering;
@@ -23833,8 +24653,9 @@ mod verify_committee_dynamic_tests {
         .expect("the drawn walk seals");
         assert_eq!(
             faces.len(),
-            required,
-            "exactly quorum_for(5) sealing faces, never the legacy 2"
+            drawn.len(),
+            "every distinct-key honest PASS packs — the body is not capped \
+             at the quorum (fix ②)"
         );
         for s in &drawn {
             assert!(
@@ -23847,11 +24668,11 @@ mod verify_committee_dynamic_tests {
             0,
             "the walk never escapes to a non-drawn leg"
         );
-        // the splice carries exactly the drawn quota, hash untouched
+        // the splice carries the full honest slate, hash untouched
         let votes = sealing_votes_for_body(&blk, &faces);
-        assert_eq!(votes.len(), required);
+        assert_eq!(votes.len(), drawn.len());
         let sealed = splice_seal_votes(&blk, votes, required).expect("assembly gate passes");
-        assert_eq!(sealed.body.seal_votes.len(), required);
+        assert_eq!(sealed.body.seal_votes.len(), drawn.len());
         assert_eq!(
             block_hash_v03(&sealed).expect("hash"),
             block_hash_v03(&blk).expect("hash"),
@@ -23970,6 +24791,116 @@ mod verify_committee_dynamic_tests {
             e.contains("3 distinct valid drawn votes") && e.contains("4 required of the N=5"),
             "the same numbers the stall printed at h2150: {e}"
         );
+    }
+
+    /// The N=9 pack-all e2e (doc-94 fix ② at the committee ceiling): the
+    /// full nine-seat drawn roster answers honest PASS — every distinct
+    /// key packs (faces == required + 3; the body is not capped at the
+    /// quorum) — and the h+1 settlement credits ALL nine as attended:
+    /// zero miss on the books. RED today: the walk caps the body at the
+    /// quorum, so the three honest extras are punished as miss at the
+    /// next boundary.
+    #[test]
+    fn all_nine_passes_pack_and_settle_with_zero_miss() {
+        let h = pin();
+        let seats: Vec<DrawSeat> = (0..36)
+            .map(|i| draw_seat(0x60 + i as u8))
+            .collect();
+        let blk = dyn_block_at(h, seats[0].addr);
+        let st = draw_state(&seats, h);
+        let plan = draw_plan_at(&st, &blk.header.prev, h);
+        assert_eq!(plan.size, 9, "eligible 36 sizes the committee at N=9");
+        assert_eq!(plan.required, 6, "Q(9)=6");
+        let drawn_set = plan.drawn.clone().expect("the draw regime governs");
+        let drawn: Vec<&DrawSeat> = seats
+            .iter()
+            .filter(|s| drawn_set.contains(&s.addr))
+            .collect();
+        assert_eq!(drawn.len(), 9);
+        // endpoints for EVERY drawn seat, each answering its own key's PASS
+        let mut reg_rows: Vec<([u8; 33], Vec<u8>, String)> = Vec::new();
+        for s in &drawn {
+            let resp = dyn_signed_response(&s.sk, &s.pk, &blk, true, 65_000);
+            let (ep, _) = verify_listener_counted(&resp, Duration::ZERO);
+            reg_rows.push((s.addr, s.pk.clone(), ep));
+        }
+        let reg = registry_with(reg_rows);
+        let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+        let faces = run_walk_drawn(
+            &blk,
+            &st,
+            plan,
+            &reg,
+            &metrics,
+            Duration::from_secs(2),
+            Duration::from_secs(30),
+        )
+        .expect("the drawn walk seals");
+        assert_eq!(
+            faces.len(),
+            9,
+            "all nine honest PASS faces pack (required + 3)"
+        );
+        // the packed body rides the transition; the carry settles at the
+        // NEXT boundary, so nothing is on the miss ledger yet
+        let votes = sealing_votes_for_body(&blk, &faces);
+        assert_eq!(votes.len(), 9);
+        let packed = body_with_votes(&blk, votes);
+        let mut proj = st.clone();
+        state_transition_with_pins(&mut proj, &packed, Some(h))
+            .expect("the packed block advances the draw-regime state");
+        assert!(
+            proj.miss_log.is_empty(),
+            "nothing settles at the owed block: the settlement is deferred"
+        );
+        // block h+1: chain off the packed block's hash; its own roster
+        // answers in full too, and h's attendance settles at this boundary
+        let mut blk2 = dyn_block_at(h + 1, seats[0].addr);
+        blk2.header.prev = block_hash_v03(&packed).expect("hash");
+        blk2.header.unit.seed =
+            pow_seed_v03(&blk2.header, blk2.header.unit.nonce).expect("seed");
+        let own2 = {
+            let mut c = proj.min_lock_carry;
+            c.step_from(None, None, &proj, h + 1);
+            c.value
+        };
+        let plan2 = proj
+            .verifier_draw_plan_from(
+                &blk2.header.prev,
+                h + 1,
+                None,
+                Some(h),
+                None,
+                proj.min_lock_carry.value,
+                own2,
+            )
+            .expect("the h+1 draw plan derives");
+        let drawn2_set = plan2.drawn.clone().expect("drawn");
+        let votes2: Vec<tnet_core::v03::SealVoteV03> = seats
+            .iter()
+            .filter(|s| drawn2_set.contains(&s.addr))
+            .map(|s| {
+                sealing_votes_for_body(
+                    &blk2,
+                    &[dyn_signed_response(&s.sk, &s.pk, &blk2, true, 66_000)],
+                )
+                .pop()
+                .expect("the PASS face converts")
+            })
+            .collect();
+        assert_eq!(votes2.len(), 9, "block h+1 packs its own full roster");
+        let packed2 = body_with_votes(&blk2, votes2);
+        let mut proj2 = proj.clone();
+        state_transition_with_pins(&mut proj2, &packed2, Some(h))
+            .expect("the h+1 block advances and settles h's attendance");
+        for s in &drawn {
+            assert!(
+                !proj2.miss_log.contains_key(&s.addr),
+                "every honest PASS seat is attended — no miss for {}",
+                hexs(&s.addr)
+            );
+        }
+        assert!(proj2.miss_log.is_empty(), "no seat misses anywhere");
     }
 
     /// THE quota arithmetic that died at h2150 (forensics fix 2): with
@@ -24269,11 +25200,73 @@ mod verify_register_face_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A drawn leg below the 3-in-4 attendance bar is refused even at the
-    /// floor (d=4, w=2: 2*4 < 4*3).
+    /// Fill the bootstrap-exempt ranks: admission skips the attendance gate
+    /// for the first [`verify_registry::BOOTSTRAP_ATTENDANCE_EXEMPT_LEGS`]
+    /// legs of a fresh registry, so a test that drives the attendance bar
+    /// must register past the exempt ranks first (otherwise the gate under
+    /// test never runs).
+    fn fill_exempt_ranks(ctx: &GossipCtx) {
+        let mut reg = lock_ok(&ctx.verify_registry);
+        for n in 0..verify_registry::BOOTSTRAP_ATTENDANCE_EXEMPT_LEGS as u8 {
+            let (_, pk_f, addr_f) = key(0xF0 + n);
+            reg.register(
+                addr_f,
+                pk_f,
+                format!("10.9.0.{n}:9221"),
+                0,
+            );
+        }
+    }
+
+    /// A drawn leg below the 3-in-4 attendance bar (d=4, w=2: 2*4 < 4*3)
+    /// REGISTERS through the transport gate (doc-94 fix ③ — the lock is
+    /// senior, registration is transport-only) but is FILTERED at the
+    /// legacy selection face: the quality bar lives in admitted_legs,
+    /// never at the registration door (beyond the bootstrap-exempt ranks).
     #[test]
-    fn slacker_refused() {
-        let dir = temp_dir("slacker");
+    fn slacker_registers_but_filters_at_selection() {
+        let dir = temp_dir("slacker_sel");
+        let (sk, pk, addr) = key(0xE9);
+        let mut st = admitting_state(&addr);
+        for h in 0..4u64 {
+            let mut duty = tnet_core::state_v03::DutyBlock::default();
+            duty.drawn.insert(addr);
+            if h < 2 {
+                duty.vouched.insert(addr);
+            }
+            st.duty_log.insert(100 + h, duty);
+        }
+        let ctx = ctx_for(st.clone(), &dir);
+        fill_exempt_ranks(&ctx);
+        let sig = signed_register(&sk, &pk, "10.0.0.7:9221");
+        let resp = handle_register(
+            &ctx,
+            &register_face(&hexs(&pk), "10.0.0.7:9221", &sig),
+            Some("127.0.0.1".parse().expect("ip")),
+        );
+        assert_eq!(
+            resp["register"]["ok"].as_bool(),
+            Some(true),
+            "the transport gate passes the mature-locked leg: {resp}"
+        );
+        assert_eq!(lock_ok(&ctx.verify_registry).size(), 4, "on the books");
+        // the legacy selection face still filters the slacker
+        let admitted = lock_ok(&ctx.verify_registry).admitted_legs(&st);
+        assert!(
+            !admitted.iter().any(|l| l.addr == addr),
+            "the 3-in-4 quality bar filters the slacker at selection"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ③ (doc-94 mechanical fix): registration is a TRANSPORT gate — the
+    /// verifier-minimum lock only. The trailing 3-in-4 duty bar belongs
+    /// to SELECTION (admitted_legs), never to registration, so a
+    /// mature-locked slacker past the bootstrap ranks registers. RED
+    /// today: handle_register refuses on the attendance face.
+    #[test]
+    fn mature_locked_slacker_registers_through_the_transport_gate() {
+        let dir = temp_dir("slacker_transport");
         let (sk, pk, addr) = key(0xE9);
         let mut st = admitting_state(&addr);
         for h in 0..4u64 {
@@ -24285,22 +25278,25 @@ mod verify_register_face_tests {
             st.duty_log.insert(100 + h, duty);
         }
         let ctx = ctx_for(st, &dir);
+        fill_exempt_ranks(&ctx);
         let sig = signed_register(&sk, &pk, "10.0.0.7:9221");
         let resp = handle_register(
             &ctx,
             &register_face(&hexs(&pk), "10.0.0.7:9221", &sig),
             Some("127.0.0.1".parse().expect("ip")),
         );
-        assert_eq!(resp["register"]["ok"].as_bool(), Some(false));
-        assert!(
-            resp["register"]["err"].as_str().unwrap_or("").contains("3-in-4"),
-            "got: {resp}"
+        assert_eq!(
+            resp["register"]["ok"].as_bool(),
+            Some(true),
+            "a mature-locked slacker registers (the quality bar is a \
+             selection face, not a transport face): {resp}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A fresh entrant never drawn (d==0) is admitted provisionally —
-    /// the derived decision the owner may tighten.
+    /// the derived decision the owner may tighten (beyond the
+    /// bootstrap-exempt ranks, so the d==0 branch itself decides).
     #[test]
     fn fresh_entrant_admitted_provisionally() {
         let dir = temp_dir("fresh");
@@ -24313,6 +25309,7 @@ mod verify_register_face_tests {
             st.duty_log.insert(100 + h, duty);
         }
         let ctx = ctx_for(st, &dir);
+        fill_exempt_ranks(&ctx);
         let sig = signed_register(&sk, &pk, "10.0.0.7:9221");
         let resp = handle_register(
             &ctx,
@@ -25061,6 +26058,80 @@ mod real_chain_replay_tests {
         assert_eq!(booted.hashes.last(), c.hashes.last(), "boot reproduces the same spine");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// FULL-CAPTURE VARIANT — the env-gated e2e face, committed in-tree
+    /// (2026-12-21): runs only when REAL_CHAIN_CAPTURE points at the full
+    /// seed1 capture (1837 records, 42,478,380 bytes). Unset env = printed
+    /// skip, the committed suite stays untouched. Identity anchor pins the
+    /// pre-stage-walked capture; a re-cut capture updates this const
+    /// alongside the plan doc.
+    const CAPTURE_SHA256: &str =
+        "ab7801d836562f692134c891f1daa34e797590d184f2f8319e2e8d99f9b05f4a";
+    const CAPTURE_RECORDS: usize = 1837;
+
+    #[test]
+    fn full_capture_replays_clean_end_to_end() {
+        let Some(path) = std::env::var_os("REAL_CHAIN_CAPTURE") else {
+            eprintln!("skip: REAL_CHAIN_CAPTURE not set (staged full-capture face)");
+            return;
+        };
+        let raw = std::fs::read(&path).expect("capture file readable");
+        assert_eq!(
+            hexs(&Sha256::digest(&raw)),
+            CAPTURE_SHA256,
+            "capture bytes drifted vs the pre-stage walk (re-walk, never hand-edit)"
+        );
+        let mut records: Vec<tnet_core::ledger_vldg::LedgerRecord> = Vec::new();
+        let mut off = 0usize;
+        while off < raw.len() {
+            let (rec, used) = tnet_core::ledger_vldg::decode_record(&raw[off..])
+                .expect("every capture record decodes");
+            records.push(rec);
+            off += used;
+        }
+        assert_eq!(records.len(), CAPTURE_RECORDS, "1837 records in the capture");
+        assert_eq!(off, raw.len(), "the walk consumes the file exactly");
+        let mut c = fresh_replay_chain();
+        let mut offset = 0u64;
+        for (k, rec) in records.iter().enumerate() {
+            let block = tnet_core::ledger_vldg::decode_record_block(rec)
+                .unwrap_or_else(|e| panic!("record {} decode: {e}", k + 1));
+            let hash = block_hash_v03(&block)
+                .unwrap_or_else(|e| panic!("record {} hash: {e}", k + 1));
+            assert_eq!(
+                block.header.height,
+                (k + 1) as u64,
+                "records map h=1..=1837 contiguously"
+            );
+            let h = block.header.height;
+            let reasons = audit_unit_bindings_report(&block, hash);
+            assert!(
+                reasons.is_empty(),
+                "record {k} (h={h}) binding audit violations: {reasons:?}"
+            );
+            replay_row(&mut c, block.clone(), hash, rec.gpu, offset, &rec.face)
+                .unwrap_or_else(|e| panic!("record {} (h={h}) failed to replay: {e}", k + 1));
+            if h % STATE_ROOT_EVERY == 0 {
+                let claimed = block
+                    .header
+                    .state_root
+                    .unwrap_or_else(|| panic!("checkpoint h={h} header carries its root"));
+                assert_eq!(
+                    claimed,
+                    state_root_v03_at(&c.state, h),
+                    "checkpoint root at h={h} reproduces through the height-aware gate"
+                );
+            }
+            offset += (78 + rec.face.len()) as u64;
+        }
+        assert_eq!(c.tip_height(), CAPTURE_RECORDS as u64, "replay reached the end clean");
+        assert_eq!(offset as usize, raw.len(), "offsets walked the file exactly");
+        println!(
+            "FULL CAPTURE REPLAY OK records={} tip={}",
+            records.len(),
+            c.tip_height()
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -25212,13 +26283,10 @@ mod template_deferred_gate_tests {
             c.state.locked.insert(l.addr, LEG_LOCK);
             c.state.locked_since.insert(l.addr, 0);
         }
-        // Arm the draw plan's activity signal for the WHOLE leg set (the
-        // doc-61 active-pool filter admits drawn seats only from the
-        // locked ∩ duty-active(W) pool; the served face is the fixture's
-        // cheapest honest activity, mirroring the core fixture's
-        // arm_activity shape): the pool stays the whole eligible table,
-        // so every pin keeps its original N/Q arithmetic under the
-        // filtered contract.
+        // One `served` duty entry for the whole leg set (the doc 94 pool
+        // is the full eligible set and no longer consults duty history;
+        // the log entry feeds the settlement faces' trailing-window reads
+        // instead — mirroring the core fixture's arm_activity shape).
         c.state.duty_log.insert(
             P - 1,
             tnet_core::state_v03::DutyBlock {
@@ -25235,13 +26303,12 @@ mod template_deferred_gate_tests {
     /// the state-carried carry default, the eligible table at h-1 under
     /// the same status predicate, N = committee_size_for, threshold = the
     /// floor) — so votes minted from it are drawn votes by construction.
-    /// The transition's draw additionally filters the candidate table
-    /// down to the duty-active pool; the fixture arms the WHOLE leg set
-    /// duty-active, so that pool IS the full eligible table and this
-    /// unfiltered derivation matches the filtered plan draw for draw.
+    /// The transition's draw runs the SAME full-eligible table (doc 94:
+    /// no duty-history gate), so this unfiltered derivation matches the
+    /// transition's plan draw for draw.
     fn drawn_roster(c: &Chain, prev: [u8; 32]) -> std::collections::BTreeSet<[u8; 33]> {
         let floor = c.state.min_lock_carry.value;
-        let candidates = eligible_table_at_lock_from(&c.state, floor, P - 1, Some(P));
+        let candidates = eligible_table_at_lock_from(&c.state, floor, P - 1, Some(P), true);
         let n = tnet_core::v03::committee_size_for(candidates.len());
         select_committee(&candidates, &prev, P, n, floor as u64)
             .expect("the draw resolves")
@@ -25369,8 +26436,11 @@ mod template_deferred_gate_tests {
 
     /// (c) The strict happy path is not degraded: a block carrying
     /// quorum_for(N)=4 valid drawn votes accepts end to end through the
-    /// SAME acceptance entry, and the attendance face records exactly the
-    /// one absent drawn member's miss.
+    /// SAME acceptance entry. SETTLE-AT-H+1 (the 2026-12-21 ruling):
+    /// nothing settles at the owed block — the admitted slice rides the
+    /// fold-excluded carry — and the absent member's miss lands at the
+    /// P+1 boundary anchored at P, with the template and accept faces
+    /// agreeing bitwise there.
     #[test]
     fn quorum_passing_block_accepts_strict_at_the_draw_pin() {
         arm_test_transition_pins(Some((Some(P), Some(P), Some(P))));
@@ -25393,15 +26463,78 @@ mod template_deferred_gate_tests {
         let mut proj = c.state.clone();
         state_transition(&mut proj, &blk, &[], &[], &[])
             .expect("the strict happy path accepts Q(5)=4 drawn votes");
-        assert_eq!(
-            proj.miss_log.len(),
-            1,
-            "exactly the absent drawn member missed one duty"
+        assert!(
+            proj.miss_log.is_empty(),
+            "nothing settles at the owed block: the settlement is deferred"
         );
         assert_eq!(
             proj.pending_verifier_pay.len(),
             4,
             "the four attendees recorded their work (the weighted payout face)"
+        );
+        // the P+1 boundary: its own draw and quorum apply; the deferred
+        // settlement records P's attendance there, anchored at P
+        let hash_p = block_hash_v03(&blk).expect("the P block hashes");
+        let base1 = expected_base_fee(
+            P + 1,
+            c.rows.last().map(|r| r.header.base_fee).unwrap_or(0),
+            c.rows.last().map(|r| r.body_weight).unwrap_or(0),
+        );
+        let bits1 = bits_for_height_v03(P + 1, |hh| {
+            row_at(&c, hh).map(|r| r.header.ts).unwrap_or(0)
+        }) as u8;
+        let floor1 = proj.min_lock_carry.value;
+        let candidates1 = eligible_table_at_lock_from(&proj, floor1, P, Some(P + 1), true);
+        let n1 = tnet_core::v03::committee_size_for(candidates1.len());
+        let roster1: std::collections::BTreeSet<[u8; 33]> =
+            select_committee(&candidates1, &hash_p, P + 1, n1, floor1 as u64)
+                .expect("the P+1 draw resolves")
+                .into_iter()
+                .collect();
+        let q1 = tnet_core::v03::quorum_for(roster1.len());
+        let signers1: Vec<&Leg> = the_legs
+            .iter()
+            .filter(|l| roster1.contains(&l.addr))
+            .take(q1)
+            .collect();
+        assert_eq!(signers1.len(), q1, "the P+1 roster mints from the legs");
+        let votes1: Vec<SealVoteV03> =
+            signers1.iter().map(|l| drawn_vote(l, P + 1)).collect();
+        let mut body1 = empty_body();
+        body1.seal_votes = votes1;
+        let params1 = AssembleParams {
+            height: P + 1,
+            prev: hash_p,
+            ts: 1_700_000_000 + P + 1,
+            bits: bits1,
+            miner: ver_miner(0x09),
+            state_root: None,
+            base_fee: base1,
+            fee_burned: 0,
+        };
+        let mut blk1 = assemble_block(&params1, &body1).expect("assemble P+1");
+        blk1.header.unit.seed =
+            pow_seed_v03(&blk1.header, blk1.header.unit.nonce).expect("seed");
+        let mut proj2 = proj.clone();
+        state_transition(&mut proj2, &blk1, &[], &[], &[])
+            .expect("the P+1 accept settles P's attendance");
+        let absent = roster
+            .iter()
+            .find(|a| !signers.iter().any(|s| &s.addr == *a))
+            .expect("the roster held one absent member");
+        assert_eq!(
+            proj2.miss_log.get(absent).map(|v| v.as_slice()),
+            Some(&[P][..]),
+            "exactly the absent drawn member missed one duty, anchored at P"
+        );
+        // the template face at P+1 (built from the same tip state) agrees
+        let mut tpl2 = proj.clone();
+        state_transition_template(&mut tpl2, &blk1, &[], &[], &[])
+            .expect("the P+1 template projects the settled boundary");
+        assert_eq!(
+            state_root_v03_at(&tpl2, P + 1),
+            state_root_v03_at(&proj2, P + 1),
+            "template and accept agree at P+1 (the settle-at-h+1 contract)"
         );
     }
 
@@ -25433,5 +26566,81 @@ mod template_deferred_gate_tests {
         let mut proj2 = c.state.clone();
         state_transition_template(&mut proj2, &decoded, &[], &[], &[])
             .expect("the deferred face projects the same wire face");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gossip connection-cap env seams + deny-line shape. Pure-function faces
+// only: the parse seam (env payload -> cap value) and the admit seam
+// (limits value -> verdict) cover the boot wiring without sockets. The
+// default guard pins the shipped 16/4 verdicts for the unset case and is
+// written as a behavior guard — it never asserts on deny-line wording,
+// which gains a " from {ip}" tail once the formatter is wired.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod gossip_cap_env_tests {
+    use super::MAX_CONNECTIONS;
+    use crate::limits::{
+        conn_admit, conn_refused_line, parse_cap_from_env, ConnectionLimits, DenyReason,
+        DEFAULT_MAX_CONNECTIONS_PER_ADDR,
+    };
+
+    /// With the env unset the shipped caps hold: the 17th inbound peer
+    /// (16 live) is refused on the total cap, the 5th socket from one
+    /// address (4 live) on the per-address cap, one slot below either cap
+    /// admits. Verdict behavior only.
+    #[test]
+    fn unset_env_keeps_default_caps_and_refuses_17th_peer() {
+        let caps = ConnectionLimits::new(MAX_CONNECTIONS, DEFAULT_MAX_CONNECTIONS_PER_ADDR);
+        assert_eq!(conn_admit(16, 0, &caps), Err(DenyReason::Total));
+        assert_eq!(conn_admit(15, 4, &caps), Err(DenyReason::PerAddr));
+        assert_eq!(conn_admit(15, 3, &caps), Ok(()));
+    }
+
+    /// A raised TN_GOSSIP_MAX_CONNS payload parses through the cap seam and
+    /// the admit face admits the 17th inbound peer under the parsed cap.
+    /// Unset and garbage payloads fall back to the shipped default.
+    #[test]
+    fn env_raised_cap_admits_17th_inbound_peer() {
+        let raised = parse_cap_from_env(Some("64".to_string()), MAX_CONNECTIONS);
+        assert_eq!(raised, 64);
+        let caps = ConnectionLimits::new(raised, DEFAULT_MAX_CONNECTIONS_PER_ADDR);
+        assert_eq!(conn_admit(16, 0, &caps), Ok(()));
+        assert_eq!(
+            parse_cap_from_env(None, MAX_CONNECTIONS),
+            MAX_CONNECTIONS,
+            "unset env must keep the shipped default"
+        );
+        assert_eq!(
+            parse_cap_from_env(Some("not-a-number".to_string()), MAX_CONNECTIONS),
+            MAX_CONNECTIONS,
+            "garbage env must keep the shipped default"
+        );
+    }
+
+    /// Deny lines carry the source ip while keeping the shipped
+    /// "{face}: connection refused ({reason})" prefix; a face that cannot
+    /// map the peer prints unknown in its place.
+    #[test]
+    fn deny_lines_carry_source_ip() {
+        let gossip = conn_refused_line(
+            "gossip",
+            DenyReason::Total,
+            Some("203.0.113.7".parse().expect("test ip")),
+        );
+        assert!(
+            gossip.starts_with("gossip: connection refused ("),
+            "unexpected shape: {gossip}"
+        );
+        assert!(
+            gossip.ends_with("from 203.0.113.7"),
+            "missing source ip: {gossip}"
+        );
+        let rpc = conn_refused_line("rpc", DenyReason::PerAddr, None);
+        assert!(
+            rpc.starts_with("rpc: connection refused ("),
+            "unexpected shape: {rpc}"
+        );
+        assert!(rpc.ends_with("from unknown"), "missing fallback: {rpc}");
     }
 }

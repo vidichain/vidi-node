@@ -4,6 +4,22 @@ Notable milestones of the vidi node lineage. Releases carry full
 notes on the releases page; this file records the line's activation
 history and durable behavior changes in one place.
 
+## 2026-12-22 — v0.4.5: armed draw at block 6000 on wire v3
+
+- Arms the verifier draw at block height 6000. From that height, block
+  validation and verifier seat selection follow the draw rules.
+- Gossip wire protocol v3: every gossip frame carries the version byte
+  and hello mismatches fail closed. A v0.4.5 node cannot join a wire-v2
+  network and a wire-v2 node cannot join a wire-v3 network; the fleet
+  upgrades in a single atomic window.
+- Gossip connection caps are environment-tunable via
+  TN_GOSSIP_MAX_CONNS (default 16) and TN_GOSSIP_MAX_CONNS_PER_ADDR
+  (default 4); deny log lines carry the source IP.
+- Hardened snapshot validation: snapshot length arithmetic and carry
+  shapes are checked fail-closed.
+- The verifier lock-map call sites are updated to the new signatures.
+- Crate manifests move to 0.4.5.
+
 ## 2026-12-20 — v0.4.3: the verifier draw arm
 
 - Ships the verifier-draw redesign armed at block 2400: the producer

@@ -103,9 +103,16 @@ impl VerifyRegistry {
     /// empty registry fails the block honestly as a quorum stall, never a
     /// wrong accept).
     pub fn load(data_dir: &Path) -> Self {
-        let path = data_dir.join("verify_registry.json");
+        Self::load_file(&data_dir.join("verify_registry.json"))
+    }
+
+    /// Load a registry FILE at an explicit path (the read-only rider
+    /// face): the same on-disk face [`load`] reads, at whatever path the
+    /// caller holds. Same contract as [`load`]: a missing file is a fresh
+    /// registry; a corrupt or foreign-version file is a LOUD empty one.
+    pub fn load_file(path: &Path) -> Self {
         let mut legs = BTreeMap::new();
-        match std::fs::read_to_string(&path) {
+        match std::fs::read_to_string(path) {
             Err(_) => {
                 println!(
                     "verify registry: no registry file at {} — starting empty",
@@ -161,7 +168,7 @@ impl VerifyRegistry {
         }
         Self {
             legs,
-            path: Some(path),
+            path: Some(path.to_path_buf()),
         }
     }
 
@@ -404,14 +411,16 @@ pub fn validate_registration(pk: &[u8], endpoint: &str, sig: &[u8]) -> Result<[u
 /// constant on every node.
 pub const BOOTSTRAP_ATTENDANCE_EXEMPT_LEGS: usize = 3;
 
-/// Live admission of an address against THIS node's own chain state,
-/// evaluated at registration and RE-CHECKED at every selection:
-/// - the address locks at least the verifier minimum (the same locked map
-///   the duty draw reads), AND
-/// - it is attendance-eligible over the trailing duty window:
-///   `d` = times drawn, `w` = times (vouched or served);
-///   pass = `d == 0 || w * STAKE_GATE_NUM >= d * STAKE_GATE_DEN_QUAL`
-///   (the same integer 3-in-4 formula the stake gate settles with).
+/// The LEGACY admission face: lock seniority AND attendance quality,
+/// re-checked at every legacy selection ([`admitted_legs`] is its
+/// consumer). The two concerns SPLIT under doc-94 fix ③: registration
+/// ([`registration_transport_admission`]) is the TRANSPORT gate — the
+/// verifier-minimum lock only — while the trailing 3-in-4 duty bar stays
+/// HERE, a SELECTION quality filter applied when the legacy slate picks
+/// legs, never at the registration door. The attendance half:
+/// `d` = times drawn, `w` = times (vouched or served);
+/// pass = `d == 0 || w * STAKE_GATE_NUM >= d * STAKE_GATE_DEN_QUAL`
+/// (the same integer 3-in-4 formula the stake gate settles with).
 ///
 /// DERIVED DECISION (owner may tighten): `d == 0` admits a PROVISIONAL
 /// ENTRANT — a fresh leg that has never been drawn cannot prove attendance
@@ -419,6 +428,7 @@ pub const BOOTSTRAP_ATTENDANCE_EXEMPT_LEGS: usize = 3;
 /// alternative is requiring `d > 0` with the same formula (the
 /// attendee-only branch); flipping that is a one-line policy change here,
 /// never a consensus change.
+#[allow(dead_code)] // the documented single-call face; prod consumes it via admitted_legs -> registration_admission_entry, the direct callers are the dichotomy tests
 pub fn registration_admission(st: &StateV03, addr: &[u8; 33]) -> Result<(), String> {
     registration_admission_entry(st, addr, false)
 }
@@ -446,6 +456,25 @@ pub fn registration_admission_entry(
         return Err(format!(
             "attendance over the {}-block window fails the 3-in-4 quality bar",
             tnet_core::v03::STAKE_GATE_WINDOW_W
+        ));
+    }
+    Ok(())
+}
+
+/// The registration TRANSPORT gate (doc-94 mechanical fix ③): the
+/// verifier-minimum lock ONLY. Registration is a transport fact — a leg
+/// proving key ownership and lock seniority joins the node-local
+/// registry; the trailing 3-in-4 duty bar is a SELECTION face
+/// ([`admitted_legs`] / [`registration_admission_entry`]) applied when
+/// the legacy slate picks legs, never at this door. The typed refusal
+/// shape matches the legacy face's lock half verbatim.
+pub fn registration_transport_admission(st: &StateV03, addr: &[u8; 33]) -> Result<(), String> {
+    let locked = st.locked.get(addr).copied().unwrap_or(0);
+    if locked < tnet_core::v03::VERIFIER_MIN_LOCK {
+        return Err(format!(
+            "locked {} below the verifier minimum {}",
+            locked,
+            tnet_core::v03::VERIFIER_MIN_LOCK
         ));
     }
     Ok(())
@@ -599,6 +628,26 @@ mod tests {
         let st = state_with(&addr, tnet_core::v03::VERIFIER_MIN_LOCK, 4, 2);
         let err = registration_admission(&st, &addr).expect_err("slacker");
         assert!(err.contains("3-in-4"), "got: {err}");
+    }
+
+    /// doc-94 fix ③: the TRANSPORT gate admits the mature-locked slacker
+    /// (registration carries no quality bar) while the legacy face still
+    /// refuses — the dichotomy in one frame. Below the floor the
+    /// transport gate refuses with the same typed shape.
+    #[test]
+    fn transport_gate_admits_slacker_legacy_face_still_filters() {
+        let (_sk, _pk, addr) = key(0xBE);
+        let st = state_with(&addr, tnet_core::v03::VERIFIER_MIN_LOCK, 4, 2);
+        registration_transport_admission(&st, &addr)
+            .expect("the transport gate is the verifier-minimum lock only");
+        let err = registration_admission(&st, &addr).expect_err("the legacy face still filters");
+        assert!(err.contains("3-in-4"), "got: {err}");
+        let thin = state_with(&addr, tnet_core::v03::VERIFIER_MIN_LOCK - 1, 0, 0);
+        let err = registration_transport_admission(&thin, &addr).expect_err("below the floor");
+        assert!(
+            err.contains("below the verifier minimum"),
+            "the typed lock refusal is verbatim: {err}"
+        );
     }
 
     #[test]

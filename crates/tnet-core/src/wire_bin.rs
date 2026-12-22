@@ -698,14 +698,17 @@ mod tests {
         // from-seam keeps returning the shipped face for the None arg and
         // below-pin heights, the draw vintage at/after the pin
         assert_eq!(PROTOCOL_VERSION, PROTOCOL_VERSION_DRAW);
-        assert_eq!(crate::v03::VERIFY_DRAW_HEIGHT, Some(2400));
+        assert_eq!(crate::v03::VERIFY_DRAW_HEIGHT, Some(6000));
         assert_eq!(protocol_version_from(None, 0), PROTOCOL_VERSION);
         assert_eq!(protocol_version_from(None, u64::MAX), PROTOCOL_VERSION);
         assert_eq!(
-            protocol_version_from(Some(800), 799),
+            protocol_version_from(Some(6000), 5_999),
             PROTOCOL_VERSION
         );
-        assert_eq!(protocol_version_from(Some(800), 800), PROTOCOL_VERSION_DRAW);
+        assert_eq!(
+            protocol_version_from(Some(6000), 6_000),
+            PROTOCOL_VERSION_DRAW
+        );
         // the step target is the next vintage, never a reuse; 2 stays as
         // the historical face the compile-time guard references
         assert_eq!(PROTOCOL_VERSION_DRAW, 3);
