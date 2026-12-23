@@ -30,7 +30,7 @@
 
 // Copyright 2026 The VIDI Project Authors
 // SPDX-License-Identifier: Apache-2.0
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -1772,6 +1772,13 @@ struct Chain {
     /// chain length; beyond-window faces decode on demand through the row's
     /// ledger offset.
     body_cache: std::collections::VecDeque<(u64, Vec<u8>)>,
+    /// Per-chain alive-window cache behind [`seal_vote_alive_window`]:
+    /// bounded (ALIVE_WINDOW_CACHE_CAP entries) and keyed by target height
+    /// plus the canonical parent anchor hash (h-1). Pure derived cache, never
+    /// consensus state; a reorg rebuilds the whole Chain (fresh empty cache)
+    /// and an anchor mismatch self-invalidates. Internal mutability because
+    /// the read path holds `&Chain` under the chain lock.
+    alive_window_cache: Mutex<AliveWindowCache>,
     state: StateV03,
     mempool: Vec<TxV03>,
     /// The mempool-change epoch (B1 hotfix ①, 2026-12-22): bumped at EVERY
@@ -1842,6 +1849,16 @@ struct Chain {
     /// rows) and the schedule comes from the anchored splice. Block
     /// catch-up past a replica's snapshot remains header-relay work.
     snapshot_at: Option<u64>,
+    /// The snapshot envelope's self-contained tail-window carrier: per-height
+    /// ok-voter addresses (`ok = true`, signer = `addr_bytes_of_pk`) for the
+    /// last `SEAL_VOTE_ALIVE_WINDOW` heights ending at the installed
+    /// checkpoint. Node-local boot aid, NOT consensus state: the decode-side
+    /// pin/coverage gate keeps it full for checkpoints inside the hazard
+    /// band (`height > pin - K`); `seal_vote_alive_window` reads it for the
+    /// heights its in-RAM body cache does not hold (snapshot-booted nodes
+    /// hold no pre-checkpoint bodies), producing the identical alive set a
+    /// full node scans off the block bodies. Empty below the pin horizon.
+    snapshot_tail_votes: BTreeMap<u64, BTreeSet<[u8; 33]>>,
     /// Checkpoint glue: the header facts (height/hash/ts/bits) the
     /// tail catch-up binds to — supplied by the serving node's {"snapshot"}
     /// response (it holds the row) and pinned into the marker at install, so
@@ -2567,12 +2584,14 @@ fn fresh_replay_chain() -> Chain {
         rows: vec![],
         hashes: vec![],
         body_cache: Default::default(),
+        alive_window_cache: Default::default(),
         state: StateV03::default(),
         mempool: vec![],
         mempool_gen: 0,
         mempool_ids: HashSet::new(),
         seal_pool: Default::default(),
         snapshot_at: None,
+        snapshot_tail_votes: BTreeMap::new(),
         snapshot_anchor: None,
         pruned: false,
         pruned_before: 0,
@@ -3332,6 +3351,7 @@ fn pruned_boot_build(
             dec.height
         ));
     }
+    let snapshot_tail_votes = tail_votes_map(&dec.tail_votes);
     // ---- ledger witnesses ----
     let base = first_record_height(&records[0])?;
     if base == 0 {
@@ -3467,6 +3487,7 @@ fn pruned_boot_build(
     // ---- the state + the tail ----
     c.state = dec.state;
     c.snapshot_at = Some(height);
+    c.snapshot_tail_votes = snapshot_tail_votes;
     if prefix_len == 0 {
         // marker-join shape: the marker row predates this node's ledger —
         // install-shaped boot. The anchor binds the tail's first prev (the
@@ -3773,16 +3794,19 @@ fn install_snapshot_marker(data: &Path) -> Chain {
     for (digest, rec) in &dec.claim_table {
         claim_verified.insert(*digest, rec.clone());
     }
+    let snapshot_tail_votes = tail_votes_map(&dec.tail_votes);
     Chain {
         rows: vec![],
         hashes: vec![],
         body_cache: Default::default(),
+        alive_window_cache: Default::default(),
         state: dec.state,
         mempool: vec![],
         mempool_gen: 0,
         mempool_ids: HashSet::new(),
         seal_pool: Default::default(),
         snapshot_at: Some(dec.height),
+        snapshot_tail_votes,
         vouch_buffer: Default::default(),
         claim_verified,
         claim_poisoned: HashMap::new(),
@@ -3893,6 +3917,78 @@ fn pre_anchor_pin_pairs(checkpoint_height: u64, pins: &[[u8; 32]]) -> Vec<(u64, 
         .collect()
 }
 
+/// Map a decoded snapshot tail-votes carrier into the chain's boot-side
+/// index (`height -> ok-voter addresses`).
+fn tail_votes_map(entries: &[(u64, Vec<[u8; 33]>)]) -> BTreeMap<u64, BTreeSet<[u8; 33]>> {
+    entries
+        .iter()
+        .map(|(h, addrs)| (*h, addrs.iter().copied().collect()))
+        .collect()
+}
+
+/// True iff a checkpoint height sits inside the post-pin alive-window
+/// hazard band: a boot replay from this checkpoint scans window heights
+/// below the checkpoint before the draw pin is reached, so the snapshot
+/// MUST carry the tail window (`height > pin - K` — the same predicate the
+/// snapshot decoder's coverage gate reads).
+fn snapshot_tail_required(height: u64) -> bool {
+    match tnet_core::v03::VERIFY_DRAW_HEIGHT {
+        Some(pin) => height > tnet_core::v03::seal_vote_alive_window_lo(pin),
+        None => false,
+    }
+}
+
+/// Build the snapshot's tail-votes carrier for checkpoint `h`: the ok-voter
+/// addresses of every height in `[max(1, h-(K-1)) ..= h]` (the exact
+/// `[h+1-K, h]` window the first boot block h+1 scans), extracted with the
+/// SAME predicate `seal_vote_alive_set` reads (`ok = true`, signer =
+/// `addr_bytes_of_pk`). Faces come from the in-RAM tail cache, the caller's
+/// in-hand block face (`own_face` — the checkpoint being written before
+/// its cache push), the installed snapshot's own carrier, or the ledger
+/// through `face_of_height`; a missing face in the hazard band is a typed
+/// refusal (never a short lying carrier). Empty below the hazard band
+/// (presence gate keeps pre-pin payloads byte-identical).
+fn snapshot_tail_votes_for_chain(
+    c: &Chain,
+    data: &Path,
+    h: u64,
+    own_face: Option<&[u8]>,
+) -> Result<Vec<(u64, Vec<[u8; 33]>)>, String> {
+    if !snapshot_tail_required(h) {
+        return Ok(Vec::new());
+    }
+    let lo = h
+        .saturating_sub(tnet_core::v03::SEAL_VOTE_ALIVE_WINDOW.saturating_sub(1))
+        .max(1);
+    let mut out: Vec<(u64, Vec<[u8; 33]>)> = Vec::with_capacity((h - lo + 1) as usize);
+    for hh in lo..=h {
+        let mut set: BTreeSet<[u8; 33]> = BTreeSet::new();
+        if hh == h && own_face.is_some() {
+            let face = own_face.expect("checked above");
+            let blk = tnet_core::v03::decode_block_v03(face).map_err(|e| {
+                format!("snapshot tail window: in-hand face h={hh} decode failed: {e}")
+            })?;
+            tnet_core::v03::seal_vote_alive_addrs_of_block(&blk, &mut set);
+        } else if let Some((_, face)) = c.body_cache.iter().rev().find(|(x, _)| *x == hh) {
+            let blk = tnet_core::v03::decode_block_v03(face).map_err(|e| {
+                format!("snapshot tail window: cached face h={hh} decode failed: {e}")
+            })?;
+            tnet_core::v03::seal_vote_alive_addrs_of_block(&blk, &mut set);
+        } else if let Some(carried) = c.snapshot_tail_votes.get(&hh) {
+            set = carried.clone();
+        } else {
+            let face = face_of_height(data, c, hh)
+                .map_err(|e| format!("snapshot tail window: face h={hh} unavailable: {e}"))?;
+            let blk = tnet_core::v03::decode_block_v03(&face).map_err(|e| {
+                format!("snapshot tail window: ledger face h={hh} decode failed: {e}")
+            })?;
+            tnet_core::v03::seal_vote_alive_addrs_of_block(&blk, &mut set);
+        }
+        out.push((hh, set.into_iter().collect()));
+    }
+    Ok(out)
+}
+
 /// The pruned node's own checkpoint marker ("the only
 /// genuinely new file"). At every STATE_ROOT_EVERY commit the node snapshots
 /// its post-block state into the EXISTING VSNAP1 envelope format and rolls
@@ -3919,8 +4015,17 @@ fn pruned_write_marker(c: &Chain, data: &Path, b: &BlockV03) -> Result<(), Strin
         ));
     }
     let pins = pre_checkpoint_anchor_pins(c, h);
-    let env = snapshot::encode_snapshot(h, &c.state, &c.claim_verified, &pins)?;
     let face = encode_block_v03(b).map_err(|e| format!("pruned marker anchor face: {e}"))?;
+    // the in-hand checkpoint face supplies its own height (the cache push
+    // lands after this write in commit_row)
+    let tail_votes = snapshot_tail_votes_for_chain(c, data, h, Some(&face))?;
+    let env = snapshot::encode_snapshot_ext(
+        h,
+        &c.state,
+        &c.claim_verified,
+        &pins,
+        &tail_votes,
+    )?;
     let hash = block_hash_v03(b).map_err(|e| format!("pruned marker anchor hash: {e}"))?;
     let marker = serde_json::json!({
         "height": h,
@@ -7037,6 +7142,110 @@ fn filter_dead_legs_draw(
 /// template projection is gate-deferred and seats no fabricated votes).
 const VERIFY_SEAL_QUORUM: usize = 2;
 
+/// Capacity of the per-chain alive-window cache (FIFO eviction).
+const ALIVE_WINDOW_CACHE_CAP: usize = 8;
+
+/// One cached [`seal_vote_alive_window`] result: target height `h`, the
+/// canonical parent anchor (the hash of block h-1) it was derived under,
+/// the snapshot tail-votes carrier it was derived with (the invalidation
+/// key for a carrier swapped in place), and the resulting alive address set.
+struct AliveWindowCacheEntry {
+    h: u64,
+    anchor: [u8; 32],
+    tail_votes: BTreeMap<u64, BTreeSet<[u8; 33]>>,
+    alive: std::collections::BTreeSet<[u8; 33]>,
+}
+
+/// Bounded per-chain cache behind [`seal_vote_alive_window`]. Pure derived
+/// cache, never consensus state: entries are installed only after a
+/// successful cold compute (errors are never cached) and are served only
+/// when the parent anchor still matches, the snapshot tail-votes carrier
+/// the entry was derived under is unchanged, and every window height is
+/// still answerable from the tail cache or that carrier (so the hit path is
+/// byte-equivalent with a cold compute, including the missing-face typed
+/// refusal). A reorg rebuilds the Chain with a fresh empty cache; an
+/// in-place anchor or carrier change self-invalidates.
+#[derive(Default)]
+struct AliveWindowCache {
+    entries: std::collections::VecDeque<AliveWindowCacheEntry>,
+    /// Test-only observability: number of successful cold computes.
+    #[cfg(test)]
+    recomputes: u64,
+}
+
+impl AliveWindowCache {
+    /// Return the cached alive set for height `h` when an entry exists under
+    /// the same anchor and tail-votes carrier and every window height is
+    /// still present in the tail cache or the carrier. Hash-chain commitment
+    /// makes `anchor` equality sufficient for the window heights' canonical
+    /// identity: the parent hash fixes every ancestor. The presence check
+    /// keeps the cached face identical to the cold face (a missing window
+    /// height is the same typed refusal either way).
+    fn lookup(
+        &self,
+        c: &Chain,
+        h: u64,
+        anchor: [u8; 32],
+    ) -> Option<std::collections::BTreeSet<[u8; 33]>> {
+        let entry = self
+            .entries
+            .iter()
+            .rev()
+            .find(|e| {
+                e.h == h
+                    && e.anchor == anchor
+                    && e.tail_votes == c.snapshot_tail_votes
+            })?;
+        let lo = h.saturating_sub(tnet_core::v03::SEAL_VOTE_ALIVE_WINDOW);
+        let want = lo.max(1);
+        let present = (want..h).all(|hh| {
+            c.body_cache.iter().rev().any(|(ch, _)| *ch == hh)
+                || c.snapshot_tail_votes.contains_key(&hh)
+        });
+        if !present {
+            return None;
+        }
+        Some(entry.alive.clone())
+    }
+
+    fn insert(
+        &mut self,
+        h: u64,
+        anchor: [u8; 32],
+        tail_votes: BTreeMap<u64, BTreeSet<[u8; 33]>>,
+        alive: std::collections::BTreeSet<[u8; 33]>,
+    ) {
+        self.entries.retain(|e| e.h != h);
+        self.entries.push_back(AliveWindowCacheEntry {
+            h,
+            anchor,
+            tail_votes,
+            alive,
+        });
+        while self.entries.len() > ALIVE_WINDOW_CACHE_CAP {
+            self.entries.pop_front();
+        }
+    }
+}
+
+/// The canonical hash at `height` used as the alive-window anchor: the held
+/// row first (`tail_row_at` covers both the full chain and a snapshot-booted
+/// tail whose rows start at checkpoint+1), then the snapshot anchor itself
+/// (the horizon height is not a held row). None when the height is not on
+/// this chain; such a call is computed but never cached.
+fn alive_window_anchor_hash(c: &Chain, height: u64) -> Option<[u8; 32]> {
+    if height == 0 {
+        return Some(c.anchor());
+    }
+    if let Some(r) = tail_row_at(c, height) {
+        return Some(r.hash);
+    }
+    c.snapshot_anchor
+        .as_ref()
+        .filter(|a| a.height == height)
+        .map(|a| a.hash)
+}
+
 /// The node-side cold-start alive window (B-prune hotfix, owner-approved
 /// option C): the set of addresses that cast a valid seal vote inside
 /// [`tnet_core::v03::SEAL_VOTE_ALIVE_WINDOW`], scanned off the tail body
@@ -7051,6 +7260,10 @@ const VERIFY_SEAL_QUORUM: usize = 2;
 ///
 /// Read point: the PARENT chain view (tip = h-1, block h not committed
 /// yet), which is exactly when every plan/walk/transition consumer runs.
+/// Results are memoized per Chain in [`Chain::alive_window_cache`]: keyed by
+/// `(h, hash of canonical block h-1)` so commit advances keep the entry
+/// valid and any ancestor change (reorg) misses and recomputes. Errors are
+/// never cached; `None` (pre-pin) bypasses the cache entirely.
 fn seal_vote_alive_window(
     c: &Chain,
     h: u64,
@@ -7058,26 +7271,53 @@ fn seal_vote_alive_window(
     if !tnet_core::v03::verify_draw_active_at(h) {
         return Ok(None);
     }
-    let lo = h.saturating_sub(tnet_core::v03::SEAL_VOTE_ALIVE_WINDOW);
-    let mut blocks: Vec<BlockV03> = Vec::with_capacity(tnet_core::v03::SEAL_VOTE_ALIVE_WINDOW as usize);
+    let anchor = alive_window_anchor_hash(c, h.saturating_sub(1));
+    if let Some(anchor) = anchor {
+        let hit = c
+            .alive_window_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup(c, h, anchor);
+        if let Some(alive) = hit {
+            return Ok(Some(alive));
+        }
+    }
+    let lo = tnet_core::v03::seal_vote_alive_window_lo(h);
+    let mut alive: BTreeSet<[u8; 33]> = BTreeSet::new();
     let mut want = lo.max(1);
     while want < h {
-        match c.body_cache.iter().rev().find(|(hh, _)| *hh == want) {
-            Some((_, face)) => {
-                let blk = tnet_core::v03::decode_block_v03(face)
-                    .map_err(|e| format!("b-prune alive window: face h={want} decode failed: {e}"))?;
-                blocks.push(blk);
-            }
-            None => {
-                return Err(format!(
-                    "b-prune alive window: body face h={want} missing from the tail cache \
-                     (honest halt — the node cannot derive the draw plan on an incomplete window)"
-                ))
-            }
+        if let Some((_, face)) = c.body_cache.iter().rev().find(|(hh, _)| *hh == want) {
+            let blk = tnet_core::v03::decode_block_v03(face)
+                .map_err(|e| format!("b-prune alive window: face h={want} decode failed: {e}"))?;
+            tnet_core::v03::seal_vote_alive_addrs_of_block(&blk, &mut alive);
+        } else if let Some(addrs) = c.snapshot_tail_votes.get(&want) {
+            // snapshot-booted node: the envelope's self-contained tail
+            // window carries the pre-checkpoint heights the in-RAM body
+            // cache never held (SAME predicate: ok = true,
+            // addr_bytes_of_pk — the union equals a full node's scan)
+            alive.extend(addrs.iter().copied());
+        } else {
+            return Err(format!(
+                "b-prune alive window: body face h={want} missing from the tail cache \
+                 (honest halt — the node cannot derive the draw plan on an incomplete window)"
+            ));
         }
         want += 1;
     }
-    Ok(Some(tnet_core::v03::seal_vote_alive_set(&blocks, h)))
+    #[cfg(test)]
+    {
+        c.alive_window_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .recomputes += 1;
+    }
+    if let Some(anchor) = anchor {
+        c.alive_window_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(h, anchor, c.snapshot_tail_votes.clone(), alive.clone());
+    }
+    Ok(Some(alive))
 }
 
 /// THE sealing quota for one block — the same-source face (forensics fix
@@ -7263,6 +7503,17 @@ fn dyn_committee_verify(
     )
 }
 
+/// One verify-sweep outcome as it lands on the channel: the leg address,
+/// its registered public key, its endpoint, the wall-clock the dial ladder
+/// took, and the raw response (Err = no answer inside the leg's budget).
+type VerifySweepOutcome = (
+    [u8; 33],
+    Vec<u8>,
+    String,
+    Duration,
+    Result<serde_json::Value, String>,
+);
+
 /// The walk body with the draw plan INJECTED (the gov_lifecycle_tick_with
 /// seam convention): the production entry derives the plan from the shipped
 /// pins; the drawn-walk tests inject the exact plan the injected-pins
@@ -7433,7 +7684,7 @@ fn dyn_committee_verify_plan(
         // handle (the join-all shape held the height in-flight for a
         // wedged leg's whole window). Pack-all keeps collecting: the
         // extras ride the body for h+1 settlement credit.
-        type SweepOutcome = ([u8; 33], Vec<u8>, String, Duration, Result<serde_json::Value, String>);
+        type SweepOutcome = VerifySweepOutcome;
         let round: Vec<verify_registry::RegistryLeg> = slate.clone();
         let idle_cap = Duration::from_secs(VERIFY_DELEGATE_IDLE_SECS);
         let (tx, rx) = std::sync::mpsc::channel::<SweepOutcome>();
@@ -7627,6 +7878,16 @@ fn dyn_committee_verify_plan(
             // return without waiting for the slow legs (pack-all keeps
             // collecting: extras ride the body for h+1 credit).
             if !pack_all && votes.len() >= required {
+                // G1 L-B (late-vote accounting): the sealing path returns
+                // NOW and the vote slice stays exactly `required` (the
+                // legacy body is byte-identical), but the receiver is handed
+                // to a detached drain thread so a slow-but-live leg's late
+                // answer is still booked into the registry (last_seen /
+                // EWMA / votes) instead of being silently dropped — the
+                // 9123 shape: two fast legs seat the quota, the third leg's
+                // ok vote lands a few seconds later and used to vanish with
+                // the receiver.
+                spawn_late_sweep_drain(rx, &registry, &metrics, sweep_started, promote, height);
                 break;
             }
         }
@@ -7667,6 +7928,91 @@ fn dyn_committee_verify_plan(
     // The two sealing faces stay intact for the producer-side body
     // carriage (pin-era shape — see [`sealing_votes_body_faces`]).
     Ok(votes)
+}
+
+/// G1 L-B (late-vote accounting): handle the verify sweep's receiver to a
+/// detached thread after the legacy arm's quorum early-exit. The block
+/// path has already returned its exact-quorum vote slice (legacy body
+/// bytes stay identical); this thread only keeps the registry accounting
+/// honest — a slow-but-live leg whose answer lands after the two-vote
+/// break still refreshes its `last_seen` / EWMA / vote counters
+/// (`note_latency` is the sole writer of `last_seen`), so the dashboard
+/// does not read it offline and the dead-leg ledger is not left to
+/// accumulate strikes against a leg that does answer. Node-local
+/// accounting only: nothing here enters the block body, the state or any
+/// consensus face. Bounded: every dial thread finishes inside its own
+/// promote window and the channel disconnects when the last one drops its
+/// sender.
+fn spawn_late_sweep_drain(
+    rx: std::sync::mpsc::Receiver<VerifySweepOutcome>,
+    registry: &Arc<Mutex<verify_registry::VerifyRegistry>>,
+    metrics: &Arc<Mutex<metrics::NodeMetrics>>,
+    sweep_started: Instant,
+    promote: Duration,
+    height: u64,
+) {
+    let registry = Arc::clone(registry);
+    let metrics = Arc::clone(metrics);
+    let deadline = sweep_started + promote;
+    let _ = std::thread::Builder::new()
+        .name("verify-late-drain".to_string())
+        .spawn(move || loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(remaining) {
+                Ok((addr, _pk, ep, elapsed, r)) => {
+                    let answered = r.is_ok();
+                    note_late_sweep_outcome(
+                        &registry,
+                        &metrics,
+                        height,
+                        &addr,
+                        &ep,
+                        elapsed,
+                        promote,
+                        answered,
+                    );
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+            }
+        });
+}
+
+/// Book one late sweep outcome (an answer that landed after the quorum
+/// early-exit): the SAME registry accounting the in-loop receiver applies
+/// to an in-time result (delivered → `note_latency(elapsed, true)`;
+/// failure → `note_latency(max(elapsed, promote), false)` plus the
+/// promote-timeout counter when the leg burned its whole window), and
+/// NOTHING ELSE — no vote is appended to any slice.
+fn note_late_sweep_outcome(
+    registry: &Arc<Mutex<verify_registry::VerifyRegistry>>,
+    metrics: &Arc<Mutex<metrics::NodeMetrics>>,
+    height: u64,
+    addr: &[u8; 33],
+    ep: &str,
+    elapsed: Duration,
+    promote: Duration,
+    answered: bool,
+) {
+    if answered {
+        lock_ok(registry).note_latency(addr, elapsed.as_millis() as f64, true);
+        println!(
+            "verify delegate: {ep} late answer after the quorum was seated at h={height} — accounted into the registry (last_seen/EWMA/votes), not a sealing vote"
+        );
+    } else {
+        let sample_ms = elapsed.as_millis().max(promote.as_millis()) as f64;
+        lock_ok(registry).note_latency(addr, sample_ms, false);
+        if elapsed >= promote {
+            lock_ok(metrics).verify_promote_timeout();
+        }
+        println!(
+            "verify delegate: {ep} late failure after the quorum was seated at h={height} — registry failure sample booked (elapsed {}ms)",
+            elapsed.as_millis()
+        );
+    }
 }
 
 /// Insertion-ready sealing votes for the pin-era body carriage: the two
@@ -13512,6 +13858,9 @@ fn execute_reorg(
     *c = Chain {
         rows: rebuilt.rows,
         body_cache: rebuilt.body_cache,
+        // A fresh empty cache: the rebuilt chain's rows/hashes/body_cache
+        // are the new truth, so no pre-reorg alive-window entry may survive.
+        alive_window_cache: Default::default(),
         hashes: rebuilt.hashes,
         state: rebuilt.state,
         mempool: pool,
@@ -13528,6 +13877,7 @@ fn execute_reorg(
         // seal is re-submittable, never a correctness input.
         seal_pool: Default::default(),
         snapshot_at: rebuilt.snapshot_at,
+        snapshot_tail_votes: rebuilt.snapshot_tail_votes,
         snapshot_anchor: rebuilt.snapshot_anchor,
         pruned: rebuilt.pruned,
         pruned_before: rebuilt.pruned_before,
@@ -15979,9 +16329,20 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                 })?
                             };
                             let serve_pins = pre_checkpoint_anchor_pins(&c, h);
-                            let envelope =
-                                snapshot::encode_snapshot(h, &st, &serve_claims, &serve_pins)
-                                    .map_err(|e| {
+                            let tail_votes =
+                                snapshot_tail_votes_for_chain(&c, &ctx.data, h, None).map_err(
+                                    |e| {
+                                        serde_json::json!({"snapshot": {"ok": false, "err": e}})
+                                    },
+                                )?;
+                            let envelope = snapshot::encode_snapshot_ext(
+                                h,
+                                &st,
+                                &serve_claims,
+                                &serve_pins,
+                                &tail_votes,
+                            )
+                            .map_err(|e| {
                                 serde_json::json!({"snapshot": {"ok": false, "err": e}})
                             })?;
                             // D4: the checkpoint header facts bind the replica's tail
@@ -16199,6 +16560,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                 })?;
                             let h = dec.height;
                             let root_out = hexs(&dec.state_root);
+                            let snapshot_tail_votes = tail_votes_map(&dec.tail_votes);
                             c.state = dec.state;
                             // the envelope's still-carriable claim records seed
                             // the node-local table — the same contract as the
@@ -16211,6 +16573,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                 c.claim_verified.insert(*digest, rec.clone());
                             }
                             c.snapshot_at = Some(h);
+                            c.snapshot_tail_votes = snapshot_tail_votes;
                             // B1 hotfix ①: the install swaps the whole
                             // state without moving the tip or the pool —
                             // bump the epoch so any cached template keyed
@@ -16320,11 +16683,22 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                 })?
                             };
                             let serve_pins = pre_checkpoint_anchor_pins(&c, h);
-                            let envelope =
-                                snapshot::encode_snapshot(h, &st, &serve_claims, &serve_pins)
-                                    .map_err(|e| {
-                                    serde_json::json!({"snapshot_chunk": {"ok": false, "err": e}})
-                                })?;
+                            let tail_votes =
+                                snapshot_tail_votes_for_chain(&c, &ctx.data, h, None).map_err(
+                                    |e| {
+                                        serde_json::json!({"snapshot_chunk": {"ok": false, "err": e}})
+                                    },
+                                )?;
+                            let envelope = snapshot::encode_snapshot_ext(
+                                h,
+                                &st,
+                                &serve_claims,
+                                &serve_pins,
+                                &tail_votes,
+                            )
+                            .map_err(|e| {
+                                serde_json::json!({"snapshot_chunk": {"ok": false, "err": e}})
+                            })?;
                             // anchor face: identical doctrine to the
                             // {"snapshot"} arm (the face is the authority; the
                             // installer derives hash/ts/bits from it). Null
@@ -17019,6 +17393,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                             // anchor triple below is the face-derived truth.
                             let h = dec.height;
                             let root_out = hexs(&dec.state_root);
+                            let snapshot_tail_votes = tail_votes_map(&dec.tail_votes);
                             c.state = dec.state;
                             // the envelope's still-carriable claim records seed
                             // the node-local table — the same contract as the
@@ -17031,6 +17406,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                 c.claim_verified.insert(*digest, rec.clone());
                             }
                             c.snapshot_at = Some(h);
+                            c.snapshot_tail_votes = snapshot_tail_votes;
                             // B1 hotfix ①: the install swaps the whole
                             // state without moving the tip or the pool —
                             // bump the epoch so any cached template keyed
@@ -19401,12 +19777,14 @@ mod e5_status_tests {
             rows: vec![],
             hashes: vec![],
             body_cache: Default::default(),
+            alive_window_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
             mempool_gen: 0,
             mempool_ids: HashSet::new(),
             seal_pool: Default::default(),
             snapshot_at: None,
+            snapshot_tail_votes: Default::default(),
             snapshot_anchor: None,
             pruned: false,
             pruned_before: 0,
@@ -19435,12 +19813,14 @@ mod e5_status_tests {
             rows: vec![],
             hashes: vec![],
             body_cache: Default::default(),
+            alive_window_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
             mempool_gen: 0,
             mempool_ids: HashSet::new(),
             seal_pool: Default::default(),
             snapshot_at: Some(50),
+            snapshot_tail_votes: Default::default(),
             snapshot_anchor: None,
             pruned: false,
             pruned_before: 0,
@@ -21811,12 +22191,14 @@ mod fee_schedule_tests {
             rows: vec![],
             hashes: vec![],
             body_cache: Default::default(),
+            alive_window_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
             mempool_gen: 0,
             mempool_ids: HashSet::new(),
             seal_pool: Default::default(),
             snapshot_at: Some(50),
+            snapshot_tail_votes: Default::default(),
             snapshot_anchor: None,
             pruned: false,
             pruned_before: 0,
@@ -21868,12 +22250,14 @@ mod mempool_fee_floor_tests {
             rows: vec![],
             hashes: vec![],
             body_cache: Default::default(),
+            alive_window_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
             mempool_gen: 0,
             mempool_ids: HashSet::new(),
             seal_pool: Default::default(),
             snapshot_at: None,
+            snapshot_tail_votes: Default::default(),
             snapshot_anchor: None,
             pruned: false,
             pruned_before: 0,
@@ -22428,12 +22812,14 @@ mod block_index_tests {
             rows: vec![],
             hashes: vec![],
             body_cache: Default::default(),
+            alive_window_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
             mempool_gen: 0,
             mempool_ids: HashSet::new(),
             seal_pool: Default::default(),
             snapshot_at: None,
+            snapshot_tail_votes: Default::default(),
             snapshot_anchor: None,
             pruned: false,
             pruned_before: 0,
@@ -22500,12 +22886,14 @@ mod vouch_gossip_tests {
             rows: vec![],
             hashes: vec![],
             body_cache: Default::default(),
+            alive_window_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
             mempool_gen: 0,
             mempool_ids: HashSet::new(),
             seal_pool: Default::default(),
             snapshot_at: None,
+            snapshot_tail_votes: Default::default(),
             snapshot_anchor: None,
             pruned: false,
             pruned_before: 0,
@@ -23015,12 +23403,14 @@ mod vouch_acceptance_tests {
             rows: vec![],
             hashes: vec![],
             body_cache: Default::default(),
+            alive_window_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
             mempool_gen: 0,
             mempool_ids: HashSet::new(),
             seal_pool: Default::default(),
             snapshot_at: None,
+            snapshot_tail_votes: Default::default(),
             snapshot_anchor: None,
             pruned: false,
             pruned_before: 0,
@@ -23327,12 +23717,14 @@ mod vouch_participation_tests {
             rows: vec![],
             hashes: vec![],
             body_cache: Default::default(),
+            alive_window_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
             mempool_gen: 0,
             mempool_ids: HashSet::new(),
             seal_pool: Default::default(),
             snapshot_at: None,
+            snapshot_tail_votes: Default::default(),
             snapshot_anchor: None,
             pruned: false,
             pruned_before: 0,
@@ -23645,12 +24037,14 @@ mod batch_vouch_acceptance_tests {
             rows: vec![],
             hashes: vec![],
             body_cache: Default::default(),
+            alive_window_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
             mempool_gen: 0,
             mempool_ids: HashSet::new(),
             seal_pool: Default::default(),
             snapshot_at: None,
+            snapshot_tail_votes: Default::default(),
             snapshot_anchor: None,
             pruned: false,
             pruned_before: 0,
@@ -24694,12 +25088,14 @@ mod gov_tx_tests {
             rows: vec![],
             hashes: vec![],
             body_cache: Default::default(),
+            alive_window_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
             mempool_gen: 0,
             mempool_ids: HashSet::new(),
             seal_pool: Default::default(),
             snapshot_at: None,
+            snapshot_tail_votes: Default::default(),
             snapshot_anchor: None,
             pruned: false,
             pruned_before: 0,
@@ -25411,6 +25807,187 @@ mod vldg_tail_window_tests {
             let served = face_of_height(&dir, &c, (i + 1) as u64).expect("served");
             assert_eq!(&served, face, "h={}: face byte-identical from boot", i + 1);
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A block face carrying dummy-shape seal votes: ok tags contribute their
+    /// derived address to the alive predicate, rejected tags contribute none.
+    fn vote_block_face(
+        height: u64,
+        ts: u64,
+        ok_tags: &[u8],
+        rejected_tags: &[u8],
+    ) -> Vec<u8> {
+        let (mut blk, _hash, _face) = near_empty_block(height, [0xA5; 32], ts);
+        let mk = |tag: u8, ok: bool| tnet_core::v03::SealVoteV03 {
+            pk: vec![tag; 2592],
+            seed: [0u8; 32],
+            nonce: 0,
+            height,
+            miner: [0u8; 33],
+            ok,
+            toks: [0i64; 4],
+            logits_digest: [0u8; 32],
+            pow_digest: [0u8; 32],
+            prompt_sha: [0u8; 32],
+            extras: vec![],
+            duration_ms: 0,
+            sig: vec![0u8; 4627],
+        };
+        blk.body.seal_votes = ok_tags
+            .iter()
+            .map(|t| mk(*t, true))
+            .chain(rejected_tags.iter().map(|t| mk(*t, false)))
+            .collect();
+        encode_block_v03(&blk).expect("encode vote block")
+    }
+
+    fn voter_addr(tag: u8) -> [u8; 33] {
+        tnet_core::v03::addr_bytes_of_pk(&vec![tag; 2592])
+    }
+
+    /// The snapshot tail-votes carrier is the SAME predicate and window as
+    /// `seal_vote_alive_set`: a snapshot-booted chain (empty body cache, only
+    /// the carried tail window) produces the identical alive set a full node
+    /// scans off the bodies, rejected votes contribute nothing, the writer's
+    /// in-hand checkpoint face covers the pre-push height, and a missing
+    /// carrier still answers the typed honest halt.
+    #[test]
+    fn snapshot_tail_votes_match_the_full_node_alive_window() {
+        let Some(pin) = tnet_core::v03::VERIFY_DRAW_HEIGHT else {
+            return;
+        };
+        let k = tnet_core::v03::SEAL_VOTE_ALIVE_WINDOW;
+        let dir = tw_tmp_dir("tailvotes");
+        // checkpoint at the pin itself: the carried window is [pin-(K-1)..=pin]
+        let lo = pin - (k - 1);
+        let mut faces: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut expected: BTreeSet<[u8; 33]> = BTreeSet::new();
+        for h in lo..=pin {
+            let ok_tag = ((h % 5) as u8) + 1;
+            let face = vote_block_face(h, 1_700_000_000 + h, &[ok_tag], &[99]);
+            faces.push((h, face));
+            expected.insert(voter_addr(ok_tag));
+            assert!(
+                !expected.contains(&voter_addr(99)),
+                "rejected votes never enter the alive set"
+            );
+        }
+        // full node: the 128 body faces sit in the RAM tail cache
+        let mut full = fresh_replay_chain();
+        for (h, f) in &faces {
+            push_body_cache(&mut full, *h, f.clone());
+        }
+        let full_alive = seal_vote_alive_window(&full, pin + 1)
+            .expect("full node window")
+            .expect("armed");
+        assert_eq!(full_alive, expected, "full-node scan matches the fixture");
+
+        // writer face: the carrier covers [pin-(K-1)..=pin] with the same sets
+        let mut source = fresh_replay_chain();
+        for (h, f) in &faces {
+            push_body_cache(&mut source, *h, f.clone());
+        }
+        let tail = snapshot_tail_votes_for_chain(&source, &dir, pin, None)
+            .expect("writer carrier");
+        assert_eq!(tail.len() as u64, k, "one entry per window height");
+        assert_eq!(tail.first().map(|e| e.0), Some(lo));
+        assert_eq!(tail.last().map(|e| e.0), Some(pin));
+        let carried_union: BTreeSet<[u8; 33]> =
+            tail.iter().flat_map(|(_, a)| a.iter().copied()).collect();
+        assert_eq!(carried_union, expected, "carrier matches the alive predicate");
+
+        // snapshot-booted node: empty body cache, carrier only
+        let mut boot = fresh_replay_chain();
+        boot.snapshot_at = Some(pin);
+        boot.snapshot_tail_votes = tail_votes_map(&tail);
+        let boot_alive = seal_vote_alive_window(&boot, pin + 1)
+            .expect("snapshot boot window")
+            .expect("armed");
+        assert_eq!(boot_alive, full_alive, "boot chain == full node");
+
+        // missing carrier still answers the typed honest halt (no shrunken window)
+        let mut bare = fresh_replay_chain();
+        bare.snapshot_at = Some(pin);
+        let err = seal_vote_alive_window(&bare, pin + 1).unwrap_err();
+        assert!(err.contains("honest halt"), "got: {err}");
+        assert!(err.contains(&format!("h={lo}")), "first missing face: {err}");
+
+        // the in-hand checkpoint face (marker written before the cache push)
+        let mut source2 = fresh_replay_chain();
+        for (h, f) in &faces[..faces.len() - 1] {
+            push_body_cache(&mut source2, *h, f.clone());
+        }
+        let last_face = &faces.last().expect("last face").1;
+        let tail_own = snapshot_tail_votes_for_chain(&source2, &dir, pin, Some(last_face))
+            .expect("writer carrier with in-hand face");
+        assert_eq!(tail_own, tail, "in-hand checkpoint face covers its own height");
+
+        // below the hazard band the carrier is absent (presence gate)
+        let pre = snapshot_tail_votes_for_chain(&fresh_replay_chain(), &dir, 5850, None)
+            .expect("pre-pin carrier");
+        assert!(pre.is_empty(), "pre-pin carrier stays absent");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A snapshot checkpoint in the hazard band below the pin (C=5900):
+    /// the carried tail window covers the pre-checkpoint heights the boot's
+    /// catch-up cache cannot hold; the union at the pin equals a full node's
+    /// scan, and a carrier-less boot still refuses typed.
+    #[test]
+    fn snapshot_boot_with_tail_votes_bridges_to_the_pin() {
+        let Some(pin) = tnet_core::v03::VERIFY_DRAW_HEIGHT else {
+            return;
+        };
+        let k = tnet_core::v03::SEAL_VOTE_ALIVE_WINDOW;
+        let cp = pin - 100; // 5900: checkpoint inside the hazard band
+        let dir = tw_tmp_dir("tailbridge");
+        let mut faces: Vec<(u64, Vec<u8>)> = Vec::new();
+        for h in (cp - (k - 1))..=pin - 1 {
+            let ok_tag = ((h % 7) as u8) + 1;
+            let face = vote_block_face(h, 1_700_000_000 + h, &[ok_tag], &[]);
+            faces.push((h, face));
+        }
+        let face_at = |h: u64| -> Vec<u8> {
+            faces[(h - (cp - (k - 1))) as usize].1.clone()
+        };
+        // full node at the pin: last K faces ending at pin-1
+        let mut full = fresh_replay_chain();
+        for h in (pin - k)..=pin - 1 {
+            push_body_cache(&mut full, h, face_at(h));
+        }
+        let full_alive = seal_vote_alive_window(&full, pin)
+            .expect("full node")
+            .expect("armed");
+        // snapshot writer at checkpoint cp (a node whose tip IS the checkpoint,
+        // so its RAM cache holds exactly the window ending at cp)
+        let mut source = fresh_replay_chain();
+        for (h, f) in &faces {
+            if *h <= cp {
+                push_body_cache(&mut source, *h, f.clone());
+            }
+        }
+        let tail = snapshot_tail_votes_for_chain(&source, &dir, cp, None)
+            .expect("writer carrier at cp");
+        // booted replica: carrier + the catch-up faces cp+1 .. pin-1
+        let mut boot = fresh_replay_chain();
+        boot.snapshot_at = Some(cp);
+        boot.snapshot_tail_votes = tail_votes_map(&tail);
+        for h in (cp + 1)..=pin - 1 {
+            push_body_cache(&mut boot, h, face_at(h));
+        }
+        let boot_alive = seal_vote_alive_window(&boot, pin)
+            .expect("boot chain")
+            .expect("armed");
+        assert_eq!(boot_alive, full_alive, "carrier + catch-up == full node at the pin");
+        // carrier-less boot refuses typed
+        let mut bare = fresh_replay_chain();
+        bare.snapshot_at = Some(cp);
+        for h in (cp + 1)..=pin - 1 {
+            push_body_cache(&mut bare, h, face_at(h));
+        }
+        let err = seal_vote_alive_window(&bare, pin).unwrap_err();
+        assert!(err.contains("honest halt"), "got: {err}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -26864,12 +27441,14 @@ mod pack_report_tests {
             rows: vec![],
             hashes: vec![],
             body_cache: Default::default(),
+            alive_window_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
             mempool_gen: 0,
             mempool_ids: HashSet::new(),
             seal_pool: Default::default(),
             snapshot_at: None,
+            snapshot_tail_votes: Default::default(),
             snapshot_anchor: None,
             pruned: false,
             pruned_before: 0,
@@ -28367,12 +28946,14 @@ mod verify_committee_dynamic_tests {
             rows: vec![],
             hashes: vec![],
             body_cache: Default::default(),
+            alive_window_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
             mempool_gen: 0,
             mempool_ids: HashSet::new(),
             seal_pool: Default::default(),
             snapshot_at: None,
+            snapshot_tail_votes: Default::default(),
             snapshot_anchor: None,
             pruned: false,
             pruned_before: 0,
@@ -28828,12 +29409,14 @@ mod verify_committee_dynamic_tests {
             rows: vec![],
             hashes: vec![],
             body_cache: Default::default(),
+            alive_window_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
             mempool_gen: 0,
             mempool_ids: HashSet::new(),
             seal_pool: Default::default(),
             snapshot_at: None,
+            snapshot_tail_votes: Default::default(),
             snapshot_anchor: None,
             pruned: false,
             pruned_before: 0,
@@ -29125,6 +29708,7 @@ mod verify_committee_dynamic_tests {
                 drawn: std::collections::BTreeSet::new(),
                 vouched: std::collections::BTreeSet::new(),
                 served: seats.iter().map(|s| s.addr).collect(),
+                relief: Default::default(),
             },
         );
         st
@@ -30113,6 +30697,200 @@ mod verify_committee_dynamic_tests {
             "the revived leg is drawn and polled normally"
         );
     }
+
+    /// G1 L-B: after the legacy arm's quorum early-exit the sealing call
+    /// returns the exact-quorum vote slice (legacy body unchanged), while
+    /// the detached drain thread still books a slow-but-live leg's late ok
+    /// answer into the registry (last_seen / EWMA / votes) and the dial
+    /// thread's ledger note clears its strikes.
+    #[test]
+    fn late_ok_after_quorum_break_updates_registry_accounting() {
+        let (_, _pk_a, addr_hit) = leg_key(0x60);
+        let (sk_b, pk_b, addr_b) = leg_key(0x61);
+        let (sk_c, pk_c, addr_c) = leg_key(0x62);
+        let (sk_d, pk_d, addr_d) = leg_key(0x63);
+        let blk = dyn_block(addr_hit);
+        let ep_b = verify_listener(
+            &dyn_signed_response(&sk_b, &pk_b, &blk, true, 61_000),
+            Duration::ZERO,
+        );
+        let ep_c = verify_listener(
+            &dyn_signed_response(&sk_c, &pk_c, &blk, true, 62_000),
+            Duration::ZERO,
+        );
+        // the slow-but-live leg: answers well after the two fast legs seat
+        // the quota (the 9123 shape)
+        let ep_d = verify_listener(
+            &dyn_signed_response(&sk_d, &pk_d, &blk, true, 63_000),
+            Duration::from_millis(500),
+        );
+        let st = state_admitting(&[addr_b, addr_c, addr_d]);
+        let reg = registry_with(vec![
+            (addr_b, pk_b.clone(), ep_b),
+            (addr_c, pk_c.clone(), ep_c),
+            (addr_d, pk_d.clone(), ep_d),
+        ]);
+        // pre-strike the slow leg once (below the dead-leg skip limit, so
+        // the walk still dials it): the late ok answer must clear the strike
+        note_verify_leg_dial(&addr_d, false);
+        assert_eq!(verify_leg_strikes(&addr_d), 1);
+        let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+        let faces = run_walk(
+            &blk,
+            &st,
+            &reg,
+            &metrics,
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+            Duration::from_secs(5),
+            Duration::from_secs(3600),
+        )
+        .expect("quorum 2 seats from the fast legs");
+        assert_eq!(
+            faces.len(),
+            VERIFY_SEAL_QUORUM,
+            "the legacy body carries exactly the required votes (late vote not appended)"
+        );
+        // the detached drain thread books the late answer shortly after
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        let mut booked = false;
+        while std::time::Instant::now() < deadline {
+            let snap = lock_ok(&reg).legs_snapshot();
+            if let Some(l) = snap.iter().find(|l| l.addr == addr_d) {
+                if l.votes >= 1 && l.rounds >= 1 && l.last_seen > 1 {
+                    booked = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            booked,
+            "late ok after the quorum break updated registry last_seen/votes/rounds"
+        );
+        assert_eq!(
+            verify_leg_strikes(&addr_d),
+            0,
+            "the late ok cleared the strike ledger"
+        );
+    }
+
+    /// G1 L-B: a late failure books the SAME registry sample the in-loop
+    /// receiver books (genesis.rs:7515-7518 parity) — failure sample with
+    /// max(elapsed, promote) — and the promote-timeout counter only when
+    /// the leg burned its whole promote window.
+    #[test]
+    fn late_err_accounting_books_failure_and_promote_timeout() {
+        let (_, pk_d, addr_d) = leg_key(0x64);
+        let reg = registry_with(vec![(addr_d, pk_d.clone(), "127.0.0.1:1".to_string())]);
+        let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+        let promote = Duration::from_secs(20);
+        note_late_sweep_outcome(
+            &reg,
+            &metrics,
+            6001,
+            &addr_d,
+            "ep-d",
+            promote + Duration::from_millis(5),
+            promote,
+            false,
+        );
+        {
+            let snap = lock_ok(&reg).legs_snapshot();
+            let l = snap.iter().find(|l| l.addr == addr_d).expect("leg row");
+            assert_eq!(l.failures, 1, "the late Err booked one failure sample");
+            assert_eq!(l.rounds, 1);
+            assert_eq!(l.votes, 0, "a failure is never booked as a delivered vote");
+            assert!(l.last_seen > 1, "last_seen refreshed by the late accounting");
+            assert!(l.ewma_ms >= promote.as_millis() as f64, "sample floored at the promote window");
+        }
+        assert_eq!(
+            lock_ok(&metrics).verify_promote_timeouts_total(),
+            1,
+            "elapsed >= promote books the promote timeout"
+        );
+        // a late failure inside the window books the failure sample only
+        note_late_sweep_outcome(
+            &reg,
+            &metrics,
+            6001,
+            &addr_d,
+            "ep-d",
+            Duration::from_millis(250),
+            promote,
+            false,
+        );
+        let snap = lock_ok(&reg).legs_snapshot();
+        let l2 = snap.iter().find(|l| l.addr == addr_d).expect("leg row");
+        assert_eq!(l2.failures, 2);
+        assert_eq!(l2.rounds, 2);
+        assert_eq!(
+            lock_ok(&metrics).verify_promote_timeouts_total(),
+            1,
+            "a failure inside the window is not a promote timeout"
+        );
+    }
+
+    /// G1 C5: a challenger seat whose leg has struck out (>= 3 consecutive
+    /// failed draw rounds) is skipped for two draws, seated again by the
+    /// probe rotation on the third, and the probe's ok answer clears the
+    /// ledger and re-enters its vote into the alive window.
+    #[test]
+    fn struck_out_challenger_leg_revives_through_the_probe_rotation_and_returns_to_alive() {
+        let (_, pk_a, addr_a) = leg_key(0x71);
+        let (_, pk_b, addr_b) = leg_key(0x72);
+        let (_, pk_x, addr_x) = leg_key(0x73);
+        let reg = registry_with(vec![
+            (addr_a, pk_a.clone(), "10.0.0.1:1".to_string()),
+            (addr_b, pk_b.clone(), "10.0.0.2:1".to_string()),
+            (addr_x, pk_x.clone(), "10.0.0.3:1".to_string()),
+        ]);
+        for _ in 0..3 {
+            note_verify_leg_dial(&addr_x, false);
+        }
+        assert_eq!(verify_leg_strikes(&addr_x), 3, "the challenger leg struck out");
+        let legs = lock_ok(&reg).legs_snapshot();
+        for draw in 1..=2 {
+            let kept = filter_dead_legs_draw(legs.clone(), 6002, "drawn", 2);
+            assert!(
+                kept.iter().all(|l| l.addr != addr_x),
+                "draw {draw}: the struck challenger seat is skipped"
+            );
+            assert_eq!(kept.len(), 2, "draw {draw}: the two alive legs are kept");
+        }
+        let kept3 = filter_dead_legs_draw(legs.clone(), 6002, "drawn", 2);
+        assert!(
+            kept3.iter().any(|l| l.addr == addr_x),
+            "draw 3: the probe rotation seats the struck challenger seat once more"
+        );
+        assert_eq!(kept3.len(), 3);
+        // the probe dial answers ok: the dial-thread ledger note clears the strikes
+        note_verify_leg_dial(&addr_x, true);
+        assert_eq!(verify_leg_strikes(&addr_x), 0, "an ok answer clears the ledger");
+        // its ok seal vote at that height enters the next alive window
+        let mut blk = dyn_block(addr_a);
+        blk.header.height = 6002;
+        blk.body.seal_votes = vec![tnet_core::v03::SealVoteV03 {
+            pk: pk_x.clone(),
+            seed: [0u8; 32],
+            nonce: 0,
+            height: 6002,
+            miner: [0u8; 33],
+            ok: true,
+            toks: [0; 4],
+            logits_digest: [0u8; 32],
+            pow_digest: [0u8; 32],
+            prompt_sha: [0u8; 32],
+            extras: vec![],
+            duration_ms: 0,
+            sig: vec![],
+        }];
+        let alive = tnet_core::v03::seal_vote_alive_set([&blk].into_iter(), 6003);
+        assert!(
+            alive.contains(&addr_x),
+            "the revived leg's ok vote re-enters the alive set"
+        );
+    }
 }
 
 /// The `{"register"}` RPC face over a REAL GossipCtx: fail-closed signature
@@ -30130,12 +30908,14 @@ mod verify_register_face_tests {
                 rows: vec![],
                 hashes: vec![],
                 body_cache: Default::default(),
+                alive_window_cache: Default::default(),
                 state,
                 mempool: vec![],
                 mempool_gen: 0,
                 mempool_ids: HashSet::new(),
                 seal_pool: Default::default(),
                 snapshot_at: None,
+                snapshot_tail_votes: Default::default(),
                 snapshot_anchor: None,
                 pruned: false,
                 pruned_before: 0,
@@ -31438,6 +32218,7 @@ mod template_deferred_gate_tests {
                 drawn: std::collections::BTreeSet::new(),
                 vouched: std::collections::BTreeSet::new(),
                 served: the_legs.iter().map(|l| l.addr).collect(),
+                relief: Default::default(),
             },
         );
         (c, the_legs)
@@ -34276,5 +35057,289 @@ mod dead_conn_reap_tests {
             Duration::from_secs(45)
         );
         assert_eq!(GOSSIP_CONN_IDLE_REAP, Duration::from_secs(120));
+    }
+}
+
+#[cfg(test)]
+mod alive_window_cache_tests {
+    use super::*;
+    use tnet_core::v03::{addr_bytes_of_pk, block_hash_v03, encode_block_v03, SealVoteV03};
+
+    const TEST_TARGET_H: u64 = 6000;
+    const TEST_BASE_H: u64 = 5872; // TEST_TARGET_H - SEAL_VOTE_ALIVE_WINDOW
+
+    fn seal_vote_with(pk_byte: u8, height: u64) -> SealVoteV03 {
+        SealVoteV03 {
+            pk: vec![pk_byte; tnet_core::keys::PK_LEN],
+            seed: [0x11; 32],
+            nonce: 7,
+            height,
+            miner: [1u8; 33],
+            ok: true,
+            toks: [0; 4],
+            logits_digest: [0x22; 32],
+            pow_digest: [0x33; 32],
+            prompt_sha: [0x44; 32],
+            extras: vec![],
+            duration_ms: 0,
+            sig: vec![0x55; tnet_core::keys::SIG_LEN],
+        }
+    }
+
+    fn test_block(height: u64, prev: [u8; 32], ts: u64, votes: Vec<SealVoteV03>) -> BlockV03 {
+        BlockV03 {
+            header: HeaderV03 {
+                height,
+                prev,
+                ts,
+                bits: 4,
+                unit: tnet_core::v03::UnitV03 {
+                    seed: [0x01; 32],
+                    nonce: 7,
+                    prompt_sha: [0x02; 32],
+                    toks: vec![1, 2, 3, 4],
+                    logits_digest: [0x03; 32],
+                    pow_digest: [0x04; 32],
+                },
+                miner: [1u8; 33],
+                tx_count: 0,
+                tx_root: [0x05; 32],
+                state_root: None,
+                seals_count: 0,
+                seals_root: [0x06; 32],
+                vouches_count: 0,
+                vouches_root: [0x07; 32],
+                base_fee: 0,
+                fee_burned: 0,
+            },
+            body: BodyV03 {
+                service_vouches: vec![],
+                txs: vec![],
+                seals: vec![],
+                vouches: vec![],
+                seal_votes: votes,
+            },
+        }
+    }
+
+    /// Build a Chain holding one window of canonical blocks
+    /// (TEST_BASE_H..TEST_TARGET_H): rows, hashes and body_cache populated,
+    /// with a single ok seal vote from `vote_pk_byte` at `vote_height` when
+    /// given. `header_bump_height` shifts that block's ts by one second,
+    /// which changes its header hash and (through the prev chain) every
+    /// descendant hash — the header-level branch divergence a reorg needs.
+    /// seal_vote_alive_window reads only rows, body_cache and the snapshot
+    /// anchor, so no state transition is needed.
+    fn alive_test_chain_with(
+        vote_height: Option<u64>,
+        vote_pk_byte: u8,
+        header_bump_height: Option<u64>,
+    ) -> Chain {
+        let mut c = fresh_replay_chain();
+        let mut prev = [0xCCu8; 32];
+        for h in TEST_BASE_H..TEST_TARGET_H {
+            let votes = if Some(h) == vote_height {
+                vec![seal_vote_with(vote_pk_byte, h)]
+            } else {
+                Vec::new()
+            };
+            let bump = if Some(h) == header_bump_height { 1 } else { 0 };
+            let blk = test_block(h, prev, 1_700_000_000 + h + bump, votes);
+            let hash = block_hash_v03(&blk).expect("block hash");
+            let face = encode_block_v03(&blk).expect("encode block");
+            c.rows.push(Row {
+                header: blk.header.clone(),
+                hash,
+                gpu_verified: false,
+                ledger_offset: NO_LEDGER_OFFSET,
+                body_weight: 0,
+                head_only: false,
+            });
+            c.hashes.push(hash);
+            c.body_cache.push_back((h, face));
+            prev = hash;
+        }
+        c
+    }
+
+    fn alive_test_chain(vote_height: Option<u64>, vote_pk_byte: u8) -> Chain {
+        alive_test_chain_with(vote_height, vote_pk_byte, None)
+    }
+
+    fn expected_addr(pk_byte: u8) -> std::collections::BTreeSet<[u8; 33]> {
+        std::iter::once(addr_bytes_of_pk(&vec![pk_byte; tnet_core::keys::PK_LEN])).collect()
+    }
+
+    #[test]
+    fn alive_window_cache_hit_matches_cold_compute() {
+        let c = alive_test_chain(Some(5990), 0x21);
+        let first = seal_vote_alive_window(&c, TEST_TARGET_H)
+            .expect("cold window")
+            .expect("draw active");
+        assert_eq!(first, expected_addr(0x21), "alive set names the voting leg");
+        {
+            let cache = c.alive_window_cache.lock().unwrap();
+            assert_eq!(cache.recomputes, 1, "first call must cold-compute once");
+            assert_eq!(cache.entries.len(), 1, "one entry cached for the height");
+        }
+        let second = seal_vote_alive_window(&c, TEST_TARGET_H)
+            .expect("cached window")
+            .expect("draw active");
+        assert_eq!(first, second, "cached result must equal the cold result");
+        let cache = c.alive_window_cache.lock().unwrap();
+        assert_eq!(
+            cache.recomputes, 1,
+            "second call must hit the cache without re-decoding the window"
+        );
+    }
+
+    #[test]
+    fn alive_window_cache_recomputes_when_parent_anchor_changes() {
+        let mut c = alive_test_chain(Some(5990), 0x21);
+        let first = seal_vote_alive_window(&c, TEST_TARGET_H)
+            .expect("cold window")
+            .expect("draw active");
+        assert_eq!(first, expected_addr(0x21));
+        let old_anchor = c.alive_window_cache.lock().unwrap().entries[0].anchor;
+        // Simulate a reorg: same target height, a different branch whose
+        // headers (and thus the h-1 parent anchor hash) differ (ts bump at
+        // 5990), with the interior vote changed from pk 0x21 to pk 0x22.
+        // The Chain's cache field is kept (the same per-chain cache) so the
+        // anchor check alone must invalidate.
+        let fresh = alive_test_chain_with(Some(5990), 0x22, Some(5990));
+        let new_anchor = fresh.rows.last().expect("tip row").hash;
+        assert_ne!(old_anchor, new_anchor, "reorg branch must change the anchor");
+        c.rows = fresh.rows;
+        c.hashes = fresh.hashes;
+        c.body_cache = fresh.body_cache;
+        let second = seal_vote_alive_window(&c, TEST_TARGET_H)
+            .expect("recomputed window")
+            .expect("draw active");
+        assert_eq!(second, expected_addr(0x22), "new branch yields the new alive set");
+        assert_ne!(first, second, "stale cached result must not be served");
+        let cache = c.alive_window_cache.lock().unwrap();
+        assert_eq!(cache.recomputes, 2, "anchor mismatch must force a recompute");
+        assert_eq!(cache.entries.len(), 1, "replacement entry, not a stale duplicate");
+        assert_eq!(cache.entries[0].anchor, new_anchor);
+    }
+
+    #[test]
+    fn alive_window_missing_face_is_typed_error_and_never_cached() {
+        let mut c = alive_test_chain(None, 0x21);
+        c.body_cache.retain(|(hh, _)| *hh != 5990);
+        let err = seal_vote_alive_window(&c, TEST_TARGET_H)
+            .expect_err("missing face must refuse");
+        assert!(
+            err.contains("body face h=5990 missing from the tail cache"),
+            "typed refusal expected, got: {err}"
+        );
+        {
+            let cache = c.alive_window_cache.lock().unwrap();
+            assert!(cache.entries.is_empty(), "a failed compute must not populate the cache");
+            assert_eq!(cache.recomputes, 0, "errors are never cached");
+        }
+        let err2 = seal_vote_alive_window(&c, TEST_TARGET_H)
+            .expect_err("repeat miss still refuses");
+        assert_eq!(err, err2, "repeat miss returns the same typed refusal");
+        assert_eq!(
+            c.alive_window_cache.lock().unwrap().recomputes,
+            0,
+            "repeat miss must not fall into a cached Ok"
+        );
+    }
+
+    #[test]
+    fn alive_window_below_pin_returns_none_without_caching() {
+        let c = alive_test_chain(None, 0x21);
+        let out = seal_vote_alive_window(&c, TEST_TARGET_H - 1).expect("pre-pin ok");
+        assert!(out.is_none(), "pre-pin returns None");
+        let cache = c.alive_window_cache.lock().unwrap();
+        assert!(cache.entries.is_empty(), "pre-pin must not build a cache entry");
+        assert_eq!(cache.recomputes, 0, "pre-pin must not decode the window");
+    }
+
+    /// G6/G7 merge: a snapshot-booted chain carries pre-checkpoint window
+    /// evidence in `snapshot_tail_votes` instead of body faces. The cache
+    /// presence check must accept that carrier (tail-votes-only window), the
+    /// hit must equal the full-node cold compute, and an in-place carrier
+    /// change must invalidate the cached entry (no dirty read).
+    #[test]
+    fn alive_window_cache_serves_tail_votes_only_window_and_invalidates_on_carrier_change() {
+        let c = alive_test_chain(Some(5990), 0x21);
+        // Full-node reference over the body cache.
+        let full_alive = seal_vote_alive_window(&c, TEST_TARGET_H)
+            .expect("full node window")
+            .expect("draw active");
+        assert_eq!(full_alive, expected_addr(0x21));
+
+        // Convert to the snapshot-booted shape: no body faces, only the
+        // carried tail-votes window extracted off those same faces.
+        let mut tail: BTreeMap<u64, BTreeSet<[u8; 33]>> = BTreeMap::new();
+        for (hh, face) in c.body_cache.iter() {
+            let blk = tnet_core::v03::decode_block_v03(face).expect("decode fixture");
+            let mut set = BTreeSet::new();
+            tnet_core::v03::seal_vote_alive_addrs_of_block(&blk, &mut set);
+            tail.insert(*hh, set);
+        }
+        let mut boot = fresh_replay_chain();
+        boot.rows = c.rows.clone();
+        boot.hashes = c.hashes.clone();
+        boot.snapshot_at = Some(TEST_BASE_H - 1);
+        boot.snapshot_tail_votes = tail;
+        assert!(boot.body_cache.is_empty(), "tail-votes-only boot holds no bodies");
+
+        let cold = seal_vote_alive_window(&boot, TEST_TARGET_H)
+            .expect("tail-votes-only cold window")
+            .expect("draw active");
+        assert_eq!(cold, full_alive, "tail-votes-only cold == full-node cold");
+        {
+            let cache = boot.alive_window_cache.lock().unwrap();
+            assert_eq!(cache.recomputes, 1, "cold compute counted once");
+            assert_eq!(cache.entries.len(), 1, "one cached entry");
+        }
+        let hit = seal_vote_alive_window(&boot, TEST_TARGET_H)
+            .expect("tail-votes-only cached window")
+            .expect("draw active");
+        assert_eq!(hit, cold, "cached hit equals cold result");
+        assert_eq!(
+            boot.alive_window_cache.lock().unwrap().recomputes,
+            1,
+            "tail-votes-only lookup must hit without re-decoding"
+        );
+
+        // A changed in-place carrier must invalidate the cached entry even
+        // when the anchor and the height keys are unchanged.
+        let changed_addr = addr_bytes_of_pk(&vec![0x22; tnet_core::keys::PK_LEN]);
+        boot.snapshot_tail_votes
+            .entry(5990)
+            .or_default()
+            .insert(changed_addr);
+        let recomputed = seal_vote_alive_window(&boot, TEST_TARGET_H)
+            .expect("carrier change recompute")
+            .expect("draw active");
+        let mut want = expected_addr(0x21);
+        want.insert(changed_addr);
+        assert_eq!(
+            recomputed, want,
+            "carrier change recomputes against the new carrier"
+        );
+        {
+            let cache = boot.alive_window_cache.lock().unwrap();
+            assert_eq!(cache.recomputes, 2, "carrier change forces a recompute");
+            assert_eq!(cache.entries.len(), 1, "replacement entry only");
+        }
+
+        // Clearing the carrier removes every window face: the cache entry
+        // must miss and the cold path must answer the typed honest halt
+        // (never serve the stale cached set).
+        boot.snapshot_tail_votes.clear();
+        let err = seal_vote_alive_window(&boot, TEST_TARGET_H)
+            .expect_err("carrier-less boot must refuse");
+        assert!(err.contains("honest halt"), "got: {err}");
+        assert_eq!(
+            boot.alive_window_cache.lock().unwrap().recomputes,
+            2,
+            "a failed compute never increments the cold-compute count"
+        );
     }
 }

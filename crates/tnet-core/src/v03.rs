@@ -1440,6 +1440,36 @@ pub const VERIFIER_FALLBACK_MIN_ELIGIBLE: usize = 3;
 /// part of this hotfix.
 pub const SEAL_VOTE_ALIVE_WINDOW: u64 = 128;
 
+/// The `[h - K, h)` window lower bound of the cold-start seal-vote alive
+/// scan (ONE predicate: the node's tail-body scan, its snapshot-tail-votes
+/// reader/writer and the auditor mirror all read the same bounds).
+pub fn seal_vote_alive_window_lo(h: u64) -> u64 {
+    h.saturating_sub(SEAL_VOTE_ALIVE_WINDOW)
+}
+
+/// The cold-start alive window membership predicate (the ONE face of the
+/// `[h - K, h)` rule: a height contributes to the alive set of `h` iff it
+/// sits inside the window).
+pub fn in_seal_vote_alive_window(h: u64, bh: u64) -> bool {
+    bh < h && bh >= seal_vote_alive_window_lo(h)
+}
+
+/// One block's contribution to the cold-start alive set: every carried
+/// vote with `ok = true` contributes its signer address under the pure
+/// [`addr_bytes_of_pk`] rule (a carried rejection verdict contributes
+/// nothing). The ONE predicate shared by [`seal_vote_alive_set`] and the
+/// snapshot tail-votes writer.
+pub fn seal_vote_alive_addrs_of_block(
+    b: &BlockV03,
+    out: &mut std::collections::BTreeSet<[u8; 33]>,
+) {
+    for v in &b.body.seal_votes {
+        if v.ok {
+            out.insert(addr_bytes_of_pk(&v.pk));
+        }
+    }
+}
+
 /// The cold-start alive predicate over the raw block window (ONE
 /// implementation, consumed by the node's tail-cache scan and the
 /// auditor's replay mirror alike). `blocks` are the candidate window
@@ -1452,18 +1482,12 @@ pub fn seal_vote_alive_set<'a>(
     blocks: impl IntoIterator<Item = &'a BlockV03>,
     h: u64,
 ) -> std::collections::BTreeSet<[u8; 33]> {
-    let lo = h.saturating_sub(SEAL_VOTE_ALIVE_WINDOW);
     let mut alive = std::collections::BTreeSet::new();
     for b in blocks {
-        let bh = b.header.height;
-        if bh < lo || bh >= h {
+        if !in_seal_vote_alive_window(h, b.header.height) {
             continue;
         }
-        for v in &b.body.seal_votes {
-            if v.ok {
-                alive.insert(addr_bytes_of_pk(&v.pk));
-            }
-        }
+        seal_vote_alive_addrs_of_block(b, &mut alive);
     }
     alive
 }

@@ -393,6 +393,13 @@ pub struct DutyBlock {
     /// convention as vouches). Empty at every height below the credit
     /// gate, so below-gate leaves stay byte-identical.
     pub served: std::collections::BTreeSet<[u8; 33]>,
+    /// Gate-1-only claim relief set (G3-B, owner ruling 2026-12-23): a
+    /// culled leg's carried self-signed claim, recorded so the duty read
+    /// point counts it in `w` (self-heal) without touching R1's
+    /// `drawn`-gated `vouched`/payment face. Empty below the draw pin
+    /// (every pre-pin state_root and snapshot payload stays byte-identical
+    /// under the presence-gated codec).
+    pub relief: std::collections::BTreeSet<[u8; 33]>,
 }
 
 /// The duty face a caller hands the per-block transition: the previous
@@ -462,6 +469,42 @@ pub fn duty_vouched_set(
                 None => false, // anchor at/after h: never counts
             };
             in_window && drawn.contains(signer)
+        })
+        .map(|(signer, _)| *signer)
+        .collect()
+}
+
+/// Batched relief-claim rule (G3-B, owner ruling 2026-12-23): the pure
+/// function of (height, vouch window, base-admission predicate, culled
+/// predicate, carried pairs) that decides whose self-signed claim enters a
+/// block's gate-1-only `relief` set. A pair counts when the claim is
+/// inside its window at this body — `1 <= h - anchor_height <= window_k`
+/// (checked arithmetic, identical to [`duty_vouched_set`]) — the signer
+/// passes the base admission predicate (`base_ok`: admission floor, lock
+/// age, status — the eligible predicate's first three arms) and the signer
+/// is currently culled (`culled`: the duty predicate refuses the leg).
+/// Roster membership is deliberately not required: relief decouples the
+/// culled leg's excess absence from the 17-seat roster-gated `vouched`
+/// face. `vouched` itself (R1 payment/compliance) is untouched.
+pub fn duty_relief_set<B, C>(
+    h: u64,
+    window_k: u64,
+    base_ok: B,
+    culled: C,
+    carried: &[([u8; 33], u64)],
+) -> std::collections::BTreeSet<[u8; 33]>
+where
+    B: Fn(&[u8; 33]) -> bool,
+    C: Fn(&[u8; 33]) -> bool,
+{
+    carried
+        .iter()
+        .filter(|(signer, anchor)| {
+            let in_window = match h.checked_sub(*anchor) {
+                Some(d) => d >= 1 && d <= window_k,
+                None => false,
+            };
+            in_window && base_ok(signer) && culled(signer)
         })
         .map(|(signer, _)| *signer)
         .collect()
@@ -682,6 +725,7 @@ fn collect_state_leaves(
         let mut members: std::collections::BTreeSet<[u8; 33]> = duty.drawn.clone();
         members.extend(duty.vouched.iter().copied());
         members.extend(duty.served.iter().copied());
+        members.extend(duty.relief.iter().copied());
         for addr in members {
             let mut k = key.clone();
             k.extend_from_slice(&addr);
@@ -698,6 +742,11 @@ fn collect_state_leaves(
             // nothing new and never sets the bit).
             if duty.served.contains(&addr) {
                 flags |= 4;
+            }
+            // bit3 = relief (G3-B): membership-gated by construction — the
+            // set is empty below the draw pin and mints nothing new then.
+            if duty.relief.contains(&addr) {
+                flags |= 8;
             }
             leaves.push(state_leaf(StateLeafComp::DutyLog, &k, flags));
         }
@@ -881,11 +930,10 @@ impl<'a> DutyFace<'a> {
 
     /// `(d, w)` over `(read_h - window, read_h]`: `d` counts the heights
     /// whose `drawn` set holds `addr`, `w` counts the heights whose
-    /// `vouched ∪ served` set holds it. `served` stays empty in
+    /// `vouched ∪ served ∪ relief` set holds it. `served` stays empty in
     /// production (genesis.rs:3385/:4515 pass `&[]`, doc 137 §4-①), so
-    /// the production `w` face is `vouched` alone; the union read keeps
-    /// the future verify-duty landing site honest without a new write
-    /// path here.
+    /// the production `w` face is `vouched ∪ relief`; `relief` carries
+    /// the gate-1-only culled-leg claim (G3-B, empty below the draw pin).
     pub fn trailing_duty_stats(&self, addr: &[u8; 33]) -> (u32, u32) {
         // The window's lowest height: `read_h - (window - 1)` — exactly
         // `window` entries fit; checked arithmetic keeps a read point
@@ -900,29 +948,33 @@ impl<'a> DutyFace<'a> {
             if duty.drawn.contains(addr) {
                 d = d.saturating_add(1);
             }
-            if duty.vouched.contains(addr) || duty.served.contains(addr) {
+            if duty.vouched.contains(addr)
+                || duty.served.contains(addr)
+                || duty.relief.contains(addr)
+            {
                 w = w.saturating_add(1);
             }
         }
         (d, w)
     }
 
-    /// The gate-1 attendance predicate (design v3 §2.1 — branch order
-    /// written in): `d <= 1` keeps (single sample is not a death
-    /// verdict), `w >= 1` keeps (any one attendance self-heals the leg
-    /// into the pool), and only `d >= 2 && w == 0` culls — the sole
-    /// removal branch. Every branch reads state facts only (no roster
-    /// presence, no incidental facts): a cold-start world is all
-    /// `d == 0` and keeps everything.
+    /// The gate-1 attendance predicate (design v3 §2.1, G5-B amendment
+    /// 2026-12-23): `d == 0` keeps (never sampled is no evidence), `w >= 1`
+    /// keeps (any one attendance self-heals the leg into the pool), and
+    /// `d >= 1 && w == 0` culls — a single sampled absence is a death
+    /// verdict (G5: tighter conviction density; relief claims provide the
+    /// fast path back). Every branch reads state facts only (no roster
+    /// presence, no incidental facts): a cold-start world is all `d == 0`
+    /// and keeps everything.
     pub fn pool_attendance_ok(&self, addr: &[u8; 33]) -> bool {
         let (d, w) = self.trailing_duty_stats(addr);
-        if d <= 1 {
-            return true; // evidence floor: exemption precedes any cull
+        if d == 0 {
+            return true; // no sample: no evidence, keep
         }
         if w >= 1 {
             return true; // self-heal: one attendance returns the leg
         }
-        false // d >= 2 && w == 0: repeated sampling, zero attendance
+        false // d >= 1 && w == 0: sampled, zero attendance
     }
 }
 
@@ -1076,6 +1128,38 @@ pub fn prune_miss_log(st: &mut StateV03, h: u64) {
 // entry points construct the guilty list exclusively from verdicts.
 // ---------------------------------------------------------------------------
 
+/// The ONE alive-set split valve shared by the standing draw and the
+/// expanded-adjudication draw (B-prune, owner-approved option C; G1
+/// challenger seat): when a window is wired (`Some`) the candidate table
+/// is split into the alive table (addresses that cast a valid seal vote
+/// inside [`crate::v03::SEAL_VOTE_ALIVE_WINDOW`]) and the non-alive
+/// complement — the prune only ever TIGHTENS the alive table, never widens
+/// it back; `None` keeps the unfiltered legacy face as the alive table
+/// with an empty complement. Both draws walk this single implementation so
+/// their valve can never drift: the standing draw seats the G1 challenger
+/// seat from the complement, the adjudication draw uses the alive half
+/// only (no revival seats).
+fn split_alive_tables(
+    table: BTreeMap<[u8; 33], u64>,
+    alive: Option<&BTreeSet<[u8; 33]>>,
+) -> (BTreeMap<[u8; 33], u64>, BTreeMap<[u8; 33], u64>) {
+    match alive {
+        Some(set) => {
+            let mut alive_table: BTreeMap<[u8; 33], u64> = BTreeMap::new();
+            let mut complement: BTreeMap<[u8; 33], u64> = BTreeMap::new();
+            for (addr, w) in table {
+                if set.contains(&addr) {
+                    alive_table.insert(addr, w);
+                } else {
+                    complement.insert(addr, w);
+                }
+            }
+            (alive_table, complement)
+        }
+        None => (table, BTreeMap::new()),
+    }
+}
+
 /// The expanded-adjudication draw (doc 61 face 6 step 2): the disputed block
 /// h's committee expands for h+1 — `N(h+1) = min(N_MAX, 2 x N(h) +
 /// 2 x disputes)` ([`crate::v03::expanded_adjudication_size`]) — drawn by
@@ -1101,6 +1185,15 @@ pub fn prune_miss_log(st: &mut StateV03, h: u64) {
 /// adjudicator votes ride h+1's seal segment (§8.1#6; the 9-seat cap
 /// fits the 96KiB segment — the wire budget itself is the phase-2 line's
 /// face, not this unit's).
+///
+/// `alive` is the cold-start seal-vote alive set (B-prune, the SAME valve
+/// the standing draw walks through [`split_alive_tables`]: `Some` prunes
+/// the candidate table to alive addresses, never widening it back). No
+/// revival seats: a filtered pool below
+/// [`crate::v03::GATE1_POOL_FLOOR_MIN`] answers an EMPTY slate (fail-open
+/// — the round resolves every disputed identity Unresolved and penalizes
+/// nobody) instead of drawing from a shrunken pool. `None` keeps the
+/// unfiltered legacy face.
 pub fn draw_adjudicators_from(
     st: &StateV03,
     prev_hash: &[u8; 32],
@@ -1109,6 +1202,7 @@ pub fn draw_adjudicators_from(
     dispute_count: usize,
     min_lock: u128,
     pin: Option<u64>,
+    alive: Option<&BTreeSet<[u8; 33]>>,
 ) -> Result<Vec<[u8; 33]>, String> {
     if !crate::v03::verify_dispute_active_from(pin, height) {
         return Ok(Vec::new());
@@ -1131,11 +1225,24 @@ pub fn draw_adjudicators_from(
     // (§4-② — adjudicators: read h+1, here `height` IS the ride).
     let duty_face = crate::v03::gate1_duty_face_at(pin, st, min_lock, height, true, height);
     let table = eligible_table_at_lock_from(st, min_lock, height, pin, true, duty_face.as_ref());
-    // The floor filter already ran through the shared predicate, so the
-    // draw's own min_stake parameter stays 0 — an IDENTICAL draw to
-    // handing select_committee the pre-filtered table (it is
-    // deterministic in its inputs; the eligible weights ride unchanged).
-    crate::committee::select_committee(&table, prev_hash, height, n_prime, 0)
+    let (alive_table, _challenger_table) = split_alive_tables(table, alive);
+    let table = alive_table;
+    // The alive prune valve is fail-open for the adjudication face: below
+    // the shared pool floor the draw answers an EMPTY slate (the caller's
+    // round resolves Unresolved and penalizes nobody) instead of drawing
+    // from a shrunken pool — the standing draw takes its wholesale
+    // fallback on the same floor. No revival seats are appended.
+    if alive.is_some() && table.len() < crate::v03::GATE1_POOL_FLOOR_MIN {
+        return Ok(Vec::new());
+    }
+    // select_committee's weight face is u64, and the draw hands it the
+    // SAME floor the standing draw hands it (the shared-predicate table
+    // already filtered at `min_lock`; the threshold stays identical so a
+    // weight-face overflow refuses instead of truncating).
+    let threshold = u64::try_from(min_lock).map_err(|_| {
+        "adjudicator draw: min_lock exceeds the u64 weight face (fail-closed)".to_string()
+    })?;
+    crate::committee::select_committee(&table, prev_hash, height, n_prime, threshold)
 }
 
 /// The shipped-constant face of [`draw_adjudicators_from`] — reads
@@ -1157,6 +1264,7 @@ pub fn draw_adjudicators(
         dispute_count,
         min_lock,
         crate::v03::VERIFY_DISPUTE_HEIGHT,
+        None,
     )
 }
 
@@ -1371,7 +1479,11 @@ pub struct AdjudicationOutcome {
 /// constant).
 ///
 /// `min_lock` is the carry-threaded floor the draw's candidate table
-/// filters at — same seam as [`draw_adjudicators_from`].
+/// filters at — same seam as [`draw_adjudicators_from`]. `alive` is the
+/// cold-start seal-vote alive set threaded verbatim to that draw (the
+/// SAME prune valve the standing draw walks; `None` keeps the legacy
+/// unfiltered face).
+#[allow(clippy::too_many_arguments)]
 pub fn run_expanded_adjudication_from(
     st: &mut StateV03,
     pin: Option<u64>,
@@ -1381,6 +1493,7 @@ pub fn run_expanded_adjudication_from(
     standing_votes: &[crate::v03::SealVoteV03],
     adjudicator_votes: &[crate::v03::SealVoteV03],
     min_lock: u128,
+    alive: Option<&BTreeSet<[u8; 33]>>,
 ) -> Result<AdjudicationOutcome, String> {
     let disputes = crate::v03::detect_seal_vote_disputes_from(
         pin,
@@ -1413,6 +1526,7 @@ pub fn run_expanded_adjudication_from(
         disputes.len(),
         min_lock,
         pin,
+        alive,
     )?;
     let adj_set: BTreeSet<[u8; 33]> = adjudicators.iter().copied().collect();
     let splits = crate::v03::group_seal_vote_faces_from(
@@ -1450,6 +1564,7 @@ pub fn run_expanded_adjudication_from(
 /// The shipped-constant face of [`run_expanded_adjudication_from`] — reads
 /// [`crate::v03::VERIFY_DISPUTE_HEIGHT`] (None tonight: always the empty
 /// zero-op outcome, wholesale).
+#[allow(clippy::too_many_arguments)]
 pub fn run_expanded_adjudication(
     st: &mut StateV03,
     prev_hash: &[u8; 32],
@@ -1458,6 +1573,7 @@ pub fn run_expanded_adjudication(
     standing_votes: &[crate::v03::SealVoteV03],
     adjudicator_votes: &[crate::v03::SealVoteV03],
     min_lock: u128,
+    alive: Option<&BTreeSet<[u8; 33]>>,
 ) -> Result<AdjudicationOutcome, String> {
     run_expanded_adjudication_from(
         st,
@@ -1468,6 +1584,7 @@ pub fn run_expanded_adjudication(
         standing_votes,
         adjudicator_votes,
         min_lock,
+        alive,
     )
 }
 
@@ -1545,18 +1662,24 @@ fn parent_min_lock_and_eligible(
 #[derive(Debug)]
 pub struct VerifierDraw {
     /// `Some(set)` when the draw regime governs block h (draw pin active,
-    /// no fallback): exactly N(h) drawn addresses, the only signers whose
-    /// votes count. `None` = a legacy block: every carried vote keeps the
+    /// no fallback): exactly N_total(h) drawn addresses (the alive seats
+    /// plus, when the alive window is wired and the non-alive complement is
+    /// non-empty, one G1 challenger seat), the only signers whose votes
+    /// count. `None` = a legacy block: every carried vote keeps the
     /// pre-draw face (first-come admission, quorum 2, 8-cap).
     pub drawn: Option<std::collections::BTreeSet<[u8; 33]>>,
-    /// N(h) — min(committee_size_for(eligible), |pool|) over the
-    /// FULL-eligible pool (doc 94 §1/§2, owner plan 1: the pool is the
-    /// shared admission predicate's set — ladder floor, lock age, status
-    /// — so the parity check makes pool == eligible and N(h) =
-    /// committee_size_for(eligible)); 0 on a legacy block. A pool of one
-    /// or zero makes Q > seats unreachable — the honest halt.
+    /// N_total(h) — the drawn roster size: n_alive = min(committee_size_for(
+    /// eligible), |alive_table|) over the FULL-eligible pool (doc 94
+    /// §1/§2, owner plan 1: the pool is the shared admission predicate's
+    /// set — ladder floor, lock age, status — so the parity check makes
+    /// pool == eligible and n_alive = committee_size_for(eligible)), plus
+    /// the G1 challenger seat (+1 when the alive window is wired and the
+    /// non-alive complement is non-empty; at n_alive = N_MAX = 9 the
+    /// challenger takes the ninth slot: 8 alive + 1 challenger = 9); 0 on a
+    /// legacy block. A pool of one or zero (below GATE1_POOL_FLOOR_MIN)
+    /// takes the wholesale fallback exit — the honest halt.
     pub size: usize,
-    /// Q(h) — the required distinct valid seal-vote keys: quorum_for(N)
+    /// Q(h) — the required distinct valid seal-vote keys: quorum_for(N_total)
     /// in the draw regime, the legacy [`crate::v03::VERIFY_SEAL_QUORUM`]
     /// otherwise.
     pub required: usize,
@@ -1813,38 +1936,38 @@ impl StateV03 {
         // active-pool filter is RETIRED — the candidate table above IS
         // the pool, and there is deliberately NO legacy escape at this
         // layer: owner, prefer an honest halt over breaking the rule).
-        // B-PRUNE (owner-approved option C, 2026-12-23): the cold-start
-        // alive filter — the candidate table is pruned to addresses that
-        // cast a valid seal vote inside the alive window. The prune valve
-        // only ever TIGHTENS the table: no arm ever widens the pool back
-        // to the unfiltered candidates.
-        let pool_table: std::collections::BTreeMap<[u8; 33], u64> = match alive {
-            Some(set) => candidates
-                .into_iter()
-                .filter(|(addr, _)| set.contains(addr))
-                .collect(),
-            None => candidates,
-        };
-        // SEAT MATH (doc 94 §2): N = min(committee_size_for(eligible),
-        // |pool|), Q = quorum_for(N) unchanged. The full-eligible pool
-        // makes the parity check above an identity (pool == eligible), so
-        // N(h) = committee_size_for(eligible) and every seat is live; the
-        // .min(pool) stays as the defensive honest-halt tail: a pool of
-        // one or zero seats N <= 1 against Q >= 2 — unreachable, every
-        // such block refuses. With the B-prune wired, a filtered pool
-        // below [`crate::v03::GATE1_POOL_FLOOR_MIN`] takes the WHOLESALE
-        // fallback exit — the SAME legacy arm the eligible<3 trigger
-        // shares (drawn = None, legacy quorum, fallback verdict true):
-        // the prune valve never hands a legacy path back to a shrunken
-        // pool, and it never widens the pool either. PERMANENT NEW-LEG
-        // LOCKOUT (accepted for tonight's emergency): an address with no
-        // seal vote in the alive window is never drawn, so it can never
-        // vote — a leg offline longer than
-        // [`crate::v03::SEAL_VOTE_ALIVE_WINDOW`] blocks is culled with no
-        // automatic path back, and a brand-new validator can never join
-        // the draw. Revival / admission is a tracked follow-up design
-        // item, not this hotfix.
-        let pool = pool_table.len();
+        // B-PRUNE + G1 CHALLENGER SEAT (owner-approved option C, 2026-12-23;
+        // G1 revival/admission channel, owner ruling direction B,
+        // 2026-12-23): the alive filter prunes the candidate table to
+        // addresses that cast a valid seal vote inside the alive window,
+        // and — when the window is wired — ONE challenger seat is drawn
+        // from the complement (`candidates` minus the alive set) so a
+        // never-voted address (new leg, or a leg offline longer than
+        // [`crate::v03::SEAL_VOTE_ALIVE_WINDOW`] blocks) has a deterministic
+        // path back into the roster. The prune valve only ever TIGHTENS
+        // the alive seats: no arm widens the alive pool back to the
+        // unfiltered candidates; the challenger is exactly one seat,
+        // drawn from the non-alive complement by lock-weight like every
+        // other seat.
+        let (alive_table, challenger_table) = split_alive_tables(candidates, alive);
+        // SEAT MATH (doc 94 §2): n_alive = min(committee_size_for(eligible),
+        // |alive_table|), Q = quorum_for(N_total) unchanged. When the window
+        // is wired and the challenger table is non-empty, the roster is the
+        // alive seats plus exactly one challenger seat: N_total = n_alive + 1
+        // when n_alive < N_MAX, and N_total = N_MAX = 9 with 8 alive seats +
+        // 1 challenger seat when n_alive reaches the cap (the challenger seat
+        // takes the ninth slot). The quorum lemma keeps a dead, silent or
+        // unregistered challenger from ever blocking the block:
+        // quorum_for(n_alive + 1) <= n_alive for every n_alive in 2..=8
+        // (Q(3)=2, Q(4)=3, Q(5)=4, Q(6)=4, Q(7)=5, Q(8)=6, Q(9)=6) and
+        // quorum_for(9) = 6 <= 8 for the carved ninth-seat arm — the alive
+        // seats alone still seat the quota. With the B-prune wired, a
+        // filtered alive pool below [`crate::v03::GATE1_POOL_FLOOR_MIN`]
+        // takes the WHOLESALE fallback exit — the SAME legacy arm the
+        // eligible<3 trigger shares (drawn = None, legacy quorum, fallback
+        // verdict true): the prune valve never hands a legacy path back to a
+        // shrunken pool, and it never widens the pool either.
+        let pool = alive_table.len();
         // The wholesale exit belongs to the PRUNED face only: with the
         // window wired (production post-pin), a filtered pool below the
         // floor takes the fallback arm — never a widened pool. With no
@@ -1869,16 +1992,46 @@ impl StateV03 {
         let threshold = u64::try_from(min_lock).map_err(|_| {
             "verifier draw: MIN_LOCK(h-1) exceeds the u64 weight face (fail-closed)".to_string()
         })?;
-        let roster = crate::committee::select_committee(&pool_table, prev_hash, h, n, threshold)?;
-        // n <= pool (the min above) and the draw returns the whole table
-        // when k >= members, so the roster is exactly N(h); its size is
-        // also the ADMISSION cap (distinct drawn keys can never exceed N)
-        // — no separate cap face.
-        debug_assert_eq!(roster.len(), n, "the drawn roster is exactly N(h)");
+        // G1 challenger seat: one seat from the non-alive complement when
+        // the window is wired and the complement is non-empty (never on
+        // the alive=None face — pre-pin and unwired callers stay
+        // byte-identical). The challenger draw is the same
+        // `select_committee` primitive over the disjoint complement table
+        // (same seed recipe, same lock-weight face, k = 1).
+        let (roster, n_total) = if alive.is_some() && !challenger_table.is_empty() {
+            let (alive_seats, n_total) = if n < crate::v03::VERIFY_COMMITTEE_N_MAX {
+                (n, n + 1)
+            } else {
+                (
+                    crate::v03::VERIFY_COMMITTEE_N_MAX - 1,
+                    crate::v03::VERIFY_COMMITTEE_N_MAX,
+                )
+            };
+            let mut r = crate::committee::select_committee(
+                &alive_table,
+                prev_hash,
+                h,
+                alive_seats,
+                threshold,
+            )?;
+            let mut c =
+                crate::committee::select_committee(&challenger_table, prev_hash, h, 1, threshold)?;
+            debug_assert_eq!(c.len(), 1, "one challenger seat from a non-empty table");
+            r.append(&mut c);
+            r.sort_unstable();
+            (r, n_total)
+        } else {
+            let r = crate::committee::select_committee(&alive_table, prev_hash, h, n, threshold)?;
+            (r, n)
+        };
+        // The roster is exactly N_total; its size is also the ADMISSION cap
+        // (distinct drawn keys can never exceed N_total) — no separate cap
+        // face.
+        debug_assert_eq!(roster.len(), n_total, "the drawn roster is exactly N_total");
         Ok(VerifierDraw {
             drawn: Some(roster.into_iter().collect()),
-            size: n,
-            required: crate::v03::quorum_for(n),
+            size: n_total,
+            required: crate::v03::quorum_for(n_total),
             eligible,
             min_lock,
             fallback: false,
@@ -2830,6 +2983,7 @@ impl StateV03 {
                 &round.votes,
                 &round.votes,
                 round.min_lock,
+                alive,
             )?;
             // Greppable journal line per condemned identity-side (the
             // VERIFIER-SUSPEND precedent): the conviction face the
@@ -3010,12 +3164,49 @@ impl StateV03 {
         } else {
             std::collections::BTreeSet::new()
         };
+        // Gate-1-only claim relief (G3-B, owner ruling 2026-12-23): a
+        // currently culled leg whose base admission passes may self-sign a
+        // carried claim; inside its window it records into `relief`, which
+        // the duty read point counts in `w` (self-heal) without touching
+        // R1's roster-gated `vouched` or the payment/compliance faces.
+        // Gated on the draw regime: below the pin the set stays empty and
+        // every pre-pin byte is untouched.
+        let age_gate = crate::v03::verify_draw_active_from(crate::v03::VERIFY_DRAW_HEIGHT, h);
+        let dispute_active =
+            crate::v03::verify_dispute_active_from(crate::v03::VERIFY_DISPUTE_HEIGHT, h);
+        let relief: std::collections::BTreeSet<[u8; 33]> = if age_gate {
+            let base_pred = eligible_pred_at_lock(
+                self.min_lock_carry.value,
+                dispute_active,
+                age_gate,
+                h,
+                &self.suspended_until,
+                &self.blacklist,
+                &self.locked_since,
+                None,
+            );
+            let parent_face =
+                DutyFace::new(&self.duty_log, h.saturating_sub(1), window);
+            duty_relief_set(
+                h,
+                crate::v03::vouch_window_at(h),
+                |signer| {
+                    let amt = self.locked.get(signer).copied().unwrap_or(0);
+                    base_pred(signer, amt)
+                },
+                |signer| !parent_face.pool_attendance_ok(signer),
+                carried,
+            )
+        } else {
+            std::collections::BTreeSet::new()
+        };
         self.duty_log.insert(
             h,
             DutyBlock {
                 drawn: drawn.clone(),
                 vouched,
                 served,
+                relief,
             },
         );
         // VERIFY-COMMITTEE REGIME (pin-gated early branch). Below the pin
@@ -5716,6 +5907,7 @@ mod tests {
                 drawn: [a].into_iter().collect(),
                 vouched: [a].into_iter().collect(),
                 served: [a].into_iter().collect(),
+                relief: Default::default(),
             },
         );
         st.slashed_vote.insert((a, fake_hash(1)), 123);
@@ -9739,6 +9931,7 @@ mod stake_gate_tests {
                     drawn: injected_drawn.clone(),
                     vouched,
                     served: std::collections::BTreeSet::new(),
+                    relief: Default::default(),
                 },
             );
         }
@@ -11552,6 +11745,7 @@ mod verify_committee_tests {
                 drawn: std::collections::BTreeSet::new(),
                 vouched: std::collections::BTreeSet::new(),
                 served: actors.iter().map(|a| a.addr).collect(),
+                relief: Default::default(),
             },
         );
     }
@@ -12208,6 +12402,7 @@ mod verify_committee_tests {
                 drawn: std::collections::BTreeSet::new(),
                 vouched: std::collections::BTreeSet::new(),
                 served: vec![actors[0].addr].into_iter().collect(),
+                relief: Default::default(),
             },
         );
         let p = plan_for(&st, h32(7), PIN, Some(PIN), None);
@@ -12231,6 +12426,7 @@ mod verify_committee_tests {
                 drawn: std::collections::BTreeSet::new(),
                 vouched: std::collections::BTreeSet::new(),
                 served: vec![actors[0].addr].into_iter().collect(),
+                relief: Default::default(),
             },
         );
         let p2 = plan_for(&st, h32(7), PIN, Some(PIN), None);
@@ -13658,6 +13854,7 @@ mod verifier_attendance_tests {
                 drawn: std::collections::BTreeSet::new(),
                 vouched: std::collections::BTreeSet::new(),
                 served: actors.iter().map(|a| a.addr).collect(),
+                relief: Default::default(),
             },
         );
     }
@@ -14291,6 +14488,7 @@ mod verifier_redesign_prelude {
                         .collect::<BTreeSet<_>>(),
                     vouched: [fixed_addr(0xA1)].into_iter().collect::<BTreeSet<_>>(),
                     served: [fixed_addr(0xA3)].into_iter().collect::<BTreeSet<_>>(),
+                    relief: Default::default(),
                 },
             );
         }
@@ -15007,13 +15205,13 @@ mod expanded_adjudication {
         st.suspended_until.insert(c, RIDE + 1); // live at the draw height
         // pre-pin: empty wholesale
         assert!(
-            draw_adjudicators_from(&st, &PREV, RIDE, 3, 1, FLOOR, None)
+            draw_adjudicators_from(&st, &PREV, RIDE, 3, 1, FLOOR, None, None)
                 .expect("pre-pin draw")
                 .is_empty()
         );
         // zero disputes: the expansion never runs
         assert!(
-            draw_adjudicators_from(&st, &PREV, RIDE, 3, 0, FLOOR, Some(PIN))
+            draw_adjudicators_from(&st, &PREV, RIDE, 3, 0, FLOOR, Some(PIN), None)
                 .expect("no-dispute draw")
                 .is_empty()
         );
@@ -15021,7 +15219,7 @@ mod expanded_adjudication {
         // over the SAME shared-predicate table (weights and byte order
         // identical, min_stake 0 = the filter already ran)
         let adjudicators =
-            draw_adjudicators_from(&st, &PREV, RIDE, 3, 1, FLOOR, Some(PIN)).expect("draw");
+            draw_adjudicators_from(&st, &PREV, RIDE, 3, 1, FLOOR, Some(PIN), None).expect("draw");
         assert_eq!(adjudicators.len(), 8, "2*3 + 2*1 disputes = 8 seats");
         let table = eligible_table_at_lock_from(&st, FLOOR, RIDE, Some(PIN), true, None);
         assert_eq!(table.len(), 10, "12 members minus the blacklist and the live ban");
@@ -15035,7 +15233,7 @@ mod expanded_adjudication {
         assert_eq!(adjudicators, direct, "the draw IS the standing contract's draw");
         // determinism of the same call
         assert_eq!(
-            draw_adjudicators_from(&st, &PREV, RIDE, 3, 1, FLOOR, Some(PIN)).expect("redraw"),
+            draw_adjudicators_from(&st, &PREV, RIDE, 3, 1, FLOOR, Some(PIN), None).expect("redraw"),
             adjudicators
         );
         // a thin table hands out the whole eligible table (k >= n face):
@@ -15052,7 +15250,7 @@ mod expanded_adjudication {
         let mut want = vec![t1, t2];
         want.sort();
         assert_eq!(
-            draw_adjudicators_from(&thin, &PREV, RIDE, 9, 5, 16_000_000_000, Some(PIN))
+            draw_adjudicators_from(&thin, &PREV, RIDE, 9, 5, 16_000_000_000, Some(PIN), None)
                 .expect("thin draw"),
             want,
             "k = min(9, 2*9+2*5) = 9 >= 2 members: the whole table, sorted"
@@ -15079,7 +15277,7 @@ mod expanded_adjudication {
         let standing_refs: Vec<&Actor> =
             standing_set.iter().map(|a| find(&actors, a)).collect();
         let votes = standing_votes(&standing_refs, H, &[0x61]); // 2 ok vs 1 not-ok
-        let adjudicators = draw_adjudicators_from(&st, &PREV, RIDE, 3, 1, FLOOR, Some(PIN))
+        let adjudicators = draw_adjudicators_from(&st, &PREV, RIDE, 3, 1, FLOOR, Some(PIN), None)
             .expect("adjudicator draw");
         assert_eq!(adjudicators.len(), 8);
         let adj_refs: Vec<&Actor> = adjudicators.iter().map(|a| find(&actors, a)).collect();
@@ -15100,6 +15298,7 @@ mod expanded_adjudication {
             &votes,
             &adjudicator_votes,
             FLOOR,
+            None,
         )
         .expect("round runs");
         assert_eq!(outcome.expanded_size, 8, "min(9, 2*3 + 2*1)");
@@ -15149,7 +15348,7 @@ mod expanded_adjudication {
         let standing_refs: Vec<&Actor> =
             standing_set.iter().map(|a| find(&actors, a)).collect();
         let votes = standing_votes(&standing_refs, H, &[0x61]);
-        let adjudicators = draw_adjudicators_from(&st, &PREV, RIDE, 3, 1, FLOOR, Some(PIN))
+        let adjudicators = draw_adjudicators_from(&st, &PREV, RIDE, 3, 1, FLOOR, Some(PIN), None)
             .expect("adjudicator draw");
         let adj_refs: Vec<&Actor> = adjudicators.iter().map(|a| find(&actors, a)).collect();
         let adjudicator_votes: Vec<_> = adj_refs[..3]
@@ -15167,6 +15366,7 @@ mod expanded_adjudication {
             &votes,
             &adjudicator_votes,
             FLOOR,
+            None,
         )
         .expect("round runs");
         assert_eq!(
@@ -15198,7 +15398,7 @@ mod expanded_adjudication {
             standing_set.iter().map(|a| find(&actors, a)).collect();
         let votes = standing_votes(&standing_refs, H, &[0x61, 0x62]); // two disputes
         // n' = min(9, 2*3 + 2*2) = 9 seats
-        let adjudicators = draw_adjudicators_from(&st, &PREV, RIDE, 3, 2, FLOOR, Some(PIN))
+        let adjudicators = draw_adjudicators_from(&st, &PREV, RIDE, 3, 2, FLOOR, Some(PIN), None)
             .expect("adjudicator draw");
         assert_eq!(adjudicators.len(), 9, "the cap binds at nine");
         let adj_refs: Vec<&Actor> = adjudicators.iter().map(|a| find(&actors, a)).collect();
@@ -15218,6 +15418,7 @@ mod expanded_adjudication {
             &votes,
             &adjudicator_votes,
             FLOOR,
+            None,
         )
         .expect("round runs");
         assert_eq!(outcome.verdicts.len(), 2);
@@ -15260,7 +15461,7 @@ mod expanded_adjudication {
             let standing_refs: Vec<&Actor> =
                 standing_set.iter().map(|a| find(&actors, a)).collect();
             let votes = standing_votes(&standing_refs, H, &[0x61]);
-            let adjudicators = draw_adjudicators_from(&st, &PREV, RIDE, 3, 1, FLOOR, Some(PIN))
+            let adjudicators = draw_adjudicators_from(&st, &PREV, RIDE, 3, 1, FLOOR, Some(PIN), None)
                 .expect("adjudicator draw");
             let adj_refs: Vec<&Actor> = adjudicators.iter().map(|a| find(&actors, a)).collect();
             let adjudicator_votes: Vec<_> = adj_refs[..6]
@@ -15277,6 +15478,7 @@ mod expanded_adjudication {
                 &votes,
                 &adjudicator_votes,
                 FLOOR,
+                None,
             )
             .expect("round runs");
             (outcome, st)
@@ -15322,6 +15524,7 @@ mod expanded_adjudication {
             &votes,
             &[], // not even any adjudicator votes: the zero-op cannot need them
             FLOOR,
+            None,
         )
         .expect("shipped face runs");
         assert_eq!(outcome.expanded_size, 0);
@@ -15342,10 +15545,247 @@ mod expanded_adjudication {
             &votes,
             &[],
             FLOOR,
+            None,
         )
         .expect("injected face runs");
         assert!(outcome2.verdicts.is_empty() && outcome2.receipts.is_empty());
         assert_eq!(st2, before2);
+    }
+
+    /// G2: the adjudication draw prunes its candidate table to the alive
+    /// set through the SAME valve the standing draw walks — the roster is
+    /// a subset of the alive addresses (with the alive pool at/above the
+    /// floor) and repeated calls answer the same roster.
+    #[test]
+    fn adjudicator_draw_prunes_to_the_alive_set() {
+        let (st, actors) = table_state();
+        let alive: BTreeSet<[u8; 33]> = actors[..6].iter().map(|a| a.addr).collect();
+        assert!(alive.len() >= crate::v03::GATE1_POOL_FLOOR_MIN);
+        let first = draw_adjudicators_from(
+            &st,
+            &PREV,
+            RIDE,
+            3,
+            1,
+            FLOOR,
+            Some(PIN),
+            Some(&alive),
+        )
+        .expect("pruned draw");
+        assert!(!first.is_empty(), "an alive pool above the floor draws a slate");
+        assert!(
+            first.iter().all(|a| alive.contains(a)),
+            "every adjudicator is an alive address (non-alive candidates are culled)"
+        );
+        // n' = min(9, 2*3 + 2*1) = 8 >= 6 alive members: the whole pruned
+        // pool is seated, sorted by address
+        let want: Vec<[u8; 33]> = alive.iter().copied().collect();
+        assert_eq!(first, want, "the roster is exactly candidates intersect alive");
+        let again = draw_adjudicators_from(
+            &st,
+            &PREV,
+            RIDE,
+            3,
+            1,
+            FLOOR,
+            Some(PIN),
+            Some(&alive),
+        )
+        .expect("redraw");
+        assert_eq!(first, again, "the pruned draw is deterministic");
+    }
+
+    /// G2: the alive prune valve is fail-open for adjudication — a pruned
+    /// pool below GATE1_POOL_FLOOR_MIN answers an empty slate, and a full
+    /// round driven with that slim alive set yields empty adjudicators and
+    /// receipts (no penalty; the disputed identity resolves Unresolved).
+    #[test]
+    fn adjudicator_draw_fails_open_below_the_pool_floor() {
+        let (mut st, actors) = table_state();
+        let tiny_alive: BTreeSet<[u8; 33]> = actors[..1].iter().map(|a| a.addr).collect();
+        assert!(tiny_alive.len() < crate::v03::GATE1_POOL_FLOOR_MIN);
+        let drawn = draw_adjudicators_from(
+            &st,
+            &PREV,
+            RIDE,
+            3,
+            1,
+            FLOOR,
+            Some(PIN),
+            Some(&tiny_alive),
+        )
+        .expect("tiny draw");
+        assert!(drawn.is_empty(), "below the pool floor: empty slate");
+        // an empty alive set is below the floor too
+        let empty_alive: BTreeSet<[u8; 33]> = BTreeSet::new();
+        assert!(
+            draw_adjudicators_from(
+                &st,
+                &PREV,
+                RIDE,
+                3,
+                1,
+                FLOOR,
+                Some(PIN),
+                Some(&empty_alive),
+            )
+            .expect("empty alive draw")
+            .is_empty(),
+            "an empty alive pool also fails open to an empty slate"
+        );
+        // the full round with the slim alive set: empty panel, Unresolved,
+        // zero penalty, state untouched
+        let standing_set = crate::committee::select_committee(
+            &eligible_table_at_lock_from(&st, FLOOR, H, Some(PIN), false, None),
+            &PREV,
+            H,
+            3,
+            0,
+        )
+        .expect("standing draw")
+        .into_iter()
+        .collect::<BTreeSet<[u8; 33]>>();
+        let standing_refs: Vec<&Actor> =
+            standing_set.iter().map(|a| find(&actors, a)).collect();
+        let votes = standing_votes(&standing_refs, H, &[0x61]);
+        let before = st.clone();
+        let outcome = run_expanded_adjudication_from(
+            &mut st,
+            Some(PIN),
+            &PREV,
+            H,
+            &standing_set,
+            &votes,
+            &[],
+            FLOOR,
+            Some(&tiny_alive),
+        )
+        .expect("round runs");
+        assert!(
+            outcome.adjudicators.is_empty(),
+            "no panel below the pool floor"
+        );
+        assert!(outcome.receipts.is_empty(), "fail-open: zero penalty");
+        assert_eq!(
+            outcome.verdicts,
+            vec![(identity(0x61), AdjudicationVerdict::Unresolved)],
+            "an empty panel resolves Unresolved"
+        );
+        assert_eq!(st, before, "no leaf moved (no strike, no seizure, no burn)");
+    }
+
+    /// G2: without an alive window (`None`) the adjudication draw keeps
+    /// the legacy unfiltered face — identical to a direct select_committee
+    /// over the shared-predicate table with the same min_lock threshold,
+    /// deterministic across calls.
+    #[test]
+    fn adjudicator_draw_without_window_keeps_the_legacy_face() {
+        let (st, _actors) = table_state();
+        let full = eligible_table_at_lock_from(&st, FLOOR, RIDE, Some(PIN), true, None);
+        let threshold = u64::try_from(FLOOR).expect("floor fits u64");
+        let direct = crate::committee::select_committee(&full, &PREV, RIDE, 8, threshold)
+            .expect("direct draw");
+        let first = draw_adjudicators_from(&st, &PREV, RIDE, 3, 1, FLOOR, Some(PIN), None)
+            .expect("legacy draw");
+        assert_eq!(first, direct, "alive=None equals the direct table draw");
+        let again = draw_adjudicators_from(&st, &PREV, RIDE, 3, 1, FLOOR, Some(PIN), None)
+            .expect("redraw");
+        assert_eq!(first, again, "the legacy face is deterministic");
+    }
+
+    /// G2: the adjudication draw and the standing draw share ONE alive
+    /// valve — the same alive set prunes both candidate tables to
+    /// candidates intersect alive and both take the same pool-floor exit:
+    /// an alive set equal to the whole eligible pool is a no-op on both,
+    /// while a pruned pool below GATE1_POOL_FLOOR_MIN leaves the
+    /// adjudication draw empty and sends the standing plan to its
+    /// wholesale fallback.
+    #[test]
+    fn adjudicator_draw_and_standing_draw_share_the_alive_valve() {
+        let (st, actors) = table_state();
+        let all_alive: BTreeSet<[u8; 33]> = actors.iter().map(|a| a.addr).collect();
+        // all-alive is the identity on both draws
+        let adj_none = draw_adjudicators_from(&st, &PREV, RIDE, 3, 1, FLOOR, Some(PIN), None)
+            .expect("unfiltered adjudicator draw");
+        let adj_all = draw_adjudicators_from(
+            &st,
+            &PREV,
+            RIDE,
+            3,
+            1,
+            FLOOR,
+            Some(PIN),
+            Some(&all_alive),
+        )
+        .expect("all-alive adjudicator draw");
+        assert_eq!(adj_none, adj_all, "an all-alive window changes nothing");
+        let plan_none = st
+            .verifier_draw_plan_from(
+                &PREV,
+                RIDE,
+                None,
+                Some(PIN),
+                Some(PIN),
+                FLOOR,
+                FLOOR,
+                None,
+            )
+            .expect("unfiltered plan");
+        let plan_all = st
+            .verifier_draw_plan_from(
+                &PREV,
+                RIDE,
+                None,
+                Some(PIN),
+                Some(PIN),
+                FLOOR,
+                FLOOR,
+                Some(&all_alive),
+            )
+            .expect("all-alive plan");
+        assert!(
+            !plan_none.fallback && !plan_all.fallback,
+            "the draw regime governs both plans"
+        );
+        assert_eq!(
+            plan_none.drawn, plan_all.drawn,
+            "an all-alive window draws the same standing roster"
+        );
+        assert_eq!(plan_none.size, plan_all.size);
+        // below the floor: adjudication empty, standing draw falls back
+        let tiny_alive: BTreeSet<[u8; 33]> = actors[..1].iter().map(|a| a.addr).collect();
+        assert!(
+            draw_adjudicators_from(
+                &st,
+                &PREV,
+                RIDE,
+                3,
+                1,
+                FLOOR,
+                Some(PIN),
+                Some(&tiny_alive),
+            )
+            .expect("tiny adjudicator draw")
+            .is_empty(),
+            "below the floor the adjudication draw answers an empty slate"
+        );
+        let plan_tiny = st
+            .verifier_draw_plan_from(
+                &PREV,
+                RIDE,
+                None,
+                Some(PIN),
+                Some(PIN),
+                FLOOR,
+                FLOOR,
+                Some(&tiny_alive),
+            )
+            .expect("tiny plan");
+        assert!(
+            plan_tiny.fallback,
+            "below the floor the standing draw takes its wholesale fallback"
+        );
+        assert!(plan_tiny.drawn.is_none(), "never a shrunken pool roster");
     }
 }
 
@@ -15478,6 +15918,7 @@ mod settle_at_h1_tests {
                 drawn: std::collections::BTreeSet::new(),
                 vouched: std::collections::BTreeSet::new(),
                 served: legs.iter().map(|l| l.addr).collect(),
+                relief: Default::default(),
             },
         );
         st

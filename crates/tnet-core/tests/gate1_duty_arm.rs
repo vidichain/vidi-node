@@ -26,12 +26,13 @@
 //! | 4 | verifier draw surfaces = FOUR-arm | state_v03.rs:1409 (`parent_min_lock_and_eligible`, parent read h-1), :1590 (`verifier_draw_plan_from`), :1013 (`draw_adjudicators_from`, ride h+1), v03.rs:1385/:1434/:1464 (fallback verdicts), :1320 (`MinLockCarry::step_from`), :1496 (alert family) | same duty face + anti-collapse valve (§5#8) |
 //! | 5 | vidi-verify replay sync | vidi-verify/crates/vidi-verify/src/main.rs:1167/:1204/:1241 | closure call sites thread `duty_face` |
 //!
-//! Semantics under test (design §2.1, branch order written into the
-//! predicate): `d <= 1` keeps (single sample is not a death verdict),
-//! `w >= 1` keeps (any one vouch/served self-heals), and only
-//! `d >= 2 && w == 0` culs — the sole removal branch. `d`/`w` are the
-//! trailing `STAKE_GATE_WINDOW_W` (= 20, v03.rs:467) counts over
-//! `st.duty_log`'s drawn/vouched∪served sets.
+//! Semantics under test (design §2.1, amended by G5-B 2026-12-23, branch
+//! order written into the predicate): `d == 0` keeps (never sampled is no
+//! evidence), `w >= 1` keeps (any one vouch/served/relief self-heals), and
+//! `d >= 1 && w == 0` culls — a single sampled absence is a death verdict
+//! (the sole removal branch). `d`/`w` are the trailing
+//! `STAKE_GATE_WINDOW_W` (= 20, v03.rs:467) counts over
+//! `st.duty_log`'s drawn/vouched∪served∪relief sets.
 //!
 //! The two adapter fns below are the ONLY call sites the implementation
 //! batch should need to touch if the final signature or the `DutyFace`
@@ -105,7 +106,7 @@ fn mark_duty(st: &mut StateV03, addr: [u8; 33], h: u64, draws: u32, vouches: u32
 /// implementation batch (`DutyFace::new(log, read_h, window)`); the face
 /// reads the fixture's own judgment height (the fixtures hug the top of
 /// the trailing window).
-fn face_of(st: &StateV03, h: u64) -> DutyFace {
+fn face_of(st: &StateV03, h: u64) -> DutyFace<'_> {
     DutyFace::new(&st.duty_log, h, STAKE_GATE_WINDOW_W)
 }
 
@@ -164,9 +165,9 @@ fn duty_face_none_is_byte_equivalent_to_the_legacy_predicate() {
 }
 
 /// §9 #3 (counterexample): the 19.10%-heavy dead leg is culled from count
-/// AND table, and the truth table pins the branch ORDER (design §4.3) —
-/// each sub-assertion guards one branch; reordering or removing the
-/// `d <= 1` exemption or the `w >= 1` self-heal flips one of them red.
+/// AND table, and the truth table pins the branch ORDER (design §4.3,
+/// G5-B): `d == 0` keeps (never sampled), `w >= 1` keeps (self-heal), and
+/// `d >= 1 && w == 0` culls (single sampled absence is a death verdict).
 #[test]
 fn heavy_dead_leg_is_culled_and_the_exemption_branch_is_unreachable_to_it() {
     // The 19.10% shape: one heavy leg at 8x the floor of three equal peers.
@@ -185,17 +186,30 @@ fn heavy_dead_leg_is_culled_and_the_exemption_branch_is_unreachable_to_it() {
     assert_eq!(armed_count(&st, H_ARMED, true, Some(&face)), want.len());
     assert_eq!(armed_table(&st, H_ARMED, true, Some(&face)), want);
 
-    // ORDER PIN — exemption branch first: (d=1, w=0) is kept (single
-    // sample is not a verdict), even though the cull condition's w==0
-    // half already holds.
+    // ORDER PIN — d == 0 keeps: a never-sampled leg is kept (no evidence)
+    // even while a single sampled absence beside it culls.
+    let mut never = locked_state(4);
+    mark_duty(&mut never, fx_addr(1), H_ARMED, 1, 0);
+    let never_face = face_of(&never, H_ARMED);
+    assert_eq!(
+        armed_count(&never, H_ARMED, true, Some(&never_face)),
+        3
+    );
+    let never_table = armed_table(&never, H_ARMED, true, Some(&never_face));
+    assert!(never_table.contains_key(&fx_addr(0)), "d == 0 keeps");
+    assert!(!never_table.contains_key(&fx_addr(1)), "d == 1 culls");
+
+    // ORDER PIN — d >= 1 && w == 0 culls: (d=1, w=0) is CULLED under G5-B
+    // (a single sampled absence is a death verdict), exact equality.
     let mut single = locked_state(4);
     mark_duty(&mut single, fx_addr(0), H_ARMED, 1, 0);
-    assert_eq!(
-        armed_count(&single, H_ARMED, true, Some(&face_of(&single, H_ARMED))),
-        legacy_oracle(&single).len()
-    );
+    let single_face = face_of(&single, H_ARMED);
+    assert_eq!(armed_count(&single, H_ARMED, true, Some(&single_face)), 3);
+    let single_table = armed_table(&single, H_ARMED, true, Some(&single_face));
+    assert_eq!(single_table.len(), 3);
+    assert!(!single_table.contains_key(&fx_addr(0)));
 
-    // ORDER PIN — self-heal branch second: (d=2, w=1) is kept.
+    // ORDER PIN — self-heal branch: (d=2, w=1) is kept.
     let mut healed = locked_state(4);
     mark_duty(&mut healed, fx_addr(0), H_ARMED, 2, 1);
     assert_eq!(
@@ -301,16 +315,17 @@ fn one_vouch_self_heals_back_into_the_pool_bit_identically() {
     );
 }
 
-/// §9 #4: a single sampled absence (d=1, w=0) is NOT a death verdict —
-/// the leg stays in the count and the table.
+/// §9 #4 (G5-B amendment): a single sampled absence (d=1, w=0) IS a death
+/// verdict — the leg leaves the count and the table (exact equality).
 #[test]
-fn single_sample_absence_is_not_a_death_verdict() {
+fn single_sample_absence_is_a_death_verdict() {
     let mut st = locked_state(4);
     mark_duty(&mut st, fx_addr(0), H_ARMED, 1, 0);
     let face = face_of(&st, H_ARMED);
-    assert_eq!(armed_count(&st, H_ARMED, true, Some(&face)), 4);
-    assert!(armed_table(&st, H_ARMED, true, Some(&face))
-        .contains_key(&fx_addr(0)));
+    assert_eq!(armed_count(&st, H_ARMED, true, Some(&face)), 3);
+    let table = armed_table(&st, H_ARMED, true, Some(&face));
+    assert_eq!(table.len(), 3);
+    assert!(!table.contains_key(&fx_addr(0)));
 }
 
 /// §9 #5: zero samples (d=0) are provisional — the leg stays; cold start

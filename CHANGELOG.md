@@ -4,6 +4,23 @@ Notable milestones of the vidi node lineage. Releases carry full
 notes on the releases page; this file records the line's activation
 history and durable behavior changes in one place.
 
+## 2026-12-23 — v0.4.7: verifier seat revival, relief claims and the snapshot tail window
+
+fe91533 v0.4.7: revive verifier seats, relief claims and the snapshot tail window
+
+- Draw one challenger seat per block from the eligible non-alive
+  complement and prune the adjudicator draw to alive legs with a
+  fail-open floor.
+- Account late verify answers after the legacy quorum break into the
+  registry without touching the sealed body.
+- Gate-1-only relief claims for culled legs; cull a sampled absence
+  with zero attendance in the same window.
+- Carry the last 128 blocks' ok-vote tail in the snapshot (presence
+  gated, refused post-pin when missing) and cache the alive-window
+  decode on the parent anchor and tail carrier.
+- Auditor: split standing/adjudicator rosters, aligned dispute capture
+  height and the burned parity face.
+
 ## 2026-12-23 — v0.4.6: slow-peer stall fixes, rate gates and the verifier alive window
 
 - Relayed-hit acceptance moves off the ordering read loop onto a bounded

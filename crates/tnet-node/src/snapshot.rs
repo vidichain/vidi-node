@@ -51,8 +51,9 @@ use tnet_core::state_v03::state_root_v03;
 use tnet_core::v03::{
     SealedRange, VouchClaimRecordV03, STATE_ROOT_EVERY, VOUCH_BATCH_K,
     addr_bytes_of_pk, MAX_SEAL_VOTES_DRAW, MIN_LOCK_STEP_MAX,
-    SERVICE_VOUCH_MAX_EXTRAS, VERIFIER_MIN_LOCK_BASE, VERIFY_COMMITTEE_N_MAX,
-    min_lock_ladder_active_at, verify_dispute_active_at, verify_draw_active_at,
+    SEAL_VOTE_ALIVE_WINDOW, SERVICE_VOUCH_MAX_EXTRAS, VERIFIER_MIN_LOCK_BASE,
+    VERIFY_COMMITTEE_N_MAX, VERIFY_DRAW_HEIGHT, min_lock_ladder_active_at,
+    seal_vote_alive_window_lo, verify_dispute_active_at, verify_draw_active_at,
 };
 
 /// Envelope magic — domain tag + format version in one constant.
@@ -155,6 +156,14 @@ struct StateWire {
     /// reader otherwise.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     duty_log_served: Vec<(u64, Vec<String>)>,
+    /// The per-height RELIEF rosters (G3-B) the duty_log tuples above do
+    /// not carry: `(height, relief addresses)` ascending, each set in
+    /// address byte order. PRESENCE-GATED side map, the same convention:
+    /// skipped while every entry's relief set is empty (byte-identical to
+    /// the pre-G3-B format), an unknown field to every pre-extension
+    /// reader otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    duty_log_relief: Vec<(u64, Vec<String>)>,
     /// The node-local verified-claim records still carriable at this
     /// checkpoint — `(claim_digest, signer, anchor_hash, anchor_height,
     /// first_seen_height)`, ascending digest byte order. PRESENCE-GATED
@@ -267,6 +276,20 @@ struct StateWire {
     /// The deferred expanded-adjudication round inputs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dispute_carry: Option<DisputeCarryWire>,
+    /// The snapshot's self-contained tail-window evidence for the post-pin
+    /// cold-start alive filter: `(height, ok-voter addresses)` ascending,
+    /// the last `SEAL_VOTE_ALIVE_WINDOW` heights ending at the envelope
+    /// height, each address set in address byte order (the exact predicate
+    /// `seal_vote_alive_set` reads: `ok = true`, signer = `addr_bytes_of_pk`).
+    /// PRESENCE-GATED append, the same convention as `duty_log_served`:
+    /// skipped while empty (byte-identical to the pre-extension payload),
+    /// and an unknown field to every pre-extension reader otherwise. A
+    /// snapshot inside the alive window's pre-pin horizon (height > pin - K)
+    /// MUST carry the full contiguous window — decode refuses a partial or
+    /// absent carrier typed (an older/pre-extension snapshot cannot boot
+    /// past the draw pin); below the horizon the key is absent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tail_votes: Vec<(u64, Vec<String>)>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -400,6 +423,7 @@ fn state_to_wire(
     height: u64,
     claim_table: &tnet_core::v03::VouchClaimTableV03,
     pre_anchor_hashes: &[[u8; 32]],
+    tail_votes: &[(u64, Vec<[u8; 33]>)],
 ) -> StateWire {
     StateWire {
         balances: st.balances.iter().map(|(a, v)| (hex_encode(a), *v)).collect(),
@@ -513,6 +537,15 @@ fn state_to_wire(
             .filter(|(_, d)| !d.served.is_empty())
             .map(|(h, d)| (*h, d.served.iter().map(|a| hex_encode(a)).collect::<Vec<_>>()))
             .collect(),
+        // the relief rosters the duty tuples above do not carry (G3-B,
+        // gate-1-only claim relief); only heights with a non-empty relief
+        // set are written
+        duty_log_relief: st
+            .duty_log
+            .iter()
+            .filter(|(_, d)| !d.relief.is_empty())
+            .map(|(h, d)| (*h, d.relief.iter().map(|a| hex_encode(a)).collect::<Vec<_>>()))
+            .collect(),
         // Still-carriable verified claims, digest-ascending (canonical:
         // independent of the table's internal map order). The filter is the
         // same window predicate the table's own trim uses — a claim whose
@@ -584,6 +617,15 @@ fn state_to_wire(
             votes: d.votes.iter().map(seal_vote_wire).collect(),
             min_lock: d.min_lock.to_string(),
         }),
+        tail_votes: tail_votes
+            .iter()
+            .map(|(h, addrs)| {
+                (
+                    *h,
+                    addrs.iter().map(|a| hex_encode(a)).collect::<Vec<_>>(),
+                )
+            })
+            .collect(),
     }
 }
 
@@ -717,7 +759,15 @@ fn wire_to_state(w: StateWire) -> Result<StateV03, String> {
             }
             vouched.insert(a);
         }
-        st.duty_log.insert(h, DutyBlock { served: Default::default(), drawn, vouched });
+        st.duty_log.insert(
+            h,
+            DutyBlock {
+                served: Default::default(),
+                drawn,
+                vouched,
+                relief: Default::default(),
+            },
+        );
     }
     // the served side map merges into the duty entries decoded above
     // (fail-closed: a served height with no duty entry names a face the
@@ -728,6 +778,17 @@ fn wire_to_state(w: StateWire) -> Result<StateV03, String> {
         })?;
         for a in &served_hex {
             entry.served.insert(addr_of_hex(a)?);
+        }
+    }
+    // the relief side map merges into the duty entries decoded above the
+    // same way (fail-closed: a relief height with no duty entry names a
+    // face the write path can never produce)
+    for (h, relief_hex) in w.duty_log_relief {
+        let entry = st.duty_log.get_mut(&h).ok_or_else(|| {
+            format!("duty_log_relief height {h}: no duty entry to merge into")
+        })?;
+        for a in &relief_hex {
+            entry.relief.insert(addr_of_hex(a)?);
         }
     }
     // --- the arming-batch families: strict hex faces on the way in, the
@@ -964,8 +1025,9 @@ fn canonical_payload(
     height: u64,
     claim_table: &tnet_core::v03::VouchClaimTableV03,
     pre_anchor_hashes: &[[u8; 32]],
+    tail_votes: &[(u64, Vec<[u8; 33]>)],
 ) -> Result<Vec<u8>, String> {
-    let wire = state_to_wire(st, height, claim_table, pre_anchor_hashes);
+    let wire = state_to_wire(st, height, claim_table, pre_anchor_hashes, tail_votes);
     // the ENCODE belt (the arming hard gate): the wire must reconstruct
     // the state it is about to ship. A committed family missing from the
     // wire face used to surface only as an implicit root mismatch at
@@ -1068,10 +1130,12 @@ fn belt_round_trip_error(st: &StateV03, w: &StateWire) -> Option<String> {
 /// the reconstructed state, the still-carriable verified-claim records the
 /// envelope carried for the boot face (empty at every pre-claim height; NOT
 /// consensus state — the caller seeds its node-local table), digest-keyed
-/// (the digest IS the table key a REF entry names), and the checkpoint's
+/// (the digest IS the table key a REF entry names), the checkpoint's
 /// pre-checkpoint spine anchors (empty below the batch pin horizon; the
 /// caller pins them into its snapshot anchor so the K-walk answers below
-/// the checkpoint like a full-history node's).
+/// the checkpoint like a full-history node's), and the tail-votes window
+/// carrier (empty below the pin horizon; the post-pin boot's self-contained
+/// alive-window evidence, NOT consensus state).
 #[derive(Debug)]
 pub struct DecodedSnapshot {
     pub height: u64,
@@ -1082,6 +1146,10 @@ pub struct DecodedSnapshot {
     /// fail-closed decoded). The installer maps them onto its pinned anchor
     /// facts.
     pub pre_anchor_hashes: Vec<[u8; 32]>,
+    /// `(height, ok-voter addresses)` ascending — the tail-window evidence
+    /// `seal_vote_alive_window` reads for the pre-checkpoint heights its
+    /// body cache does not hold. Empty below the pin horizon.
+    pub tail_votes: Vec<(u64, Vec<[u8; 33]>)>,
 }
 
 /// Encode the state at a checkpoint height into an envelope. Fails closed
@@ -1092,23 +1160,41 @@ pub struct DecodedSnapshot {
 /// pre-boot first sightings, and `pre_anchor_hashes` rides the same way
 /// (DESCENDING height, C−1 first — the caller derives them from its held
 /// rows; empty below the batch pin horizon) so the K-step walk answers
-/// below the checkpoint.
+/// below the checkpoint. `tail_votes` rides the same presence-gated way:
+/// the boot face's self-contained alive-window evidence, required once the
+/// envelope height enters the pre-pin horizon (`height > pin - K`).
 pub fn encode_snapshot(
     height: u64,
     st: &StateV03,
     claim_table: &tnet_core::v03::VouchClaimTableV03,
     pre_anchor_hashes: &[[u8; 32]],
 ) -> Result<Vec<u8>, String> {
+    encode_snapshot_ext(height, st, claim_table, pre_anchor_hashes, &[])
+}
+
+/// [`encode_snapshot`] with the explicit tail-votes window carrier. Fails
+/// closed on a malformed carrier or a missing/partial window in the hazard
+/// band (`height > pin - K`), so a writer can never emit a post-pin
+/// envelope a boot decoder would refuse (or a boot node could not use).
+pub fn encode_snapshot_ext(
+    height: u64,
+    st: &StateV03,
+    claim_table: &tnet_core::v03::VouchClaimTableV03,
+    pre_anchor_hashes: &[[u8; 32]],
+    tail_votes: &[(u64, Vec<[u8; 33]>)],
+) -> Result<Vec<u8>, String> {
     if height == 0 || !height.is_multiple_of(STATE_ROOT_EVERY) {
         return Err(format!(
             "height {height} is not a checkpoint (want > 0, % {STATE_ROOT_EVERY} == 0)"
         ));
     }
+    validate_tail_votes_decoded(tail_votes, height)?;
+    tail_votes_pin_gate(tail_votes, height)?;
     // the HEIGHT-AWARE gate (observer ruling 2026-12-20): the envelope
     // commits the root the checkpoint header binds, so it derives through
     // the same face the acceptance/replay chain validates the header with
     let root = state_root_v03_at(st, height);
-    let payload = canonical_payload(st, height, claim_table, pre_anchor_hashes)?;
+    let payload = canonical_payload(st, height, claim_table, pre_anchor_hashes, tail_votes)?;
     Ok(assemble_envelope(height, root, &payload))
 }
 
@@ -1123,6 +1209,133 @@ const COMMITTED_FAMILY_MAX_ENTRIES: usize = 1_000_000;
 /// vote signers (bounded by the seal-vote cap); the cap keeps several
 /// times that headroom while still refusing map-sized junk.
 const PENDING_PAY_MAX_ENTRIES: usize = 32;
+
+/// Shape + cap validation of a decoded tail-votes carrier: at most K
+/// entries (`SEAL_VOTE_ALIVE_WINDOW`), heights nonzero, strictly ascending
+/// and never above the envelope height, each address set in strict address
+/// byte order (the writer's BTree order — the canonical face) with at most
+/// one block's vote cap. Every refused face is one the writer cannot
+/// produce.
+fn validate_tail_votes_decoded(
+    tail: &[(u64, Vec<[u8; 33]>)],
+    height: u64,
+) -> Result<(), String> {
+    if tail.len() > SEAL_VOTE_ALIVE_WINDOW as usize {
+        return Err(format!(
+            "tail_votes: {} entries exceed the alive-window cap {SEAL_VOTE_ALIVE_WINDOW}",
+            tail.len()
+        ));
+    }
+    let mut prev_h: Option<u64> = None;
+    for (h, addrs) in tail {
+        if *h == 0 {
+            return Err("tail_votes entry at height 0".into());
+        }
+        if *h > height {
+            return Err(format!(
+                "tail_votes height {h} is above the envelope height {height}"
+            ));
+        }
+        if let Some(p) = prev_h {
+            if *h <= p {
+                return Err(format!(
+                    "tail_votes heights not strictly ascending: {p} then {h}"
+                ));
+            }
+        }
+        prev_h = Some(*h);
+        if addrs.len() > MAX_SEAL_VOTES_DRAW {
+            return Err(format!(
+                "tail_votes height {h}: {} addresses exceed the per-block vote cap {MAX_SEAL_VOTES_DRAW}",
+                addrs.len()
+            ));
+        }
+        for i in 1..addrs.len() {
+            if addrs[i] <= addrs[i - 1] {
+                return Err(format!(
+                    "tail_votes height {h}: addresses must be strictly ascending (duplicate or out of order at index {i})"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The tail-votes regime/coverage gate (the fail-closed pin face, shared by
+/// the encoder and the decoder):
+/// - below or at the pin horizon (`height <= pin - K`: the boot replay from
+///   this checkpoint never needs pre-checkpoint faces before the draw pin)
+///   the carrier MUST be absent — presence-gated byte identity;
+/// - inside the hazard band (`height > pin - K`, i.e. 5900+ for pin 6000)
+///   the carrier MUST hold the full contiguous window
+///   `[height - (K - 1) ..= height]` — an old/pre-extension snapshot (no
+///   or short carrier) is refused typed, never silently booted into a
+///   missing-face honest halt.
+fn tail_votes_pin_gate(
+    tail: &[(u64, Vec<[u8; 33]>)],
+    height: u64,
+) -> Result<(), String> {
+    let Some(pin) = VERIFY_DRAW_HEIGHT else {
+        if !tail.is_empty() {
+            return Err(format!(
+                "tail_votes present while the draw pin is unarmed ({} entries)",
+                tail.len()
+            ));
+        }
+        return Ok(());
+    };
+    let horizon_lo = seal_vote_alive_window_lo(pin);
+    if height <= horizon_lo {
+        if !tail.is_empty() {
+            return Err(format!(
+                "tail_votes below the alive-window pin horizon (height {height} <= {horizon_lo}): {} entries at a checkpoint whose boot replay never scans pre-checkpoint faces",
+                tail.len()
+            ));
+        }
+        return Ok(());
+    }
+    let want_lo = height
+        .saturating_sub(SEAL_VOTE_ALIVE_WINDOW.saturating_sub(1))
+        .max(1);
+    let want_len = (height - want_lo + 1) as usize;
+    let complete = tail.len() == want_len
+        && tail.first().map(|e| e.0) == Some(want_lo)
+        && tail.last().map(|e| e.0) == Some(height)
+        && tail.windows(2).all(|w| w[1].0 == w[0].0 + 1);
+    if !complete {
+        return Err(format!(
+            "tail_votes missing or partial at height {height}: the post-pin boot requires the contiguous alive window [{want_lo}..={height}] ({want_len} entries, got {}) — an older/pre-extension snapshot cannot boot past the draw pin; upgrade the serving node or re-sync",
+            tail.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Parse the wire tail-votes carrier (strict 33B hex faces) into decoded
+/// heights/addresses and run the shape/cap validation. The pin/coverage
+/// gate runs separately (decode applies it after the root check so every
+/// pre-existing error precedence is preserved).
+fn tail_votes_of_wire(
+    raw: Vec<(u64, Vec<String>)>,
+    height: u64,
+) -> Result<Vec<(u64, Vec<[u8; 33]>)>, String> {
+    if raw.len() > SEAL_VOTE_ALIVE_WINDOW as usize {
+        return Err(format!(
+            "tail_votes: {} entries exceed the alive-window cap {SEAL_VOTE_ALIVE_WINDOW}",
+            raw.len()
+        ));
+    }
+    let mut out: Vec<(u64, Vec<[u8; 33]>)> = Vec::with_capacity(raw.len());
+    for (h, addrs) in raw {
+        let mut decoded: Vec<[u8; 33]> = Vec::with_capacity(addrs.len());
+        for a in addrs {
+            decoded.push(addr_of_hex(&a).map_err(|e| format!("tail_votes height {h}: {e}"))?);
+        }
+        out.push((h, decoded));
+    }
+    validate_tail_votes_decoded(&out, height)?;
+    Ok(out)
+}
 
 /// Decode-side validation of the presence-gated families: length caps,
 /// regime pins and cross-face consistency, run after the canonical
@@ -1290,6 +1503,12 @@ fn validate_carry_shapes(w: &StateWire, height: u64) -> Result<(), String> {
             ));
         }
     }
+    // the tail-votes carrier last: strict hex faces + shape/caps + the
+    // regime/coverage pin gate (keeps every pre-existing carry error
+    // precedence intact; decode re-applies the coverage gate after the root
+    // re-verify so a root-mismatched envelope still reports the root first)
+    let tail = tail_votes_of_wire(w.tail_votes.clone(), height)?;
+    tail_votes_pin_gate(&tail, height)?;
     Ok(())
 }
 
@@ -1358,6 +1577,10 @@ pub fn decode_snapshot(
     let claim_table = claim_records_of_wire(wire.claim_table.clone(), height)?;
     let pre_anchor_hashes =
         pre_anchor_hashes_of_wire(wire.pre_anchor_hashes.clone(), height)?;
+    // the tail-votes carrier comes off the wire before the state
+    // reconstruction (NOT consensus state — the boot node's self-contained
+    // alive-window evidence); shape/caps were already checked above
+    let tail_votes = tail_votes_of_wire(wire.tail_votes.clone(), height)?;
     let state = wire_to_state(wire)?;
     // the HEIGHT-AWARE gate (observer ruling 2026-12-20): verify against
     // the envelope's OWN height — the same face encode_snapshot committed
@@ -1378,12 +1601,16 @@ pub fn decode_snapshot(
             ));
         }
     }
+    // the fail-closed coverage gate (post-pin snapshots must carry the full
+    // alive window; old/pre-extension snapshots are refused typed here)
+    tail_votes_pin_gate(&tail_votes, height)?;
     Ok(DecodedSnapshot {
         height,
         state_root: root,
         state,
         claim_table,
         pre_anchor_hashes,
+        tail_votes,
     })
 }
 
@@ -1454,6 +1681,31 @@ mod tests {
 
     fn pk(tag: u8) -> Vec<u8> {
         vec![tag; 2592]
+    }
+
+    /// True iff a checkpoint at `height` sits inside the alive-window
+    /// hazard band and therefore MUST carry the full tail-votes window.
+    fn tail_required(height: u64) -> bool {
+        VERIFY_DRAW_HEIGHT
+            .is_some_and(|pin| height > seal_vote_alive_window_lo(pin))
+    }
+
+    /// Full contiguous tail-window fixture for a checkpoint height in the
+    /// hazard band: empty address sets are honest (a height whose block
+    /// carried no ok vote contributes nobody); the coverage gate requires
+    /// the contiguous heights to be present.
+    fn tail_fixture(height: u64) -> Vec<(u64, Vec<[u8; 33]>)> {
+        let lo = height
+            .saturating_sub(tnet_core::v03::SEAL_VOTE_ALIVE_WINDOW - 1)
+            .max(1);
+        (lo..=height).map(|h| (h, Vec::new())).collect()
+    }
+
+    fn tail_wire_fixture(height: u64) -> Vec<(u64, Vec<String>)> {
+        tail_fixture(height)
+            .into_iter()
+            .map(|(h, a)| (h, a.iter().map(|x| hex_encode(x)).collect()))
+            .collect()
     }
 
     /// A state touching every component, stored order deliberately not the
@@ -1545,7 +1797,7 @@ mod tests {
     #[test]
     fn extension_families_absent_keep_the_legacy_bytes() {
         let st = rich_state();
-        let payload = canonical_payload(&st, 50, &Default::default(), &[]).expect("payload");
+        let payload = canonical_payload(&st, 50, &Default::default(), &[], &[]).expect("payload");
         let text = String::from_utf8(payload).expect("json");
         for key in [
             "\"htlc\"",
@@ -1564,6 +1816,8 @@ mod tests {
             "\"seal_carry\"",
             "\"dispute_carry\"",
             "\"duty_log_served\"",
+            "\"tail_votes\"",
+            "\"duty_log_relief\"",
         ] {
             assert!(
                 !text.contains(key),
@@ -1659,9 +1913,12 @@ mod tests {
             votes: vec![],
             min_lock: 16_000_000_000,
         });
-        let enc = encode_snapshot(6000, &st, &Default::default(), &[]).expect("encode");
+        let fixture = tail_fixture(6000);
+        let enc = encode_snapshot_ext(6000, &st, &Default::default(), &[], &fixture)
+            .expect("encode");
         let dec = decode_snapshot(&enc, None).expect("decode (the carries fold nowhere)");
         assert_eq!(dec.state, st, "the carries survive the boot verbatim");
+        assert_eq!(dec.tail_votes, fixture, "the tail window rides the boot face");
     }
 
     /// The governance state rides the envelope and the decoded
@@ -1710,6 +1967,9 @@ mod tests {
         hit.drawn.insert(addr(1));
         hit.drawn.insert(addr(2));
         hit.vouched.insert(addr(2));
+        // G3-B: relief is not roster-bound (a culled leg may sit outside
+        // the drawn set) and rides its own presence-gated side map.
+        hit.relief.insert(addr(7));
         st.duty_log.insert(250, hit);
         let enc = encode_snapshot(250, &st, &Default::default(), &[]).expect("encode");
         let dec = decode_snapshot(&enc, Some(&state_root_v03_at(&st, 250))).expect("decode");
@@ -1738,7 +1998,7 @@ mod tests {
             r#"{{"balances":[["{a1}",1]],"locked":[],"unlocking":[],"pool":0,"burned":0,"nonces":[],"escrow":[],"escrow_claimed":0,"escrow_burned":0,"coinbase_miner_total":0,"coinbase_stake_total":0,"pubkeys":[],"sealed_ranges":[],"slashed":[],"slashed_double_seal":[],"fee_pool":0,"fee_burned_total":0,"gov_params":[1000,1000,0],"proposals":[],"locked_since":[],"scheduled":[],"slashed_vouch":[]}}"#,
             a1 = hex_encode(&addr(1))
         );
-        let payload = canonical_payload(&st, 50, &Default::default(), &[]).expect("payload");
+        let payload = canonical_payload(&st, 50, &Default::default(), &[], &[]).expect("payload");
         assert_eq!(
             std::str::from_utf8(&payload).expect("utf8"),
             pre_duty_payload,
@@ -1777,24 +2037,76 @@ mod tests {
         st.duty_log.insert(250, duty);
         let root = state_root_v03(&st);
         // duplicate height
-        let mut wire = state_to_wire(&st, 50, &Default::default(), &[]);
+        let mut wire = state_to_wire(&st, 50, &Default::default(), &[], &[]);
         let dup = wire.duty_log[0].clone();
         wire.duty_log.push(dup);
         let raw = assemble_envelope(250, root, &serde_json::to_vec(&wire).expect("wire"));
         let err = decode_snapshot(&raw, None).unwrap_err();
         assert!(err.contains("duplicate height"), "got: {err}");
         // height 0
-        let mut wire = state_to_wire(&st, 50, &Default::default(), &[]);
+        let mut wire = state_to_wire(&st, 50, &Default::default(), &[], &[]);
         wire.duty_log.push((0, vec![hex_encode(&addr(4))], vec![]));
         let raw = assemble_envelope(250, root, &serde_json::to_vec(&wire).expect("wire"));
         let err = decode_snapshot(&raw, None).unwrap_err();
         assert!(err.contains("height 0"), "got: {err}");
         // vouched but never drawn
-        let mut wire = state_to_wire(&st, 50, &Default::default(), &[]);
+        let mut wire = state_to_wire(&st, 50, &Default::default(), &[], &[]);
         wire.duty_log[0].2.push(hex_encode(&addr(9)));
         let raw = assemble_envelope(250, root, &serde_json::to_vec(&wire).expect("wire"));
         let err = decode_snapshot(&raw, None).unwrap_err();
         assert!(err.contains("vouched"), "got: {err}");
+    }
+
+    /// G3-B presence gate + fail-closed relief side map: a state whose duty
+    /// entries carry no relief encodes without the `duty_log_relief` key
+    /// (byte-identical to the pre-G3-B format); a non-empty relief set rides
+    /// the key and round-trips exactly (root re-verified); and a relief
+    /// height with no duty entry is refused at decode.
+    #[test]
+    fn duty_log_relief_is_presence_gated_and_fail_closed() {
+        let mut st = rich_state();
+        let mut blk = DutyBlock::default();
+        blk.drawn.insert(addr(1));
+        blk.vouched.insert(addr(1));
+        blk.served.insert(addr(2));
+        st.duty_log.insert(250, blk);
+        // Empty relief -> the side-map key is skipped entirely.
+        let payload = canonical_payload(&st, 250, &Default::default(), &[], &[]).expect("payload");
+        let text = String::from_utf8(payload).expect("utf8");
+        assert!(text.contains("\"duty_log\""), "duty entries are written");
+        assert!(
+            !text.contains("duty_log_relief"),
+            "empty relief must skip the presence-gated key: {text}"
+        );
+        let enc = encode_snapshot(250, &st, &Default::default(), &[]).expect("encode");
+        let dec = decode_snapshot(&enc, Some(&state_root_v03_at(&st, 250))).expect("decode");
+        assert_eq!(dec.state, st);
+        // Non-empty relief -> the key rides, the decoded state is equal
+        // (including the relief-only member) and the root re-verifies.
+        let mut with = st.clone();
+        with.duty_log.get_mut(&250).unwrap().relief.insert(addr(7));
+        let payload2 = canonical_payload(&with, 250, &Default::default(), &[], &[]).expect("payload2");
+        let text2 = String::from_utf8(payload2).expect("utf8");
+        assert!(text2.contains("duty_log_relief"), "non-empty relief rides the key");
+        let enc2 = encode_snapshot(250, &with, &Default::default(), &[]).expect("encode2");
+        let dec2 = decode_snapshot(&enc2, Some(&state_root_v03_at(&with, 250))).expect("decode2");
+        assert_eq!(dec2.state.duty_log[&250].relief.len(), 1);
+        assert!(dec2.state.duty_log[&250].relief.contains(&addr(7)));
+        assert_eq!(dec2.state, with);
+        assert_eq!(encode_snapshot(250, &with, &Default::default(), &[]).expect("encode2b"), enc2);
+        // Fail-closed: a relief height with no duty entry is refused.
+        let root = state_root_v03_at(&st, 250);
+        let mut wire = state_to_wire(&with, 250, &Default::default(), &[], &[]);
+        wire.duty_log_relief.push((999, vec![hex_encode(&addr(4))]));
+        let raw = assemble_envelope(250, root, &serde_json::to_vec(&wire).expect("wire"));
+        let err = decode_snapshot(&raw, None).unwrap_err();
+        assert!(err.contains("duty_log_relief"), "got: {err}");
+        // Fail-closed: a malformed strict-33B address is refused.
+        let mut wire = state_to_wire(&with, 250, &Default::default(), &[], &[]);
+        wire.duty_log_relief[0].1.push("zz".to_string());
+        let raw = assemble_envelope(250, root, &serde_json::to_vec(&wire).expect("wire"));
+        let err = decode_snapshot(&raw, None).unwrap_err();
+        assert!(err.contains("address") || err.contains("hex"), "got: {err}");
     }
 
     /// A PRE-GOVERNANCE payload (no governance fields) is refused: the wire is
@@ -1971,7 +2283,7 @@ mod tests {
         assert_eq!(short.pre_anchor_hashes, &pins[..2]);
 
         let mk = |rows: Vec<String>| {
-            let mut wire = state_to_wire(&st, height, &Default::default(), &[]);
+            let mut wire = state_to_wire(&st, height, &Default::default(), &[], &[]);
             wire.pre_anchor_hashes = rows;
             serde_json::to_vec(&wire).expect("payload")
         };
@@ -2031,7 +2343,7 @@ mod tests {
         let st = rich_state();
         let height = 250u64;
         let mk = |rows: Vec<(String, String, String, u64, u64)>| {
-            let mut wire = state_to_wire(&st, height, &Default::default(), &[]);
+            let mut wire = state_to_wire(&st, height, &Default::default(), &[], &[]);
             wire.claim_table = rows;
             serde_json::to_vec(&wire).expect("payload")
         };
@@ -2113,7 +2425,7 @@ mod tests {
         assert!(encode_snapshot(47, &st, &Default::default(), &[]).is_err());
         assert!(encode_snapshot(0, &st, &Default::default(), &[]).is_err());
         // hand-built envelope with a VALID checksum but height 47: decode refuses
-        let payload = canonical_payload(&st, 50, &Default::default(), &[]).expect("payload");
+        let payload = canonical_payload(&st, 50, &Default::default(), &[], &[]).expect("payload");
         let raw = assemble_envelope(47, state_root_v03(&st), &payload);
         let err = decode_snapshot(&raw, None).unwrap_err();
         assert!(err.contains("not a checkpoint"), "got: {err}");
@@ -2122,7 +2434,7 @@ mod tests {
     #[test]
     fn non_canonical_payload_is_rejected_even_with_valid_checksum() {
         let st = rich_state();
-        let payload = canonical_payload(&st, 50, &Default::default(), &[]).expect("payload");
+        let payload = canonical_payload(&st, 50, &Default::default(), &[], &[]).expect("payload");
         // inject an extra key: canonical re-encode equality must reject it
         let tampered = payload.clone();
         let cut = tampered.len() - 1; // before the final '}'
@@ -2155,7 +2467,12 @@ mod tests {
     fn envelope_with_wire(height: u64, mutate: impl FnOnce(&mut StateWire)) -> Vec<u8> {
         let st = rich_state();
         let root = state_root_v03_at(&st, height);
-        let mut wire = state_to_wire(&st, height, &Default::default(), &[]);
+        let tail = if tail_required(height) {
+            tail_fixture(height)
+        } else {
+            Vec::new()
+        };
+        let mut wire = state_to_wire(&st, height, &Default::default(), &[], &tail);
         mutate(&mut wire);
         let payload = serde_json::to_vec(&wire).expect("wire json");
         assemble_envelope(height, root, &payload)
@@ -2379,6 +2696,161 @@ mod tests {
         });
         let err = decode_snapshot(&raw, None).unwrap_err();
         assert!(err.contains("extras"), "got: {err}");
+    }
+
+    // ---- tail_votes carrier (post-pin boot's self-contained alive window) ----
+
+    /// The tail-votes window rides the envelope presence-gated: a pre-pin
+    /// checkpoint stays byte-identical without the key, a checkpoint inside
+    /// the hazard band (`height > pin - K`) carries the full contiguous
+    /// window and round-trips exactly.
+    #[test]
+    fn tail_votes_roundtrip_and_presence_gate() {
+        // pre-pin: absent key, exact legacy bytes, decodes unchanged
+        let st = rich_state();
+        let enc = encode_snapshot(5850, &st, &Default::default(), &[]).expect("encode pre-pin");
+        let text = String::from_utf8(enc[54..enc.len() - 32].to_vec()).expect("payload utf8");
+        assert!(!text.contains("\"tail_votes\""), "pre-pin payload must omit the key");
+        let dec = decode_snapshot(&enc, None).expect("decode pre-pin");
+        assert!(dec.tail_votes.is_empty());
+
+        // hazard band: full contiguous window required and round-tripped
+        let a1 = addr(1);
+        let a2 = addr(2);
+        let lo = 6000 - (tnet_core::v03::SEAL_VOTE_ALIVE_WINDOW - 1);
+        let mut tail: Vec<(u64, Vec<[u8; 33]>)> = (lo..=6000)
+            .map(|h| (h, Vec::new()))
+            .collect();
+        tail[0].1.push(a1);
+        tail[10].1.push(a1);
+        tail[10].1.push(a2);
+        tail[127].1.push(a2);
+        let enc = encode_snapshot_ext(6000, &st, &Default::default(), &[], &tail)
+            .expect("encode hazard band");
+        let text = String::from_utf8(enc[54..enc.len() - 32].to_vec()).expect("payload utf8");
+        assert!(text.contains("\"tail_votes\""), "hazard band carries the key");
+        let dec = decode_snapshot(&enc, None).expect("decode hazard band");
+        assert_eq!(dec.tail_votes, tail, "tail window round-trips verbatim");
+        // deterministic: a second encode is byte-identical
+        let enc2 = encode_snapshot_ext(6000, &st, &Default::default(), &[], &tail)
+            .expect("encode 2");
+        assert_eq!(enc, enc2);
+        // the first hazard-band checkpoint (5900) is required too
+        let t5900 = tail_fixture(5900);
+        assert!(encode_snapshot_ext(5900, &st, &Default::default(), &[], &t5900).is_ok());
+        assert!(decode_snapshot(
+            &encode_snapshot_ext(5900, &st, &Default::default(), &[], &t5900).unwrap(),
+            None
+        )
+        .is_ok());
+    }
+
+    /// An old / pre-extension snapshot inside the hazard band (no or partial
+    /// tail-votes carrier) is refused typed at encode and decode; the
+    /// pre-pin side (5850 and below) is untouched.
+    #[test]
+    fn post_pin_snapshot_without_tail_votes_is_refused() {
+        let st = rich_state();
+        // writer face refuses to emit a hazard-band envelope without the carrier
+        let err = encode_snapshot(6000, &st, &Default::default(), &[]).unwrap_err();
+        assert!(err.contains("tail_votes"), "encode refusal: {err}");
+        // reader face: a hand-built old-shape envelope (valid root, no key)
+        let mut wire = state_to_wire(&st, 6000, &Default::default(), &[], &[]);
+        wire.tail_votes.clear();
+        let raw = assemble_envelope(
+            6000,
+            state_root_v03_at(&st, 6000),
+            &serde_json::to_vec(&wire).expect("wire"),
+        );
+        let err = decode_snapshot(&raw, None).unwrap_err();
+        assert!(err.contains("tail_votes"), "old post-pin snapshot refused: {err}");
+        // the boundary below the hazard band stays readable without the key
+        let enc5850 = encode_snapshot(5850, &st, &Default::default(), &[]).unwrap();
+        assert!(decode_snapshot(&enc5850, None).is_ok());
+    }
+
+    /// The tail-votes decode face is fail-closed: shape, caps, ordering,
+    /// height binding, regime pin and coverage are all checked, and a
+    /// valid-root payload with a bad carrier never passes.
+    #[test]
+    fn tail_votes_decode_fails_closed_on_impossible_faces() {
+        // missing carrier at a hazard-band height
+        let raw = envelope_with_wire(6000, |w| w.tail_votes.clear());
+        let err = decode_snapshot(&raw, None).unwrap_err();
+        assert!(err.contains("tail_votes"), "missing: {err}");
+        // dropped last entry (short window)
+        let raw = envelope_with_wire(6000, |w| {
+            w.tail_votes.pop();
+        });
+        let err = decode_snapshot(&raw, None).unwrap_err();
+        assert!(err.contains("tail_votes"), "short window: {err}");
+        // shifted start (wrong lower bound)
+        let raw = envelope_with_wire(6000, |w| {
+            w.tail_votes[0].0 += 1;
+        });
+        let err = decode_snapshot(&raw, None).unwrap_err();
+        assert!(err.contains("tail_votes"), "wrong start: {err}");
+        // gap in the heap
+        let raw = envelope_with_wire(6000, |w| {
+            w.tail_votes.remove(50);
+        });
+        let err = decode_snapshot(&raw, None).unwrap_err();
+        assert!(err.contains("tail_votes"), "gap: {err}");
+        // unsorted heights
+        let raw = envelope_with_wire(6000, |w| {
+            w.tail_votes.swap(0, 1);
+        });
+        let err = decode_snapshot(&raw, None).unwrap_err();
+        assert!(err.contains("strictly ascending"), "unsorted heights: {err}");
+        // height above the envelope (same arity: relabel the last entry)
+        let raw = envelope_with_wire(6000, |w| {
+            let last = w.tail_votes.len() - 1;
+            w.tail_votes[last].0 = 6001;
+        });
+        let err = decode_snapshot(&raw, None).unwrap_err();
+        assert!(err.contains("above the envelope"), "future height: {err}");
+        // malformed hex address
+        let raw = envelope_with_wire(6000, |w| {
+            w.tail_votes[0].1 = vec!["00".to_string()];
+        });
+        let err = decode_snapshot(&raw, None).unwrap_err();
+        assert!(err.contains("hex length"), "short hex: {err}");
+        // addresses not strictly ascending (duplicate / out of order)
+        let raw = envelope_with_wire(6000, |w| {
+            w.tail_votes[0].1 = vec![hex_encode(&addr(2)), hex_encode(&addr(1))];
+        });
+        let err = decode_snapshot(&raw, None).unwrap_err();
+        assert!(err.contains("strictly ascending"), "addr order: {err}");
+        let raw = envelope_with_wire(6000, |w| {
+            w.tail_votes[0].1 = vec![hex_encode(&addr(1)), hex_encode(&addr(1))];
+        });
+        let err = decode_snapshot(&raw, None).unwrap_err();
+        assert!(err.contains("strictly ascending"), "addr duplicate: {err}");
+        // more addresses than one block's vote cap
+        let many: Vec<String> = (0..=tnet_core::v03::MAX_SEAL_VOTES_DRAW as u8)
+            .map(|i| {
+                let mut a = [0u8; 33];
+                a[0] = 0x02;
+                a[1] = i;
+                hex_encode(&a)
+            })
+            .collect();
+        let raw = envelope_with_wire(6000, |w| {
+            w.tail_votes[0].1 = many;
+        });
+        let err = decode_snapshot(&raw, None).unwrap_err();
+        assert!(err.contains("vote cap"), "address cap: {err}");
+        // carrier present below the pin horizon
+        let raw = envelope_with_wire(50, |w| {
+            w.tail_votes = vec![(1, vec![])];
+        });
+        let err = decode_snapshot(&raw, None).unwrap_err();
+        assert!(err.contains("pin horizon"), "below-horizon carrier: {err}");
+        // writer face refuses a malformed carrier too
+        let bad = vec![(5873, vec![addr(1), addr(1)])];
+        let err = encode_snapshot_ext(6000, &rich_state(), &Default::default(), &[], &bad)
+            .unwrap_err();
+        assert!(err.contains("strictly ascending"), "encode shape: {err}");
     }
 
     // ------------ transport chunking ------------
