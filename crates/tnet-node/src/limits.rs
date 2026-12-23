@@ -270,6 +270,36 @@ impl RateLimiter {
         self.events.len()
     }
 
+    /// Memory-hygiene sweep (S3 batch): drop every key whose NEWEST
+    /// admitted event is older than `max_idle_windows * window_secs` —
+    /// a key that has not been touched (admitted OR denied-and-tracked)
+    /// for that long can never influence a future admit (its whole window
+    /// slid out), so dropping it changes no verdict while bounding the
+    /// table under per-identity keying (`m:`/`t:` domains grow with
+    /// distinct miner pks, not just distinct IPs). Keys touched within
+    /// the idle bound keep their full window state; admit counts inside
+    /// the window are untouched by construction (only long-idle keys —
+    /// whose windows are already empty-in-effect — are removed).
+    ///
+    /// The wiring calls this periodically (300s cadence, idle > 2 windows
+    /// shipped); the policy lives at the wiring, the mechanism here.
+    pub fn sweep(&mut self, now_secs: u64, max_idle_windows: usize) {
+        let idle_bound = self
+            .window_secs
+            .saturating_mul(max_idle_windows as u64);
+        self.events.retain(|_key, q| match q.back() {
+            // newest event still inside the idle bound -> keep
+            Some(&newest) => match newest.checked_add(idle_bound) {
+                Some(limit) => limit > now_secs,
+                // timestamp near u64::MAX: never expires, keep (safe direction)
+                None => true,
+            },
+            // empty window: admit() removes such keys eagerly; keep-none is
+            // the safe reading if one is ever observed here
+            None => false,
+        });
+    }
+
     /// True = admitted (and recorded); false = denied (nothing recorded).
     pub fn admit(&mut self, now_secs: u64, key: &[u8]) -> bool {
         let q = self.events.entry(key.to_vec()).or_default();

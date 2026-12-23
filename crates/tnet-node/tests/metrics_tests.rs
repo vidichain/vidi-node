@@ -103,6 +103,13 @@ fn counters_saturate_at_u64_max_never_panic_or_wrap() {
     }
     m.verify_nominee_dropped(); // saturates like the rest
     m.verify_nominee_malformed(); // same saturation policy
+    m.fwd_out_drop(); // same saturation policy
+    // S2 verdict relay counters: every bucket of the matrix exercised.
+    m.hitrl_verdict_relayed(true);
+    m.hitrl_verdict_relayed(false);
+    m.hitrl_transport_error();
+    m.hitrl_timeout();
+    m.set_hitrl_pool_gauges(2, 4);
 
     assert_eq!(m.block_accept_total(), u64::MAX);
     for reason in BlockRejectReason::ALL {
@@ -134,6 +141,33 @@ fn counters_saturate_at_u64_max_never_panic_or_wrap() {
         u64::MAX,
         "the shape-failure counter must saturate"
     );
+    assert_eq!(
+        m.fwd_out_drops_total(),
+        u64::MAX,
+        "the follower outbound drop counter must saturate"
+    );
+    assert_eq!(
+        m.hitrl_accepted_total(),
+        u64::MAX,
+        "the relay accepted counter must saturate"
+    );
+    assert_eq!(
+        m.hitrl_rejected_total(),
+        u64::MAX,
+        "the relay rejected counter must saturate"
+    );
+    assert_eq!(
+        m.hitrl_transport_errors_total(),
+        u64::MAX,
+        "the relay transport counter must saturate"
+    );
+    assert_eq!(
+        m.hitrl_timeouts_total(),
+        u64::MAX,
+        "the relay timeout counter must saturate"
+    );
+    assert_eq!(m.hitrl_pool_in_use(), 2);
+    assert_eq!(m.hitrl_pool_size(), 4);
     for &c in m.verify_counts() {
         assert_eq!(c, u64::MAX);
     }
@@ -282,15 +316,57 @@ fn report_is_complete_and_keys_are_stable() {
         assert_eq!(r["gauges"][k], json!(0), "gauge {} missing", k);
     }
 
+    // Follower outbound forward face: always present at zero (zero =
+    // healthy baseline; a non-zero reading is an ordering-stall signature).
+    let fo = r["fwd_out"]
+        .as_object()
+        .expect("fwd_out segment must always be present");
+    assert_eq!(fo.len(), 1, "fwd_out carries exactly one key");
+    assert_eq!(fo.get("drops_total"), Some(&json!(0)));
+
+    // S2 verdict-relay face: always present at zero, five keys (four
+    // counters + the pool gauge pair).
+    let hr = r["hitrl"]
+        .as_object()
+        .expect("hitrl segment must always be present");
+    assert_eq!(hr.len(), 5, "hitrl carries exactly five keys");
+    assert_eq!(hr.get("accepted_total"), Some(&json!(0)));
+    assert_eq!(hr.get("rejected_total"), Some(&json!(0)));
+    assert_eq!(hr.get("transport_errors_total"), Some(&json!(0)));
+    assert_eq!(hr.get("timeouts_total"), Some(&json!(0)));
+    let pool = hr["pool"].as_object().expect("pool gauges present");
+    assert_eq!(pool.get("in_use"), Some(&json!(0)));
+    assert_eq!(pool.get("size"), Some(&json!(0)));
+
     // Verify delegation: the top-level segment is
-    // ALWAYS present, even at zero, with exactly six keys (the three
+    // ALWAYS present, even at zero, with exactly eight keys (the three
     // legacy counters plus the dynamic-registry trio: registry_size gauge,
-    // promotions_total, promote_timeouts_total) — zero is rendered, never
-    // omitted, so consumers can diff reports without key-set churn.
+    // promotions_total, promote_timeouts_total, the drawn-regime seat
+    // counter, and the seat-watchdog's forced-release counter) — zero is
+    // rendered, never omitted, so consumers can diff reports without
+    // key-set churn. The pin is an EXACT key-set equality, never a
+    // containment check: a key added or removed here is a contract change.
     let vd = r["verify_delegation"]
         .as_object()
         .expect("verify_delegation segment must always be present");
-    assert_eq!(vd.len(), 6, "verify_delegation carries exactly six keys");
+    let vd_keys: std::collections::BTreeSet<&str> = vd.keys().map(String::as_str).collect();
+    assert_eq!(
+        vd_keys,
+        [
+            "nominee_dropped_total",
+            "nominee_malformed_total",
+            "liveness_degraded_total",
+            "registry_size",
+            "promotions_total",
+            "promote_timeouts_total",
+            "drawn_seat_unresolved_total",
+            // seat leases force-released by the watchdog (hotfix 8)
+            "seat_forced_release_total",
+        ]
+        .into_iter()
+        .collect(),
+        "verify_delegation carries exactly these eight keys"
+    );
     assert_eq!(
         vd.get("nominee_dropped_total"),
         Some(&json!(0)),
@@ -421,6 +497,19 @@ fn mixed_sequence_ends_at_exact_numbers() {
             "dropped_total": 0,
             "buffered_total": 0
         },
+        "fwd_out": {
+            "drops_total": 0
+        },
+        "hitrl": {
+            "accepted_total": 0,
+            "rejected_total": 0,
+            "transport_errors_total": 0,
+            "timeouts_total": 0,
+            "pool": {
+                "in_use": 0,
+                "size": 0
+            }
+        },
         "verify_latency_ms": {
             "bounds_ms": [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024],
             "buckets": [1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0],
@@ -439,7 +528,9 @@ fn mixed_sequence_ends_at_exact_numbers() {
             "liveness_degraded_total": 0,
             "registry_size": 0,
             "promotions_total": 0,
-            "promote_timeouts_total": 0
+            "promote_timeouts_total": 0,
+            "drawn_seat_unresolved_total": 0,
+            "seat_forced_release_total": 0
         },
         "verify_receipt": {
             "received_total": 0,
@@ -456,20 +547,46 @@ fn mixed_sequence_ends_at_exact_numbers() {
 
 #[test]
 fn verify_delegation_segment_always_present_and_bump_is_isolated() {
-    // (1) Fresh node: the top-level segment is present with exactly six
+    // (1) Fresh node: the top-level segment is present with exactly eight
     // keys at zero — zero is rendered, never omitted (key-set stability for
-    // report diffing).
+    // report diffing). The key set grew to seven when
+    // drawn_seat_unresolved_total landed and to eight when the seat
+    // watchdog's forced-release counter landed (hotfix 8); the pin is an
+    // EXACT key-set equality, never a containment check.
     let fresh = NodeMetrics::new().snapshot();
     let vd = fresh["verify_delegation"]
         .as_object()
         .expect("verify_delegation segment must always be present");
-    assert_eq!(vd.len(), 6, "verify_delegation carries exactly six keys");
+    let vd_keys: std::collections::BTreeSet<&str> = vd.keys().map(String::as_str).collect();
+    assert_eq!(
+        vd_keys,
+        [
+            "nominee_dropped_total",
+            "nominee_malformed_total",
+            "liveness_degraded_total",
+            "registry_size",
+            "promotions_total",
+            "promote_timeouts_total",
+            "drawn_seat_unresolved_total",
+            // seat leases force-released by the watchdog (hotfix 8)
+            "seat_forced_release_total",
+        ]
+        .into_iter()
+        .collect(),
+        "verify_delegation carries exactly these eight keys"
+    );
     assert_eq!(vd.get("nominee_dropped_total"), Some(&json!(0)));
     assert_eq!(vd.get("nominee_malformed_total"), Some(&json!(0)));
     assert_eq!(vd.get("liveness_degraded_total"), Some(&json!(0)));
     assert_eq!(vd.get("registry_size"), Some(&json!(0)));
     assert_eq!(vd.get("promotions_total"), Some(&json!(0)));
     assert_eq!(vd.get("promote_timeouts_total"), Some(&json!(0)));
+    assert_eq!(vd.get("drawn_seat_unresolved_total"), Some(&json!(0)));
+    assert_eq!(
+        vd.get("seat_forced_release_total"),
+        Some(&json!(0)),
+        "fresh node: seat_forced_release_total present at zero"
+    );
 
     // (2) Each increment moves ONLY its own key: every pre-existing
     // segment is unchanged, the drop counter moves 0 -> 1 while the
@@ -557,6 +674,57 @@ fn verify_delegation_segment_always_present_and_bump_is_isolated() {
     assert_eq!(saturated["nominee_dropped_total"], json!(u64::MAX));
     assert_eq!(saturated["nominee_malformed_total"], json!(u64::MAX));
     assert_eq!(saturated["liveness_degraded_total"], json!(u64::MAX));
+}
+
+// ---------------------------------------------------------------------------
+// Follower outbound drop counter: presence, isolation, saturation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fwd_out_segment_always_present_and_bump_is_isolated() {
+    // (1) Fresh node: the segment is present with exactly one key at zero —
+    // zero is rendered, never omitted (key-set stability for report diffing).
+    let fresh = NodeMetrics::new().snapshot();
+    let fo = fresh["fwd_out"]
+        .as_object()
+        .expect("fwd_out segment must always be present");
+    assert_eq!(fo.len(), 1, "fwd_out carries exactly one key");
+    assert_eq!(fo.get("drops_total"), Some(&json!(0)));
+
+    // (2) The bump owns its key: drops_total moves 0 -> 1 while every
+    // pre-existing segment stays byte-identical.
+    let mut m = NodeMetrics::new();
+    let before = m.snapshot();
+    m.fwd_out_drop();
+    assert_eq!(m.fwd_out_drops_total(), 1);
+    let after = m.snapshot();
+    assert_eq!(after["blocks"], before["blocks"], "blocks untouched");
+    assert_eq!(after["txs"], before["txs"], "txs untouched");
+    assert_eq!(
+        after["verify_latency_ms"], before["verify_latency_ms"],
+        "histogram untouched"
+    );
+    assert_eq!(after["gauges"], before["gauges"], "gauges untouched");
+    assert_eq!(
+        after["vouch_rx"], before["vouch_rx"],
+        "vouch_rx untouched"
+    );
+    assert_eq!(
+        after["verify_delegation"], before["verify_delegation"],
+        "verify_delegation untouched"
+    );
+    assert_eq!(after["fwd_out"]["drops_total"], json!(1));
+
+    // (3) A saturated counter stays pinned (no wrap, no panic).
+    let mut s = NodeMetrics::new();
+    s.test_fill_all_counters();
+    s.fwd_out_drop();
+    assert_eq!(
+        s.fwd_out_drops_total(),
+        u64::MAX,
+        "saturated bump stays at u64::MAX"
+    );
+    assert_eq!(s.snapshot()["fwd_out"]["drops_total"], json!(u64::MAX));
 }
 
 // ---------------------------------------------------------------------------

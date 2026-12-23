@@ -628,8 +628,14 @@ pub fn stake_gate_roster_eligible_at_floor(
     }
     // One eligible definition (doc 94 §1): the age arm arms with the
     // draw regime here exactly as it arms the draw plan's own count.
+    // R1 (doc 137 §3.2, design v3 §5#0): the duty-sampling faces NEVER
+    // run the fourth arm — `duty_face = None` before and after the arm.
+    // A leg the gate-1 duty arm culls from the verifier draw stays in
+    // the attendance-roster pool, keeps being sampled, and its `d`
+    // evidence keeps accumulating (no cull → unsampled → window slides
+    // → readmit → recull oscillation).
     let age_gate = verify_draw_active_from(draw_activation, h);
-    eligible_count_at_lock_from(dispute_activation, st, min_lock, h, age_gate)
+    eligible_count_at_lock_from(dispute_activation, st, min_lock, h, age_gate, None)
 }
 /// The walk-derived form of [`stake_gate_roster_eligible_at_floor`] —
 /// TEST-ONLY (the G1 ruling: production consumers take the state-carried
@@ -726,6 +732,10 @@ pub fn stake_gate_roster_pool_at_floor(
     // One eligible definition (doc 94 §1): the pool is the count's set
     // through the ONE predicate closure — same floor value, same age
     // gate, same status leaves; the count and the table cannot drift.
+    // R1 (doc 137 §3.2, design v3 §5#0): the duty-sampling pool NEVER
+    // runs the fourth arm — `duty_face = None` before and after the
+    // arm; a gate-1-culled leg stays sampleable (its `d` evidence keeps
+    // accumulating through the roster draw).
     let age_gate = verify_draw_active_from(draw_activation, h);
     crate::state_v03::eligible_table_at_lock_maps(
         &st.locked,
@@ -736,6 +746,7 @@ pub fn stake_gate_roster_pool_at_floor(
         &st.suspended_until,
         &st.blacklist,
         &st.locked_since,
+        None,
     )
 }
 
@@ -1165,11 +1176,24 @@ pub fn min_lock_at_from(
         // pre-pin regime. The age arm tracks the shipped draw pin — the
         // same signal the production carry steps with (doc 94 §1: one
         // eligible definition; shipped-None keeps the walk legacy).
+        let age = verify_draw_active_at(hh.saturating_sub(1));
+        // The duty face rides the same arming the production carry steps
+        // with (design v3 §5#4, doc 137 §4-②: the ladder reference walk
+        // reads the parent window) — the walk and the carry cannot drift.
+        let duty_face = gate1_duty_face_at(
+            VERIFY_DISPUTE_HEIGHT,
+            st,
+            floor,
+            hh.saturating_sub(1),
+            age,
+            hh.saturating_sub(1),
+        );
         let eligible = eligible_count_at_lock(
             st,
             floor,
             hh.saturating_sub(1),
-            verify_draw_active_at(hh.saturating_sub(1)),
+            age,
+            duty_face.as_ref(),
         );
         // `eligible / MIN_LOCK_STEP` is floor division; the shift is
         // capped at MIN_LOCK_STEP_MAX (5) BEFORE the cast, so the shift is
@@ -1203,8 +1227,9 @@ pub fn eligible_count_at_lock(
     min_lock: u128,
     h: u64,
     age_gate: bool,
+    duty_face: Option<&crate::state_v03::DutyFace<'_>>,
 ) -> usize {
-    eligible_count_at_lock_from(VERIFY_DISPUTE_HEIGHT, st, min_lock, h, age_gate)
+    eligible_count_at_lock_from(VERIFY_DISPUTE_HEIGHT, st, min_lock, h, age_gate, duty_face)
 }
 /// The two-branch core of [`eligible_count_at_lock`], separately
 /// addressable so the `Some(a)` semantics are unit-testable without
@@ -1216,6 +1241,7 @@ pub fn eligible_count_at_lock_from(
     min_lock: u128,
     h: u64,
     age_gate: bool,
+    duty_face: Option<&crate::state_v03::DutyFace<'_>>,
 ) -> usize {
     // THE one eligible-set filter closure: the count, the draw-weight
     // table, the fallback verdict and the ladder carry all walk this
@@ -1224,7 +1250,9 @@ pub fn eligible_count_at_lock_from(
     // arms and de-arms with the draw pin everywhere) (the map-taking
     // core lives in [`crate::state_v03::eligible_count_at_lock_maps`;
     // the auditor's replay books consume the same closure over its own
-    // leaf maps]).
+    // leaf maps]). The fourth arm rides `duty_face` (design v3 §2.1):
+    // the verifier draw surfaces arm it through [`gate1_duty_face_at`],
+    // the duty-sampling faces pass `None` (R1, doc 137 §3.2).
     crate::state_v03::eligible_count_at_lock_maps(
         &st.locked,
         min_lock,
@@ -1234,6 +1262,7 @@ pub fn eligible_count_at_lock_from(
         &st.suspended_until,
         &st.blacklist,
         &st.locked_since,
+        duty_face,
     ) as usize
 }
 /// Eligible-set size for the floor block `h` itself runs: addresses locked
@@ -1261,7 +1290,11 @@ pub fn eligible_count_from(
 ) -> usize {
     let min_lock = min_lock_at_from(ladder_activation, st, h);
     let age_gate = verify_draw_active_from(draw_activation, h);
-    eligible_count_at_lock_from(dispute_activation, st, min_lock, h, age_gate)
+    // TEST-ONLY composite: the duty face arms with the same regime (the
+    // valve verdict shared, doc 137 §4-③); the reference composite judges
+    // at `h` itself, so the duty window reads `h` (§4-②).
+    let duty_face = gate1_duty_face_at(dispute_activation, st, min_lock, h, age_gate, h);
+    eligible_count_at_lock_from(dispute_activation, st, min_lock, h, age_gate, duty_face.as_ref())
 }
 /// Incremental carry of the admission floor for the sequential apply loop
 /// (doc 61 face 1 + §8.2#2, the G1 ruling). A block-by-block apply loop
@@ -1338,8 +1371,25 @@ impl MinLockCarry {
         // arms with the draw regime (doc 94 §1: ONE eligible definition —
         // the ladder, the fallback verdict and the draw plan share it).
         let age_gate = verify_draw_active_from(draw_activation, h);
-        let eligible =
-            eligible_count_at_lock(st, self.value, h.saturating_sub(1), age_gate);
+        // The duty face arms with the same draw regime (design v3 §5#4):
+        // the ladder bands step on the qualified set the draw plan sees,
+        // the valve verdict shared (doc 137 §4-③); the duty window reads
+        // the parent (doc 137 §4-② — ladder step: read h-1).
+        let duty_face = gate1_duty_face_at(
+            VERIFY_DISPUTE_HEIGHT,
+            st,
+            self.value,
+            h.saturating_sub(1),
+            age_gate,
+            h.saturating_sub(1),
+        );
+        let eligible = eligible_count_at_lock(
+            st,
+            self.value,
+            h.saturating_sub(1),
+            age_gate,
+            duty_face.as_ref(),
+        );
         let shift = (eligible / MIN_LOCK_STEP).min(MIN_LOCK_STEP_MAX as usize) as u32;
         let ladder = VERIFIER_MIN_LOCK_BASE << shift;
         self.value = ladder.max(self.value); // only-up ratchet (doc 61 §8.2#2)
@@ -1368,6 +1418,129 @@ impl MinLockCarry {
 /// branch is deterministic, replay-unambiguous either way).
 pub const VERIFIER_FALLBACK_MIN_ELIGIBLE: usize = 3;
 
+/// Cold-start seal-vote alive window (B-prune hotfix, owner-approved
+/// option C, 2026-12-23): a verifier leg is ALIVE for the draw iff some
+/// committed block with height in `[h - K, h)` carries one of its valid
+/// seal votes (`ok = true`, signer = `addr_bytes_of_pk(pk)`). Pinned to
+/// the node tail-body window exactly (`K == TAIL_WINDOW == 128`,
+/// asserted at the node side): the ledger compaction invariant keeps
+/// records above `tip - TAIL_WINDOW` full on EVERY node (pruned and
+/// archive alike), so the window scan and the boot replay's re-derivation
+/// of historical plans are both deterministic everywhere — a larger K
+/// would cross head-only records and split nodes by local retention.
+/// NO env knob: the rollback semantics is a binary rollback, per the
+/// hotfix dispatch (owner ruling 2026-12-23).
+///
+/// PERMANENT NEW-LEG LOCKOUT (known and accepted for tonight's
+/// emergency): an address with no seal vote inside the window is never
+/// drawn, so it can never cast a vote — a leg that goes offline for more
+/// than K blocks is culled with NO automatic path back tonight, and a
+/// brand-new validator can never join the draw at all. The revival /
+/// admission design is a tracked follow-up design item, not
+/// part of this hotfix.
+pub const SEAL_VOTE_ALIVE_WINDOW: u64 = 128;
+
+/// The cold-start alive predicate over the raw block window (ONE
+/// implementation, consumed by the node's tail-cache scan and the
+/// auditor's replay mirror alike). `blocks` are the candidate window
+/// faces; the function itself re-checks each block's height against
+/// `[h - K, h)` so a mis-sliced caller cannot silently widen the window.
+/// A vote counts only when `ok` (a carried rejection verdict is not
+/// service evidence); the signer identity is the pure
+/// [`addr_bytes_of_pk`] rule. Integer-only, height-pure, deterministic.
+pub fn seal_vote_alive_set<'a>(
+    blocks: impl IntoIterator<Item = &'a BlockV03>,
+    h: u64,
+) -> std::collections::BTreeSet<[u8; 33]> {
+    let lo = h.saturating_sub(SEAL_VOTE_ALIVE_WINDOW);
+    let mut alive = std::collections::BTreeSet::new();
+    for b in blocks {
+        let bh = b.header.height;
+        if bh < lo || bh >= h {
+            continue;
+        }
+        for v in &b.body.seal_votes {
+            if v.ok {
+                alive.insert(addr_bytes_of_pk(&v.pk));
+            }
+        }
+    }
+    alive
+}
+
+/// The gate-1 anti-collapse floor (design v3 §5#8, AMENDED by the
+/// B-prune hotfix, owner ruling 2026-12-23): the smallest pool the armed
+/// filters may leave behind. Lowered 3 -> 2 with the hotfix: a two-leg
+/// pool now DRAWS (n = min(committee_size_for(eligible), pool) = 2,
+/// q = quorum_for(2) = 2) instead of standing the arm down to the full
+/// pool — the prune valve may only ever TIGHTEN the candidate table,
+/// never widen it back. Below the floor the height takes the wholesale
+/// fallback exit (the same legacy arm the eligible<3 trigger shares) —
+/// never a full-pool draw.
+pub const GATE1_POOL_FLOOR_MIN: usize = 2;
+pub fn gate1_pool_floor_ok(filtered_count: usize) -> bool {
+    filtered_count >= GATE1_POOL_FLOOR_MIN
+}
+
+/// The gate-1 duty-face decision (design v3 §5#8, doc 137 §4-③): the ONE
+/// arming+valve verdict every verifier draw surface consults. `Some`
+/// when the draw regime arms the duty arm (caller-supplied `age_gate`,
+/// the same `verify_draw_active_from(draw_pin, h)` line every consumer
+/// already runs) AND the armed count clears [`gate1_pool_floor_ok`];
+/// `None` otherwise — the pre-pin world, or the anti-collapse valve
+/// standing the arm down for this height (one greppable alert, the
+/// three-arm closure answers). The fallback verdict consumes the SAME
+/// decision through the same count (§4-③: the valve and the fallback
+/// share one counting face — no second eligible definition anywhere).
+/// The `regime_h` / `read_h` split is doc 137 §4-②: the count judges at
+/// its own regime height while the duty window reads the consumer's
+/// read point (draw plan and ladder step: parent `h-1`; roster and
+/// fallback verdict: `h`; adjudication draw: the ride height `h+1`).
+pub fn gate1_duty_face_at(
+    dispute_activation: Option<u64>,
+    st: &crate::state_v03::StateV03,
+    min_lock: u128,
+    regime_h: u64,
+    age_gate: bool,
+    read_h: u64,
+) -> Option<crate::state_v03::DutyFace<'_>> {
+    if !age_gate {
+        return None;
+    }
+    let face =
+        crate::state_v03::DutyFace::new(&st.duty_log, read_h, STAKE_GATE_WINDOW_W);
+    let armed = eligible_count_at_lock_from(
+        dispute_activation,
+        st,
+        min_lock,
+        regime_h,
+        true,
+        Some(&face),
+    );
+    if gate1_pool_floor_ok(armed) {
+        return Some(face);
+    }
+    gate1_valve_alert(regime_h, armed);
+    None
+}
+
+/// The valve's alert, in the in-tree consensus-warning face (the
+/// [`verifier_fallback_alert_at_floor`] family shape: stderr `WARN: `
+/// prefix, greppable). Emitted only when the valve actually stands the
+/// duty arm down. The cfg(test) counter lets the unit suite pin the
+/// fire discipline without touching production builds.
+fn gate1_valve_alert(h: u64, armed: usize) {
+    #[cfg(test)]
+    GATE1_VALVE_ALERTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    eprintln!(
+        "WARN: gate1 duty arm stands down - armed eligible below the committee floor (h={h}, armed={armed})"
+    );
+}
+
+#[cfg(test)]
+static GATE1_VALVE_ALERTS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// The shared fallback predicate (doc 61 §8.2#1) at an EXPLICIT floor —
 /// the production form (the G1 ruling): TRUE iff the eligible set of
 /// snapshot `st`, judged at the SUPPLIED admission floor, counts fewer
@@ -1393,10 +1566,21 @@ pub fn verifier_fallback_active_at_floor(
     // (doc 94 §1, observer ruling: no second eligible definition exists
     // in the draw regime) — the age gate arms with the draw pin here
     // exactly as it arms the plan's count, so the verdict and the sizing
-    // face can never disagree on what "eligible" means.
+    // face can never disagree on what "eligible" means. The gate-1 duty
+    // face rides the same arming with the anti-collapse valve verdict
+    // shared (design v3 §5#8, doc 137 §4-③: the fallback verdict and the
+    // valve read ONE counting face); the duty window reads `h` (doc 137
+    // §4-② — fallback verdict read point).
     let age_gate = verify_draw_active_from(draw_activation, h);
-    eligible_count_at_lock_from(dispute_activation, st, min_lock, h, age_gate)
-        < VERIFIER_FALLBACK_MIN_ELIGIBLE
+    let duty_face = gate1_duty_face_at(dispute_activation, st, min_lock, h, age_gate, h);
+    eligible_count_at_lock_from(
+        dispute_activation,
+        st,
+        min_lock,
+        h,
+        age_gate,
+        duty_face.as_ref(),
+    ) < VERIFIER_FALLBACK_MIN_ELIGIBLE
 }
 
 /// The walk-derived form of [`verifier_fallback_active_at_floor`] —
@@ -1519,9 +1703,19 @@ pub fn verifier_fallback_alert_at_floor(
         return;
     }
     // The reported eligible is the SAME aged count the verdict judged
-    // (doc 94 §1: one eligible definition in the draw regime).
+    // (doc 94 §1: one eligible definition in the draw regime) — the
+    // valve-decided face, one counting face with the verdict (doc 137
+    // §4-③); the duty window reads `h` (§4-②).
     let age_gate = verify_draw_active_from(draw_activation, h);
-    let eligible = eligible_count_at_lock_from(dispute_activation, st, min_lock, h, age_gate);
+    let duty_face = gate1_duty_face_at(dispute_activation, st, min_lock, h, age_gate, h);
+    let eligible = eligible_count_at_lock_from(
+        dispute_activation,
+        st,
+        min_lock,
+        h,
+        age_gate,
+        duty_face.as_ref(),
+    );
     #[cfg(test)]
     FALLBACK_ALERT_EMISSIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     eprintln!(
@@ -11702,7 +11896,7 @@ mod min_lock_ladder_tests {
         st.suspended_until.insert(addr(0, 1), u64::MAX);
         st.blacklist.insert(addr(1, 1));
         assert_eq!(
-            eligible_count_at_lock_from(None, &st, 10_000_000_000, 5_000, false),
+            eligible_count_at_lock_from(None, &st, 10_000_000_000, 5_000, false, None),
             2,
             "the two 10G+ addresses count; the 9999999999-atom address does not"
         );
@@ -11711,15 +11905,15 @@ mod min_lock_ladder_tests {
         // exactly at h (value > h is the window) and the blacklist
         // excludes, so only the 20G address counts
         assert_eq!(
-            eligible_count_at_lock(&st, 10_000_000_000, u64::MAX, false),
+            eligible_count_at_lock(&st, 10_000_000_000, u64::MAX, false, None),
             1,
             "the armed dispute wrapper applies the status leaves at the tip"
         );
         // Threshold faces: >= is inclusive at the boundary, and a u128
         // threshold above the u64 value range excludes everyone.
-        assert_eq!(eligible_count_at_lock(&st, 9_999_999_999, 0, false), 3);
+        assert_eq!(eligible_count_at_lock(&st, 9_999_999_999, 0, false, None), 3);
         assert_eq!(
-            eligible_count_at_lock(&st, u64::MAX as u128 + 1, 0, false),
+            eligible_count_at_lock(&st, u64::MAX as u128 + 1, 0, false, None),
             0,
             "no u64 locked amount can pass a u64::MAX+1 threshold"
         );
@@ -11741,12 +11935,12 @@ mod min_lock_ladder_tests {
         st.suspended_until.insert(addr(1, 1), 4_999);
         st.blacklist.insert(addr(2, 1));
         assert_eq!(
-            eligible_count_at_lock_from(Some(PIN), &st, 10_000_000_000, 5_000, false),
+            eligible_count_at_lock_from(Some(PIN), &st, 10_000_000_000, 5_000, false, None),
             3,
             "addr0 served out exactly at h (5000 > 5000 is false); addr2 stays out"
         );
         assert_eq!(
-            eligible_count_at_lock_from(Some(PIN), &st, 10_000_000_000, 4_999, false),
+            eligible_count_at_lock_from(Some(PIN), &st, 10_000_000_000, 4_999, false, None),
             2,
             "one block earlier addr0 is still suspended (5000 > 4999)"
         );
@@ -12317,7 +12511,7 @@ mod verifier_fallback_tests {
         // roster (mixing inside one block, exactly what §8.2#1 refuses).
         let unwired_floor = min_lock_at_from(Some(PIN), &st, PIN);
         let unwired_count =
-            eligible_count_at_lock_from(None, &st, unwired_floor, PIN, false);
+            eligible_count_at_lock_from(None, &st, unwired_floor, PIN, false, None);
         assert_eq!(unwired_floor, 16_000_000_000);
         assert_eq!(unwired_count, 2);
         assert_ne!(
@@ -12499,7 +12693,7 @@ mod verifier_fallback_tests {
         st.locked.insert(b.addr, VERIFIER_MIN_LOCK);
         FALLBACK_ALERT_CONSULTS.store(0, SeqCst);
         FALLBACK_ALERT_EMISSIONS.store(0, SeqCst);
-        st.advance_block_v03_duty(600, miner(1), &[], 0, &[], &BlockDuty::none())
+        st.advance_block_v03_duty(600, miner(1), &[], 0, &[], &BlockDuty::none(), None)
             .expect("the block advances");
         assert_eq!(
             FALLBACK_ALERT_CONSULTS.load(SeqCst), 1,
@@ -12509,7 +12703,7 @@ mod verifier_fallback_tests {
             FALLBACK_ALERT_EMISSIONS.load(SeqCst), 0,
             "shipped None pin: the transition is byte-silent"
         );
-        st.advance_block_v03_duty(601, miner(1), &[], 0, &[], &BlockDuty::none())
+        st.advance_block_v03_duty(601, miner(1), &[], 0, &[], &BlockDuty::none(), None)
             .expect("the next block advances");
         assert_eq!(FALLBACK_ALERT_CONSULTS.load(SeqCst), 2);
         assert_eq!(FALLBACK_ALERT_EMISSIONS.load(SeqCst), 0);
@@ -13461,6 +13655,7 @@ mod verifier_mirror_capability_tests {
                 &suspended,
                 &blacklist,
                 &locked_since,
+                None,
             );
             assert_eq!(
                 table.len() as u64,
@@ -13473,6 +13668,7 @@ mod verifier_mirror_capability_tests {
                 &suspended,
                 &blacklist,
                 &locked_since,
+                None,
             ),
                 "count must be the table's length at height {at}"
             );
@@ -13497,6 +13693,7 @@ mod verifier_mirror_capability_tests {
                 &suspended,
                 &blacklist,
                 &locked_since,
+                None,
             ),
             2
         );

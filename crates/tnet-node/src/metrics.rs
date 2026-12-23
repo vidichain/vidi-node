@@ -183,9 +183,14 @@ pub enum BlockRejectReason {
     /// The chain advanced during verification; the commit-time continuity
     /// re-check lost the race.
     ChainAdvanced = 17,
+    /// The acceptance gate could not take a resource inside its budget —
+    /// the bounded chain-lock wait at the acceptance entry (hotfix 8).
+    /// Not a judgment about the block: the miner is answered busy and may
+    /// resubmit.
+    Busy = 18,
     /// Reserved for reasons this version does not type; the wiring counts
     /// them here rather than dropping them.
-    Other = 18,
+    Other = 19,
 }
 
 impl BlockRejectReason {
@@ -209,11 +214,12 @@ impl BlockRejectReason {
         BlockRejectReason::GpuVerifyReject,
         BlockRejectReason::GpuTransport,
         BlockRejectReason::ChainAdvanced,
+        BlockRejectReason::Busy,
         BlockRejectReason::Other,
     ];
 
     /// Number of distinct reasons.
-    pub const COUNT: usize = 19;
+    pub const COUNT: usize = 20;
 
     /// Stable array index backing the per-reason counter.
     pub fn index(self) -> usize {
@@ -241,6 +247,7 @@ impl BlockRejectReason {
             BlockRejectReason::GpuVerifyReject => "gpu_verify_reject",
             BlockRejectReason::GpuTransport => "gpu_transport",
             BlockRejectReason::ChainAdvanced => "chain_advanced",
+            BlockRejectReason::Busy => "busy",
             BlockRejectReason::Other => "other",
         }
     }
@@ -324,6 +331,30 @@ pub struct NodeMetrics {
     /// re-delivery counts too — idempotent, so the count tracks frames, not
     /// entries; `buffered` in the RPC answer tracks entries).
     vouch_rx_buffered_total: u64,
+    /// Follower outbound hit forwards abandoned as AGING DROP CANDIDATES:
+    /// the outbound gate stayed saturated past the wait cap (the ordering
+    /// stalled), so the frame was dropped loudly instead of departing
+    /// minutes late and burning the ordering's accept slot. Zero is the
+    /// healthy baseline.
+    fwd_out_drops_total: u64,
+    /// S2 verdict relay (follower, rpc mode): verdict lines relayed to the
+    /// miner with ok:true — an ordering ACCEPT reached the miner verbatim.
+    /// Zero on gossip-mode nodes (the counter only moves on the rpc path).
+    hitrl_accepted_total: u64,
+    /// S2 verdict relay: verdict lines relayed with ok:false (the
+    /// ordering's real refusal reached the miner instead of a fake ack).
+    hitrl_rejected_total: u64,
+    /// S2 verdict relay: pre-verdict transport failures (pool checkout
+    /// timeout, dial/handshake/write failure after the one redial).
+    hitrl_transport_errors_total: u64,
+    /// S2 verdict relay: the ordering never answered a verdict inside the
+    /// total wait budget (B3). A non-zero reading means walks outlast the
+    /// shipped 240s budget — sizing signal for the fleet.
+    hitrl_timeouts_total: u64,
+    /// S2 pool gauges (replace-on-transition): connections currently
+    /// checked out of the verdict-relay pool, and the pool depth cap.
+    hitrl_pool_in_use: u64,
+    hitrl_pool_size: u64,
     /// Delegated recomputes that arrived WITH a signed receipt
     /// (additive observation; an older endpoint omits the receipt and counts as
     /// missing, never as an error).
@@ -351,6 +382,26 @@ pub struct NodeMetrics {
     /// non-zero reading means the registry and the chain's drawn roster
     /// have drifted apart.
     drawn_seat_unresolved_total: u64,
+    /// Verify accept seats force-released by the lease watchdog (hotfix 8):
+    /// a holder that outlived the lease budget (the verify walk's own total
+    /// budget + 60s) is evicted so queued acceptances can proceed. The
+    /// forced release is benign for consensus (the seat is a concurrency
+    /// cap, not a gate; commit-time tip checks still judge late commits) —
+    /// a non-zero reading means a holder wedged past its own budget.
+    seat_forced_release_total: u64,
+    /// Chain-actor requests refused by the saturated slot gate (I-38):
+    /// fast-fail busy answers, counted at the gate. Non-zero readings mean
+    /// the single writer fell behind the request rate.
+    actor_queue_full_total: u64,
+    /// Chain-actor requests dropped at dequeue for an expired deadline
+    /// (never executed). Distinct from queue-full: the request was admitted
+    /// but the single writer could not reach it in time.
+    actor_deadline_dropped_total: u64,
+    /// Chain-actor busy ratio over the last 1s window, percent 0-100
+    /// (gauge — replaced on every window tick). The lock-saturation drill
+    /// reads this instead of a chain-lock occupancy face; a persistently
+    /// high reading is the template-cache (batch C) justification.
+    actor_busy_ratio_pct: u64,
     /// sha256(sig)[:16] of the most recent received receipt, for
     /// the status face. None until the first receipt.
     verify_receipt_last_digest: Option<String>,
@@ -386,6 +437,13 @@ impl NodeMetrics {
             vouch_rx_inactive_total: 0,
             vouch_rx_dropped_total: 0,
             vouch_rx_buffered_total: 0,
+            fwd_out_drops_total: 0,
+            hitrl_accepted_total: 0,
+            hitrl_rejected_total: 0,
+            hitrl_transport_errors_total: 0,
+            hitrl_timeouts_total: 0,
+            hitrl_pool_in_use: 0,
+            hitrl_pool_size: 0,
             verify_receipt_received_total: 0,
             verify_receipt_missing_total: 0,
             verify_liveness_degraded_total: 0,
@@ -393,6 +451,10 @@ impl NodeMetrics {
             verify_promotions_total: 0,
             verify_promote_timeouts_total: 0,
             drawn_seat_unresolved_total: 0,
+            seat_forced_release_total: 0,
+            actor_queue_full_total: 0,
+            actor_deadline_dropped_total: 0,
+            actor_busy_ratio_pct: 0,
             verify_receipt_last_digest: None,
             verify: VerifyHistogram::new(),
             peer_count: 0,
@@ -426,6 +488,33 @@ impl NodeMetrics {
         bump(&mut self.tx_rejects[i]);
     }
 
+    /// One chain-actor request refused by the saturated slot gate (fast-fail).
+    pub fn actor_queue_full(&mut self) {
+        bump(&mut self.actor_queue_full_total);
+    }
+
+    /// One chain-actor request dropped at dequeue for an expired deadline.
+    pub fn actor_deadline_dropped(&mut self) {
+        bump(&mut self.actor_deadline_dropped_total);
+    }
+
+    /// Replace the actor busy-ratio gauge (percent 0-100, 1s window).
+    pub fn set_actor_busy_ratio(&mut self, pct: u64) {
+        self.actor_busy_ratio_pct = pct.min(100);
+    }
+
+    pub fn actor_queue_full_total(&self) -> u64 {
+        self.actor_queue_full_total
+    }
+
+    pub fn actor_deadline_dropped_total(&self) -> u64 {
+        self.actor_deadline_dropped_total
+    }
+
+    pub fn actor_busy_ratio_pct(&self) -> u64 {
+        self.actor_busy_ratio_pct
+    }
+
     /// One block-verification latency observation, in whole milliseconds.
     /// The caller owns the timing; this module never reads a clock.
     pub fn observe_verify_ms(&mut self, ms: u64) {
@@ -437,6 +526,46 @@ impl NodeMetrics {
     /// counter here via `bump` — the policy is not bypassable at a call site.
     pub fn verify_nominee_dropped(&mut self) {
         bump(&mut self.verify_nominee_dropped_total);
+    }
+
+    /// One follower outbound hit forward abandoned as an aging drop
+    /// candidate (outbound gate saturated past the wait cap). Saturates
+    /// like every counter here via `bump` — the policy is not bypassable
+    /// at a call site.
+    pub fn fwd_out_drop(&mut self) {
+        bump(&mut self.fwd_out_drops_total);
+    }
+
+    /// S2 verdict relay: one ordering verdict relayed to the miner
+    /// verbatim. `accepted` = the verdict line carried ok:true (a real
+    /// chain accept reached the miner); false = the ordering's real
+    /// refusal. Saturates like every counter here via `bump`.
+    pub fn hitrl_verdict_relayed(&mut self, accepted: bool) {
+        if accepted {
+            bump(&mut self.hitrl_accepted_total);
+        } else {
+            bump(&mut self.hitrl_rejected_total);
+        }
+    }
+
+    /// S2 verdict relay: one pre-verdict transport failure (checkout
+    /// timeout / dial / handshake / write, after the one redial).
+    pub fn hitrl_transport_error(&mut self) {
+        bump(&mut self.hitrl_transport_errors_total);
+    }
+
+    /// S2 verdict relay: the ordering produced no verdict inside the
+    /// total wait budget.
+    pub fn hitrl_timeout(&mut self) {
+        bump(&mut self.hitrl_timeouts_total);
+    }
+
+    /// S2 pool gauges (replace-on-transition, same discipline as the
+    /// verify-registry gauge): connections currently checked out and the
+    /// pool depth cap.
+    pub fn set_hitrl_pool_gauges(&mut self, in_use: u64, size: u64) {
+        self.hitrl_pool_in_use = in_use;
+        self.hitrl_pool_size = size;
     }
 
     /// One hit-carried verify nominee refused by the shape check — a
@@ -529,6 +658,17 @@ impl NodeMetrics {
         self.drawn_seat_unresolved_total
     }
 
+    /// Mirror the process-wide seat-watchdog counter (hotfix 8). The
+    /// watchdog thread has no metrics handle — it bumps a global atomic and
+    /// the gauge refresh folds the reading in here.
+    pub fn set_seat_forced_release_total(&mut self, v: u64) {
+        self.seat_forced_release_total = v;
+    }
+
+    pub fn seat_forced_release_total(&self) -> u64 {
+        self.seat_forced_release_total
+    }
+
     // -- counters: reads ----------------------------------------------------
 
     pub fn block_accept_total(&self) -> u64 {
@@ -575,6 +715,38 @@ impl NodeMetrics {
     /// Zero is the healthy baseline.
     pub fn verify_nominee_malformed_total(&self) -> u64 {
         self.verify_nominee_malformed_total
+    }
+
+    /// Total follower outbound hit forwards abandoned as aging drop
+    /// candidates. Zero is the healthy baseline; a non-zero reading means
+    /// an ordering uplink stalled long enough for the outbound gate to
+    /// saturate.
+    pub fn fwd_out_drops_total(&self) -> u64 {
+        self.fwd_out_drops_total
+    }
+
+    pub fn hitrl_accepted_total(&self) -> u64 {
+        self.hitrl_accepted_total
+    }
+
+    pub fn hitrl_rejected_total(&self) -> u64 {
+        self.hitrl_rejected_total
+    }
+
+    pub fn hitrl_transport_errors_total(&self) -> u64 {
+        self.hitrl_transport_errors_total
+    }
+
+    pub fn hitrl_timeouts_total(&self) -> u64 {
+        self.hitrl_timeouts_total
+    }
+
+    pub fn hitrl_pool_in_use(&self) -> u64 {
+        self.hitrl_pool_in_use
+    }
+
+    pub fn hitrl_pool_size(&self) -> u64 {
+        self.hitrl_pool_size
     }
 
     // -- histogram reads ----------------------------------------------------
@@ -643,6 +815,8 @@ impl NodeMetrics {
     /// {
     ///   "blocks":  { "accept_total", "reject_total", "reject_by_reason": {...} },
     ///   "txs":     { "accept_total", "reject_total", "reject_by_reason": {...} },
+    ///   "vouch_rx": { "inactive_total", "dropped_total", "buffered_total" },
+    ///   "fwd_out": { "drops_total" },
     ///   "verify_latency_ms": { "bounds_ms", "buckets", "overflow", "total" },
     ///   "gauges":  { "peer_count", "live_connections", "mempool_size",
     ///                "mempool_watermark" },
@@ -694,6 +868,29 @@ impl NodeMetrics {
                 "dropped_total": self.vouch_rx_dropped_total,
                 "buffered_total": self.vouch_rx_buffered_total,
             },
+            // Follower outbound hit-forward backlog face. Always present,
+            // even at zero (zero = healthy baseline): drops_total counts
+            // forwards abandoned as aging drop candidates by the outbound
+            // gate (an ordering stall signature). Added with the
+            // relay-forward batch (snapshot segment fixed in-batch).
+            "fwd_out": {
+                "drops_total": self.fwd_out_drops_total,
+            },
+            // S2 verdict-relay face. Always present, even at zero (zero =
+            // healthy baseline): counters move only on the follower rpc
+            // relay path; accepted/rejected split the relayed verdicts,
+            // transport/timeouts count the pre-verdict failure rows of the
+            // fail-closed matrix. Gauges carry the pool's live shape.
+            "hitrl": {
+                "accepted_total": self.hitrl_accepted_total,
+                "rejected_total": self.hitrl_rejected_total,
+                "transport_errors_total": self.hitrl_transport_errors_total,
+                "timeouts_total": self.hitrl_timeouts_total,
+                "pool": {
+                    "in_use": self.hitrl_pool_in_use,
+                    "size": self.hitrl_pool_size,
+                },
+            },
             "verify_latency_ms": {
                 "bounds_ms": VERIFY_BOUNDS_MS,
                 "buckets": finite,
@@ -721,6 +918,9 @@ impl NodeMetrics {
                 // Drawn-regime seats with no pollable endpoint binding
                 // (additive, always present — zero is the healthy baseline).
                 "drawn_seat_unresolved_total": self.drawn_seat_unresolved_total,
+                // Seat leases force-released by the watchdog (hotfix 8,
+                // additive, always present — zero is the healthy baseline).
+                "seat_forced_release_total": self.seat_forced_release_total,
             },
             // Recompute-receipt coverage. Additive, always present
             // (zero/None rendered, never omitted). Pure observation.
@@ -728,6 +928,14 @@ impl NodeMetrics {
                 "received_total": self.verify_receipt_received_total,
                 "missing_total": self.verify_receipt_missing_total,
                 "last_digest": self.verify_receipt_last_digest,
+            },
+            // Chain-actor face (I-38): the single writer's backpressure and
+            // occupancy. Additive segment, always present — zero is the
+            // healthy baseline (no refusals, no drops, the writer idle).
+            "actor": {
+                "queue_full_total": self.actor_queue_full_total,
+                "deadline_dropped_total": self.actor_deadline_dropped_total,
+                "busy_ratio_pct": self.actor_busy_ratio_pct,
             },
         })
     }
@@ -749,6 +957,16 @@ impl NodeMetrics {
         self.verify_receipt_missing_total = u64::MAX;
         self.verify_liveness_degraded_total = u64::MAX;
         self.drawn_seat_unresolved_total = u64::MAX;
+        self.actor_queue_full_total = u64::MAX;
+        self.actor_deadline_dropped_total = u64::MAX;
+        self.actor_busy_ratio_pct = 100;
+        self.fwd_out_drops_total = u64::MAX;
+        self.hitrl_accepted_total = u64::MAX;
+        self.hitrl_rejected_total = u64::MAX;
+        self.hitrl_transport_errors_total = u64::MAX;
+        self.hitrl_timeouts_total = u64::MAX;
+        self.hitrl_pool_in_use = u64::MAX;
+        self.hitrl_pool_size = u64::MAX;
         self.verify_receipt_last_digest = Some("ff".repeat(32));
         self.verify = VerifyHistogram {
             counts: [u64::MAX; VERIFY_BUCKETS],

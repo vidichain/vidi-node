@@ -139,8 +139,26 @@ Environment variables (all optional; unset = defaults):
 | `TN_VERIFY_TOKEN` | shared verify-face token: every consult attaches it as the request's top-level `auth` field, and a face configured with the same token refuses anything else. At least 32 hex chars (16 bytes); an invalid or too-short value refuses to start. Unset = the open face, which only stays safe on loopback binds |
 | `TN_RPC_MAX_CONNS` | node RPC concurrent connection cap (default 64; gossip has its own limits) |
 | `TN_RPC_MAX_CONNS_PER_IP` | node RPC per-source-IP cap (default 16 — a NAT household with in-flight hit connections plus tip polls needs the headroom) |
+| `TN_RPC_CHAIN_LOCK_WAIT_MS` | how long an RPC verb waits for the chain lock before answering `{"err":"busy","retry_ms":250}` (default `1500`) — a contended verb fast-fails instead of queueing another thread |
+| `TN_RPC_WRITE_TIMEOUT_MS` | how long one reply write may block before the connection is abandoned and closed (default `10000`) — a dead or zero-window client can no longer weld the connection thread |
+| `TN_GOSSIP_VOUCH_RATE_PER_MIN` | gossip MSG_VOUCH wire cap per peer, per minute (default `1000`) — wire backpressure only; the excess is never scored against the follower's only ordering link |
+| `TN_SEED_WHITELIST` | extra fleet seed whitelist entries, comma-separated cert pins (16 hex) or IPs — whitelisted peers are never peer-scored (events logged, verdicts never Ban/Throttle); the three built-in seed pins are always whitelisted |
 | `TN_HIT_HEARTBEAT` | presence enables the hit-heartbeat thread (verify-recompute liveness line) |
 | `TN_REAL_LEDGER` | audit face: scan the live ledger for binding violations, report-only |
+
+Production deployment baseline (systemd hosts): raise the node service's
+file-descriptor ceiling to `LimitNOFILE=524288` — e.g. a drop-in file in
+the unit's systemd drop-in directory containing `[Service]` +
+`LimitNOFILE=524288`, then `systemctl daemon-reload` (a
+restart applies it). Under a poll storm the default 1024-class ceiling is
+exhausted by connection fds long before the caps bite. Fleet inspection
+check line: the service's live `LimitNOFILE` (read from
+`/proc/<pid>/limits`) must equal the drop-in value — a live-vs-persisted
+drift is a finding.
+
+The RPC answers one line per request; a verb that cannot take the chain
+lock inside `TN_RPC_CHAIN_LOCK_WAIT_MS` answers `{"err":"busy","retry_ms":250}`
+instead of queueing — clients poll again.
 
 Datadir layout (relative to `--data`):
 

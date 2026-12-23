@@ -32,9 +32,9 @@
 // SPDX-License-Identifier: Apache-2.0
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 // Chunked-snapshot staging hashes parts against the transfer
@@ -68,6 +68,12 @@ mod vouch_buffer;
 mod seal_pool;
 #[path = "../limits.rs"]
 mod limits;
+// The chain single-writer actor (I-38): one dedicated thread exclusively
+// owns the Chain; every chain touch is a bounded, deadline-carrying request.
+// Replaces the global Arc<Mutex<Chain>> futex pile-up point. See the module
+// header for the architecture contract.
+#[path = "../chain_actor.rs"]
+mod chain_actor;
 // Verify-leg registry (verify-committee pin): node-local dynamic
 // selection state behind the `{"register"}` RPC verb and the pinned
 // committee draw. NEVER consensus state — see the module header.
@@ -138,11 +144,82 @@ fn gossip_vouch_rate_admit(peer: SocketAddr) -> bool {
 /// there is a per-connection cap by construction).
 fn gossip_vouch_rate_admit_key(key: &[u8]) -> bool {
     let now = unix_now_s();
+    // B1 follow-up item 5 (2026-12-23): the cap is env-tunable and the
+    // default is relaxed 120 -> 1000/min. A follower chasing a catch-up
+    // window receives the ordering's relayed-vouch burst; the old hard
+    // 120/min cap turned that burst into per-frame negative scoring and a
+    // 1 h ban on the node's ONLY ordering link (self-lockout anti-pattern).
+    // The cap stays as wire backpressure; the scoring face is fixed at the
+    // scoring entry points.
+    let cap: usize = gossip_vouch_rate_cap_from_env(
+        std::env::var("TN_GOSSIP_VOUCH_RATE_PER_MIN").ok().as_deref(),
+    );
     GOSSIP_VOUCH_RATE
-        .get_or_init(|| Mutex::new(limits::RateLimiter::new(120, 60)))
+        .get_or_init(|| Mutex::new(limits::RateLimiter::new(cap, 60)))
         .lock()
         .expect("gossip vouch rate limiter")
         .admit(now, key)
+}
+
+/// Pure seam for the vouch rate cap (unit-pinned; the env wrapper composes
+/// it). Default 1000/min; garbage or non-positive falls back to the
+/// default (fail-safe: the cap never disappears).
+fn gossip_vouch_rate_cap_from_env(v: Option<&str>) -> usize {
+    match v {
+        Some(v) => match v.trim().parse::<usize>() {
+            Ok(n) if n > 0 => n,
+            _ => 1000,
+        },
+        None => 1000,
+    }
+}
+
+// ---- fleet seed whitelist (B1 follow-up item 6, owner 2026-12-22 23:49
+// ruling: the three seeds mutually whitelist each other) ----------------
+
+/// Built-in fleet seed cert pins (sha256 over the full cert DER, first 16
+/// hex) — the three operator-run seeds. A peer whose identity matches a
+/// whitelist entry (cert pin or IP) is NEVER peer-scored: the score event
+/// is logged and dropped, so its verdict can never be Ban or Throttle.
+/// The transport rate caps still apply as wire backpressure — they gate
+/// the wire, not trust. Unknown external peers score exactly as before
+/// (the whitelist cannot be widened by accident: matching is exact-string
+/// against well-formed identities).
+const SEED_WHITELIST_PINS: [&str; 3] = [
+    "7160bc1e0de91079", // seed0
+    "1e7104982aa9584a", // seed1
+    "d071ca02389d3e92", // seed2
+];
+
+/// Pure seam: the whitelist set from the built-in pins plus the ops env
+/// (`TN_SEED_WHITELIST`, comma-separated cert pins or IPs). Entries are
+/// trimmed and kept verbatim (exact-string match at the scoring gates);
+/// empty/garbage entries cannot match a well-formed identity, so a typo
+/// fails safe (the peer keeps scoring normally).
+fn seed_whitelist_from_env_value(v: Option<&str>) -> std::collections::HashSet<String> {
+    let mut set: std::collections::HashSet<String> = SEED_WHITELIST_PINS
+        .iter()
+        .map(|p| (*p).to_string())
+        .collect();
+    if let Some(v) = v {
+        for entry in v.split(',') {
+            let e = entry.trim();
+            if !e.is_empty() {
+                set.insert(e.to_string());
+            }
+        }
+    }
+    set
+}
+
+fn seed_whitelist() -> std::collections::HashSet<String> {
+    seed_whitelist_from_env_value(std::env::var("TN_SEED_WHITELIST").ok().as_deref())
+}
+
+/// True when the identity string (a cert pin or an IP string) is in the
+/// fleet seed whitelist.
+fn seed_whitelisted(identity: &str) -> bool {
+    seed_whitelist().contains(identity)
 }
 
 // ---- expensive-verb gates (2026-12-12 audit): hit and template are
@@ -156,42 +233,129 @@ fn gossip_vouch_rate_admit_key(key: &[u8]) -> bool {
 /// never set it) the harness drills mine whole chains through these verbs,
 /// so the caps open up — the gate exists for the production threat model,
 /// not to throttle a test world.
-fn audit_gate_cap(default: u32) -> usize {
-    if std::env::var("TN_TEST_SKIP_GPU").is_ok() {
+///
+/// Pure face split (S2/S3 batch): the decision table is testable without
+/// touching process env, which parallel unit tests share. An EXPLICIT
+/// per-face env cap (>0, parseable) wins over the test-world widening so
+/// drills can pin a small cap under TN_TEST_SKIP_GPU; unset/zero/unparseable
+/// falls back to the audit gate exactly as before (the existing test world
+/// never regresses: it sets no S3 env, so it still reads 1,000,000).
+fn audit_gate_cap_with(skip_gpu: bool, default: u32) -> usize {
+    if skip_gpu {
         1_000_000
     } else {
         default as usize
     }
 }
 
-/// RPC/gossip HIT rate limiter, per peer IP (60/min): every plausible
-/// candidate dials the verify endpoints for a real ~57s GPU recompute —
-/// without the gate, one connection turns the node into a free amplifier
-/// against its own verify pool. SUBMIT_RATE deliberately covers only
-/// `submit` (hits were "bounded by mining economics" — that bound assumes
-/// an honest submitter, which the threat model does not).
+fn audit_gate_cap(default: u32) -> usize {
+    audit_gate_cap_with(std::env::var(TEST_SKIP_GPU_ENV).is_ok(), default)
+}
+
+/// Cap resolution shared by the S3 re-keyed limiter faces: an explicit
+/// `env` value (>0) is operator intent and wins; anything else resolves
+/// through the audit gate (test world widens, production keeps the
+/// shipped default). Unparseable/zero env values never zero a gate.
+fn cap_from_env_with(env: Option<String>, skip_gpu: bool, default: u32) -> usize {
+    match env.and_then(|v| v.parse::<usize>().ok()) {
+        Some(v) if v > 0 => v,
+        _ => audit_gate_cap_with(skip_gpu, default),
+    }
+}
+
+/// RPC/gossip HIT rate limiter, per miner identity (S3 re-key; 60/min):
+/// the key is `m:` ++ the hit header's 33-byte miner pk when the face
+/// decodes, else the peer IP string (unattributed fallback) — every
+/// plausible candidate dials the verify endpoints for a real ~57s GPU
+/// recompute — without the gate, one connection turns the node into a
+/// free amplifier against its own verify pool. Per-miner keying means
+/// miners sharing one entry IP (the follower face) no longer share one
+/// window. SUBMIT_RATE deliberately covers only `submit` (hits were
+/// "bounded by mining economics" — that bound assumes an honest
+/// submitter, which the threat model does not).
 static RPC_HIT_RATE: std::sync::OnceLock<Mutex<limits::RateLimiter>> = std::sync::OnceLock::new();
+
+fn rpc_hit_rate_cap() -> usize {
+    cap_from_env(std::env::var("TN_HIT_RATE_PER_MINER").ok(), 60)
+}
+
+/// The env-first cap face most call sites use: reads the test-gate env at
+/// call time (boot-fixed, like every other env face).
+fn cap_from_env(env: Option<String>, default: u32) -> usize {
+    cap_from_env_with(env, std::env::var(TEST_SKIP_GPU_ENV).is_ok(), default)
+}
 
 fn rpc_hit_rate_admit_key(key: &[u8]) -> bool {
     let now = unix_now_s();
     RPC_HIT_RATE
-        .get_or_init(|| Mutex::new(limits::RateLimiter::new(audit_gate_cap(60), 60)))
+        .get_or_init(|| Mutex::new(limits::RateLimiter::new(rpc_hit_rate_cap(), 60)))
         .lock()
         .expect("rpc hit rate limiter")
         .admit(now, key)
 }
 
-/// RPC TEMPLATE rate limiter, per peer IP (60/min): each template call
-/// holds the chain lock through ~50 state transitions (seal probes + tail
-/// scan, each re-verifying signatures) — a streaming client starves
-/// acceptance (the left-unjudged freeze class).
+/// Per-IP aggregate BACKSTOP for the rpc hit face (S3 companion gate,
+/// candidate 240/min — 4x the single-miner cap): the per-miner primary
+/// gate stops any one identity, the backstop stops a fleet of rotating
+/// identities behind ONE entry IP from herding the verify pool. The
+/// refuse face names the backstop class so ops can tell the two gates
+/// apart in a miner-visible way.
+static RPC_HIT_IP_BACKSTOP: std::sync::OnceLock<Mutex<limits::RateLimiter>> =
+    std::sync::OnceLock::new();
+
+fn rpc_hit_ip_backstop_cap() -> usize {
+    cap_from_env(std::env::var("TN_HIT_RATE_PER_IP_BACKSTOP").ok(), 240)
+}
+
+fn rpc_hit_ip_backstop_admit_key(key: &[u8]) -> bool {
+    let now = unix_now_s();
+    RPC_HIT_IP_BACKSTOP
+        .get_or_init(|| Mutex::new(limits::RateLimiter::new(rpc_hit_ip_backstop_cap(), 60)))
+        .lock()
+        .expect("rpc hit ip backstop limiter")
+        .admit(now, key)
+}
+
+/// Which of the two rpc hit gates refused (the refuse face names it).
+enum HitRateRefusal {
+    /// The per-miner primary gate (`m:` key, 60/min).
+    Miner,
+    /// The per-IP aggregate backstop (240/min candidate).
+    IpBackstop,
+}
+
+/// The two rpc hit gates in order (primary first): both admitted = both
+/// recorded (double-gate accounting, same shape as the template pair).
+/// Returns the refusing gate, or Ok(()) when the hit may proceed.
+fn rpc_hit_rate_gates_admit(miner_key: &[u8], ip_key: &[u8]) -> Result<(), HitRateRefusal> {
+    if !rpc_hit_rate_admit_key(miner_key) {
+        return Err(HitRateRefusal::Miner);
+    }
+    if !rpc_hit_ip_backstop_admit_key(ip_key) {
+        return Err(HitRateRefusal::IpBackstop);
+    }
+    Ok(())
+}
+
+/// RPC TEMPLATE rate limiter (S3 re-key; 60/min): the key is
+/// `t:` ++ the request's 33-byte miner pk when well-formed, else the peer
+/// IP string — each template call holds the chain lock through ~50 state
+/// transitions (seal probes + tail scan, each re-verifying signatures) — a
+/// streaming client starves acceptance (the left-unjudged freeze class).
+/// The ORIGINAL per-IP gate stays on the same limiter under the IP key
+/// (double gate, whichever rejects first): one static carries both key
+/// domains, so the shipped per-IP window table is unchanged.
 static RPC_TEMPLATE_RATE: std::sync::OnceLock<Mutex<limits::RateLimiter>> =
     std::sync::OnceLock::new();
+
+fn rpc_template_rate_cap() -> usize {
+    cap_from_env(std::env::var("TN_TEMPLATE_RATE_PER_MINER").ok(), 60)
+}
 
 fn rpc_template_rate_admit_key(key: &[u8]) -> bool {
     let now = unix_now_s();
     RPC_TEMPLATE_RATE
-        .get_or_init(|| Mutex::new(limits::RateLimiter::new(audit_gate_cap(60), 60)))
+        .get_or_init(|| Mutex::new(limits::RateLimiter::new(rpc_template_rate_cap(), 60)))
         .lock()
         .expect("rpc template rate limiter")
         .admit(now, key)
@@ -212,18 +376,848 @@ fn gossip_get_rate_admit(peer: SocketAddr) -> bool {
         .admit(now, peer.ip().to_string().as_bytes())
 }
 
-/// Gossip MSG_HIT rate limiter, per peer IP (60/min — same economics as the
-/// rpc hit face; a relayed hit costs the same verify delegation).
+/// Gossip MSG_HIT rate limiter (S3 re-key, 60/min — same economics as the
+/// rpc hit face; a relayed hit costs the same verify delegation). The key
+/// is `m:` ++ the relayed hit header's 33-byte miner pk when the frame
+/// decodes, else the peer IP string. CAP AND NAK TEXT UNCHANGED — only the
+/// key domain moves (old-follower compat + the S2 rollback mode keep this
+/// face alive; the shipped per-IP aggregate behavior of the rollback mode
+/// is out of S3's scope by design).
 static GOSSIP_HIT_RATE: std::sync::OnceLock<Mutex<limits::RateLimiter>> =
     std::sync::OnceLock::new();
 
-fn gossip_hit_rate_admit(peer: SocketAddr) -> bool {
+fn gossip_hit_rate_cap() -> usize {
+    cap_from_env(std::env::var("TN_GOSSIP_HIT_RATE_PER_MINER").ok(), 60)
+}
+
+/// The gossip MSG_HIT rate-refusal NAK payload, byte-pinned (S3 keeps the
+/// TEXT while re-keying the gate; both refusal sites — the decoded arm and
+/// the decode-fail arm — share this one constant so the wire face can
+/// never drift between them).
+const GOSSIP_HIT_RATE_NAK: &[u8] = b"hit rate limited: over 60 MSG_HIT/min per peer ip";
+
+/// Gossip MSG_GET rate-refusal NAK payload (unchanged face).
+const GOSSIP_GET_RATE_NAK: &[u8] = b"get rate limited: over 120 MSG_GET/min per peer ip";
+
+fn gossip_hit_rate_admit_key(key: &[u8]) -> bool {
     let now = unix_now_s();
     GOSSIP_HIT_RATE
-        .get_or_init(|| Mutex::new(limits::RateLimiter::new(audit_gate_cap(60), 60)))
+        .get_or_init(|| Mutex::new(limits::RateLimiter::new(gossip_hit_rate_cap(), 60)))
         .lock()
         .expect("gossip hit rate limiter")
-        .admit(now, peer.ip().to_string().as_bytes())
+        .admit(now, key)
+}
+
+// ---------------- S3 admission keys: miner identity over peer IP ----------------
+//
+// The rate limiters above are keyed by byte strings; these builders choose
+// the key. Decode-first discipline (S3): the caller decodes the hit face
+// BEFORE admitting, so the key can be the miner's 33-byte pk from the
+// decoded header. A face that fails to decode falls back to the peer IP
+// string (never zero-cost to flood — the refusal now costs one bounded
+// parse, which is the safe direction). `m:` / `t:` prefixes are zero-cost
+// hygiene: IP strings are ASCII and 33-byte pks start with 0x01, so the
+// domains can never collide, and the prefix makes that true by
+// construction instead of by coincidence.
+
+/// Peer-IP fallback key shared by every S3 gate: the IP string when the
+/// peer is mappable, else the shipped `rpc-unattributed` marker.
+fn peer_ip_fallback_key(peer_ip: Option<IpAddr>) -> Vec<u8> {
+    peer_ip
+        .map(|p| p.to_string().into_bytes())
+        .unwrap_or_else(|| b"rpc-unattributed".to_vec())
+}
+
+/// The `m:`-domain key of a decoded hit: `m:` ++ the header's 33-byte
+/// miner pk. Shared by the rpc and gossip admission faces (the gossip
+/// decode-fail arm falls back to the peer IP bytes directly).
+fn hit_admit_key_of_block(b: &BlockV03) -> Vec<u8> {
+    let mut key = b"m:".to_vec();
+    key.extend_from_slice(&b.header.miner);
+    key
+}
+
+/// RPC hit admission key: decoded block -> `m:` ++ header miner (33B);
+/// decode failure -> peer IP fallback (row 8/9 of the fail-closed matrix).
+fn rpc_hit_admit_key(face_decode: &Result<BlockV03, String>, peer_ip: Option<IpAddr>) -> Vec<u8> {
+    match face_decode {
+        Ok(b) => hit_admit_key_of_block(b),
+        Err(_) => peer_ip_fallback_key(peer_ip),
+    }
+}
+
+/// RPC template admission key: a well-formed 33-byte 0x01-prefixed
+/// `req["template"]["miner"]` -> `t:` ++ the bytes; missing/bad shape ->
+/// peer IP fallback. Key selection only — the FULL shape validation and
+/// the placeholder-miner default still live in the template branch.
+fn rpc_template_admit_key(req_miner: Option<&str>, peer_ip: Option<IpAddr>) -> Vec<u8> {
+    let well_formed = req_miner
+        .and_then(|s| tnet_core::tx::hex_to_bytes(s).ok())
+        .and_then(|b| <[u8; 33]>::try_from(b).ok())
+        .filter(|m| m[0] == 0x01);
+    match well_formed {
+        Some(m) => {
+            let mut key = b"t:".to_vec();
+            key.extend_from_slice(&m);
+            key
+        }
+        None => peer_ip_fallback_key(peer_ip),
+    }
+}
+
+// ---------------- follower->ordering hit relay-forward (2026-12-22) ----------------
+//
+// Root cause fixed here: the ordering read thread used to run the FULL
+// acceptance (accept_and_measure, GPU measure queue included) INLINE inside
+// ordering_conn_loop, so every relayed hit stalled that connection's read
+// loop for minutes and every later frame queued behind it (seed0 Recv-Q
+// stall; the want snapshot and the accept settlement sat minutes apart).
+// The read thread now only decodes and ENQUEUES (point C); one
+// per-connection worker accepts FIFO (the exact pre-change
+// intra-connection order) off a bounded in-flight queue — a full queue
+// blocks the read thread's send, which is the backpressure: frames wait
+// in the kernel buffer, never dropped.
+//
+// Four instrumentation points, all printed through hitfwd_line with
+// wall-clock unix-ms stamps (the incident's signature is exactly the
+// C->D gap, so the two moments must stay distinguishable):
+//   A — follower, hit received at the rpc face (decode complete)
+//   B — follower, MSG_HIT written to the uplink (or loudly not)
+//   C — ordering, relayed hit decoded + enqueued on the read thread
+//   D — ordering, accept verdict settled (accept_and_measure returned)
+//
+// The stamps travel the queue as plain internal struct fields; the wire
+// face (frame shapes, message types, payloads) is untouched.
+
+/// Ordering side: per-connection relay-hit queue depth. When the worker
+/// falls behind, the queue fills and the read thread blocks on send —
+/// the pause reading is the design backpressure, and the frames wait in
+/// the kernel receive buffer (zero loss). Env-tunable with the shipped
+/// default as the fallback, same shape as every other gossip cap.
+///
+/// Residence bound on ONE connection (deviation-record face): the queue
+/// caps QUEUED jobs at this depth, but a connection can hold more — one
+/// job already picked and under acceptance (FIFO head), the queued set,
+/// and one further frame parked on the read thread in a blocking send
+/// once the queue is full. At the shipped default that bound is
+/// 1 + 4 + 1 = 6. The FIFO ordering is hit-to-hit only: non-hit frames
+/// (TIP/GET/BLKS/NAK) are never enqueued behind in-flight hits — the
+/// read loop keeps serving them between enqueues.
+const HIT_INFLIGHT_QUEUE_DEFAULT: usize = 4;
+
+/// Follower side: outbound forward slots — the cap on concurrent
+/// in-flight `send_frame` attempts through the shared uplink writer.
+/// The implicit outbound queue is the set of rpc threads holding slots;
+/// this bounds it.
+const FWD_OUT_DEPTH_DEFAULT: usize = 16;
+
+/// Follower side: how long a forward may wait for a slot before it
+/// becomes an AGING DROP CANDIDATE. An ordering stalled longer than this
+/// would reject the frame as stale anyway; departing late only burns the
+/// ordering's accept slot. The wait doubles as the miner-visible upper
+/// bound the heartbeat face covers.
+///
+/// Decoupled from TIP_CADENCE_S (rework R2b): with the follower read
+/// loop on a short poll, the uplink writer mutex is released between
+/// polls, so a healthy forward's lock wait is bounded by one poll period
+/// (~200ms). 3s is ~15x that bound — a healthy frame never ages (the
+/// new drill runs green with zero false aging) — while a gate saturated
+/// for 3s means the frame is already outside the 5s end-to-end budget,
+/// so dropping is strictly better than departing stale. The env value is
+/// clamped to [500, 60_000] ms: the floor keeps a mistyped `0`/`1` from
+/// turning the gate into an instant dropper, the ceiling matches the
+/// ordering face's GOSSIP_IDLE_TIMEOUT so a unit/suffix mistake can
+/// never park miner rpc threads for hours.
+const FWD_OUT_WAIT_MS_DEFAULT: usize = 3_000;
+const FWD_OUT_WAIT_MS_MIN: usize = 500;
+const FWD_OUT_WAIT_MS_MAX: usize = 60_000;
+
+fn hit_inflight_queue_depth() -> usize {
+    hit_inflight_queue_depth_from(std::env::var("TN_HIT_INFLIGHT").ok())
+}
+
+/// Pure parse face for the queue depth (no process-env access — tests pin
+/// the unset and payload faces without touching the global environment,
+/// which parallel tests share).
+fn hit_inflight_queue_depth_from(env: Option<String>) -> usize {
+    limits::parse_cap_from_env(env, HIT_INFLIGHT_QUEUE_DEFAULT).max(1)
+}
+
+fn fwd_out_depth_cap() -> usize {
+    limits::parse_cap_from_env(
+        std::env::var("TN_FWD_OUT_DEPTH").ok(),
+        FWD_OUT_DEPTH_DEFAULT,
+    )
+    .max(1)
+}
+
+fn fwd_out_wait() -> Duration {
+    fwd_out_wait_from(std::env::var("TN_FWD_OUT_WAIT_MS").ok())
+}
+
+/// Pure parse+clamp face for the aging-drop wait (same no-env-access
+/// contract as `hit_inflight_queue_depth_from`).
+fn fwd_out_wait_from(env: Option<String>) -> Duration {
+    Duration::from_millis(
+        limits::parse_cap_from_env(env, FWD_OUT_WAIT_MS_DEFAULT)
+            .clamp(FWD_OUT_WAIT_MS_MIN, FWD_OUT_WAIT_MS_MAX) as u64,
+    )
+}
+
+/// Wall clock in whole milliseconds for the relay-forward instrumentation
+/// stamps (cross-host log correlation; both ends run NTP-synced clocks,
+/// and the single-host drill reads the same shape without any skew).
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Single formatter for the four relay-forward instrumentation points.
+/// One place so the greppable shape (`hitfwd <point> <verb> h=<height>
+/// ts=<unix-ms> <body>`) can never drift between call sites; every
+/// comparison tool pins this prefix.
+fn hitfwd_line(point: char, verb: &str, height: u64, ts_ms: u64, body: &str) -> String {
+    if body.is_empty() {
+        format!("hitfwd {point} {verb} h={height} ts={ts_ms}")
+    } else {
+        format!("hitfwd {point} {verb} h={height} ts={ts_ms} {body}")
+    }
+}
+
+// ---------------- S2: follower hit verdict relay over the ordering RPC ----------------
+//
+// The follower's hit exit changes face: instead of writing MSG_HIT to the
+// gossip uplink and answering the miner a LOCAL "forwarded" ok (the
+// rollback-mode face), the follower submits the SAME hit request object
+// over the ordering's RPC line protocol and relays the ordering's REAL
+// `hitr` verdict verbatim. Miner-visible contract: ok:true now MEANS
+// accepted on chain; every failure answers ok:false with the ordering's
+// own words. `TN_HIT_RELAY` defaults to `gossip` — the S1 path byte for
+// byte — so merging this batch changes nothing until the fleet flips the
+// env (independent deploy action, rollback = flip back).
+
+/// How the follower relays hits to the ordering. `Gossip` = the S1
+/// relay-forward path (MSG_HIT frame, forwarded/degraded ack faces — the
+/// rollback mode, kept byte-identical). `Rpc` = the S2 verdict-relay path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HitRelayMode {
+    Gossip,
+    Rpc,
+}
+
+impl HitRelayMode {
+    fn label(self) -> &'static str {
+        match self {
+            HitRelayMode::Gossip => "gossip",
+            HitRelayMode::Rpc => "rpc",
+        }
+    }
+}
+
+/// Pure parse face for `TN_HIT_RELAY` (no process-env access — the boot
+/// site maps the Err onto its typed exit; tests pin the full table).
+/// Unset -> Gossip (merge-safe default); `gossip`/`rpc` parse; anything
+/// else is a configuration error (boot refuses, fail-closed).
+fn hit_relay_mode_from(env: Option<String>) -> Result<HitRelayMode, String> {
+    match env.as_deref().map(str::trim) {
+        None | Some("") => Ok(HitRelayMode::Gossip),
+        Some("gossip") => Ok(HitRelayMode::Gossip),
+        Some("rpc") => Ok(HitRelayMode::Rpc),
+        Some(other) => Err(format!(
+            "TN_HIT_RELAY={other:?} is not one of gossip|rpc — refusing to start (fail-closed)"
+        )),
+    }
+}
+
+/// The follower's ordering RPC endpoint for the verdict relay: env
+/// `TN_HITRL_UPLINK_RPC` wins over the CLI `--uplink-rpc <host:port>`.
+/// NEVER derived from `--peer` (the gossip port is a different face;
+/// deriving would be a hidden coupling). Rpc mode without either is a
+/// boot refusal.
+fn hitrl_uplink_from(cli: Option<String>, env: Option<String>) -> Result<String, String> {
+    let from_env = env
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let from_cli = cli.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    match (from_env, from_cli) {
+        (Some(addr), _) | (None, Some(addr)) => {
+            if addr.rsplit(':').next().map(|p| p.parse::<u16>().is_ok()) == Some(true) {
+                Ok(addr)
+            } else {
+                Err(format!(
+                    "hitrl uplink rpc {addr:?} is not host:port — refusing to start (fail-closed)"
+                ))
+            }
+        }
+        (None, None) => Err(
+            "hit relay mode rpc needs the ordering RPC endpoint: set TN_HITRL_UPLINK_RPC or pass --uplink-rpc <host:port> — refusing to start (fail-closed)".to_string(),
+        ),
+    }
+}
+
+/// S2 follower->ordering wait TOTAL budget (B3 = the walk budget's total
+/// face, 240s shipped): covers checkout + write + every verdict wait of
+/// ONE hit submission. The ceiling doubles as the miner-visible patience
+/// bound: the 5s heartbeat times 64 junk-line cap is 320s, so 240s leaves
+/// 16 lines of margin before a miner would junk-kill the connection.
+const HITRL_WAIT_TOTAL_SECS_DEFAULT: usize = 240;
+
+/// Pool depth cap (B6, plan "<=4 connections"): the follower holds at
+/// most this many ordering RPC connections for verdict relays.
+const HITRL_POOL_DEPTH_DEFAULT: usize = 4;
+
+/// Checkout wait cap (B7 candidate — reuses the aging-wait SHAPE with the
+/// 10s value the design names; clamped like every wait face so a mistyped
+/// unit can never park miner threads for hours).
+const HITRL_CHECKOUT_WAIT_MS_DEFAULT: usize = 10_000;
+const HITRL_CHECKOUT_WAIT_MS_MIN: usize = 500;
+const HITRL_CHECKOUT_WAIT_MS_MAX: usize = 60_000;
+
+/// Pure budget parse face (U3): unset/unparseable/zero -> default;
+/// otherwise clamped. No process-env access.
+fn hitrl_budget_from(env: Option<String>, default: usize) -> usize {
+    match env.and_then(|v| v.parse::<usize>().ok()) {
+        Some(v) if v > 0 => v,
+        _ => default,
+    }
+}
+
+fn hitrl_wait_budget() -> Duration {
+    Duration::from_secs(hitrl_budget_from(
+        std::env::var("TN_HITRL_WAIT_TOTAL_SECS").ok().map(|v| v.to_owned()),
+        HITRL_WAIT_TOTAL_SECS_DEFAULT,
+    ) as u64)
+}
+
+fn hitrl_pool_depth() -> usize {
+    hitrl_budget_from(std::env::var("TN_HITRL_POOL_DEPTH").ok(), HITRL_POOL_DEPTH_DEFAULT).max(1)
+}
+
+fn hitrl_checkout_wait() -> Duration {
+    Duration::from_millis(
+        hitrl_budget_from(
+            std::env::var("TN_HITRL_CHECKOUT_WAIT_MS").ok(),
+            HITRL_CHECKOUT_WAIT_MS_DEFAULT,
+        )
+        .clamp(HITRL_CHECKOUT_WAIT_MS_MIN, HITRL_CHECKOUT_WAIT_MS_MAX) as u64,
+    )
+}
+
+/// Single formatter for the S2 relay instrumentation points, same shape
+/// discipline as `hitfwd_line` but a SEPARATE prefix (one grep face per
+/// path; the rollback mode keeps its four hitfwd points untouched):
+///   A — hit request received at the follower rpc face (the existing
+///       recv instrumentation stays the shared entry point)
+///   D — dial/checkout outcome
+///   S — request line written to the ordering
+///   V — verdict line received from the ordering
+///   T — terminal failure (busy/unavailable/timeout) answered to the miner
+fn hitrl_line(point: char, verb: &str, height: u64, ts_ms: u64, body: &str) -> String {
+    if body.is_empty() {
+        format!("hitrl {point} {verb} h={height} ts={ts_ms}")
+    } else {
+        format!("hitrl {point} {verb} h={height} ts={ts_ms} {body}")
+    }
+}
+
+/// Why a verdict relay failed before/without a verdict line. Maps onto the
+/// fail-closed matrix rows 1/2/4 — every variant answers the miner
+/// ok:false, never a locally fabricated ok:true.
+#[derive(Debug)]
+enum HitrlErr {
+    /// Row 1: every pool connection busy past the checkout wait.
+    CheckoutTimeout,
+    /// Row 2/3: dial/handshake/write failed (after the one redial).
+    Unavailable(String),
+    /// Row 4: the ordering never answered a verdict inside the budget.
+    Timeout,
+}
+
+impl HitrlErr {
+    /// The exact miner-visible refuse face (row 1/2/4 of the matrix).
+    /// Candidate wording per the design's open question Q5 — the face
+    /// BUILDER is the single point a wording ruling changes. Field set
+    /// matches the design matrix exactly (hitr.ok + hitr.err; no extra
+    /// fields — the height rides the hitrl T log line instead).
+    fn face(&self) -> String {
+        let err = match self {
+            HitrlErr::CheckoutTimeout => "uplink busy",
+            HitrlErr::Unavailable(_) => "uplink unavailable",
+            HitrlErr::Timeout => "uplink timeout",
+        };
+        hitrl_hitr_false_face(err)
+    }
+
+    fn metric_kind(&self) -> HitrlMetric {
+        match self {
+            HitrlErr::CheckoutTimeout => HitrlMetric::Transport,
+            HitrlErr::Unavailable(_) => HitrlMetric::Transport,
+            HitrlErr::Timeout => HitrlMetric::Timeout,
+        }
+    }
+}
+
+enum HitrlMetric {
+    Transport,
+    Timeout,
+}
+
+/// The one place every locally-built hitr refuse face is shaped (U19's
+/// invariant: a locally-built face NEVER carries ok:true — only the
+/// verbatim relay of an ordering verdict line can).
+fn hitrl_hitr_false_face(err: &str) -> String {
+    serde_json::json!({"hitr": {"ok": false, "err": err}}).to_string()
+}
+
+/// Rate-refuse faces (row 7 + the backstop twin): immediate, miner-visible,
+/// naming the gate class. The cap value is the LIVE configured one so an
+/// env-tuned deployment never lies in its own refuse line.
+fn hitrl_rate_miner_face(cap: usize) -> String {
+    hitrl_hitr_false_face(&format!("rate limited: over {cap}/min for this miner"))
+}
+
+fn hitrl_rate_backstop_face(cap: usize) -> String {
+    hitrl_hitr_false_face(&format!("rate limited: over {cap}/min for this ip (backstop)"))
+}
+
+
+// --- follower outbound forward gate (design 4: depth cap + aging drop) ---
+
+/// The gate state. `inflight` counts forward slots currently held; the
+/// cap bounds them. Pure counters — the drop bookkeeping lives in the
+/// node metrics (status-readable), incremented at the drop call site.
+struct FwdOutState {
+    inflight: usize,
+}
+
+static FWD_OUT: std::sync::OnceLock<Mutex<FwdOutState>> = std::sync::OnceLock::new();
+static FWD_OUT_CV: std::sync::Condvar = std::sync::Condvar::new();
+
+fn fwd_out_table() -> &'static Mutex<FwdOutState> {
+    FWD_OUT.get_or_init(|| Mutex::new(FwdOutState { inflight: 0 }))
+}
+
+/// RAII forward slot: released on drop (panic-safe), one waiter woken.
+/// Held across the whole `send_frame` attempt so the cap truly bounds
+/// concurrent socket writes.
+struct FwdOutSlot;
+
+impl Drop for FwdOutSlot {
+    fn drop(&mut self) {
+        let mut st = lock_ok(fwd_out_table());
+        st.inflight = st.inflight.saturating_sub(1);
+        FWD_OUT_CV.notify_one();
+    }
+}
+
+/// Block up to `wait` for a forward slot against a gate capped at `cap`.
+/// `Ok((slot, waited))` = go ahead and send; `Err(waited)` = the gate
+/// stayed saturated past the wait cap — the caller treats the frame as an
+/// aging drop candidate (metrics drop counter + a hitfwd B dropped line,
+/// then the existing degraded face answers the miner). No fairness
+/// guarantee on the condvar wake; with slot holds bounded by the fan
+/// write timeout, that is immaterial at these magnitudes.
+fn fwd_out_acquire_with(cap: usize, wait: Duration) -> Result<(FwdOutSlot, Duration), Duration> {
+    let deadline = Instant::now() + wait;
+    let mut st = lock_ok(fwd_out_table());
+    let t0 = Instant::now();
+    while st.inflight >= cap {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(t0.elapsed());
+        }
+        // Poison-tolerant like lock_ok above: a panic in a slot holder must
+        // not wedge every later forwarder on this gate (ledger replay at
+        // restart stays authoritative; the condvar guard is recovered).
+        let (g, _) = match FWD_OUT_CV.wait_timeout(st, deadline - now) {
+            Ok(pair) => pair,
+            Err(p) => {
+                eprintln!("WARN: poisoned fwd-out gate recovered (ledger replay at restart is authoritative)");
+                p.into_inner()
+            }
+        };
+        st = g;
+    }
+    st.inflight += 1;
+    Ok((FwdOutSlot, t0.elapsed()))
+}
+
+/// Live gate entry — same env face the production path uses.
+fn fwd_out_acquire() -> Result<(FwdOutSlot, Duration), Duration> {
+    fwd_out_acquire_with(fwd_out_depth_cap(), fwd_out_wait())
+}
+
+#[cfg(test)]
+mod relay_forward_policy_tests {
+    use super::*;
+    use tnet_core::START_BITS;
+
+    // hitfwd_line pins the greppable shape for all four points — one
+    // formatter, so a drift here is a drift everywhere (and vice versa).
+    #[test]
+    fn hitfwd_line_covers_all_four_points() {
+        let a = hitfwd_line('A', "recv", 7, 1_766_400_000_123, &format!("face_len={}", 8091));
+        assert!(a.starts_with("hitfwd A recv h=7 ts=1766400000123 "));
+        assert!(a.contains("face_len=8091"));
+        let b = hitfwd_line('B', "sent", 7, 1_766_400_000_456, "a2b_ms=12 wait_ms=0");
+        assert!(b.starts_with("hitfwd B sent h=7 ts=1766400000456 a2b_ms=12 "));
+        let c = hitfwd_line('C', "enq", 7, 1_766_400_000_789, "qdepth=0 peer=1.2.3.4:5");
+        assert!(c.starts_with("hitfwd C enq h=7 ts=1766400000789 qdepth=0 "));
+        let d = hitfwd_line(
+            'D',
+            "done",
+            7,
+            1_766_400_005_789,
+            "c_ts=1766400000789 c2d_ms=5000 queue_ms=4996 accept_ms=4 ok=true",
+        );
+        assert!(d.starts_with("hitfwd D done h=7 ts=1766400005789 c_ts=1766400000789 "));
+        // empty body keeps a clean trailing shape (no dangling space)
+        let bare = hitfwd_line('D', "done", 1, 2, "");
+        assert_eq!(bare, "hitfwd D done h=1 ts=2");
+    }
+
+    // Rework R5: the B-point variants carry a UNIFIED field set — a2b_ms and
+    // wait_ms on every variant, reason=<cause> on every non-sent one — so
+    // log greps can compare wait faces across outcomes.
+    #[test]
+    fn hitfwd_b_variants_carry_unified_fields() {
+        let sent = hitfwd_line('B', "sent", 7, 1, "a2b_ms=12 wait_ms=0");
+        assert!(sent.contains("a2b_ms=") && sent.contains("wait_ms="));
+        assert!(!sent.contains("reason="), "the sent variant has no cause");
+        for (verb, body) in [
+            ("failed", "a2b_ms=9 wait_ms=0 reason=no_uplink"),
+            ("failed", "a2b_ms=9 wait_ms=5 reason=uplink_write_failed"),
+            ("dropped", "a2b_ms=9 wait_ms=3000 reason=outbound_saturated"),
+        ] {
+            let line = hitfwd_line('B', verb, 7, 1, body);
+            assert!(line.contains("a2b_ms="), "{line}");
+            assert!(line.contains("wait_ms="), "{line}");
+            assert!(line.contains("reason="), "{line}");
+        }
+    }
+
+    #[test]
+    fn unix_now_ms_is_epoch_millis() {
+        let now = unix_now_ms();
+        assert!(now > 1_700_000_000_000, "implausible unix ms: {now}");
+        assert!(unix_now_ms() >= now, "the clock never runs backwards here");
+    }
+
+    // The in-flight queue depth the ordering conn loop wires into its
+    // sync_channel: the shipped default is 4 (the design value), and the
+    // unset-env face is pinned through the pure parse helper (no process
+    // env mutation — tests run in parallel against the shared global env).
+    #[test]
+    fn hit_inflight_queue_env_unset_defaults_to_four() {
+        assert_eq!(HIT_INFLIGHT_QUEUE_DEFAULT, 4);
+        assert_eq!(
+            hit_inflight_queue_depth_from(None),
+            4,
+            "unset TN_HIT_INFLIGHT falls through to the shipped default"
+        );
+        assert_eq!(
+            hit_inflight_queue_depth_from(Some("garbage".to_string())),
+            4,
+            "an unparseable payload keeps the default (parse_cap_from_env face)"
+        );
+        assert_eq!(hit_inflight_queue_depth_from(Some("1".to_string())), 1);
+        assert_eq!(hit_inflight_queue_depth_from(Some("0".to_string())), 1,
+            "a zero payload floors at 1 — a zero-depth queue would drop every relayed hit");
+    }
+
+    // The aging-drop wait: shipped default 3s (decoupled from TIP_CADENCE_S
+    // — rework R2b), clamped to [500ms, 60s] on the env face (rework R6).
+    #[test]
+    fn fwd_out_wait_default_and_clamp() {
+        assert_eq!(FWD_OUT_WAIT_MS_DEFAULT, 3_000);
+        assert_eq!(fwd_out_wait_from(None), Duration::from_millis(3_000));
+        assert_eq!(
+            fwd_out_wait_from(Some("0".to_string())),
+            Duration::from_millis(500),
+            "a zero payload clamps up to the floor — the gate must keep aging semantics"
+        );
+        assert_eq!(
+            fwd_out_wait_from(Some("4000000".to_string())),
+            Duration::from_millis(60_000),
+            "an absurd payload clamps down to the GOSSIP_IDLE_TIMEOUT-scaled ceiling"
+        );
+        assert_eq!(
+            fwd_out_wait_from(Some("garbage".to_string())),
+            Duration::from_millis(3_000),
+            "an unparseable payload keeps the default"
+        );
+    }
+
+    // The backpressure mechanism the conn loop relies on: a sync_channel
+    // of depth N admits exactly N queued jobs; the (N+1)th send is
+    // rejected in try_send form and BLOCKS in send form until the worker
+    // picks a job up — that blocking read-thread pause IS design 2, and
+    // the buffered jobs survive the sender dropping (a disconnect never
+    // abandons queued hits).
+    #[test]
+    fn hit_queue_capacity_blocks_at_depth() {
+        let depth = hit_inflight_queue_depth();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<u8>(depth);
+        for i in 0..depth as u8 {
+            tx.try_send(i).expect("queue admits up to its depth");
+        }
+        assert!(
+            tx.try_send(depth as u8).is_err(),
+            "the (depth+1)th queued job must hit backpressure"
+        );
+        drop(rx);
+    }
+
+    // The outbound gate is a process-global; ONE test walks every face
+    // sequentially to avoid cross-test interference on the shared state.
+    #[test]
+    fn fwd_out_gate_admits_caps_times_out_and_wakes() {
+        // admit under cap is immediate
+        let (s1, w1) =
+            fwd_out_acquire_with(2, Duration::from_millis(50)).expect("under cap admits");
+        assert!(w1 < Duration::from_millis(50), "an open gate must not wait");
+        let (s2, _) =
+            fwd_out_acquire_with(2, Duration::from_millis(50)).expect("second slot admits");
+        // full cap times out into the aging-drop candidate face
+        let t0 = Instant::now();
+        assert!(
+            fwd_out_acquire_with(2, Duration::from_millis(120)).is_err(),
+            "a full gate must time out into the drop candidate face"
+        );
+        assert!(t0.elapsed() >= Duration::from_millis(120));
+        // a released slot wakes the waiter
+        let waiter =
+            std::thread::spawn(|| fwd_out_acquire_with(2, Duration::from_secs(3)).expect("woken waiter"));
+        std::thread::sleep(Duration::from_millis(150));
+        drop(s2); // release -> notify_one
+        let (s3, w3) = waiter.join().expect("waiter thread joins");
+        assert!(
+            w3 > Duration::from_millis(100),
+            "the waiter really waited for its slot"
+        );
+        drop(s1);
+        drop(s3);
+        // RAII release face: the gate returns to zero with everything dropped
+        assert_eq!(lock_ok(fwd_out_table()).inflight, 0);
+    }
+
+    // --- real per-connection worker queue semantics (rework R3) ---
+    //
+    // The synthetic sync_channel test above pins the CHANNEL primitive; these
+    // two drive the REAL spawn_relay_hit_worker with a REAL RelayHitJob.
+    // The stall is deterministic: the rig holds the chain lock, and
+    // accept_block takes the chain lock first thing inside accept_phase1, so
+    // the worker's picked-up job parks there until the rig releases.
+
+    /// Loopback writer rig + ordering ctx for the worker tests. The NAK on
+    /// reject rides a connected Plain socket; nobody reads the other end and
+    /// the small NAK frame sits in the kernel buffer.
+    fn relay_worker_rig() -> (GossipCtx, Arc<Mutex<transport_tls::GossipWriter>>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "relay_worker_rig_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("rig temp dir");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("loopback addr");
+        let stream = std::net::TcpStream::connect(addr).expect("connect loopback");
+        let writer = Arc::new(Mutex::new(transport_tls::GossipWriter::Plain(stream)));
+        let ctx = GossipCtx {
+            chain: Arc::new(Mutex::new(fresh_replay_chain())),
+            data: dir.clone(),
+            mode: Mode::Ordering,
+            miner_rpc: "127.0.0.1:1".to_string(),
+            verify_pool: vec![],
+            verify_allow_hosts: vec![],
+            verify_map: Default::default(),
+            verify_committee: 2,
+            verify_registry: Arc::new(Mutex::new(verify_registry::VerifyRegistry::load(&dir))),
+            wal: Arc::new(MempoolWal::new(dir.join("wal.jsonl"))),
+            uplink: Arc::new(Mutex::new(None)),
+            fans: Arc::new(Mutex::new(Vec::new())),
+            tls_server: None,
+            tls_client: None,
+            gossip_addr: None,
+            scores: Arc::new(Mutex::new(peer_score::PeerScore::new())),
+            metrics: Arc::new(Mutex::new(metrics::NodeMetrics::new())),
+            uplink_peer: Arc::new(Mutex::new(None)),
+            uplink_identity: Arc::new(Mutex::new(Vec::new())),
+            uplink_tip: Arc::new(Mutex::new(None)),
+            gossip_conns: Arc::new(AtomicUsize::new(0)),
+            gossip_conns_per_addr: Arc::new(Mutex::new(HashMap::new())),
+            hit_relay_mode: HitRelayMode::Gossip,
+            hitrl: None,
+            template_cache: Arc::new(Mutex::new(None)),
+        };
+        (ctx, writer, dir)
+    }
+
+    /// A syntactically valid block the acceptance rejects fast (height far
+    /// past the tip) — enough to keep the worker moving once the stall lifts,
+    /// never enough to commit anything.
+    fn relay_bogus_job(writer: &Arc<Mutex<transport_tls::GossipWriter>>) -> RelayHitJob {
+        let params = AssembleParams {
+            height: 9_999_999,
+            prev: [7u8; 32],
+            ts: now_s() + 1,
+            bits: START_BITS as u8,
+            miner: [0x02; 33],
+            state_root: None,
+            base_fee: 0,
+            fee_burned: 0,
+        };
+        let mut b = assemble_block(
+            &params,
+            &BodyV03 {
+                service_vouches: vec![],
+                txs: vec![],
+                seals: vec![],
+                vouches: vec![],
+                seal_votes: vec![],
+            },
+        )
+        .expect("assemble bogus relay block");
+        b.header.unit.seed =
+            pow_seed_v03(&b.header, b.header.unit.nonce).expect("seed");
+        RelayHitJob {
+            b,
+            peer: "127.0.0.1:9".parse().expect("peer addr"),
+            c_instant: Instant::now(),
+            c_unix_ms: unix_now_ms(),
+            writer: writer.clone(),
+        }
+    }
+
+    /// Poll until the worker has picked up its first job (the q_depth counter
+    /// the conn loop feeds the point-C log face doubles as the pick-up
+    /// observation: the worker decrements it right before processing).
+    fn wait_worker_picked(q_depth: &Arc<AtomicUsize>, secs: u64) {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while q_depth.load(Ordering::SeqCst) != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "worker never picked up its first job within {secs}s"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    // With the worker parked inside its first acceptance, the queue admits
+    // exactly its depth (4) further jobs; with 5 counted-unprocessed on the
+    // connection (4 queued + 1 read-thread frame parked in a blocking send)
+    // the next send BLOCKS — the design backpressure, on the real worker.
+    // (Physical residence reaches 1 more — the job under acceptance — but
+    // the q_depth counter only spans decoded-not-picked-up jobs: the head
+    // was already decremented at pick-up.)
+    #[test]
+    fn relay_hit_worker_blocks_when_queue_is_full() {
+        let (ctx, writer, _dir) = relay_worker_rig();
+        // job 1 parks here: accept_phase1 takes the chain lock first thing
+        let _stall = lock_ok(&ctx.chain);
+        let q_depth = Arc::new(AtomicUsize::new(0));
+        let (tx, handle) =
+            spawn_relay_hit_worker(&ctx, q_depth.clone()).expect("worker spawns");
+
+        // the test mirrors the read thread's accounting: one fetch_add per
+        // handed-off job (the worker fetch_subs at pick-up; without the
+        // matching adds the counter would wrap).
+        q_depth.fetch_add(1, Ordering::SeqCst);
+        tx.send(relay_bogus_job(&writer)).expect("first job hands off");
+        wait_worker_picked(&q_depth, 5);
+        for i in 0..4 {
+            q_depth.fetch_add(1, Ordering::SeqCst);
+            tx.send(relay_bogus_job(&writer))
+                .unwrap_or_else(|_| panic!("queue admits job {} while depth is 4", i + 2));
+        }
+        assert_eq!(
+            q_depth.load(Ordering::SeqCst),
+            4,
+            "4 jobs queued behind the parked acceptance head"
+        );
+
+        // the 6th job must park its send: queue full (4) + worker busy. Run
+        // it on a thread and prove it does NOT complete inside the window.
+        let writer6 = writer.clone();
+        let q6 = q_depth.clone();
+        let tx6 = tx.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            q6.fetch_add(1, Ordering::SeqCst);
+            let _ = tx6.send(relay_bogus_job(&writer6));
+            let _ = done_tx.send(());
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            done_rx.try_recv().is_err(),
+            "the 6th send must block while 5 counted-unprocessed jobs pin the connection"
+        );
+
+        // lift the stall: the parked send completes and the worker drains.
+        drop(_stall);
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the blocked send completes once the stall lifts");
+        drop(tx);
+        handle.join().expect("worker joins");
+        assert_eq!(
+            q_depth.load(Ordering::SeqCst),
+            0,
+            "every handed-off job was processed — backpressure never drops"
+        );
+    }
+
+    // Queue depth = 4, measured against the REAL worker: park one job under
+    // acceptance, then try_send until WouldBlock — exactly 4 more fit.
+    #[test]
+    fn relay_hit_worker_queue_depth_is_four() {
+        let (ctx, writer, _dir) = relay_worker_rig();
+        let _stall = lock_ok(&ctx.chain);
+        let q_depth = Arc::new(AtomicUsize::new(0));
+        let (tx, handle) =
+            spawn_relay_hit_worker(&ctx, q_depth.clone()).expect("worker spawns");
+
+        // the test mirrors the read thread's accounting (one fetch_add per
+        // handed-off job) — without it the counter starts at zero and the
+        // pick-up observation below is vacuous (and the worker's decrement
+        // wraps).
+        q_depth.fetch_add(1, Ordering::SeqCst);
+        tx.send(relay_bogus_job(&writer)).expect("first job hands off");
+        wait_worker_picked(&q_depth, 5);
+
+        let mut admitted = 0usize;
+        loop {
+            // same read-thread accounting: one add per decoded frame, taken
+            // back when the queue refuses it (the frame stays on the read
+            // thread, exactly the conn loop's inline-fallback bookkeeping)
+            q_depth.fetch_add(1, Ordering::SeqCst);
+            match tx.try_send(relay_bogus_job(&writer)) {
+                Ok(()) => admitted += 1,
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    q_depth.fetch_sub(1, Ordering::SeqCst);
+                    break;
+                }
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                    panic!("worker died mid-test")
+                }
+            }
+            assert!(admitted < 16, "queue never saturated — capacity face broken");
+        }
+        assert_eq!(
+            admitted, 4,
+            "the real worker's queue buffers exactly HIT_INFLIGHT_QUEUE_DEFAULT jobs"
+        );
+
+        drop(_stall);
+        drop(tx);
+        handle.join().expect("worker joins");
+        assert_eq!(q_depth.load(Ordering::SeqCst), 0);
+    }
 }
 
 // The {"snapshot"} / {"cone"} verbs replay the whole
@@ -426,6 +1420,14 @@ const GOSSIP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// timeout turns a stalled fan into a failed write, which the broadcast
 /// retain-loop prunes, instead of an indefinite weld.
 const FAN_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Gauge-side fans-lock wait (hf9 lock hotfix, 2026-12-23): refresh_gauges
+/// runs while a verify seat is held (accept_and_measure calls it on every
+/// acceptance), so it must never queue behind the fan table. If the table
+/// is not free within this slice the gauge update is skipped and the
+/// previous values stand — gauge staleness is always cheaper than a stalled
+/// seat. Broadcasts hold the table only for a snapshot since the same
+/// hotfix, so a skip lands only under genuine contention.
+const GAUGE_FANS_LOCK_WAIT: Duration = Duration::from_millis(50);
 /// Handshake read deadline: how long a node waits for the peer's Hello
 /// after sending its own. Intentionally short — a peer that cannot finish
 /// a Hello inside this window is exactly the slow peer the chaos contract
@@ -445,6 +1447,42 @@ fn handshake_timeout() -> Duration {
             .unwrap_or_else(|| Duration::from_secs(DEFAULT_SECS)),
         Err(_) => Duration::from_secs(DEFAULT_SECS),
     }
+}
+
+/// Dead-connection reaper (2026-12-23): a gossip peer that stays
+/// INBOUND-silent for this long is dead as far as this node is concerned —
+/// the connection thread ends and the socket, the fan slot and the admitted
+/// connection slot are all returned. A silently-dead link (NAT drop, cable
+/// pull, half-open TCP: no FIN, no RST) used to tick forever in the conn
+/// loops (`Ok(None) => continue` with no bound), welding its slot, its fan
+/// registration and its thread to a corpse.
+///
+/// The default is safe against healthy peers: a follower announces a TIP
+/// request at most every TIP_CADENCE_S (10s), so a live ordering-side peer
+/// produces inbound frames an order of magnitude inside the cap; on the
+/// follower side a live uplink keeps its tip cadence too. The cap sits at
+/// 2x the GOSSIP_IDLE_TIMEOUT mid-frame stall bound to keep the timeout
+/// hierarchy monotone (mid-frame stall fires first).
+///
+/// Drill fixtures may raise or shrink it via TN_GOSSIP_CONN_IDLE_REAP_SECS;
+/// anything unparsable or non-positive falls back to the default (same
+/// read contract as TN_HANDSHAKE_TIMEOUT_SECS).
+const GOSSIP_CONN_IDLE_REAP: Duration = Duration::from_secs(120);
+
+/// Pure env parse for the reaper cap (unit-pinned; the env read itself
+/// stays in the thin wrapper below so tests can pin the parse without
+/// touching process-global state).
+fn parse_conn_idle_reap_secs(raw: Option<String>) -> Duration {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(GOSSIP_CONN_IDLE_REAP)
+}
+
+/// The reaper cap as the connection loops read it (one read per connection
+/// start, same contract as the per-accept env reads in run_node_rpc).
+fn gossip_conn_idle_reap() -> Duration {
+    parse_conn_idle_reap_secs(std::env::var("TN_GOSSIP_CONN_IDLE_REAP_SECS").ok())
 }
 const MAX_CONNECTIONS: usize = 16;
 /// Max blocks carried in one BLKS answer.
@@ -515,6 +1553,95 @@ fn lock_ok<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
             p.into_inner()
         }
     }
+}
+
+/// Bounded chain-lock wait (B1 EMFILE-storm hotfix, 2026-12-22): RPC verbs
+/// must NOT queue unboundedly behind a contended chain lock — the storm
+/// root cause was ~18 req/s piling threads at `lock_ok` while a 55ms holder
+/// saturated the lock, ballooning threads and fds into EMFILE. A waiter that
+/// cannot get the lock inside the budget answers the caller so the RPC face
+/// can reply busy (fast-fail cuts the positive feedback: no queued thread,
+/// no held fd). Poll granularity 2ms — the contention rates this guards
+/// against are orders of magnitude slower. Poisoning recovers exactly like
+/// `lock_ok` (ledger replay at restart is authoritative).
+fn lock_ok_timeout<T>(m: &Mutex<T>, wait: Duration) -> Option<std::sync::MutexGuard<'_, T>> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match m.try_lock() {
+            Ok(g) => return Some(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => {
+                eprintln!("WARN: poisoned lock recovered (ledger replay at restart is authoritative)");
+                return Some(p.into_inner());
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+}
+
+/// How long an RPC verb waits for the chain lock before answering busy.
+/// Env-tunable (seed0 ops-tuning precedent: TN_RPC_MAX_CONNS) so the deploy
+/// window can retune without a rebuild. Default 1500ms sits inside the
+/// ruled 1-2s band.
+fn rpc_chain_lock_wait() -> Duration {
+    Duration::from_millis(
+        std::env::var("TN_RPC_CHAIN_LOCK_WAIT_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1500),
+    )
+}
+
+/// How long the RPC face may block on ONE reply write before giving up on
+/// the client (B1 hotfix ③: a dead or zero-window client used to weld the
+/// connection thread — and its fd — forever; now the write errors out, the
+/// thread breaks and the socket closes, so CLOSE-WAIT cannot accumulate).
+/// Env-tunable for the same ops reason as the lock wait.
+fn rpc_write_timeout() -> Duration {
+    Duration::from_millis(
+        std::env::var("TN_RPC_WRITE_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(10_000),
+    )
+}
+
+/// The busy/retry face every contended RPC verb answers with (B1 hotfix ②).
+/// The protocol's err face is already retryable (miners poll continuously);
+/// `retry_ms` carries the machine-readable hint for clients that honor it.
+fn rpc_busy_resp() -> serde_json::Value {
+    serde_json::json!({"err": "busy", "retry_ms": 250})
+}
+
+/// Deadline-exceeded face (I-38): same shape family as the busy face — the
+/// existing top-level `err` arm, one line either way. A request the chain
+/// actor could not reach inside its deadline (queue wait or drop-at-dequeue)
+/// answers this; the per-IP rate limiter paces the retry.
+fn rpc_deadline_resp() -> serde_json::Value {
+    serde_json::json!({"err": "deadline exceeded", "retry_ms": 250})
+}
+
+/// Deadline helpers (I-38): read once per submission (cheap env read, same
+/// boot-override semantics the other TN_ faces keep). The chain_actor module
+/// owns the defaults and the pure parse faces.
+fn template_deadline() -> Instant {
+    Instant::now() + chain_actor::template_deadline_from(std::env::var("TN_RPC_TEMPLATE_DEADLINE_MS").ok())
+}
+
+fn hit_deadline() -> Instant {
+    Instant::now() + chain_actor::hit_deadline_from(std::env::var("TN_RPC_HIT_DEADLINE_MS").ok())
+}
+
+/// Mutate/read queue deadline — the B1 `TN_RPC_CHAIN_LOCK_WAIT_MS` dial
+/// inherited (same default 1500ms: the lock-wait budget became the actor
+/// queue budget).
+fn mutate_deadline() -> Instant {
+    Instant::now()
+        + chain_actor::mutate_deadline_from(std::env::var("TN_RPC_CHAIN_LOCK_WAIT_MS").ok())
 }
 
 fn write_varint(out: &mut Vec<u8>, mut v: u64) {
@@ -647,6 +1774,12 @@ struct Chain {
     body_cache: std::collections::VecDeque<(u64, Vec<u8>)>,
     state: StateV03,
     mempool: Vec<TxV03>,
+    /// The mempool-change epoch (B1 hotfix ①, 2026-12-22): bumped at EVERY
+    /// pool mutation (admission push, mined-tx consume, template batch
+    /// eviction, reorg requeue, boot restore) so the template cache can key
+    /// its entries on the exact mempool state without re-hashing the pool.
+    /// Read-only counter — the pool vec stays authoritative.
+    mempool_gen: u64,
     /// The bounded, verified vouch receive buffer behind the
     /// `{"vouch"}` RPC. Node-local runtime cache — NOT consensus state:
     /// nothing reads it until template feeding wires in, and pruning is
@@ -1436,6 +2569,7 @@ fn fresh_replay_chain() -> Chain {
         body_cache: Default::default(),
         state: StateV03::default(),
         mempool: vec![],
+        mempool_gen: 0,
         mempool_ids: HashSet::new(),
         seal_pool: Default::default(),
         snapshot_at: None,
@@ -2645,6 +3779,7 @@ fn install_snapshot_marker(data: &Path) -> Chain {
         body_cache: Default::default(),
         state: dec.state,
         mempool: vec![],
+        mempool_gen: 0,
         mempool_ids: HashSet::new(),
         seal_pool: Default::default(),
         snapshot_at: Some(dec.height),
@@ -3432,6 +4567,10 @@ fn replay_row(
             // verify pin, ignored below it)
             seal_votes: &block.body.seal_votes,
         },
+        // The replay must re-derive the SAME pruned plan live acceptance
+        // ran (one roster, one quota — a replay without the window would
+        // diverge at the pin and refuse every post-pin restart)
+        seal_vote_alive_window(c, block.header.height)?.as_ref(),
     )
     .map_err(|e| format!("state advance failed: {e}"))?;
     // Same fee_burned claim check as live acceptance — a
@@ -4470,6 +5609,7 @@ fn state_transition(
     releases: &[SealRelease],
     offenders: &[[u8; 33]],
     vouch_pairs: &[([u8; 33], u64)],
+    alive: Option<&std::collections::BTreeSet<[u8; 33]>>,
 ) -> Result<(), String> {
     state_transition_seal_gate(
         proj,
@@ -4478,6 +5618,7 @@ fn state_transition(
         offenders,
         vouch_pairs,
         tnet_core::state_v03::SealGateMode::STRICT,
+        alive,
     )
 }
 
@@ -4498,6 +5639,7 @@ fn state_transition_template(
     releases: &[SealRelease],
     offenders: &[[u8; 33]],
     vouch_pairs: &[([u8; 33], u64)],
+    alive: Option<&std::collections::BTreeSet<[u8; 33]>>,
 ) -> Result<(), String> {
     state_transition_seal_gate(
         proj,
@@ -4506,6 +5648,7 @@ fn state_transition_template(
         offenders,
         vouch_pairs,
         tnet_core::state_v03::SealGateMode::DEFERRED,
+        alive,
     )
 }
 
@@ -4517,6 +5660,7 @@ fn state_transition_seal_gate(
     offenders: &[[u8; 33]],
     vouch_pairs: &[([u8; 33], u64)],
     seal_gate: tnet_core::state_v03::SealGateMode,
+    alive: Option<&std::collections::BTreeSet<[u8; 33]>>,
 ) -> Result<(), String> {
     // Same-block first-spend registration (2026-11-18) — the precheck
     // mirrors apply_tx's per-tx sequential registry (see first_spend.rs): a
@@ -4565,6 +5709,7 @@ fn state_transition_seal_gate(
         draw_pin,
         dispute_pin,
         seal_gate,
+        alive,
     )?;
     // The header's fee_burned claim must equal the applied
     // base charges — scaffold while FEES_ACTIVE is false (0 == 0), bites at
@@ -4766,6 +5911,7 @@ fn commit_row(
             .iter()
             .any(|t| t.from == m.from && t.nonce == m.nonce)
     });
+    c.mempool_gen = c.mempool_gen.wrapping_add(1);
     // Runtime WAL threshold compaction —
     // a cheap metadata stat per commit; the rewrite only fires past the cap,
     // HERE where the tombstones and the retain above have made the pool
@@ -4983,8 +6129,14 @@ fn accept_block(
     verify_committee: usize,
     metrics: &Arc<Mutex<metrics::NodeMetrics>>,
     verify_registry: &Arc<Mutex<verify_registry::VerifyRegistry>>,
+    seat: Option<&HitAcceptSeatGuard>,
 ) -> Result<[u8; 32], String> {
     let skip_gpu = skip_gpu_env();
+    // hotfix 8: mark the lease stage so a stuck-lease dump names the
+    // segment the holder stopped in (0 phase1 / 1 walk / 2 commit)
+    if let Some(s) = seat {
+        s.set_stage(0);
+    }
     // The verify-committee pin reorders the acceptance pipeline: at/after
     // the pin the hit face is a CANDIDATE — it cannot carry the sealing
     // votes (they do not exist until the committee runs on this very
@@ -4997,16 +6149,34 @@ fn accept_block(
     // in the relayed face — the ordering sealed them before broadcast —
     // and a vote-less relayed face dies on the quorum rule (fail-closed).
     let pin_active = verify_dynamic_active(b.header.height);
-    let (mut proj, releases, offenders, vouch_face) = {
-        let c = lock_ok(chain);
+    let (alive, mut proj, releases, offenders, vouch_face) = {
+        // hotfix 8 σ(a): the acceptance entry's chain-lock wait is BOUNDED
+        // (the walk's own total budget). The unbounded `lock_ok` here let a
+        // long chain-lock holder queue every concurrent acceptance behind
+        // it for an unbounded time while their seats stayed pinned; a
+        // waiter that cannot take the lock inside the budget answers the
+        // typed busy face (classified Busy — the miner may resubmit; this
+        // is a concurrency face, not a judgment about the block).
+        let c = lock_ok_timeout(chain, verify_walk_total_budget())
+            .ok_or_else(|| "accept busy: chain lock contended".to_string())?;
+        // The cold-start alive window (B-prune hotfix): derived from the
+        // PARENT chain view under this SAME bounded acquisition —
+        // deterministic on the tail cache, consumed identically by the
+        // transition, the sealing quota and the committee walk (the plan
+        // is deterministic on parent state + prev + h, and the window
+        // faces are committed chain data, so every re-derivation lands on
+        // the same set). Derived first, so a contended entry answers the
+        // busy face BEFORE any window work; a window failure fails the
+        // block here (typed, the honest halt).
+        let alive = seal_vote_alive_window(&c, b.header.height)?;
         let (releases, offenders, vouch_face) = accept_phase1(&c, b, !skip_gpu)?;
         // The fee schedule rides the cheap gates (under the
         // lock, before any expensive step)
         check_fee_schedule(&c, b)?;
-        (c.state.clone(), releases, offenders, vouch_face)
+        (alive, c.state.clone(), releases, offenders, vouch_face)
     };
     if !pin_active {
-        state_transition(&mut proj, b, &releases, &offenders, &vouch_face.duty_pairs)?;
+        state_transition(&mut proj, b, &releases, &offenders, &vouch_face.duty_pairs, alive.as_ref())?;
     }
     // Reserve the height across the expensive section (committee recompute +
     // commit). A second concurrent hit for the same height is refused here,
@@ -5019,6 +6189,10 @@ fn accept_block(
     // and for every non-walk face.
     let mut sealed: Option<BlockV03> = None;
     let gpu_flag = if !skip_gpu && mode.is_ordering_family() {
+        // hotfix 8: the walk segment begins
+        if let Some(s) = seat {
+            s.set_stage(1);
+        }
         let mut pack_obs: Vec<PackObservation> = Vec::new();
         // Side channel (mirrors pack_obs): verify legs that fail a body
         // vouch's work claim report the (anchor_hash, signer) face here; the
@@ -5050,6 +6224,7 @@ fn accept_block(
             // run yet on the reordered pipeline)
             &proj,
             verify_registry,
+            alive.as_ref(),
         );
         // Attributable pack claims fold under the lock BEFORE the
         // verdict lands — a recorded claim survives a final GPU reject (the
@@ -5115,7 +6290,7 @@ fn accept_block(
             // retained; the pipeline reorder moves only the ms-level state
             // transition behind the walk).
             let votes = sealing_votes_for_body(b, &sealing_faces_res);
-            let required = sealing_quota(&proj, b)?;
+            let required = sealing_quota(&proj, b, alive.as_ref())?;
             let spliced = splice_seal_votes(b, votes, required)?;
             state_transition(
                 &mut proj,
@@ -5123,6 +6298,7 @@ fn accept_block(
                 &releases,
                 &offenders,
                 &vouch_face.duty_pairs,
+                alive.as_ref(),
             )?;
             println!(
                 "verify committee (dynamic): sealed face assembled — {} sealing vote(s) carried, hash unchanged",
@@ -5137,11 +6313,15 @@ fn accept_block(
             // votes the ordering sealed before broadcast — the transition
             // consumes them as-is. A vote-less relayed face fails the
             // quorum rule here (fail-closed, typed).
-            state_transition(&mut proj, b, &releases, &offenders, &vouch_face.duty_pairs)?;
+            state_transition(&mut proj, b, &releases, &offenders, &vouch_face.duty_pairs, alive.as_ref())?;
         }
         false
     };
     let effective: &BlockV03 = sealed.as_ref().map_or(b, |s| s);
+    // hotfix 8: the commit segment begins
+    if let Some(s) = seat {
+        s.set_stage(2);
+    }
     let hash = {
         let mut c = lock_ok(chain);
         commit_row(&mut c, data, wal, effective, proj, gpu_flag, &vouch_face)?
@@ -5259,6 +6439,7 @@ fn gpu_recompute(
     metrics: &Arc<Mutex<metrics::NodeMetrics>>,
     st: &StateV03,
     verify_registry: &Arc<Mutex<verify_registry::VerifyRegistry>>,
+    alive: Option<&std::collections::BTreeSet<[u8; 33]>>,
 ) -> Result<Vec<serde_json::Value>, VerifyOutcome> {
     // Activation-gated additive section: the request carries one prompt seed
     // per FORWARDED first sighting ONLY (the cheap layer's capped subset —
@@ -5317,6 +6498,7 @@ fn gpu_recompute(
             verify_walk_total_budget(),
             verify_delegate_quiet(),
             verify_watchdog_budget(),
+            alive,
         );
     }
     let endpoints = if verify_committee <= 1 {
@@ -5660,6 +6842,191 @@ fn verify_walk_total_budget() -> Duration {
         .unwrap_or_else(|| Duration::from_secs(VERIFY_TOTAL_SECS))
 }
 
+// ------- v0.4.5.1 fix 7: verify draw-pool dead-leg filter -------
+
+/// One ledger row per registry leg (v0.4.5.1 fix 7): `strikes` counts
+/// CONSECUTIVE draw rounds whose whole dial ladder produced no answer,
+/// `skipped_draws` counts consecutive draws the leg was skipped at — the
+/// probe rotation (see [`filter_dead_legs_draw`]) reads the second to give
+/// a struck-out leg one dial every few draws, so a recovered endpoint can
+/// clear its ledger. In memory for the process lifetime. The registry
+/// itself is never touched — no row removed, no admission revoked; a strike
+/// is an observation about the TRANSPORT, and the draw face is its only
+/// reader.
+struct VerifyLegStrikes {
+    strikes: u32,
+    skipped_draws: u32,
+}
+
+static VERIFY_LEG_STRIKES: std::sync::OnceLock<
+    Mutex<std::collections::HashMap<[u8; 33], VerifyLegStrikes>>,
+> = std::sync::OnceLock::new();
+
+fn verify_leg_strike_ledger()
+-> &'static Mutex<std::collections::HashMap<[u8; 33], VerifyLegStrikes>> {
+    VERIFY_LEG_STRIKES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Strike ceiling for the draw face (env `TN_VERIFY_DEADLEG_STRIKES`, default
+/// 3): a registry verify leg whose dial ladder failed on this many
+/// CONSECUTIVE draw rounds is skipped at DRAW time. One failed round is one
+/// strike no matter how many dial attempts the round's re-dispatch ladder
+/// burned (fix 7 rework: a micro-second ECONNREFUSED loop must not strike a
+/// leg out inside a single window). `0` disables the filter (every
+/// registered leg is drawn); an unparsable value falls back to the default —
+/// the same env shape as [`verify_promote_window`].
+fn verify_deadleg_strike_limit() -> u32 {
+    const DEFAULT_STRIKES: u32 = 3;
+    std::env::var("TN_VERIFY_DEADLEG_STRIKES")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(DEFAULT_STRIKES)
+}
+
+/// A struck-out leg is not removed forever: after this many consecutive
+/// skipped draws it is drawn once more as a revival probe (fix 7 rework).
+/// The probe dial is the only path a skipped leg has back into the pool —
+/// skip-only filtering would mean a leg that is never dialed can never
+/// answer and never clear its ledger: a silent permanent removal.
+const VERIFY_DEADLEG_PROBE_AFTER_DRAWS: u32 = 3;
+
+/// One draw round's FINAL dial verdict into the ledger — the leg's whole
+/// re-dispatch ladder collapses to ONE note per round (fix 7 rework): a
+/// ladder that never produced an answer — connect refusal, window timeout,
+/// peer close — is +1 strike (saturating); a ladder that got a well-formed
+/// verdict face back at any point proves a live endpoint and clears the leg
+/// — dial success resets the count, and the leg returns to the pool on the
+/// next draw. One note per round also keeps a stale ladder from a finished
+/// round from scribbling strike spam over a later round's revival.
+fn note_verify_leg_dial(addr: &[u8; 33], answered: bool) {
+    let mut map = lock_ok(verify_leg_strike_ledger());
+    if answered {
+        map.remove(addr);
+    } else {
+        let e = map
+            .entry(*addr)
+            .or_insert(VerifyLegStrikes { strikes: 0, skipped_draws: 0 });
+        e.strikes = e.strikes.saturating_add(1);
+    }
+}
+
+/// The leg's current consecutive failed-round count (0 = live or never
+/// dialed).
+fn verify_leg_strikes(addr: &[u8; 33]) -> u32 {
+    lock_ok(verify_leg_strike_ledger())
+        .get(addr)
+        .map(|e| e.strikes)
+        .unwrap_or(0)
+}
+
+/// Books one more consecutive skipped draw for the leg and reports whether a
+/// revival probe is due — the leg must be drawn despite its strikes so a
+/// recovered endpoint can answer and clear the ledger.
+fn note_verify_leg_skipped_and_probe_due(addr: &[u8; 33]) -> bool {
+    let mut map = lock_ok(verify_leg_strike_ledger());
+    let e = map
+        .entry(*addr)
+        .or_insert(VerifyLegStrikes { strikes: 0, skipped_draws: 0 });
+    e.skipped_draws += 1;
+    if e.skipped_draws >= VERIFY_DEADLEG_PROBE_AFTER_DRAWS {
+        e.skipped_draws = 0;
+        true
+    } else {
+        false
+    }
+}
+
+/// Clears the probe counter — the leg is being dialed right now (stand-down
+/// draw), so whatever it answers, the rotation restarts from zero.
+fn reset_verify_leg_probe(addr: &[u8; 33]) {
+    if let Some(e) = lock_ok(verify_leg_strike_ledger()).get_mut(addr) {
+        e.skipped_draws = 0;
+    }
+}
+
+/// v0.4.5.1 fix 7 (verify draw-pool dead-leg filter): a registry verify leg
+/// that has struck out (`>= TN_VERIFY_DEADLEG_STRIKES` consecutive failed
+/// draw rounds) is skipped at DRAW time — the drawn-seat resolution and the
+/// legacy EWMA slate/queue assembly alike never seat it, so a dead leg
+/// cannot burn its promote window round after round and stall slate
+/// assembly. Draw-face skip ONLY: the registry row, its EWMA and its
+/// eligibility are untouched, and the quorum semantics are unchanged (the
+/// seal still needs the full `required` — a skipped leg shrinks the pool,
+/// never the quota). Two liveness walls keep the filter from starving the
+/// pool:
+/// - STAND-DOWN (rework F2): when the surviving alive legs cannot seat the
+///   quorum (`alive.len() < required`), the filter stands down and draws the
+///   FULL pool — a short pool that never dials its dead legs would Pending
+///   at the same shortfall forever; the dial is the revival probe.
+/// - PROBE ROTATION (rework F1): a struck-out leg is skipped at most
+///   [`VERIFY_DEADLEG_PROBE_AFTER_DRAWS`] draws in a row — the next draw
+///   seats it once more so a recovered endpoint can answer, clear its
+///   ledger and re-enter the rotation (skip-only filtering would be a
+///   silent permanent removal: never dialed, never answered, never
+///   cleared).
+fn filter_dead_legs_draw(
+    legs: Vec<verify_registry::RegistryLeg>,
+    height: u64,
+    arm: &str,
+    required: usize,
+) -> Vec<verify_registry::RegistryLeg> {
+    let limit = verify_deadleg_strike_limit();
+    if limit == 0 || legs.is_empty() {
+        return legs;
+    }
+    let is_dead =
+        |leg: &verify_registry::RegistryLeg| verify_leg_strikes(&leg.addr) >= limit;
+    let dead_count = legs.iter().filter(|leg| is_dead(leg)).count();
+    let alive_count = legs.len() - dead_count;
+    // The stand-down wall (rework F2): an alive pool shorter than the quorum
+    // must dial its dead legs too — revival beats the filter when liveness
+    // is at stake (the walk's own honest-stall faces still bound the round).
+    if alive_count < required {
+        for leg in legs.iter().filter(|leg| is_dead(leg)) {
+            reset_verify_leg_probe(&leg.addr);
+            eprintln!(
+                "verify draw dead-leg filter: h={height} {arm} alive={alive_count} < required={required} — standing down, drawing the FULL pool incl. dead leg {} (addr {}..) strikes={}; the dial is the revival probe",
+                leg.endpoint,
+                hexs(&leg.addr[..4]),
+                verify_leg_strikes(&leg.addr)
+            );
+        }
+        return legs;
+    }
+    if dead_count == 0 {
+        return legs;
+    }
+    // The skip path, with the probe rotation (rework F1): a dead leg is
+    // skipped, its consecutive-skip count climbs, and every
+    // [`VERIFY_DEADLEG_PROBE_AFTER_DRAWS`]th draw seats it once more.
+    let mut out: Vec<verify_registry::RegistryLeg> = Vec::with_capacity(legs.len());
+    let mut probed: Vec<verify_registry::RegistryLeg> = Vec::new();
+    for leg in legs {
+        if !is_dead(&leg) {
+            out.push(leg);
+            continue;
+        }
+        if note_verify_leg_skipped_and_probe_due(&leg.addr) {
+            eprintln!(
+                "verify draw dead-leg filter: h={height} {arm} arm PROBING struck-out leg {} (addr {}..) strikes={} >= {limit} — revival probe dial, registry row untouched",
+                leg.endpoint,
+                hexs(&leg.addr[..4]),
+                verify_leg_strikes(&leg.addr)
+            );
+            probed.push(leg);
+        } else {
+            eprintln!(
+                "verify draw dead-leg filter: h={height} {arm} arm skipping dead leg {} (addr {}..) strikes={} >= {limit} — draw-face skip only, registry row untouched",
+                leg.endpoint,
+                hexs(&leg.addr[..4]),
+                verify_leg_strikes(&leg.addr)
+            );
+        }
+    }
+    out.extend(probed);
+    out
+}
+
 /// The pin-fixed sealing quorum: 2 DISTINCT signing keys (owner ruling at
 /// the pin). LEGACY-ARM ONLY since the drawn-walk fix (forensics fix ②):
 /// below the draw pin and inside the 8.2#1 wholesale fallback the seal is
@@ -5670,6 +7037,49 @@ fn verify_walk_total_budget() -> Duration {
 /// template projection is gate-deferred and seats no fabricated votes).
 const VERIFY_SEAL_QUORUM: usize = 2;
 
+/// The node-side cold-start alive window (B-prune hotfix, owner-approved
+/// option C): the set of addresses that cast a valid seal vote inside
+/// [`tnet_core::v03::SEAL_VOTE_ALIVE_WINDOW`], scanned off the tail body
+/// cache. `None` below the draw pin (the filter rides behind the
+/// draw-active gate — pre-pin faces stay byte-identical and demand no
+/// window coverage). In the draw regime the window is a FAIL-CLOSED
+/// precondition: the tail cache must hold every window height (the
+/// ledger invariant "records above tip - TAIL_WINDOW stay full" makes
+/// this hold on every intact node, pruned or archive, across reboots) —
+/// a missing face is a typed refusal (the honest halt), never a silently
+/// shrunken window that would fork nodes by local retention.
+///
+/// Read point: the PARENT chain view (tip = h-1, block h not committed
+/// yet), which is exactly when every plan/walk/transition consumer runs.
+fn seal_vote_alive_window(
+    c: &Chain,
+    h: u64,
+) -> Result<Option<std::collections::BTreeSet<[u8; 33]>>, String> {
+    if !tnet_core::v03::verify_draw_active_at(h) {
+        return Ok(None);
+    }
+    let lo = h.saturating_sub(tnet_core::v03::SEAL_VOTE_ALIVE_WINDOW);
+    let mut blocks: Vec<BlockV03> = Vec::with_capacity(tnet_core::v03::SEAL_VOTE_ALIVE_WINDOW as usize);
+    let mut want = lo.max(1);
+    while want < h {
+        match c.body_cache.iter().rev().find(|(hh, _)| *hh == want) {
+            Some((_, face)) => {
+                let blk = tnet_core::v03::decode_block_v03(face)
+                    .map_err(|e| format!("b-prune alive window: face h={want} decode failed: {e}"))?;
+                blocks.push(blk);
+            }
+            None => {
+                return Err(format!(
+                    "b-prune alive window: body face h={want} missing from the tail cache \
+                     (honest halt — the node cannot derive the draw plan on an incomplete window)"
+                ))
+            }
+        }
+        want += 1;
+    }
+    Ok(Some(tnet_core::v03::seal_vote_alive_set(&blocks, h)))
+}
+
 /// THE sealing quota for one block — the same-source face (forensics fix
 /// ②): the walk's stop condition and the splice assembly gate both consume
 /// the draw plan's `required` — `quorum_for(N(h))` in the draw regime, the
@@ -5678,9 +7088,13 @@ const VERIFY_SEAL_QUORUM: usize = 2;
 /// plan is deterministic on (parent state, prev_hash, h), so every
 /// consumer re-derives the identical value from this one canonical face —
 /// the walk-2-vs-required-4 mismatch that stalled h2150 cannot recur.
-fn sealing_quota(st: &StateV03, b: &BlockV03) -> Result<usize, String> {
+fn sealing_quota(
+    st: &StateV03,
+    b: &BlockV03,
+    alive: Option<&std::collections::BTreeSet<[u8; 33]>>,
+) -> Result<usize, String> {
     Ok(st
-        .verifier_draw_plan(&b.header.prev, b.header.height)?
+        .verifier_draw_plan(&b.header.prev, b.header.height, alive)?
         .required)
 }
 
@@ -5782,6 +7196,11 @@ fn resolve_drawn_seats(
 /// verdict; a candidate that produces none (transport failure, timeout, or
 /// an unsigned answer — all "no verdict inside the window") is dropped for
 /// this round and, in the legacy arm, the next queue entry is promoted. A
+/// leg that has struck out (`TN_VERIFY_DEADLEG_STRIKES` consecutive failed
+/// draw rounds — one strike per round, not per dial attempt, v0.4.5.1 fix 7)
+/// is skipped at DRAW time; the registry row is untouched, the filter stands
+/// down whenever the alive pool cannot seat the quorum, and a struck-out leg
+/// gets one revival-probe dial every few skipped draws. A
 /// SIGNED reject is still the final attributable veto; unsigned answers
 /// carry no vote; the seal is the block's OWN sealing quota — the draw
 /// plan's `required` (`quorum_for(N(h))`) in the draw regime, the
@@ -5811,15 +7230,17 @@ fn dyn_committee_verify(
     total: Duration,
     quiet: Duration,
     watchdog: Duration,
+    alive: Option<&std::collections::BTreeSet<[u8; 33]>>,
 ) -> Result<Vec<serde_json::Value>, VerifyOutcome> {
     // THE draw plan — the canonical face the consensus admission derives
     // the drawn roster and the quota from, computed here on the PARENT
     // state (the walk's read point: `st` is end-of-h-1 on the reordered
     // pipeline). A plan error is a consensus-visible break — the block's
     // own transition refuses on this same face — so the typed final
-    // carries the text verbatim.
+    // carries the text verbatim. `alive` rides the same face: the walk
+    // and the transition must see the ONE pruned plan (B-prune hotfix).
     let draw = st
-        .verifier_draw_plan(&b.header.prev, b.header.height)
+        .verifier_draw_plan(&b.header.prev, b.header.height, alive)
         .map_err(VerifyOutcome::FinalReject)?;
     dyn_committee_verify_plan(
         b,
@@ -5881,7 +7302,16 @@ fn dyn_committee_verify_plan(
     // arm only, byte-identical below the draw pin.
     let (mut slate, mut queue) = match &draw.drawn {
         Some(drawn) => {
-            let resolved = resolve_drawn_seats(drawn, st, registry, metrics, height);
+            // v0.4.5.1 fix 7: the drawn roster's dead legs (consecutive
+            // failed draw rounds, see [`filter_dead_legs_draw`]) are skipped
+            // at draw — the pool shrinks, the quota does not; an alive pool
+            // shorter than the quota stands down and dials the dead seats.
+            let resolved = filter_dead_legs_draw(
+                resolve_drawn_seats(drawn, st, registry, metrics, height),
+                height,
+                "drawn",
+                required,
+            );
             if resolved.is_empty() {
                 println!(
                     "VERIFY LIVENESS DEGRADED: h={height} none of the {} drawn seat(s) resolved to a pollable endpoint",
@@ -5903,7 +7333,17 @@ fn dyn_committee_verify_plan(
             (resolved, std::collections::VecDeque::new())
         }
         None => {
-            let candidates = lock_ok(registry).admitted_legs(st);
+            // v0.4.5.1 fix 7: dead legs are skipped at draw — the EWMA slate
+            // and its promotion queue are assembled from the surviving legs
+            // only (draw-face skip; the registry rows stay exactly as they
+            // are); an alive pool shorter than the quorum stands down and
+            // dials the dead legs.
+            let candidates = filter_dead_legs_draw(
+                lock_ok(registry).admitted_legs(st),
+                height,
+                "legacy",
+                required,
+            );
             let (slate, queue_vec) = verify_registry::VerifyRegistry::split_slate(candidates);
             if slate.is_empty() {
                 println!(
@@ -6029,6 +7469,17 @@ fn dyn_committee_verify_plan(
                     }
                     r = rpc_call_verify_budget(&ep, &req, quiet, remaining);
                 }
+                // v0.4.5.1 fix 7 (dead-leg ledger), rework F3/F5: ONE ledger
+                // note per leg per draw round — the FINAL outcome of the
+                // leg's whole re-dispatch ladder. A failed ladder (every
+                // dial refused or timed out) is exactly one strike no matter
+                // how many micro-second refused attempts it burned; a ladder
+                // that answered at any point clears the leg. Intermediate
+                // notes would let a refused endpoint strike out within one
+                // window and would let a stale ladder from a finished round
+                // scribble over a later round's revival. The ledger is read
+                // at DRAW time only; the registry row is never touched here.
+                note_verify_leg_dial(&addr, r.is_ok());
                 let _ = tx.send((addr, pk, ep, t0.elapsed(), r));
             });
         }
@@ -7262,9 +8713,26 @@ fn rpc_call_verify_budget(
     if let Some(tok) = verify_auth_token() {
         auth_req["auth"] = serde_json::Value::String(tok);
     }
-    let s = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
+    // hotfix 8 σ(a): the dial is BOUNDED (the delegate quiet window). The
+    // unbounded `TcpStream::connect` could hang past the whole walk budget
+    // on a black-holed endpoint (SYN drop), pinning the acceptance while
+    // every heartbeat stayed unanswered. Resolve first: connect_timeout
+    // takes one resolved socket address.
+    let sock: std::net::SocketAddr = addr
+        .to_socket_addrs()
+        .map_err(|e| format!("connect {addr}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("connect {addr}: no address resolved"))?;
+    let s = TcpStream::connect_timeout(&sock, verify_delegate_quiet())
+        .map_err(|e| format!("connect {addr}: {e}"))?;
     s.set_read_timeout(Some(quiet))
         .map_err(|e| format!("rpc {addr}: set read timeout: {e}"))?;
+    // hotfix 8 σ(a): bound the request-line write too — a listener that
+    // accepts but never reads would otherwise wedge the write (the socket
+    // send buffer fills, `writeln!` blocks forever, the acceptance hangs
+    // with it).
+    s.set_write_timeout(Some(quiet))
+        .map_err(|e| format!("rpc {addr}: set write timeout: {e}"))?;
     let line = serde_json::to_string(&auth_req).unwrap_or_else(|e| {
         eprintln!("vidid-genesis: verify rpc: serialize request: internal invariant ({e})");
         std::process::exit(2);
@@ -7311,6 +8779,12 @@ fn rpc_call_verify_budget(
             r.get_ref()
                 .set_read_timeout(Some(quiet))
                 .map_err(|e| format!("rpc {addr}: re-arm read timeout: {e}"))?;
+            // hotfix 8 σ(a): re-arm the WRITE timeout with the same cadence
+            // — the next heartbeat write rides the same socket and must
+            // never wedge against a stalled reader either.
+            r.get_ref()
+                .set_write_timeout(Some(quiet))
+                .map_err(|e| format!("rpc {addr}: re-arm write timeout: {e}"))?;
             continue;
         }
     }
@@ -7326,6 +8800,30 @@ type FanTable = Arc<Mutex<Vec<(SocketAddr, FanWriter)>>>;
 /// Shared node context for the rpc surface and both gossip sides. Writes are
 /// always serialized through the per-connection writer mutexes so frames can
 /// never tear (rpc threads and gossip threads share sockets).
+/// The built-template cache entry (B1 EMFILE-storm hotfix ①, 2026-12-22).
+/// The template build holds the chain lock through ~50 state transitions
+/// (~55ms) — a poll storm of repeated (tip, mempool, miner, seals) requests
+/// serialized on that lock and ballooned threads into EMFILE. The key pins
+/// EVERY input the built face depends on:
+/// - tip height + hash: a new block (or a reorg at the same height) must
+///   invalidate — `prev` and the retarget schedule read them;
+/// - `mempool_gen` (the Chain mempool epoch, bumped at every pool mutation):
+///   the pinned tx prefix, the fee face and checkpoint state roots read it;
+/// - miner + per-seal ids: the coinbase credits `miner` and the seals ride
+///   the state root / `seals_echo` — sharing an entry across miners or seal
+///   sets would pay the wrong coinbase (consensus-facing), so they partition
+///   the key.
+/// Only SUCCESS faces are cached; the err faces (freshness / retarget /
+/// seal gates) stay uncached — they depend on state outside the key (the
+/// uplink tip observation moves without a tip change) and must re-evaluate
+/// every request. On a hit, the miss path's side effects (seal-pool sweep,
+/// doomed-tx batch eviction, pool drops) are skipped — transport hygiene
+/// only, acceptance re-validates everything, and the next miss sweeps again.
+struct TemplateCacheEntry {
+    key: (u64, [u8; 32], u64, [u8; 33], Vec<[u8; 32]>),
+    value: serde_json::Value,
+}
+
 #[derive(Clone)]
 struct GossipCtx {
     chain: Arc<Mutex<Chain>>,
@@ -7398,12 +8896,39 @@ struct GossipCtx {
     /// The follower's current ordering uplink scoring identity (None when
     /// no uplink is connected or its address is not parseable).
     uplink_peer: Arc<Mutex<Option<peer_score::PeerId>>>,
+    /// The follower's current ordering uplink IDENTITIES for the seed
+    /// whitelist (B1 follow-up item 6): the uplink's IP string plus, when
+    /// the dial used a pinned TLS face, every pin the dial enforces (a
+    /// successful pinned handshake means the server cert matches one of
+    /// them). Checked against the seed whitelist at the scoring gates;
+    /// empty for a plaintext, unparseable, or absent uplink. Same leaf
+    /// discipline as `uplink_peer`.
+    uplink_identity: Arc<Mutex<Vec<String>>>,
+    /// The last ordering uplink TIP announcement (None until one arrives):
+    /// the template freshness gate's input (see `UplinkTipObs`). Session
+    /// observability only — never a consensus input, never persisted.
+    uplink_tip: Arc<Mutex<Option<UplinkTipObs>>>,
     /// Live ACCEPTED gossip sockets, total — admission counts
     /// every accepted connection, not just registered fans, so handshake-
     /// window connections are no longer invisible to the cap.
     gossip_conns: Arc<AtomicUsize>,
     /// The same count broken out per peer IP (the per-address cap).
     gossip_conns_per_addr: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    /// S2: how the follower relays hits to the ordering (boot-parsed from
+    /// TN_HIT_RELAY: Gossip = the S1 relay-forward path byte for byte —
+    /// the rollback mode; Rpc = the verdict relay over the ordering RPC).
+    /// Ordering-family nodes never consult it (their hit arm accepts).
+    hit_relay_mode: HitRelayMode,
+    /// S2: the verdict-relay connection pool — Some ONLY on a follower
+    /// booted with TN_HIT_RELAY=rpc (built in main once, shared by every
+    /// miner rpc thread); None everywhere else (ordering/solo modes,
+    /// gossip-mode followers, test contexts).
+    hitrl: Option<Arc<HitrlPool>>,
+    /// Built-template cache (B1 hotfix ①): single-slot, keyed by (tip
+    /// height, tip hash, mempool epoch, miner, seal ids). See
+    /// [`TemplateCacheEntry`] for the exact invalidation semantics. Same
+    /// leaf discipline as `scores`/`metrics`.
+    template_cache: Arc<Mutex<Option<TemplateCacheEntry>>>,
 }
 
 /// RAII fan registration: the slot exists exactly as long as the
@@ -8002,22 +9527,66 @@ fn broadcast_vouch(ctx: &GossipCtx, face: &[u8], except: Option<SocketAddr>) {
 
 /// [`push_to_accept_peers`] with an exclusion — the vouch relay must not
 /// echo a frame back to the peer it arrived from.
+/// hf9 lock hotfix (2026-12-23): the fans lock now only buys a snapshot —
+/// the pre-hotfix shape ran `write_all` inside the retain closure, so one
+/// wedged peer (a broadcast write blocked up to FAN_WRITE_TIMEOUT on its
+/// TLS session lock) welded the whole fan table behind it: every other
+/// broadcast, fan registration AND refresh_gauges queued on that mutex,
+/// verify seats were never released and the node stalled (seed0 stack
+/// dump 2026-12-23: 8 seat holders stuck in refresh_gauges, 44 threads in
+/// broadcast_vouch, one thread holding the fans lock inside write_all).
 fn push_to_accept_peers_except(ctx: &GossipCtx, f: &[u8], except: Option<SocketAddr>) {
     let now = unix_now_s();
-    let mut fans = lock_ok(&ctx.fans);
-    fans.retain(|(a, w)| {
-        if Some(*a) == except {
-            return true;
+    let targets: Vec<(SocketAddr, FanWriter)> = {
+        let fans = lock_ok(&ctx.fans);
+        fans.iter()
+            .filter(|(a, _)| {
+                Some(*a) != except
+                    && matches!(
+                        lock_ok(&ctx.scores).verdict_at(peer_id_of(*a), now),
+                        peer_score::Verdict::Accept
+                    )
+            })
+            .cloned()
+            .collect()
+    };
+    fanout_frames(&targets, f, &ctx.fans);
+}
+
+/// Deliver `f` to every target OUTSIDE the fans lock — the shared fan-out
+/// body behind [`push_to_accept_peers`] and [`push_to_accept_peers_except`]
+/// (hf9 lock hotfix: zero network IO under the fans table, one place).
+/// Per target: try_lock the writer mutex, never queue — a busy writer is
+/// another thread's bounded in-flight write on the same connection (the
+/// socket write timeout governs it), and receivers converge via their pull
+/// path, so skipping a round is strictly cheaper than contending. A
+/// poisoned writer is pruned like a failed write. Writers that error are
+/// collected and pruned with ONE short re-lock for the whole batch; the
+/// write doubles as the liveness probe, exactly like the pre-hotfix
+/// retain loop.
+fn fanout_frames(
+    targets: &[(SocketAddr, FanWriter)],
+    f: &[u8],
+    fans: &FanTable,
+) {
+    let mut dropped: Vec<SocketAddr> = Vec::new();
+    for (a, w) in targets {
+        let mut guard = match w.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::WouldBlock) => continue,
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                dropped.push(*a);
+                continue;
+            }
+        };
+        if guard.write_all(f).is_err() {
+            dropped.push(*a);
+            eprintln!("gossip: fan {a} pruned after a failed broadcast write");
         }
-        if !matches!(
-            lock_ok(&ctx.scores).verdict_at(peer_id_of(*a), now),
-            peer_score::Verdict::Accept
-        ) {
-            return true;
-        }
-        let mut w = lock_ok(w);
-        w.write_all(f).is_ok()
-    });
+    }
+    if !dropped.is_empty() {
+        lock_ok(fans).retain(|(a, _)| !dropped.contains(a));
+    }
 }
 
 /// Resolve a vouch target hash against the carriable ancestors — the
@@ -8505,6 +10074,7 @@ fn admit_tx_locked(c: &mut Chain, wal: &MempoolWal, face: &[u8]) -> Result<Optio
     wal.append_add(&face_hex, &id_hex)?;
     c.mempool.push(t);
     c.mempool_ids.insert(id);
+    c.mempool_gen = c.mempool_gen.wrapping_add(1);
     Ok(Some(id_hex))
 }
 
@@ -8646,7 +10216,10 @@ fn template_transition(
     // a template the node cannot accept is never served
     check_fee_schedule(c, &draft)?;
     let mut proj = c.state.clone();
-    state_transition_template(&mut proj, &draft, &releases, &offenders, &vouch_pairs)?;
+    // The draft projection must preview the SAME pruned plan the real
+    // block's STRICT transition will judge against (one roster, one quota)
+    let alive = seal_vote_alive_window(c, draft.header.height)?;
+    state_transition_template(&mut proj, &draft, &releases, &offenders, &vouch_pairs, alive.as_ref())?;
     Ok((proj, draft_base_fee, draft_fee_burned))
 }
 
@@ -8799,6 +10372,223 @@ fn merge_seal_pool(
     (merged, drops)
 }
 
+// ---------------- template freshness gate (multi-entry asymmetry S4) ----------------
+
+/// One TIP announcement from the ordering uplink, as the template freshness
+/// gate sees it: the announced tip plus the instant the announcement LAST
+/// changed. Written only by `follower_on_tip` on the follower read loop;
+/// read only by `template_freshness_gate` on the template serve path.
+/// Node-local observability — never a consensus input, never persisted (a
+/// restart starts empty and the first TIP frame re-seeds it inside one
+/// `TIP_CADENCE_S` tick).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UplinkTipObs {
+    height: u64,
+    hash: [u8; 32],
+    /// The instant this observation last CHANGED: any height or hash
+    /// movement counts as an advance, a repeated identical tip does not
+    /// (a repeating tip is a keepalive, not freshness). This timestamp is
+    /// the anchor the tip-static timeout measures from.
+    advanced_at: std::time::Instant,
+}
+
+/// Rollback / override semantics (F6, plan §6 per-phase env rollback):
+/// each arm is tunable independently and there is deliberately NO env that
+/// switches the gate off whole (fail-closed by construction) — rollback
+/// means raising the knob until the arm can no longer fire.
+///
+///   TN_TEMPLATE_MAX_TIP_LAG
+///     0          legal strictest pin — any lag at all refuses
+///     unparsable silently falls back to the default 1
+///     huge value lag arm can never fire (arm disabled; the static arm
+///                and the no-observation grace window stay armed)
+///
+///   TN_TEMPLATE_TIP_STATIC_SECS
+///     0          nonsense (would refuse between announcements) ->
+///                silently falls back to the default 300
+///     unparsable silently falls back to the default 300
+///     huge value static arm disabled AND the no-observation grace window
+///                unbounded (one knob sizes both arms, no separate grace
+///                variable exists)
+///
+/// Both arms print the active knob values inline on every refusal line, so
+/// an operator reads the effective policy straight off the log.
+///
+/// Max tip lag the template face tolerates before refusing a draft (env
+/// `TN_TEMPLATE_MAX_TIP_LAG`, default 1): when a template request arrives
+/// while the ordering uplink's announced tip sits more than N blocks above
+/// the local tip, the local view is stale and the draft would send miners
+/// to a prev the network has already moved past. 0 is a legal (strictest)
+/// pin — any lag at all refuses. Unset or unparsable falls back to the
+/// default. The parse seam takes the raw payload so tests pin the mapping
+/// without touching process env (same shape as `limits::parse_cap_from_env`).
+fn parse_template_max_tip_lag_from_env(raw: Option<String>) -> u64 {
+    const DEFAULT_MAX_LAG: u64 = 1;
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_MAX_LAG)
+}
+
+fn template_max_tip_lag() -> u64 {
+    parse_template_max_tip_lag_from_env(std::env::var("TN_TEMPLATE_MAX_TIP_LAG").ok())
+}
+
+/// Tip-static timeout in seconds (env `TN_TEMPLATE_TIP_STATIC_SECS`,
+/// default 300 = 5x `TARGET_BLOCK_S`): the ordering tip not advancing for
+/// this long reads as a dead or stalled freshness source, not a slow chain.
+/// Rationale for 5x: under the 60s target the false-refusal surface on a
+/// healthy chain is P(inter-block gap > 5x mean) ~ e^-5 ~ 0.7% of
+/// wall-clock (a Poisson backward-recurrence bound), and every real advance
+/// resets the clock, while a dead feed is caught within five minutes.
+/// Unset, unparsable or zero falls back to the default — a zero timeout
+/// would refuse every request between two announcements (nonsense; same
+/// positive-filter convention as `verify_promote_window`). The SAME knob
+/// sizes the follower no-observation grace window (F3): one variable
+/// governs both arms, so a rollback moves them together and no separate
+/// grace variable exists.
+fn parse_template_tip_static_secs_from_env(raw: Option<String>) -> u64 {
+    const DEFAULT_STATIC_SECS: u64 = 300;
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(DEFAULT_STATIC_SECS)
+}
+
+fn template_tip_static_secs() -> u64 {
+    parse_template_tip_static_secs_from_env(std::env::var("TN_TEMPLATE_TIP_STATIC_SECS").ok())
+}
+
+/// The pure decision core of the freshness gate (env, locks, chain and the
+/// boot clock all stripped so the battery pins every boundary without a
+/// GossipCtx). Refusal order: lag first, then the same-height hash match,
+/// then static. The Err text IS the one-line log — follower tip, uplink
+/// tip, hashes, lag or idle and the reason are all present in stable
+/// `key=value` form, so the RPC face, the serve-path log and the tests
+/// share one source of truth.
+///
+/// `obs == None` arms by ROLE (F3, dispatch ruling 2026-12-22): only a
+/// follower depends on an uplink feed for template freshness, so only a
+/// follower is gated on silence. A follower that has observed NOTHING since
+/// boot gets the same grace window as the observed-static arm (the
+/// `TN_TEMPLATE_TIP_STATIC_SECS` knob, default 300s — no separate grace
+/// variable) and then refuses fail-closed: no freshness data past a full
+/// grace window reads as a dead feed, not a slow chain. Ordering, solo,
+/// archive and pruned nodes never observe an uplink and pass
+/// unconditionally, however long the node has been up (the role gate keeps
+/// the refusal off nodes with no feed to lose).
+fn template_freshness_verdict(
+    mode: Mode,
+    local_tip: u64,
+    local_tip_hash: [u8; 32],
+    obs: Option<UplinkTipObs>,
+    max_lag: u64,
+    static_secs: u64,
+    boot: std::time::Instant,
+    now: std::time::Instant,
+) -> Result<(), String> {
+    let Some(obs) = obs else {
+        // F3 no-observation arm: role-gated fail-closed grace. The role
+        // check pairs with the glue's fast path in template_freshness_gate
+        // (keep them in lockstep).
+        if mode == Mode::Follower {
+            let up = now.duration_since(boot);
+            if up > std::time::Duration::from_secs(static_secs) {
+                return Err(format!(
+                    "stale template refused: reason=tip_static follower_tip={local_tip} \
+                     uplink_tip=none elapsed_ms={} max_grace_ms={}",
+                    up.as_millis(),
+                    std::time::Duration::from_secs(static_secs).as_millis()
+                ));
+            }
+        }
+        return Ok(());
+    };
+    let lag = obs.height.saturating_sub(local_tip);
+    if lag > max_lag {
+        return Err(format!(
+            "stale template refused: reason=tip_lag follower_tip={local_tip} \
+             uplink_tip={} lag={lag} max_lag={max_lag}",
+            obs.height
+        ));
+    }
+    // F2: at an EQUAL tip height the hash is the freshness carrier — the
+    // ordering may have reorged to a sibling block this chain has never
+    // seen, and the lag arm alone is blind to that (both tips read
+    // "height H"). Independent reason=tip_hash, NOT folded into tip_lag.
+    // Hashes compare ONLY at exact height equality: below it the ordering
+    // is behind us and there is no shared height to disagree about.
+    if obs.height == local_tip && obs.hash != local_tip_hash {
+        return Err(format!(
+            "stale template refused: reason=tip_hash follower_tip={local_tip} \
+             uplink_tip={} local_hash={} uplink_hash={}",
+            obs.height,
+            hexs(&local_tip_hash),
+            hexs(&obs.hash)
+        ));
+    }
+    let idle = now.duration_since(obs.advanced_at);
+    // Exact Duration comparison, not a whole-second one: a 300.9s idle
+    // against a 300s limit refuses — truncating to seconds would let a
+    // stale view sneak through the last fraction of every second. The log
+    // carries idle_ms (F4): integer milliseconds, zero truncation dispute.
+    if idle > std::time::Duration::from_secs(static_secs) {
+        return Err(format!(
+            "stale template refused: reason=tip_static follower_tip={local_tip} \
+             uplink_tip={} lag={lag} idle_ms={} max_idle_ms={}",
+            obs.height,
+            idle.as_millis(),
+            std::time::Duration::from_secs(static_secs).as_millis()
+        ));
+    }
+    Ok(())
+}
+
+/// Process boot instant (F3): anchored once at main() start; the
+/// no-observation grace arm measures the follower's silence from it, not
+/// from the first template request. Tests inject `boot` straight into the
+/// pure verdict — this static only feeds the serve-path glue.
+static NODE_BOOT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+fn node_boot() -> std::time::Instant {
+    *NODE_BOOT.get_or_init(std::time::Instant::now)
+}
+
+/// The template serve path's freshness gate: reads the tracked uplink tip
+/// observation ONCE, then arms the role fast-path (F5(d)): a non-follower
+/// with no observation returns before ANY env read — ordering/solo serve
+/// every miner request and never observe an uplink, so the hot path pays
+/// no env reads at all. Only afterwards are the env knobs read and the
+/// pure verdict handed its inputs. The refusal prints as ONE stdout line
+/// (the err text itself, same stream and `template:` prefix as the other
+/// template faces) and rides back to the miner through the SAME `{"err"}`
+/// arm as every other template refusal — fail-closed: the miner gets a
+/// precise error, never a stale draft.
+fn template_freshness_gate(
+    ctx: &GossipCtx,
+    local_tip: u64,
+    local_tip_hash: [u8; 32],
+) -> Result<(), String> {
+    let obs = *lock_ok(&ctx.uplink_tip);
+    // F5(d) fast path — pairs with the verdict's `mode == Mode::Follower`
+    // role gate (keep them in lockstep): a non-follower with no observation
+    // passes with ZERO env reads.
+    if obs.is_none() && ctx.mode != Mode::Follower {
+        return Ok(());
+    }
+    template_freshness_verdict(
+        ctx.mode,
+        local_tip,
+        local_tip_hash,
+        obs,
+        template_max_tip_lag(),
+        template_tip_static_secs(),
+        node_boot(),
+        std::time::Instant::now(),
+    )
+    .map_err(|e| {
+        println!("template: {e}");
+        e
+    })
+}
+
 /// Build the miner template for h = tip+1 (caller is the rpc session thread).
 /// Holds the chain lock throughout: the pinned tx prefix, the mempool eviction
 /// and the state root must be one consistent snapshot (amendment: the txs in
@@ -8807,8 +10597,47 @@ fn merge_seal_pool(
 /// set inside the state-root transition and the set the miner puts into its
 /// block are one and the same).
 fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serde_json::Value {
-    let mut c = lock_ok(&ctx.chain);
+    // B1 hotfix ②: a template must not queue another thread behind a
+    // contended chain lock — answer busy inside the bounded wait instead
+    // (the EMFILE storm cut point).
+    let mut c = match lock_ok_timeout(&ctx.chain, rpc_chain_lock_wait()) {
+        Some(g) => g,
+        None => return rpc_busy_resp(),
+    };
     let h = c.tip_height() + 1;
+    // Freshness gate FIRST (multi-entry asymmetry S4, 2026-12-22; reworked
+    // per exit review F2-F6): a stale ordering view refuses the draft
+    // before any schedule or transition work — the cheapest check and the
+    // one a miner retries against. The local tip is h-1, read as height
+    // AND hash under this same held lock (the hash feeds the F2
+    // same-height match); the ordering view lives in ctx.uplink_tip.
+    if let Err(e) = template_freshness_gate(ctx, h - 1, c.tip_hash()) {
+        return serde_json::json!({ "err": e });
+    }
+    // B1 hotfix ①: cache probe BEFORE any schedule or transition work. The
+    // key pins every input the built face depends on (tip height+hash,
+    // mempool epoch, miner, per-seal ids — see TemplateCacheEntry); the
+    // freshness gate above stays AHEAD of the probe on purpose: its verdict
+    // moves with the uplink observation (state outside the key) and must
+    // re-evaluate per request, never be answered from the cache.
+    let cache_key = (
+        h - 1,
+        c.tip_hash(),
+        c.mempool_gen,
+        miner,
+        seals
+            .iter()
+            .map(|s| seal_id_v03(s).unwrap_or([0u8; 32]))
+            .collect::<Vec<[u8; 32]>>(),
+    );
+    {
+        let cache = lock_ok(&ctx.template_cache);
+        if let Some(hit) = cache.as_ref() {
+            if hit.key == cache_key {
+                return hit.value.clone();
+            }
+        }
+    }
     let prev = c.tip_hash();
     let prev_ts = c.rows.last().map(|r| r.header.ts).unwrap_or(0);
     // Refuse only the shapes that would fabricate a
@@ -9011,6 +10840,7 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
         let evict: HashSet<[u8; 32]> = evicted.iter().copied().collect();
         c.mempool
             .retain(|m| tx_id_v03(m).map(|x| !evict.contains(&x)).unwrap_or(true));
+        c.mempool_gen = c.mempool_gen.wrapping_add(1);
         // Evicted txs leave the incremental tx_id index with the pool.
         for id in &evicted {
             c.mempool_ids.remove(id);
@@ -9067,7 +10897,7 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
             Err(_) => String::new(),
         })
         .collect();
-    serde_json::json!({"template": {
+    let resp = serde_json::json!({"template": {
         "height": h,
         "prev": hexs(&prev),
         "bits": bits,
@@ -9089,7 +10919,17 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
         // the identity the checkpoint root was computed for (echo for the
         // miner-side assertion block.header.miner == template.miner)
         "miner": hexs(&miner),
-    }})
+    }});
+    // B1 hotfix ①: only SUCCESS faces enter the cache. The err faces
+    // (freshness / retarget / seal gates) depend on state outside the key
+    // and must re-evaluate per request.
+    if resp.get("template").is_some() {
+        *lock_ok(&ctx.template_cache) = Some(TemplateCacheEntry {
+            key: cache_key,
+            value: resp.clone(),
+        });
+    }
+    resp
 }
 
 /// Ordering-side gossip accept loop: TIP -> answer TIP; GET -> BLKS/NAK;
@@ -9100,6 +10940,7 @@ fn ordering_conn_loop(
     mut r: BufReader<transport_tls::GossipLink>,
     peer: SocketAddr,
     ctx: GossipCtx,
+    reap: Duration,
 ) {
     // The reader arrives from gossip_handshake (handshake-pipelining fix: it may
     // already hold frames sent inside the handshake's TCP segment). The idle
@@ -9110,12 +10951,20 @@ fn ordering_conn_loop(
     // broadcast behind a silent peer (2026-12-15 chaos drill). Poll with a
     // short read timeout instead — `recv_frame` treats a tick as idle and
     // tolerates ticks mid-frame — so writers acquire the mutex between
-    // polls. Plain sockets keep the historical bound (no shared lock).
+    // polls. Plain sockets keep the historical bound (no shared lock),
+    // bounded by the reaper cap so a drill-sized cap stays responsive (the
+    // production cap of 120s keeps the historical 60s bound unchanged).
     let idle = match r.get_ref() {
-        transport_tls::GossipLink::Plain(_) => GOSSIP_IDLE_TIMEOUT,
+        transport_tls::GossipLink::Plain(_) => GOSSIP_IDLE_TIMEOUT.min(reap),
         _ => Duration::from_millis(200),
     };
     let _ = r.get_ref().set_read_timeout(Some(idle));
+    // Dead-connection reaper: `last_rx` anchors the INBOUND silence window.
+    // Every received frame refreshes it; an idle tick past the cap ends the
+    // loop — this thread's exit returns the socket, the fan slot (FanGuard)
+    // and the admitted connection slot (GossipConnGuard) in one place. A
+    // live peer cannot reach the cap: followers tip every TIP_CADENCE_S.
+    let mut last_rx = Instant::now();
     // replies go through the shared fan writer so they cannot tear with broadcasts
     let my_writer = {
         let fans = lock_ok(&ctx.fans);
@@ -9124,10 +10973,33 @@ fn ordering_conn_loop(
             .map(|(_, w)| w.clone())
     };
     let Some(my_writer) = my_writer else { return };
+    // relay-forward: per-connection accept worker state, spawned lazily on
+    // the first relayed hit — a connection that never forwards pays
+    // neither thread nor channel. q_depth counts queued (not yet picked
+    // up) jobs for the point C log face.
+    let mut hit_worker: Option<(
+        std::sync::mpsc::SyncSender<RelayHitJob>,
+        std::thread::JoinHandle<()>,
+    )> = None;
+    let hit_q_depth = Arc::new(AtomicUsize::new(0));
     loop {
         let (mtype, payload) = match recv_frame(&mut r) {
-            Ok(Some(x)) => x,
-            Ok(None) => continue,
+            Ok(Some(x)) => {
+                last_rx = Instant::now();
+                x
+            }
+            Ok(None) => {
+                // Idle tick: an INBOUND-silent peer past the cap is dead
+                // (half-open TCP never delivers a FIN/RST). Reap it.
+                if last_rx.elapsed() >= reap {
+                    eprintln!(
+                        "gossip: peer {peer} idle beyond {}s — dead connection reaped",
+                        reap.as_secs()
+                    );
+                    break;
+                }
+                continue;
+            }
             Err(_) => break,
         };
         match mtype {
@@ -9136,6 +11008,12 @@ fn ordering_conn_loop(
                     let c = lock_ok(&ctx.chain);
                     tip_payload(&c)
                 };
+                // ops face for the follower TIP cadence (F1-①): one line per
+                // follower tip request — cadence-paced (one per follower per
+                // TIP_CADENCE_S), so the volume scales with the fleet size
+                // per 10s window. Greppable anchor for the freshness-gate
+                // static arm's upstream.
+                println!("gossip: tip request from {peer}");
                 let mut w = lock_ok(&my_writer);
                 let _ = send_frame(&mut *w, MSG_TIP, &p);
             }
@@ -9235,32 +11113,111 @@ fn ordering_conn_loop(
                     }
                 }
             }
-            MSG_HIT if gossip_hit_rate_admit(peer) => match decode_block_v03(&payload) {
-                Ok(b) =>
-                // gossip-relayed hits carry no verifier address; the frame
-                // is face-only, so this path keeps the configured fallback
-                {
-                    match accept_and_measure(&ctx, None, &b) {
-                        Ok(h) => {
-                            // the COMMITTED face — at/after the pin it is the
-                            // sealed face (votes spliced pre-commit)
-                            broadcast_committed(&ctx, h);
-                            // A relayed hit that survives the full
-                            // acceptance chain is a verified contribution.
-                            score_event(&ctx, peer, peer_score::ScoreEvent::GoodBlock);
-                        }
-                        Err(e) => {
-                            println!("hit relay rejected h={} err={e}", b.header.height);
-                            let mut w = lock_ok(&my_writer);
-                            let _ = send_frame(
-                                &mut *w,
-                                MSG_NAK,
-                                format!("accept failed: {e}").as_bytes(),
-                            );
-                        }
+            MSG_HIT => match decode_block_v03(&payload) {
+                Ok(b) => {
+                    // S3 decode-first admission on the gossip relay face:
+                    // the per-miner key (m: ++ the decoded header's miner
+                    // pk) replaces the peer-IP key — a follower relaying a
+                    // hundred miners' hits no longer folds them into one
+                    // window. CAP AND NAK TEXT UNCHANGED (rollback-mode
+                    // compatibility; only the key domain moves).
+                    let key = hit_admit_key_of_block(&b);
+                    if !gossip_hit_rate_admit_key(&key) {
+                        let mut w = lock_ok(&my_writer);
+                        let _ = send_frame(&mut *w, MSG_NAK, GOSSIP_HIT_RATE_NAK);
+                    } else
+                    // gossip-relayed hits carry no verifier address; the frame
+                    // is face-only, so this path keeps the configured fallback
+                    {
+                    // relay-forward fix (2026-12-22): this read thread used to
+                    // run the FULL accept inline (accept_and_measure, GPU
+                    // measure queue included) — one hit stalled the connection
+                    // minutes and every later frame queued behind it. The read
+                    // thread now only decodes and enqueues (point C); the
+                    // per-connection worker accepts FIFO (point D) off a
+                    // bounded in-flight queue — a full queue blocks THIS send,
+                    // which is the backpressure: frames wait in the kernel
+                    // buffer, never dropped.
+                    //
+                    // FIFO scope (rework R7): the FIFO is hit-to-hit on ONE
+                    // connection. Non-hit frames (TIP/GET/BLKS/NAK) are never
+                    // enqueued behind in-flight hits — only this MSG_HIT arm
+                    // feeds the worker; every other arm keeps processing on
+                    // the read loop between enqueues.
+                    //
+                    // qdepth accounting (nit face): the counter increments at
+                    // decode time and the worker decrements it at pick-up, so
+                    // the printed value counts decoded-but-not-picked-up jobs
+                    // INCLUDING this frame, read BEFORE the enqueue send. A
+                    // printed qdepth above the channel capacity is the
+                    // blocking-send proof: the surplus frame is parked in
+                    // THIS send on the read thread.
+                    let c_instant = Instant::now();
+                    let hit_h = b.header.height;
+                    hit_q_depth.fetch_add(1, Ordering::SeqCst);
+                    let c_unix_ms = unix_now_ms();
+                    let qdepth = hit_q_depth.load(Ordering::SeqCst);
+                    println!(
+                        "{}",
+                        hitfwd_line(
+                            'C',
+                            "enq",
+                            hit_h,
+                            c_unix_ms,
+                            &format!("qdepth={qdepth} peer={peer}"),
+                        )
+                    );
+                    if hit_worker.is_none() {
+                        hit_worker = spawn_relay_hit_worker(&ctx, hit_q_depth.clone());
+                    }
+                    let mut job_opt = Some(RelayHitJob {
+                        b,
+                        peer,
+                        c_instant,
+                        c_unix_ms,
+                        writer: my_writer.clone(),
+                    });
+                    let enqueued = match hit_worker.as_ref() {
+                        // blocking send: when the queue is full this thread
+                        // pauses right here (no frame loss; TCP closes the
+                        // window toward the follower) until the worker picks
+                        // a job up.
+                        Some((tx, _)) => match tx.send(job_opt.take().expect("job staged")) {
+                            Ok(()) => true,
+                            Err(std::sync::mpsc::SendError(back)) => {
+                                // the worker thread died with the queue
+                                // still live: take the job back and accept
+                                // it inline (never drop the frame)
+                                job_opt = Some(back);
+                                false
+                            }
+                        },
+                        None => false,
+                    };
+                    if !enqueued {
+                        // No live worker (spawn failed, or the worker thread
+                        // died). The frame must never be dropped silently —
+                        // fall back to the pre-fix shape: accept inline on
+                        // this thread. One frame then stalls the read loop
+                        // exactly as before the fix (rare path).
+                        hit_q_depth.fetch_sub(1, Ordering::SeqCst);
+                        relay_hit_accept_job(
+                            &ctx,
+                            job_opt.expect("job restored for the inline accept"),
+                        );
+                    }
                     }
                 }
                 Err(e) => {
+                    // S3: the decode-fail arm keeps its behavior (NAK +
+                    // BadBlock scoring) but loses its free ride — admission
+                    // runs first with the peer-IP bucket key (row 8/9 of the
+                    // matrix: garbage floods cap at the per-miner-window
+                    // rate of the entry IP, one bounded parse each).
+                    if !gossip_hit_rate_admit_key(&peer.ip().to_string().into_bytes()) {
+                        let mut w = lock_ok(&my_writer);
+                        let _ = send_frame(&mut *w, MSG_NAK, GOSSIP_HIT_RATE_NAK);
+                    } else {
                     // An undecodable hit is unambiguously the peer's
                     // payload fault (cheapest scored class); the metric lands
                     // under decode_failed.
@@ -9277,6 +11234,7 @@ fn ordering_conn_loop(
                     );
                     let mut w = lock_ok(&my_writer);
                     let _ = send_frame(&mut *w, MSG_NAK, format!("decode failed: {e}").as_bytes());
+                    }
                 }
             },
             MSG_BLOCK => {
@@ -9366,26 +11324,29 @@ fn ordering_conn_loop(
             // the per-ip window is exhausted — one typed NAK, no chain lock
             MSG_GET => {
                 let mut w = lock_ok(&my_writer);
-                let _ = send_frame(
-                    &mut *w,
-                    MSG_NAK,
-                    b"get rate limited: over 120 MSG_GET/min per peer ip",
-                );
-            }
-            MSG_HIT => {
-                let mut w = lock_ok(&my_writer);
-                let _ = send_frame(
-                    &mut *w,
-                    MSG_NAK,
-                    b"hit rate limited: over 60 MSG_HIT/min per peer ip",
-                );
+                let _ = send_frame(&mut *w, MSG_NAK, GOSSIP_GET_RATE_NAK);
             }
             other => {
                 eprintln!("gossip: unexpected mtype {other} from {peer} ignored");
             }
         }
     }
+    // Dead peer's fan entry goes FIRST (rework R8): the worker's drain
+    // window below runs accepts whose success arm calls broadcast_committed —
+    // with the dead fan still registered, every broadcast during the drain
+    // would attempt the dead socket and burn up to FAN_WRITE_TIMEOUT per
+    // block. Removing the fan entry before the join keeps the drain-window
+    // broadcasts clean.
     lock_ok(&ctx.fans).retain(|(a, _)| *a != peer);
+    // relay-forward: close the queue and let the worker drain whatever is
+    // still queued (its NAKs fail silently on the dead socket) so the
+    // final accept verdicts land before this thread reports the
+    // disconnect. The join holds the connection slot exactly as long as
+    // the pre-fix shape did (the read thread itself ran these accepts).
+    if let Some((tx, h)) = hit_worker.take() {
+        drop(tx);
+        let _ = h.join();
+    }
     println!("gossip: peer {peer} disconnected");
 }
 
@@ -9533,7 +11494,7 @@ fn run_gossip_listener(ctx: GossipCtx, listener: TcpListener) {
                     // slot and dead peers weld the gossip listener shut.
                     let _fan = FanGuard::register(&ctx, peer, writer.clone());
                     refresh_gauges(&ctx);
-                    ordering_conn_loop(r, peer, ctx);
+                    ordering_conn_loop(r, peer, ctx, gossip_conn_idle_reap());
                 }
             }
         });
@@ -9641,7 +11602,19 @@ fn peer_id_of(a: SocketAddr) -> peer_score::PeerId {
 
 /// Record one scored event for a gossip peer; loud on every verdict
 /// transition (throttle/ban) so enforcement is observable in the logs.
+/// B1 follow-up item 6: a peer whose IP matches the fleet seed whitelist
+/// (built-in seed pins identify the fleet on pinned faces; the env adds
+/// pins or IPs) is never scored — the event is logged and dropped, so its
+/// verdict can never be Ban or Throttle. Unknown peers score exactly as
+/// before.
 fn score_event(ctx: &GossipCtx, peer: SocketAddr, event: peer_score::ScoreEvent) {
+    let ip = peer.ip().to_string();
+    if seed_whitelisted(&ip) {
+        eprintln!(
+            "peer-score: {peer} whitelisted (seed) — {event:?} recorded, not scored"
+        );
+        return;
+    }
     let verdict = lock_ok(&ctx.scores).apply(peer_id_of(peer), event, unix_now_s());
     match verdict {
         Ok(peer_score::Verdict::Ban { until_s }) => {
@@ -9658,7 +11631,28 @@ fn score_event(ctx: &GossipCtx, peer: SocketAddr, event: peer_score::ScoreEvent)
 /// uplink has no parseable scoring identity). A banned uplink keeps serving
 /// the live connection until it dies naturally — the enforcement point is the
 /// connector's reconnect gate below it.
+///
+/// B1 follow-up items 5+6 (2026-12-23): two guards ride this gate. (5) A
+/// VouchRateExcess burst from the ordering — the follower chasing a
+/// catch-up window — is recorded, never scored: per-frame negative
+/// scoring used to ban the node's ONLY ordering link for an hour (the
+/// self-lockout anti-pattern); the rate cap itself is the backpressure.
+/// (6) An uplink whose identity (a dial-enforced cert pin or its IP) is
+/// whitelisted is never scored at all, for any event.
 fn score_uplink_event(ctx: &GossipCtx, event: peer_score::ScoreEvent) {
+    if matches!(event, peer_score::ScoreEvent::VouchRateExcess) {
+        eprintln!(
+            "peer-score: uplink vouch rate excess recorded (not scored: only ordering link)"
+        );
+        return;
+    }
+    if lock_ok(&ctx.uplink_identity)
+        .iter()
+        .any(|id| seed_whitelisted(id))
+    {
+        eprintln!("peer-score: uplink whitelisted (seed) — {event:?} recorded, not scored");
+        return;
+    }
     let id = match *lock_ok(&ctx.uplink_peer) {
         Some(i) => i,
         None => return,
@@ -9714,29 +11708,45 @@ fn relay_error_event(e: &header_relay::RelayError) -> Option<peer_score::ScoreEv
 /// The write doubles as the liveness probe: write failures drop the fan.
 fn push_to_accept_peers(ctx: &GossipCtx, f: &[u8]) {
     let now = unix_now_s();
-    let mut fans = lock_ok(&ctx.fans);
-    fans.retain(|(a, w)| {
-        if !matches!(
-            lock_ok(&ctx.scores).verdict_at(peer_id_of(*a), now),
-            peer_score::Verdict::Accept
-        ) {
-            return true;
-        }
-        let mut w = lock_ok(w);
-        w.write_all(f).is_ok()
-    });
+    // hf9 lock hotfix: snapshot under the fans lock, write outside it —
+    // see push_to_accept_peers_except for the weld this replaces.
+    let targets: Vec<(SocketAddr, FanWriter)> = {
+        let fans = lock_ok(&ctx.fans);
+        fans.iter()
+            .filter(|(a, _)| {
+                matches!(
+                    lock_ok(&ctx.scores).verdict_at(peer_id_of(*a), now),
+                    peer_score::Verdict::Accept
+                )
+            })
+            .cloned()
+            .collect()
+    };
+    fanout_frames(&targets, f, &ctx.fans);
 }
 
 /// E5 gauges, pulled at their natural mutation points: live gossip fans and
 /// mempool depth (the watermark inside NodeMetrics survives drains).
+/// hf9 lock hotfix (2026-12-23): this runs while a verify seat is held
+/// (every accept_and_measure caller ends here), so the fans table is read
+/// under a bounded wait — the pre-hotfix unbounded `lock_ok` queued seat
+/// holders behind fan-out writes and stalled the whole acceptance plane.
+/// On a timeout the previous gauge values stand: a stale gauge never
+/// blocks a seat.
 fn refresh_gauges(ctx: &GossipCtx) {
-    let fans = lock_ok(&ctx.fans).len() as u64;
+    if let Some(fans) = lock_ok_timeout(&ctx.fans, GAUGE_FANS_LOCK_WAIT) {
+        let n = fans.len() as u64;
+        let mut m = lock_ok(&ctx.metrics);
+        m.set_peer_count(n);
+        // gossip face only: the rpc face keeps its own per-verb admission counters
+        m.set_live_connections(n);
+    }
     let pool = lock_ok(&ctx.chain).mempool.len() as u64;
     let mut m = lock_ok(&ctx.metrics);
-    m.set_peer_count(fans);
-    // gossip face only: the rpc face keeps its own per-verb admission counters
-    m.set_live_connections(fans);
     m.set_mempool_size(pool);
+    // hotfix 8: fold the process-wide seat-watchdog counter into the
+    // metrics instance (the watchdog thread has no metrics handle)
+    m.set_seat_forced_release_total(seat_forced_release_total());
 }
 
 /// Measured wrapper around the acceptance choke point: every
@@ -9750,6 +11760,7 @@ fn accept_and_measure(
     ctx: &GossipCtx,
     hit_verify_rpc: Option<&str>,
     b: &BlockV03,
+    seat: Option<&HitAcceptSeatGuard>,
 ) -> Result<[u8; 32], String> {
     let t0 = Instant::now();
     let r = accept_block(
@@ -9765,6 +11776,7 @@ fn accept_and_measure(
         ctx.verify_committee,
         &ctx.metrics,
         &ctx.verify_registry,
+        seat,
     );
     {
         let mut m = lock_ok(&ctx.metrics);
@@ -9777,6 +11789,904 @@ fn accept_and_measure(
     refresh_gauges(ctx);
     r
 }
+
+/// One relayed hit flowing from the ordering read thread to the
+/// per-connection accept worker. The timestamp fields are internal
+/// carriers for the instrumentation (point C anchors the C->D gap the
+/// incident's signature lives in) — the wire face is untouched.
+struct RelayHitJob {
+    b: BlockV03,
+    peer: SocketAddr,
+    /// decode-complete instant on the read thread (monotonic anchor)
+    c_instant: Instant,
+    /// point C wall clock, unix ms (cross-host log correlation)
+    c_unix_ms: u64,
+    /// the connection's fan writer — reject NAKs ride it from the worker
+    writer: Arc<Mutex<transport_tls::GossipWriter>>,
+}
+
+/// The per-connection accept worker's job body: run the acceptance (point
+/// D) and finish the MSG_HIT arm's contract (broadcast on accept, NAK on
+/// reject). Runs OFF the read thread — the whole point of the
+/// relay-forward fix. Single FIFO worker per connection: the pre-change
+/// intra-connection accept order is preserved exactly, and the
+/// cross-connection concurrency stays what it already was (each
+/// connection had its own read thread before).
+fn relay_hit_accept_job(ctx: &GossipCtx, job: RelayHitJob) {
+    let t0 = Instant::now();
+    // S3 global in-flight seat: the gossip relay worker shares the ONE
+    // acceptance semaphore with the rpc hit face. Queued, not refused —
+    // bounded by the walk's own total budget; an exhausted wait NAKs
+    // honestly through the existing reject path below. The lease records
+    // the relay face's forensics (holder/height/peer) for the watchdog
+    // dump (hotfix 8).
+    let r = match hit_accept_seat_acquire_tagged(
+        hit_accept_inflight(),
+        verify_walk_total_budget(),
+        "relay",
+        job.b.header.height,
+        &job.peer.to_string(),
+    ) {
+        Ok(seat) => {
+            let r = accept_and_measure(ctx, None, &job.b, Some(&seat));
+            drop(seat);
+            r
+        }
+        Err(()) => Err("verify seat wait timeout".to_string()),
+    };
+    let queue_ms = t0.duration_since(job.c_instant).as_millis();
+    let accept_ms = t0.elapsed().as_millis();
+    let c2d_ms = job.c_instant.elapsed().as_millis();
+    match &r {
+        Ok(h) => {
+            println!(
+                "{}",
+                hitfwd_line(
+                    'D',
+                    "done",
+                    job.b.header.height,
+                    unix_now_ms(),
+                    &format!(
+                        "c_ts={} c2d_ms={c2d_ms} queue_ms={queue_ms} accept_ms={accept_ms} ok=true",
+                        job.c_unix_ms
+                    ),
+                )
+            );
+            // the COMMITTED face — at/after the pin it is the
+            // sealed face (votes spliced pre-commit)
+            broadcast_committed(ctx, *h);
+            // A relayed hit that survives the full
+            // acceptance chain is a verified contribution.
+            score_event(ctx, job.peer, peer_score::ScoreEvent::GoodBlock);
+        }
+        Err(e) => {
+            println!(
+                "{}",
+                hitfwd_line(
+                    'D',
+                    "done",
+                    job.b.header.height,
+                    unix_now_ms(),
+                    &format!(
+                        "c_ts={} c2d_ms={c2d_ms} queue_ms={queue_ms} accept_ms={accept_ms} ok=false err={e}",
+                        job.c_unix_ms
+                    ),
+                )
+            );
+            println!("hit relay rejected h={} err={e}", job.b.header.height);
+            let mut w = lock_ok(&job.writer);
+            let _ = send_frame(&mut *w, MSG_NAK, format!("accept failed: {e}").as_bytes());
+        }
+    }
+}
+
+/// Spawn the per-connection relay-hit accept worker: single FIFO consumer
+/// over a bounded sync_channel. The channel capacity is the design
+/// in-flight queue depth (default 4); a full queue blocks the read
+/// thread's send — the backpressure (pause reading, zero frame loss).
+/// The receiver keeps yielding buffered jobs after the read side drops
+/// its sender, so a disconnect never abandons queued hits; the worker
+/// then exits on the closed channel. `q_depth` counts queued (not yet
+/// picked up) jobs for the point C log face.
+fn spawn_relay_hit_worker(
+    ctx: &GossipCtx,
+    q_depth: Arc<AtomicUsize>,
+) -> Option<(
+    std::sync::mpsc::SyncSender<RelayHitJob>,
+    std::thread::JoinHandle<()>,
+)> {
+    // Channel capacity = the queued-jobs cap (HIT_INFLIGHT_QUEUE_DEFAULT,
+    // 4 shipped). One connection's total residence bound is larger: 1 job
+    // already picked and under acceptance + the queued set + 1 further
+    // frame parked on the read thread in a blocking send once the queue is
+    // full (design deviation-record face; the FIFO is hit-to-hit only —
+    // non-hit frames stay on the read loop).
+    let (tx, rx) = std::sync::mpsc::sync_channel::<RelayHitJob>(hit_inflight_queue_depth());
+    let wctx = ctx.clone();
+    match std::thread::Builder::new()
+        .name("relay-hit-worker".to_string())
+        .spawn(move || {
+            while let Ok(job) = rx.recv() {
+                q_depth.fetch_sub(1, Ordering::SeqCst);
+                relay_hit_accept_job(&wctx, job);
+            }
+        })
+    {
+        Ok(h) => Some((tx, h)),
+        Err(e) => {
+            // No worker: the conn loop falls back to inline accepts so a
+            // hit is never dropped for want of a thread (rare failure
+            // face — thread exhaustion).
+            eprintln!("relay-forward: worker spawn failed, hits accept inline: {e}");
+            None
+        }
+    }
+}
+
+// ---------------- S2 verdict-relay pool + submit + heartbeat ----------------
+//
+// The follower's rpc-mode hit path submits the miner's hit request object
+// over ONE pooled ordering RPC connection and relays the ordering's REAL
+// hitr verdict line back verbatim. The pool exists because the walk is
+// minutes-scale: a fresh dial per hit would re-handshake TLS on every
+// submission, while a single shared connection would serialize every
+// miner behind one socket. Connections are NOT health-probed at checkout
+// (the ordering idles its RPC reads out after 30s, so a parked connection
+// can die silently) — the FIRST WRITE failure is the death signal, and
+// the submit path answers it with exactly ONE redial (row 3 of the
+// fail-closed matrix: a request that actually reached the ordering gets
+// the ordering's own honest verdict on the retry, e.g. a duplicate-height
+// refusal — the truth travels either way).
+
+struct HitrlPoolState {
+    /// connections returned and waiting for the next checkout
+    idle: Vec<transport_tls::GossipLink>,
+    /// connections currently checked out (submitted hits in flight)
+    in_use: usize,
+    /// total live connections this pool owns (idle + in_use) <= depth
+    total: usize,
+}
+
+/// One pooled ordering RPC connection, follower side. RAII: drop returns
+/// it to the idle set (or retires it when flagged dead) and wakes one
+/// waiter. The link carries the reader face; the writer handle rides the
+/// same session (TLS has no try_clone, the writer shares the mutex). The
+/// link lives behind an Option so the Drop impl can move it into the
+/// idle set without a placeholder socket.
+struct PooledConn {
+    pool: Arc<HitrlPool>,
+    link: Option<transport_tls::GossipLink>,
+    writer: transport_tls::GossipWriter,
+    dead: bool,
+}
+
+impl Drop for PooledConn {
+    fn drop(&mut self) {
+        let mut st = lock_ok(&self.pool.state);
+        st.in_use -= 1;
+        if self.dead {
+            st.total -= 1;
+        } else if let Some(link) = self.link.take() {
+            st.idle.push(link);
+        } else {
+            // link already taken (never happens on the live paths) —
+            // count it retired so the pool cannot drift over depth
+            st.total -= 1;
+        }
+        self.pool.cv.notify_one();
+        self.pool.publish_gauges(&st);
+    }
+}
+
+struct HitrlPool {
+    addr: String,
+    /// The gossip-plane client face (same pin table as the uplink dial).
+    tls: Option<Arc<transport_tls::TlsClientFace>>,
+    depth: usize,
+    checkout_wait: Duration,
+    state: Mutex<HitrlPoolState>,
+    cv: std::sync::Condvar,
+    metrics: Arc<Mutex<metrics::NodeMetrics>>,
+}
+
+impl HitrlPool {
+    fn new(
+        addr: String,
+        tls: Option<Arc<transport_tls::TlsClientFace>>,
+        depth: usize,
+        checkout_wait: Duration,
+        metrics: Arc<Mutex<metrics::NodeMetrics>>,
+    ) -> Arc<Self> {
+        let pool = Arc::new(Self {
+            addr,
+            tls,
+            depth,
+            checkout_wait,
+            state: Mutex::new(HitrlPoolState {
+                idle: Vec::new(),
+                in_use: 0,
+                total: 0,
+            }),
+            cv: std::sync::Condvar::new(),
+            metrics,
+        });
+        lock_ok(&pool.metrics).set_hitrl_pool_gauges(0, depth as u64);
+        pool
+    }
+
+    fn publish_gauges(&self, st: &HitrlPoolState) {
+        lock_ok(&self.metrics)
+            .set_hitrl_pool_gauges(st.in_use as u64, self.depth as u64);
+    }
+
+    /// One dial + optional TLS handshake (same face the follower connector
+    /// uses: pin enforcement mirrors the uplink dial, write timeout shared).
+    fn dial(&self) -> Result<transport_tls::GossipLink, String> {
+        if let Some(face) = self.tls.as_ref() {
+            match face.enforcement {
+                transport_tls::PinEnforcement::RefuseDial => {
+                    return Err(format!(
+                        "hitrl: tls: no --pin configured on a TLS-only network ({}) — refusing to dial {} (fail-closed)",
+                        tnet_core::keys::NETWORK,
+                        self.addr
+                    ));
+                }
+                transport_tls::PinEnforcement::WarnAllow => {
+                    let mut warned = face.warned.lock().expect("tls warned flag");
+                    if !*warned {
+                        *warned = true;
+                        eprintln!(
+                            "hitrl: tls: no --pin configured — testnet transition window: peer certs accepted without pinning (warn-once)"
+                        );
+                    }
+                }
+                transport_tls::PinEnforcement::Enforce => {}
+            }
+        }
+        let sock = TcpStream::connect(&self.addr)
+            .map_err(|e| format!("hitrl: dial {} failed: {e}", self.addr))?;
+        let _ = sock.set_write_timeout(Some(FAN_WRITE_TIMEOUT));
+        match self.tls.as_ref() {
+            Some(face) => crate::transport_tls::client_handshake(sock, &face.config)
+                .map(|s| transport_tls::GossipLink::Client(Arc::new(Mutex::new(s)))),
+            None => Ok(transport_tls::GossipLink::Plain(sock)),
+        }
+    }
+
+    /// Take one connection: an idle return first, else a fresh dial while
+    /// the pool is under depth; otherwise wait for a return until the
+    /// checkout budget ends (row 1 -> CheckoutTimeout). Dial/handshake
+    /// failures surface as Unavailable (row 2) — the caller answers the
+    /// miner after its one redial. `self: &Arc<Self>` because checked-out
+    /// connections carry an owned pool handle.
+    fn checkout(self: &Arc<Self>) -> Result<PooledConn, HitrlErr> {
+        let deadline = Instant::now() + self.checkout_wait;
+        let mut st = lock_ok(&self.state);
+        loop {
+            if let Some(link) = st.idle.pop() {
+                st.in_use += 1;
+                self.publish_gauges(&st);
+                return Ok(self.wrap(link));
+            }
+            if st.total < self.depth {
+                // Reserve the slot first, dial OUTSIDE the lock (the TLS
+                // handshake can take seconds — holding the pool mutex
+                // through it would stall every other checkout and every
+                // RAII return), then commit or roll back under the lock.
+                st.total += 1;
+                st.in_use += 1;
+                self.publish_gauges(&st);
+                drop(st);
+                let dialed = self.dial();
+                let mut st2 = lock_ok(&self.state);
+                match dialed {
+                    Ok(link) => {
+                        return Ok(self.wrap(link));
+                    }
+                    Err(e) => {
+                        // roll the reservation back; wake a waiter so a
+                        // concurrent idle return is not stranded
+                        st2.total -= 1;
+                        st2.in_use -= 1;
+                        self.publish_gauges(&st2);
+                        drop(st2);
+                        self.cv.notify_one();
+                        println!("{}", hitrl_line('D', "dial_fail", 0, unix_now_ms(), &e));
+                        return Err(HitrlErr::Unavailable(e));
+                    }
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(HitrlErr::CheckoutTimeout);
+            }
+            let (g, _) = match self.cv.wait_timeout(st, deadline - now) {
+                Ok(pair) => pair,
+                Err(p) => {
+                    eprintln!("WARN: poisoned hitrl pool recovered (a dropped conn re-dials)");
+                    p.into_inner()
+                }
+            };
+            st = g;
+        }
+    }
+
+    fn wrap(self: &Arc<Self>, link: transport_tls::GossipLink) -> PooledConn {
+        let writer = link
+            .writer_handle()
+            .expect("pooled conn writer handle (same session)");
+        PooledConn {
+            pool: Arc::clone(self),
+            link: Some(link),
+            writer,
+            dead: false,
+        }
+    }
+
+    /// Return helper for the submit path: flag the connection dead so its
+    /// drop RETIRES it instead of returning it to the idle set.
+    fn retire(conn: &mut PooledConn) {
+        conn.dead = true;
+    }
+}
+
+/// Submit the miner's hit request object to the ordering over a pooled
+/// connection and relay the ordering's REAL verdict line back verbatim.
+///
+/// Runs synchronously INSIDE the miner's rpc connection thread (that
+/// thread is per-connection exclusive — blocking it queues only this
+/// miner's next request, exactly the pre-S2 shape, never the shared
+/// read-loop stall class). Fails closed: every error variant maps onto
+/// the matrix's ok:false faces; a locally fabricated ok:true is
+/// structurally impossible because Ok carries the ORDERING's line, not a
+/// locally built one.
+///
+/// Read loop: per-read timeout = the heartbeat beat (5s) so the total
+/// budget is polled in small steps; `{"hitp":...}` progress lines from
+/// the ordering are consumed silently (never forwarded — the follower's
+/// own heartbeat is the single stream to the miner, and stacking two
+/// streams would collide with the miner's junk-line cap); the first
+/// `{"hitr":...}` line IS the verdict and is returned with its trailing
+/// newline trimmed (the caller's writeln restores it byte for byte).
+fn hitrl_submit_hit(
+    pool: &Arc<HitrlPool>,
+    hit_obj: &serde_json::Value,
+    budget: Duration,
+    height: u64,
+) -> Result<String, HitrlErr> {
+    let deadline = Instant::now() + budget;
+    // checkout (row 1/2); one retry is the submit path's redial budget —
+    // a checkout timeout can mean the pool was momentarily saturated by
+    // healthy concurrent hits, so a single second chance keeps a burst
+    // from shedding verdicts; past that, fail fast (the miner retries).
+    let conn = match pool.checkout() {
+        Ok(c) => c,
+        Err(e) => match pool.checkout() {
+            Ok(c) => c,
+            Err(_) => {
+                println!(
+                    "{}",
+                    hitrl_line('T', "checkout", height, unix_now_ms(), "pool exhausted")
+                );
+                return Err(e);
+            }
+        },
+    };
+    println!(
+        "{}",
+        hitrl_line('D', "checkout", height, unix_now_ms(), "ok")
+    );
+    // request line: the SAME hit object the miner sent (superset of the
+    // plan's face-only shape — verify_rpc rides along and the ordering's
+    // existing nominee allowlist adjudicates it; a hit request is never
+    // rewritten here).
+    let request = serde_json::to_string(hit_obj).unwrap_or_else(|_| "{}".to_string());
+    // write with the one-row-3 redial: first write failure retires the
+    // parked connection (the ordering idles its reads out) and dials
+    // exactly once more — a request that actually reached the ordering
+    // gets its own honest verdict on the retry (duplicate-height class).
+    let mut conn = match hitrl_write_request(pool, conn, &request, height) {
+        Ok(c) => c,
+        Err(e) => return Err(e),
+    };
+    // read loop: per-read timeout = the heartbeat beat so the total budget
+    // is polled in small steps; hitp progress lines are consumed silently
+    // (the follower's own heartbeat is the single stream to the miner);
+    // the first hitr line IS the verdict.
+    let link = conn.link.take().expect("live pooled link after write");
+    let _ = link.set_read_timeout(Some(HIT_HEARTBEAT_SECS));
+    let mut reader = BufReader::new(link);
+    let outcome: Result<String, HitrlErr> = loop {
+        if Instant::now() >= deadline {
+            break Err(HitrlErr::Timeout);
+        }
+        let mut line = String::new();
+        let mut bounded = (&mut reader).take(limits::RPC_LINE_MAX_BYTES as u64 + 1);
+        match bounded.read_line(&mut line) {
+            Ok(0) => {
+                break Err(HitrlErr::Unavailable(
+                    "ordering closed the relay connection".to_string(),
+                ));
+            }
+            Err(e) => match e.kind() {
+                // the 5s poll tick: re-check the budget and keep waiting
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+                    if Instant::now() >= deadline {
+                        break Err(HitrlErr::Timeout);
+                    }
+                    continue;
+                }
+                // a real transport death fails fast, not at the budget
+                _ => break Err(HitrlErr::Unavailable(e.to_string())),
+            },
+            Ok(_) => {}
+        }
+        let verdict = line.trim();
+        if verdict.contains("\"hitp\"") && !verdict.contains("\"hitr\"") {
+            // ordering-side progress line: consume, reset the quiet window
+            continue;
+        }
+        if verdict.contains("\"hitr\"") {
+            break Ok(verdict.to_string());
+        }
+        // anything else: consume and keep polling (bounded by the budget)
+    };
+    match outcome {
+        Ok(verdict) => {
+            // healthy verdict: the connection returns to the idle set with
+            // its leftover buffer discarded (the hitr line is always the
+            // ordering's LAST line for a hit request, so nothing can be
+            // stranded behind it)
+            conn.link = Some(reader.into_inner());
+            drop(conn);
+            println!(
+                "{}",
+                hitrl_line('V', "verdict", height, unix_now_ms(), "relayed")
+            );
+            Ok(verdict)
+        }
+        Err(e) => {
+            // abnormal end (timeout / reset / close): the connection is
+            // RETIRED, never returned — the ordering may still be walking
+            // this request and its late verdict must never be read as the
+            // NEXT hit's answer.
+            HitrlPool::retire(&mut conn);
+            drop(conn);
+            println!(
+                "{}",
+                hitrl_line('T', "no_verdict", height, unix_now_ms(), &match &e {
+                    HitrlErr::Timeout => "budget exhausted".to_string(),
+                    HitrlErr::Unavailable(m) => m.clone(),
+                    HitrlErr::CheckoutTimeout => "checkout".to_string(),
+                })
+            );
+            Err(e)
+        }
+    }
+}
+
+/// One request-line write with the matrix row-3 redial: first write
+/// failure retires the parked connection and dials exactly once more.
+fn hitrl_write_request(
+    pool: &Arc<HitrlPool>,
+    mut conn: PooledConn,
+    request: &str,
+    height: u64,
+) -> Result<PooledConn, HitrlErr> {
+    let write = |conn: &mut PooledConn| -> std::io::Result<()> {
+        conn.writer.write_all(request.as_bytes())?;
+        conn.writer.write_all(b"\n")
+    };
+    if let Ok(()) = write(&mut conn) {
+        println!(
+            "{}",
+            hitrl_line('S', "sent", height, unix_now_ms(), "req_bytes")
+        );
+        return Ok(conn);
+    }
+    println!(
+        "{}",
+        hitrl_line('T', "write_fail", height, unix_now_ms(), "first_write")
+    );
+    HitrlPool::retire(&mut conn);
+    drop(conn);
+    let mut retry = pool.checkout()?;
+    match write(&mut retry) {
+        Ok(()) => {
+            println!(
+                "{}",
+                hitrl_line('S', "resent", height, unix_now_ms(), "after_write_fail")
+            );
+            Ok(retry)
+        }
+        Err(e) => {
+            println!(
+                "{}",
+                hitrl_line('T', "write_fail", height, unix_now_ms(), "retry_write")
+            );
+            HitrlPool::retire(&mut retry);
+            Err(HitrlErr::Unavailable(e.to_string()))
+        }
+    }
+}
+
+/// The follower's miner-connection heartbeat for the rpc relay path (rpc
+/// mode: UNCONDITIONAL — the miner's 12s quiet window would kill any
+/// minutes-scale verdict wait without it; this is a constitutive part of
+/// the semantics, not an optional nicety). One 5s-beat `{"hitp":...}`
+/// line per tick, exactly the ordering face's byte shape; the handle
+/// joins BEFORE the final hitr line is written so the two streams never
+/// interleave. Budget math (U5): 240s / 5s = 48 lines against the
+/// miner's 64-line junk cap — 16 lines of margin, single stream.
+fn spawn_hitrl_heartbeat(
+    w: transport_tls::GossipWriter,
+    done: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut hw = w;
+        while !done.load(Ordering::SeqCst) {
+            std::thread::sleep(HIT_HEARTBEAT_SECS);
+            if done.load(Ordering::SeqCst) {
+                break;
+            }
+            if writeln!(hw, "{{\"hitp\":{{\"phase\":\"verify\"}}}}").is_err() {
+                break;
+            }
+        }
+    })
+}
+
+// ---------------- S2/S3 ordering-side global acceptance seat ----------------
+//
+// One process-wide semaphore bounds concurrent hit ACCEPTANCES across
+// BOTH faces (rpc + gossip relay worker). Over cap = QUEUE, not refuse:
+// the verify pool is the scarce resource, a queued miner is honest
+// waiting (its own heartbeat keeps the connection alive), and refusing
+// would shed valid work the pool could have served a moment later. The
+// wait is bounded by the verify walk's own total budget — a seat wait
+// that outlasts the walk budget can never produce a verdict within it
+// either, so failing fast there is strictly honest.
+//
+// Hotfix 8 (P0): the bare counter grew into a LEASE TABLE. Every holder
+// records who (holder tag), what (height), from where (peer), when
+// (acquired_at, monotonic) and where it is (stage: phase1 / walk /
+// commit), under a monotonic generation number. A 5s watchdog sweeps
+// leases that outlived the lease budget (the walk total budget + 60s)
+// and force-releases them, so one wedged holder can never pin a seat
+// forever — the cap degrades to its honest meaning (concurrency limit)
+// instead of a silent liveness lock. The guard's Drop re-checks its
+// generation against the table: a guard whose lease the watchdog already
+// released is STALE — it logs and does NOT decrement, so a late holder
+// can neither double-release nor underflow the table past a newer
+// holder's seat. A holder that commits after the forced release is
+// benign: the seat is a concurrency cap, NOT a consensus gate, and the
+// commit-time tip check still judges the late commit.
+
+/// One live acceptance lease (hotfix 8). `generation` is the holder's
+/// identity across the whole process lifetime — guards carry it and the
+/// watchdog/Drop pair use it to tell a live release from a stale one.
+struct SeatLease {
+    generation: u64,
+    holder: String,
+    height: u64,
+    peer: String,
+    acquired_at: Instant,
+    /// 0 = phase1, 1 = walk, 2 = commit (set by [`accept_block`] at the
+    /// three segments). Arc-shared with the holder's guard so the stage
+    /// mark needs no table lock.
+    stage: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+struct HitAcceptSeatState {
+    held: usize,
+    /// Acceptance waiters currently parked on the condvar (dump face).
+    waiting: usize,
+    /// Monotonic lease generation source (never reused, never reset).
+    next_generation: u64,
+    /// One lease per held seat; `leases.len() == held` is maintained by
+    /// every mutation.
+    leases: Vec<SeatLease>,
+}
+
+static HIT_ACCEPT_SEAT: std::sync::OnceLock<Mutex<HitAcceptSeatState>> =
+    std::sync::OnceLock::new();
+static HIT_ACCEPT_SEAT_CV: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Process-wide watchdog counter (hotfix 8): forced seat releases. The
+/// watchdog thread has no metrics handle, so it bumps this atomic and the
+/// gauge refresh folds the reading into [`metrics::NodeMetrics`].
+static SEAT_FORCED_RELEASE_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn seat_forced_release_total() -> u64 {
+    SEAT_FORCED_RELEASE_TOTAL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Pure face for `TN_HIT_ACCEPT_INFLIGHT` (candidate default 8, B14): 0 /
+/// unparseable falls back to the shipped default (never a zero-cap gate).
+fn hit_accept_inflight_from(env: Option<String>) -> usize {
+    match env.and_then(|v| v.parse::<usize>().ok()) {
+        Some(v) if v > 0 => v,
+        _ => 8,
+    }
+}
+
+fn hit_accept_inflight() -> usize {
+    hit_accept_inflight_from(std::env::var("TN_HIT_ACCEPT_INFLIGHT").ok())
+}
+
+/// Drill-only acceptance stall (D4 slow-walk heartbeat re-arm drill):
+/// honored ONLY under the CPU-only test gate — production nodes never set
+/// `TN_TEST_SKIP_GPU`, so this is dead weight there. The ordering stalls
+/// its accept by the env value so the follower's 5s heartbeat cadence is
+/// observable end to end through a real miner-visible wait.
+fn drill_accept_delay() {
+    if std::env::var(TEST_SKIP_GPU_ENV).is_err() {
+        return;
+    }
+    if let Some(ms) = std::env::var("TN_DRILL_ACCEPT_DELAY_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+    {
+        std::thread::sleep(Duration::from_millis(ms.min(120_000)));
+    }
+}
+
+fn hit_accept_seat_table() -> &'static Mutex<HitAcceptSeatState> {
+    HIT_ACCEPT_SEAT.get_or_init(|| {
+        Mutex::new(HitAcceptSeatState {
+            held: 0,
+            waiting: 0,
+            next_generation: 0,
+            leases: Vec::new(),
+        })
+    })
+}
+
+/// The lease budget (hotfix 8): a holder may keep its seat for the walk's
+/// own total budget plus 60s of slack — the walk can never answer after
+/// its total budget, so a lease past this bound is a wedged holder, not a
+/// slow one. Production: 240s + 60s = 300s.
+fn hit_accept_seat_lease_budget() -> Duration {
+    verify_walk_total_budget() + Duration::from_secs(60)
+}
+
+/// Lease stage names (dump face): the three [`accept_block`] segments.
+fn seat_stage_name(s: usize) -> &'static str {
+    match s {
+        1 => "walk",
+        2 => "commit",
+        _ => "phase1",
+    }
+}
+
+/// RAII acceptance seat: held across exactly one accept_and_measure call.
+/// `generation` identities the lease; `stage` is the shared stage marker
+/// the three accept segments set (0 phase1 / 1 walk / 2 commit).
+struct HitAcceptSeatGuard {
+    generation: u64,
+    stage: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl HitAcceptSeatGuard {
+    /// Mark the holder's progress (0 phase1 / 1 walk / 2 commit) so a
+    /// stuck-lease dump names the segment the holder stopped in.
+    fn set_stage(&self, s: usize) {
+        self.stage.store(s, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Drop for HitAcceptSeatGuard {
+    fn drop(&mut self) {
+        let mut st = lock_ok(hit_accept_seat_table());
+        if let Some(pos) = st.leases.iter().position(|l| l.generation == self.generation) {
+            st.leases.remove(pos);
+            st.held = st.leases.len();
+            HIT_ACCEPT_SEAT_CV.notify_all();
+        } else {
+            // the watchdog already force-released this lease: a stale guard
+            // must NOT decrement (no double release, no underflow past a
+            // newer holder's seat)
+            eprintln!(
+                "VERIFY SEAT STALE GUARD: gen={} — stale guard after forced release; no double release",
+                self.generation
+            );
+        }
+    }
+}
+
+/// The cap-injected face (U15): identical mechanics with an explicit cap.
+/// Test face — the production call sites use [`hit_accept_seat_acquire_tagged`]
+/// so the lease table records the holder/height/peer forensics.
+fn hit_accept_seat_acquire_with(
+    cap: usize,
+    wait: Duration,
+) -> Result<HitAcceptSeatGuard, ()> {
+    hit_accept_seat_acquire_tagged(cap, wait, "test", 0, "-")
+}
+
+/// Acquire one tagged acceptance seat (hotfix 8): identical queueing
+/// mechanics with the lease forensics recorded (holder tag, height, peer).
+fn hit_accept_seat_acquire_tagged(
+    cap: usize,
+    wait: Duration,
+    holder: &str,
+    height: u64,
+    peer: &str,
+) -> Result<HitAcceptSeatGuard, ()> {
+    let deadline = Instant::now() + wait;
+    let mut st = lock_ok(hit_accept_seat_table());
+    let mut counted_waiting = false;
+    while st.leases.len() >= cap {
+        if !counted_waiting {
+            st.waiting += 1;
+            counted_waiting = true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            st.waiting -= 1;
+            return Err(());
+        }
+        let (g, _) = match HIT_ACCEPT_SEAT_CV.wait_timeout(st, deadline - now) {
+            Ok(pair) => pair,
+            Err(p) => {
+                eprintln!("WARN: poisoned hit-accept seat recovered");
+                p.into_inner()
+            }
+        };
+        st = g;
+    }
+    if counted_waiting {
+        st.waiting -= 1;
+    }
+    st.next_generation += 1;
+    let generation = st.next_generation;
+    let stage = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    st.leases.push(SeatLease {
+        generation,
+        holder: holder.to_string(),
+        height,
+        peer: peer.to_string(),
+        acquired_at: Instant::now(),
+        stage: std::sync::Arc::clone(&stage),
+    });
+    st.held = st.leases.len();
+    Ok(HitAcceptSeatGuard {
+        generation,
+        stage,
+    })
+}
+
+// ---------------- hotfix 8: seat lease watchdog ----------------
+//
+// One 5s sweep walks the lease table. Leases past the budget
+// ([`hit_accept_seat_lease_budget`] — walk total + 60s) are FORCE-RELEASED
+// (removed, held recomputed, waiters notified, warning line + counter), so
+// a wedged holder cannot pin a seat forever. Every sweep where seats are
+// held past half the budget prints the full dump (one DUMP header + one
+// LEASE line per seat) — the operator sees who holds what, from where, at
+// which stage, and for how long. Forced release is benign for consensus:
+// the seat is a concurrency cap, not a gate, and a slow holder that still
+// commits afterwards is judged by the commit-time tip check (no second
+// interception here).
+
+/// The sweep's pure face: budget injected (U-precedent, like
+/// `cap_from_env_with`) so tests drive the watchdog without backdating
+/// monotonic timestamps. Production uses [`hit_accept_seat_sweep_once`].
+fn hit_accept_seat_sweep_once_with(budget: Duration) {
+    let mut st = lock_ok(hit_accept_seat_table());
+    let now = Instant::now();
+    let expired: Vec<u64> = st
+        .leases
+        .iter()
+        .filter(|l| now.duration_since(l.acquired_at) > budget)
+        .map(|l| l.generation)
+        .collect();
+    let mut released_any = false;
+    for gen in expired {
+        if let Some(pos) = st.leases.iter().position(|l| l.generation == gen) {
+            let l = st.leases.remove(pos);
+            st.held = st.leases.len();
+            SEAT_FORCED_RELEASE_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            eprintln!(
+                "VERIFY SEAT WATCHDOG: forced release gen={} holder={} h={} stage={} age={}s (budget {}s)",
+                l.generation,
+                l.holder,
+                l.height,
+                seat_stage_name(l.stage.load(std::sync::atomic::Ordering::Relaxed)),
+                now.duration_since(l.acquired_at).as_secs(),
+                budget.as_secs()
+            );
+            released_any = true;
+        }
+    }
+    if released_any {
+        HIT_ACCEPT_SEAT_CV.notify_all();
+    }
+    if !st.leases.is_empty() {
+        let oldest = st
+            .leases
+            .iter()
+            .map(|l| now.duration_since(l.acquired_at))
+            .max()
+            .unwrap_or_default();
+        if oldest > budget / 2 {
+            eprintln!(
+                "VERIFY SEAT DUMP: cap={} held={} waiting={}",
+                hit_accept_inflight(),
+                st.held,
+                st.waiting
+            );
+            for l in &st.leases {
+                eprintln!(
+                    "VERIFY SEAT LEASE: gen={} holder={} h={} peer={} stage={} age={}s",
+                    l.generation,
+                    l.holder,
+                    l.height,
+                    l.peer,
+                    seat_stage_name(l.stage.load(std::sync::atomic::Ordering::Relaxed)),
+                    now.duration_since(l.acquired_at).as_secs()
+                );
+            }
+        }
+    }
+}
+
+fn hit_accept_seat_sweep_once() {
+    hit_accept_seat_sweep_once_with(hit_accept_seat_lease_budget());
+}
+
+fn spawn_hit_accept_seat_watchdog() {
+    std::thread::Builder::new()
+        .name("hit-accept-seat-watchdog".to_string())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(5));
+            hit_accept_seat_sweep_once();
+        })
+        .expect("hit-accept seat watchdog spawns");
+}
+
+// ---------------- S3 key-table sweeper wiring ----------------
+//
+// Per-miner keying makes the limiter tables grow with distinct miner pks
+// instead of distinct IPs. The windows self-drain on touch, but keys that
+// never come back keep their slot. One low-cadence sweeper (300s, idle >
+// 2 windows — both adopted by ruling) walks the re-keyed limiters and
+// drops keys whose newest admitted event is beyond the idle bound; a key
+// idle that long cannot influence any future verdict, so the sweep is
+// verdict-neutral by construction.
+
+fn rate_key_sweep_once(now_secs: u64) {
+    // every get_or_init here MUST go through the same cap face the admit
+    // path uses — a sweeper that initialized a limiter at a different cap
+    // would silently freeze that cap for the process lifetime.
+    for (label, table, cap) in [
+        ("rpc_hit", &RPC_HIT_RATE, rpc_hit_rate_cap()),
+        ("rpc_template", &RPC_TEMPLATE_RATE, rpc_template_rate_cap()),
+        ("gossip_hit", &GOSSIP_HIT_RATE, gossip_hit_rate_cap()),
+    ] {
+        let removed = {
+            let mut lim = lock_ok(table.get_or_init(|| Mutex::new(limits::RateLimiter::new(cap, 60))));
+            let before = lim.tracked_keys();
+            lim.sweep(now_secs, 2);
+            before - lim.tracked_keys()
+        };
+        if removed > 0 {
+            println!("rate-key sweep: {label} dropped {removed} idle key(s)");
+        }
+    }
+}
+
+fn spawn_rate_key_sweeper() {
+    std::thread::Builder::new()
+        .name("rate-key-sweeper".to_string())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(300));
+            rate_key_sweep_once(unix_now_s());
+        })
+        .expect("rate-key sweeper spawns");
+}
+
 
 /// Measured admission gate: the identical contract as
 /// admit_tx_locked (caller holds the chain lock), plus the tx counters and
@@ -9856,6 +12766,10 @@ fn classify_block_reject(err: &str) -> metrics::BlockRejectReason {
         R::FailClosedSurface
     } else if e.contains("chain advanced during verification") {
         R::ChainAdvanced
+    } else if e.contains("accept busy: chain lock contended") {
+        // hotfix 8 σ(a): the bounded chain-lock gate at the acceptance
+        // entry — a concurrency refusal, never a judgment about the block
+        R::Busy
     } else if e.contains("GPU verify rejected") || e.contains("divergence") {
         R::GpuVerifyReject
     } else if e.contains("GPU verify delegation failed") {
@@ -10201,6 +13115,25 @@ fn catchup_on_tip(c: &mut Chain, p_h: u64, p_hash: [u8; 32]) {
 }
 
 fn follower_on_tip(ctx: &GossipCtx, p_h: u64, p_hash: [u8; 32]) {
+    // Template freshness input (S4): every TIP frame refreshes the
+    // observation; only a CHANGE (height or hash — a reorg announces the
+    // same height with a different hash) counts as an advance and moves
+    // the static-clock anchor. Runs on both the replica and the plain
+    // follower branch: whichever face this node serves drafts from, the
+    // gate reads the same ordering view.
+    {
+        let mut obs = lock_ok(&ctx.uplink_tip);
+        if match *obs {
+            Some(prev) => prev.height != p_h || prev.hash != p_hash,
+            None => true,
+        } {
+            *obs = Some(UplinkTipObs {
+                height: p_h,
+                hash: p_hash,
+                advanced_at: std::time::Instant::now(),
+            });
+        }
+    }
     let snap_h = {
         let c = lock_ok(&ctx.chain);
         c.snapshot_at
@@ -10318,7 +13251,7 @@ fn follower_on_blks(ctx: &GossipCtx, blocks: Vec<BlockV03>) {
             }
         }
         for b in &blocks {
-            match accept_and_measure(ctx, None, b) {
+            match accept_and_measure(ctx, None, b, None) {
                 Ok(_) => score_uplink_event(ctx, peer_score::ScoreEvent::GoodBlock),
                 Err(e) => {
                     eprintln!("gossip: BLKS apply failed at h={}: {e}", b.header.height);
@@ -10582,6 +13515,9 @@ fn execute_reorg(
         hashes: rebuilt.hashes,
         state: rebuilt.state,
         mempool: pool,
+        // The pool rides the reorg untouched for now — the requeue below
+        // rewrites it and bumps the epoch (B1 hotfix ① cache invalidation).
+        mempool_gen: c.mempool_gen,
         // The taken pool's ids rebuild after the requeue below (the
         // apply loop between here and there only ever REMOVES from the
         // index, and removals on an empty set are exact no-ops)
@@ -10653,7 +13589,8 @@ fn execute_reorg(
         // The schedule rides the reorg's cheap gates too
         check_fee_schedule(c, b)?;
         let mut proj = c.state.clone();
-        state_transition(&mut proj, b, &releases, &offenders, &vouch_face.duty_pairs)
+        let alive = seal_vote_alive_window(c, b.header.height)?;
+        state_transition(&mut proj, b, &releases, &offenders, &vouch_face.duty_pairs, alive.as_ref())
             .map_err(|e| format!("reorg branch h={} transition failed: {e}", b.header.height))?;
         commit_row(c, data, wal, b, proj, false, &vouch_face)
             .map_err(|e| format!("reorg branch h={} commit failed: {e}", b.header.height))?;
@@ -10665,6 +13602,9 @@ fn execute_reorg(
         .filter_map(|m| tx_id_v03(m).ok().map(|i| hexs(&i)))
         .collect();
     let (queued, dropped) = requeue_txs(&backlog, &mut c.mempool, &applied, MEMPOOL_CAP);
+    // The reorg rewrote the pool wholesale — invalidate any cached template
+    // keyed on the pre-reorg mempool state (B1 hotfix ① epoch bump).
+    c.mempool_gen = c.mempool_gen.wrapping_add(1);
     // S2 WAL convergence: rolled-back txs were tombstoned when first mined;
     // whatever re-enters the pool here is re-added to the WAL (fsync) so a
     // restart keeps it. Txs that stay out (cap / dup / nonce-consumed) keep
@@ -10709,23 +13649,76 @@ fn execute_reorg(
     Ok(())
 }
 
-/// Follower gossip read loop: immediate TIP after handshake, then TIP on every
-/// idle timeout (cadence + keepalive), plus frame handling per contract §4.1.
-fn follower_conn_loop(mut r: BufReader<transport_tls::GossipLink>, ctx: GossipCtx) -> String {
-    // Same handshake-carried reader as the ordering loop (pipelining fix);
-    // the TIP cadence timeout lives on the shared socket.
-    let _ = r
-        .get_ref()
-        .set_read_timeout(Some(Duration::from_secs(TIP_CADENCE_S)));
+/// Follower gossip read loop: immediate TIP after handshake, then TIP at the
+/// shipped cadence on the read loop's idle ticks (TLS faces poll short so the
+/// shared session mutex stays available to the uplink writers), plus frame
+/// handling per contract §4.1.
+fn follower_conn_loop(
+    mut r: BufReader<transport_tls::GossipLink>,
+    ctx: GossipCtx,
+    reap: Duration,
+) -> String {
+    // Same handshake-carried reader as the ordering loop (pipelining fix).
+    //
+    // Root cause note (rework R2): the TLS face used to park this reader in
+    // a TIP_CADENCE_S blocking read while it HELD the session mutex the
+    // uplink writers share — a silent ordering meant every hit forward
+    // (point B) waited up to a full cadence behind the parked read (the
+    // "TLS warmup face" reading was wrong; the mutex, not TLS handshaking,
+    // was the block). The reader now short-polls exactly like the ordering
+    // side does (see ordering_conn_loop above): writers acquire the session
+    // mutex between polls, and the TIP cadence is kept by hand on the idle
+    // ticks instead of by the read timeout. Plain sockets keep the
+    // historical bound (no shared session lock).
+    //
+    // Poll period: 20ms, not the ordering face's 200ms. The reader holds
+    // the session mutex for the WHOLE poll (the read syscall blocks inside
+    // the lock), so a writer's wait scales as hold-time x waiters — the
+    // follower face serves one uplink from N concurrent miner rpc threads,
+    // and 6 concurrent forwards behind a 200ms hold measured 2.7-3.5s B
+    // stalls in the rework drill. At 20ms the same 6 waiters cap at
+    // ~120ms; 50 wakeups/s per connection is noise.
+    let idle = match r.get_ref() {
+        transport_tls::GossipLink::Plain(_) => GOSSIP_IDLE_TIMEOUT.min(reap),
+        _ => Duration::from_millis(20),
+    };
+    let _ = r.get_ref().set_read_timeout(Some(idle));
     send_tip(&ctx);
+    let mut last_tip = Instant::now();
+    // Dead-connection reaper (ordering-face twin): an uplink that stays
+    // INBOUND-silent past the cap is a half-open corpse — a live ordering
+    // side broadcasts or answers tips well inside the cap. Return the typed
+    // error so the connector clears the uplink and dials afresh instead of
+    // ticking on a dead socket forever.
+    let mut last_rx = Instant::now();
     loop {
+        // Cadence keepalive (rework R2 + F1-①): checked on EVERY loop
+        // iteration — idle tick or frame — never only on Ok(None). A
+        // continuous non-TIP frame stream (BLOCK/TXS/VOUCH) starves the
+        // Ok(None) arm entirely (and under the pre-rework TIP_CADENCE_S
+        // blocking read it starved TIP at ANY stream rate), while the
+        // template freshness gate's static arm reads the last tip-request
+        // anchor — a stream-fed follower must keep refreshing it. The
+        // cadence itself is unchanged: at most one tip per TIP_CADENCE_S,
+        // never one per poll period.
+        if last_tip.elapsed() >= Duration::from_secs(TIP_CADENCE_S) {
+            last_tip = Instant::now();
+            send_tip(&ctx);
+        }
         match recv_frame(&mut r) {
             Err(e) => return e,
             Ok(None) => {
-                send_tip(&ctx);
+                if last_rx.elapsed() >= reap {
+                    return format!(
+                        "uplink idle beyond {}s — dead connection reaped",
+                        reap.as_secs()
+                    );
+                }
                 continue;
             }
-            Ok(Some((mtype, payload))) => match mtype {
+            Ok(Some((mtype, payload))) => {
+                last_rx = Instant::now();
+                match mtype {
                 MSG_TIP => {
                     let mut pos = 0usize;
                     match read_varint(&payload, &mut pos, "TIP height") {
@@ -10748,7 +13741,7 @@ fn follower_conn_loop(mut r: BufReader<transport_tls::GossipLink>, ctx: GossipCt
                             // seeded catch-up path (the acceptance guard stays on)
                             catchup_apply(&ctx, &[b]);
                         } else if b.header.height == my_h + 1 && b.header.prev == my_hash {
-                            match accept_and_measure(&ctx, None, &b) {
+                            match accept_and_measure(&ctx, None, &b, None) {
                                 Ok(_) => {
                                     // The uplink served a verified block.
                                     score_uplink_event(&ctx, peer_score::ScoreEvent::GoodBlock);
@@ -10872,10 +13865,14 @@ fn follower_conn_loop(mut r: BufReader<transport_tls::GossipLink>, ctx: GossipCt
                     // never re-broadcasts (it has no fans), so the relay
                     // chain always ends here. Inactive heights drop silently.
                     if !gossip_vouch_rate_admit_key(b"uplink") {
+                        // The cap is the wire backpressure (env-tunable,
+                        // default 1000/min — B1 follow-up item 5); the
+                        // excess is recorded at the scoring gate, never
+                        // scored against the only ordering link.
                         let _ = uplink_send(
                             &ctx,
                             MSG_NAK,
-                            b"vouch rate limited: over 120 MSG_VOUCH/min per peer ip",
+                            b"vouch rate limited: over the per-connection MSG_VOUCH/min cap",
                         );
                         score_uplink_event(&ctx, peer_score::ScoreEvent::VouchRateExcess);
                     } else {
@@ -10903,17 +13900,30 @@ fn follower_conn_loop(mut r: BufReader<transport_tls::GossipLink>, ctx: GossipCt
                     eprintln!("gossip: mtype {mtype} to a follower ignored (Hit/Blk separation)");
                 }
                 other => eprintln!("gossip: unexpected mtype {other} ignored"),
-            },
+                };
+            }
         }
     }
 }
 
 /// Follower connector: handshake, register the uplink, run the read loop,
-/// clear the uplink, back off, repeat forever.
-fn run_follower_connector(ctx: GossipCtx, peer: String) {
+/// clear the uplink, back off, repeat forever. `pins` carries the dial
+/// face's enforced cert pins (a successful pinned handshake means the
+/// server cert matches one of them) — recorded with the uplink IP as the
+/// uplink's whitelist identity (B1 follow-up item 6).
+fn run_follower_connector(ctx: GossipCtx, peer: String, pins: Vec<String>) {
     // The uplink's scoring identity (per-IP). Unparseable addresses are
     // connected as before but never scored.
     let uplink_id = peer.parse::<SocketAddr>().ok().map(peer_id_of);
+    // The whitelist identity set: the uplink's IP plus the enforced pins.
+    // The peer string may carry a host name — the IP forms only when the
+    // parse succeeds (a host-name uplink keeps its pin identity only).
+    let mut identities: Vec<String> = Vec::new();
+    if let Ok(a) = peer.parse::<SocketAddr>() {
+        identities.push(a.ip().to_string());
+    }
+    identities.extend(pins.iter().cloned());
+    *lock_ok(&ctx.uplink_identity) = identities;
     loop {
         // A banned ordering endpoint is not reconnected while its ban
         // lasts; the backoff keeps ticking so an expired ban resumes service.
@@ -10998,7 +14008,7 @@ fn run_follower_connector(ctx: GossipCtx, peer: String) {
                 println!("gossip: connected to ordering {peer} role={role}");
                 *lock_ok(&ctx.uplink_peer) = uplink_id;
                 *lock_ok(&ctx.uplink) = writer.clone();
-                let err = follower_conn_loop(r, ctx.clone());
+                let err = follower_conn_loop(r, ctx.clone(), gossip_conn_idle_reap());
                 *lock_ok(&ctx.uplink) = None;
                 *lock_ok(&ctx.uplink_peer) = None;
                 eprintln!("gossip: ordering link lost ({err}); retrying in {RECONNECT_BACKOFF_S}s");
@@ -11011,7 +14021,7 @@ fn run_follower_connector(ctx: GossipCtx, peer: String) {
 /// Follower degraded local acceptance: full acceptance chain via
 /// the shared choke point, no GPU recompute, loud stderr, honest gpu=false.
 fn degraded_accept(b: &BlockV03, face: Vec<u8>, ctx: &GossipCtx) -> serde_json::Value {
-    match accept_and_measure(ctx, None, b) {
+    match accept_and_measure(ctx, None, b, None) {
         Ok(h) => {
             eprintln!(
                 "DEGRADED local acceptance h={} (ordering unreachable); fork-choice will reconcile",
@@ -11392,8 +14402,14 @@ fn handle_register(
     // TRANSPORT gate is the verifier-minimum lock only (doc-94 fix ③):
     // the trailing 3-in-4 duty bar is a SELECTION face — admitted_legs
     // applies it when the legacy slate picks legs, never at this door.
+    // B1 hotfix ②: bounded chain-lock wait — the registration answer
+    // replies busy instead of queueing behind a contended lock. The guard
+    // stays scoped to this block: the registry lock below is taken with
+    // the chain lock DROPPED (the original lock-order seam).
     {
-        let c = lock_ok(&ctx.chain);
+        let Some(c) = lock_ok_timeout(&ctx.chain, rpc_chain_lock_wait()) else {
+            return fail("busy".to_string());
+        };
         if let Err(e) = verify_registry::registration_transport_admission(&c.state, &addr) {
             return fail(format!("admission refused: {e}"));
         }
@@ -11463,7 +14479,13 @@ fn handle_seal(
         Err(e) => return ack(false, "", Some(&format!("bad face hex: {e}"))),
         Ok(f) => f,
     };
-    let mut c = lock_ok(&ctx.chain);
+    // B1 hotfix ②: bounded chain-lock wait — the seal ack answers busy
+    // instead of queueing another thread behind a contended lock. The busy
+    // rides the verb's OWN ack face ({\"sealr\": ok:false, err:\"busy\"}),
+    // not the generic err object, so the wallet's seal flow stays one-shape.
+    let Some(mut c) = lock_ok_timeout(&ctx.chain, rpc_chain_lock_wait()) else {
+        return ack(false, "", Some("busy"));
+    };
     let (resp, fresh) = match seal_admit_locked(&mut c, &face) {
         SealAdmitOutcome::Fresh(id) => (ack(true, &id, None), Some(id)),
         SealAdmitOutcome::Duplicate(id) => (ack(true, &id, None), None),
@@ -11483,7 +14505,11 @@ fn handle_seal(
 
 /// Node RPC (contract §3): {"tip"} | {"hit"} | {"acct"} | {"pool"} |
 /// {"submit":{"tx":"<hex>"}} (T1-node tx entry) | {"template":{"seals":[...],
-/// "miner":"<hex66>"}} (T1-node miner template; seals/miner optional) |
+/// "miner":"<hex66>"}} (T1-node miner template; seals/miner optional; a
+/// node whose ordering view is stale — the uplink tip lagging over
+/// `TN_TEMPLATE_MAX_TIP_LAG` blocks or static beyond
+/// `TN_TEMPLATE_TIP_STATIC_SECS` — refuses the draft through the same
+/// {"err"} face, never serving a stale prev) |
 /// {"seal":{"face":"<encode_seal_v03 hex>"}} (v0.4.0 escrow auto-claim
 /// transport entry: admission-checked into the node-local bounded pool so
 /// a later template of any miner can carry it; ack
@@ -11532,6 +14558,13 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
         // cap. No per-address entry -> 0 current; unmappable peer (rare on a
         // bound TCP stream) -> 0, total cap still applies.
         let peer_ip: Option<IpAddr> = s.peer_addr().ok().map(|a| a.ip());
+        // hotfix 8: the seat lease dump names the holder's peer (addr:port
+        // when resolvable, else the plain IP fallback the rate gates use)
+        let peer_tag: String = s
+            .peer_addr()
+            .ok()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|| peer_ip.map(|i| i.to_string()).unwrap_or_else(|| "unknown".to_string()));
         // Check-then-act closed. The old shape
         // checked the total, then conn_admit under the per-addr lock, THEN
         // incremented total and per-addr in separate lock holds — concurrent
@@ -11599,6 +14632,12 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
             }
             let _g = G(conns, peer_ip, per_conns);
             let _ = s.set_read_timeout(Some(CONN_READ_TIMEOUT));
+            // B1 hotfix ③: bound every reply WRITE too. Set on the raw fd
+            // BEFORE the TLS wrap, so both faces (plain clone and the
+            // rustls session over the same socket) inherit it: a dead or
+            // zero-window client can no longer weld this thread — and its
+            // fd — on a blocking write (CLOSE-WAIT backlog cut at the root).
+            let _ = s.set_write_timeout(Some(rpc_write_timeout()));
             // The TLS face handshakes HERE, per
             // connection, fail-closed — a refused handshake drops the conn
             // and never falls back to plaintext. GossipLink/GossipWriter
@@ -11655,9 +14694,14 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                     Ok(v) => v,
                     // A malformed line must still get one written reply —
                     // silence breaks the one-line-request/one-line-answer contract
-                    // and hangs a client waiting for its answer.
+                    // and hangs a client waiting for its answer. B1 hotfix
+                    // ③: a FAILED write means the client is gone (or welded)
+                    // — abandon the connection (close socket) instead of
+                    // looping on a dead fd.
                     Err(_) => {
-                        let _ = writeln!(&mut w, r#"{{"err":"bad json"}}"#);
+                        if writeln!(&mut w, r#"{{"err":"bad json"}}"#).is_err() {
+                            break;
+                        }
                         continue;
                     }
                 };
@@ -11666,30 +14710,64 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                 // template holds the chain lock through ~50 state
                 // transitions. One written reply either way — the
                 // one-request/one-answer contract holds.
+                //
+                // S3 re-shape: the HIT verb moved INTO its match arm
+                // (decode-first admission — the per-miner key comes from the
+                // decoded header, and the refuse face becomes the miner-
+                // visible hitr form). This shared gate keeps only the
+                // template verb: the per-miner primary gate (`t:` key) plus
+                // the ORIGINAL per-IP gate on the same limiter under the IP
+                // key (double gate, whichever rejects first; the shipped
+                // per-IP window table is unchanged).
                 let verb = req.as_object().and_then(|o| o.keys().next().cloned());
-                if matches!(verb.as_deref(), Some("hit") | Some("template")) {
-                    let key = peer_ip
-                        .map(|p| p.to_string().into_bytes())
-                        .unwrap_or_else(|| b"rpc-unattributed".to_vec());
-                    let ok = if verb.as_deref() == Some("hit") {
-                        rpc_hit_rate_admit_key(&key)
-                    } else {
-                        rpc_template_rate_admit_key(&key)
-                    };
-                    if !ok {
-                        let _ = writeln!(&mut w, r#"{{"err":"rate limit (per-ip, 60/min)"}}"#);
+                if verb.as_deref() == Some("template") {
+                    let miner_key = rpc_template_admit_key(
+                        req["template"]["miner"].as_str(),
+                        peer_ip,
+                    );
+                    if !rpc_template_rate_admit_key(&miner_key) {
+                        // B1 hotfix ③: a failed rate-limit reply write means
+                        // the client is gone — abandon the connection.
+                        if writeln!(
+                            &mut w,
+                            "{{\"err\":\"rate limit (per-miner, {}/min)\"}}",
+                            rpc_template_rate_cap()
+                        )
+                        .is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                    let ip_key = peer_ip_fallback_key(peer_ip);
+                    if !rpc_template_rate_admit_key(&ip_key) {
+                        if writeln!(&mut w, r#"{{"err":"rate limit (per-ip, 60/min)"}}"#).is_err() {
+                            break;
+                        }
                         continue;
                     }
                 }
+                // S2: the hit arm may answer the miner with the ORDERING's
+                // verdict line relayed VERBATIM (byte equality is the U6/U7
+                // contract) — when set, the loop writes this line instead of
+                // re-serializing the arm's json value.
+                let mut hitr_raw: Option<String> = None;
                 let resp = match req.as_object().and_then(|o| o.keys().next().cloned()) {
                     Some(k) if k == "tip" => {
-                        let c = lock_ok(&ctx.chain);
-                        serde_json::json!({
-                            "tip": {
-                                "height": c.tip_height(),
-                                "hash": hexs(&c.tip_hash()),
+                        // B1 hotfix ②: the tip poll is the highest-rate verb
+                        // in the storm face — a contended lock answers busy
+                        // instead of queueing another thread.
+                        match lock_ok_timeout(&ctx.chain, rpc_chain_lock_wait()) {
+                            None => rpc_busy_resp(),
+                            Some(c) => {
+                                serde_json::json!({
+                                    "tip": {
+                                        "height": c.tip_height(),
+                                        "hash": hexs(&c.tip_hash()),
+                                    }
+                                })
                             }
-                        })
+                        }
                     }
                     Some(k) if k == "hit" => {
                         // While the acceptance chain (GPU verify
@@ -11700,8 +14778,17 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                         // a decode failure (same-window deploy turns it on).
                         // The thread stops (joined) before the final hitr line
                         // is written by the loop below — no write interleave.
+                        //
+                        // S2 rpc relay mode: the ordering-face heartbeat stays
+                        // OFF here — the relay arm spawns its own UNCONDITIONAL
+                        // heartbeat (below); two hitp streams would collide
+                        // with the miner's 64-line junk cap.
+                        let rpc_relay = !ctx.mode.is_ordering_family()
+                            && ctx.hit_relay_mode == HitRelayMode::Rpc;
                         let hb_done = Arc::new(AtomicBool::new(false));
-                        let hb_thread = if std::env::var("TN_HIT_HEARTBEAT").is_ok() {
+                        let hb_thread = if rpc_relay {
+                            None
+                        } else if std::env::var("TN_HIT_HEARTBEAT").is_ok() {
                             w.try_clone().ok().map(|mut hw| {
                                 let done = hb_done.clone();
                                 std::thread::spawn(move || {
@@ -11732,7 +14819,39 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                         } else if face.is_empty() {
                             serde_json::json!({"hitr": {"ok": false, "err": "missing face"}})
                         } else {
-                            match decode_block_v03(&face) {
+                            // S3 decode-first admission: the face decodes
+                            // BEFORE the rate gates so the key can be the
+                            // miner's own pk (m: ++ header miner); a face
+                            // that fails to decode falls back to the peer
+                            // IP bucket (fail-closed row 8/9 — the flood
+                            // path pays one bounded parse, never free).
+                            // Both gates run in order (per-miner primary
+                            // then per-IP backstop) and an admitted hit
+                            // consumes both (double-gate accounting); the
+                            // refuse faces are immediate hitr forms the
+                            // miner can actually read (the old silent
+                            // junk-line refusal waited out its quiet window).
+                            let decoded = decode_block_v03(&face);
+                            let miner_key = rpc_hit_admit_key(&decoded, peer_ip);
+                            let ip_key = peer_ip_fallback_key(peer_ip);
+                            match rpc_hit_rate_gates_admit(&miner_key, &ip_key) {
+                                Err(HitRateRefusal::Miner) => {
+                                    println!(
+                                        "{}",
+                                        hitrl_line('T', "rate_miner", 0, unix_now_ms(), "rpc hit")
+                                    );
+                                    serde_json::from_str(&hitrl_rate_miner_face(rpc_hit_rate_cap()))
+                                        .unwrap_or_else(|_| serde_json::json!({"hitr": {"ok": false, "err": "rate limited"}}))
+                                }
+                                Err(HitRateRefusal::IpBackstop) => {
+                                    println!(
+                                        "{}",
+                                        hitrl_line('T', "rate_backstop", 0, unix_now_ms(), "rpc hit")
+                                    );
+                                    serde_json::from_str(&hitrl_rate_backstop_face(rpc_hit_ip_backstop_cap()))
+                                        .unwrap_or_else(|_| serde_json::json!({"hitr": {"ok": false, "err": "rate limited"}}))
+                                }
+                                Ok(()) => match decoded {
                                 Err(e) => {
                                     serde_json::json!({"hitr": {"ok": false, "err": format!("decode: {e}")}})
                                 }
@@ -11830,11 +14949,42 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                             Some(s.to_string())
                                         });
                                     if ctx.mode.is_ordering_family() {
-                                        match accept_and_measure(
-                                            &ctx,
-                                            hit_verify_rpc.as_deref(),
-                                            &b,
+                                        // drill-only stall (see drill_accept_delay;
+                                        // no-op outside the test world)
+                                        drill_accept_delay();
+                                        // S3 global in-flight seat (B14, rpc +
+                                        // gossip faces share one semaphore):
+                                        // queued, not refused — the verify pool
+                                        // is the scarce resource and a queued
+                                        // miner is honest waiting. The wait is
+                                        // bounded by the walk's own total
+                                        // budget: a seat that outlives it can
+                                        // never yield a verdict within budget.
+                                        // The lease records the rpc face's
+                                        // forensics (holder/height/peer) for
+                                        // the watchdog dump (hotfix 8).
+                                        let accepted = match hit_accept_seat_acquire_tagged(
+                                            hit_accept_inflight(),
+                                            verify_walk_total_budget(),
+                                            "rpc",
+                                            b.header.height,
+                                            &peer_tag,
                                         ) {
+                                            Ok(seat) => {
+                                                let r = accept_and_measure(
+                                                    &ctx,
+                                                    hit_verify_rpc.as_deref(),
+                                                    &b,
+                                                    Some(&seat),
+                                                );
+                                                drop(seat);
+                                                r
+                                            }
+                                            Err(()) => Err(
+                                                "verify seat wait timeout".to_string()
+                                            ),
+                                        };
+                                        match accepted {
                                             Ok(h) => {
                                                 // the COMMITTED face — at/after
                                                 // the pin it is the sealed face
@@ -11850,44 +15000,237 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                                 serde_json::json!({"hitr": {"ok": false, "err": e}})
                                             }
                                         }
-                                    } else {
-                                        let up = lock_ok(&ctx.uplink).clone();
-                                        match up {
-                                            Some(w) => {
-                                                let sent = {
-                                                    let mut w = lock_ok(&w);
-                                                    send_frame(&mut *w, MSG_HIT, &face).is_ok()
-                                                };
-                                                if sent {
-                                                    println!(
-                                                        "hit forwarded to ordering h={}",
-                                                        b.header.height
-                                                    );
-                                                    // The miner's wire-equality gate
-                                                    // judges ok:true against the hitr
-                                                    // hash; a forwarded ack without a
-                                                    // hash echo reads as a wire-face
-                                                    // mismatch and kills the miner.
-                                                    // The header hash is a pure local
-                                                    // computation — ride it on the
-                                                    // forwarded ack (additive field;
-                                                    // ordering's accept result still
-                                                    // governs the chain).
-                                                    let fwd_hash =
-                                                        block_hash_v03(&b).map(|h| hexs(&h));
-                                                    serde_json::json!({"hitr": {"ok": true, "forwarded": true,
-                                                        "hash": fwd_hash.as_deref().unwrap_or(""),
-                                                        "height": b.header.height}})
-                                                } else {
-                                                    degraded_accept(&b, face, &ctx)
+                                    } else if ctx.hit_relay_mode == HitRelayMode::Rpc {
+                                        // S2 verdict relay: submit the SAME hit
+                                        // object over the pooled ordering RPC
+                                        // connection and relay the ordering's
+                                        // REAL verdict line back verbatim — the
+                                        // miner's ok:true henceforward MEANS
+                                        // accepted on chain. Every failure here
+                                        // answers the matrix's ok:false faces;
+                                        // a locally fabricated ok:true is
+                                        // structurally impossible (Ok carries
+                                        // the ordering's line, not a local one).
+                                        match ctx.hitrl.as_ref() {
+                                            None => {
+                                                // boot invariant broken (rpc mode
+                                                // without a pool): fail closed
+                                                eprintln!(
+                                                    "hitrl: rpc relay mode without a pool (boot invariant broken)"
+                                                );
+                                                serde_json::json!({"hitr": {"ok": false, "err": "uplink unavailable"}})
+                                            }
+                                            Some(pool) => {
+                                                // UNCONDITIONAL heartbeat (rpc
+                                                // mode): the miner's 12s quiet
+                                                // window would kill any
+                                                // minutes-scale verdict wait
+                                                // without it. Joined BEFORE the
+                                                // raw verdict line is written —
+                                                // single stream, no interleave.
+                                                let hb_done2 =
+                                                    Arc::new(AtomicBool::new(false));
+                                                let hb2 = w.try_clone().ok().map(|hw| {
+                                                    spawn_hitrl_heartbeat(hw, hb_done2.clone())
+                                                });
+                                                let submitted = hitrl_submit_hit(
+                                                    pool,
+                                                    &req,
+                                                    hitrl_wait_budget(),
+                                                    b.header.height,
+                                                );
+                                                hb_done2.store(true, Ordering::SeqCst);
+                                                if let Some(h) = hb2 {
+                                                    let _ = h.join();
+                                                }
+                                                match submitted {
+                                                    Ok(line) => {
+                                                        // the verdict line is
+                                                        // the ordering's own
+                                                        // serialization; the
+                                                        // ok field decides the
+                                                        // counter split
+                                                        let accepted =
+                                                            line.contains("\"ok\":true");
+                                                        lock_ok(&ctx.metrics)
+                                                            .hitrl_verdict_relayed(accepted);
+                                                        println!(
+                                                            "{}",
+                                                            hitrl_line(
+                                                                'A',
+                                                                "relay",
+                                                                b.header.height,
+                                                                unix_now_ms(),
+                                                                if accepted { "verdict_ok" } else { "verdict_false" },
+                                                            )
+                                                        );
+                                                        hitr_raw = Some(line);
+                                                        // placeholder only — the
+                                                        // loop writes the RAW
+                                                        // line (hitr_raw) and
+                                                        // never serializes this
+                                                        serde_json::json!({"hitr": {"ok": accepted, "relay": "raw"}})
+                                                    }
+                                                    Err(e) => {
+                                                        match e.metric_kind() {
+                                                            HitrlMetric::Transport => {
+                                                                lock_ok(&ctx.metrics)
+                                                                    .hitrl_transport_error();
+                                                            }
+                                                            HitrlMetric::Timeout => {
+                                                                lock_ok(&ctx.metrics)
+                                                                    .hitrl_timeout();
+                                                            }
+                                                        }
+                                                        serde_json::from_str(&e.face())
+                                                            .unwrap_or_else(|_| {
+                                                                serde_json::json!({"hitr": {"ok": false, "err": "uplink unavailable"}})
+                                                            })
+                                                    }
                                                 }
                                             }
-                                            None => degraded_accept(&b, face, &ctx),
                                         }
+                                    } else {
+                                        // Follower relay-forward face: point A fires
+                                        // as soon as the hit face is decoded; point B
+                                        // when the MSG_HIT frame has actually been
+                                        // written to the uplink (or loudly not). The
+                                        // wire payload stays the untouched miner face.
+                                        let a_instant = Instant::now();
+                                        let a_unix_ms = unix_now_ms();
+                                        println!(
+                                            "{}",
+                                            hitfwd_line(
+                                                'A',
+                                                "recv",
+                                                b.header.height,
+                                                a_unix_ms,
+                                                &format!("face_len={}", face.len()),
+                                            )
+                                        );
+                                        // Slot lifecycle (rework R4): the uplink check
+                                        // comes FIRST — with no uplink there is nothing
+                                        // to gate, so the degraded face answers without
+                                        // consuming a slot. The slot then spans exactly
+                                        // the send_frame attempt and drops before the
+                                        // response face is built.
+                                        let outcome = {
+                                            let up = lock_ok(&ctx.uplink).clone();
+                                            match up {
+                                                None => {
+                                                    println!(
+                                                        "{}",
+                                                        hitfwd_line(
+                                                            'B',
+                                                            "failed",
+                                                            b.header.height,
+                                                            unix_now_ms(),
+                                                            &format!(
+                                                                "a2b_ms={} wait_ms=0 reason=no_uplink",
+                                                                a_instant.elapsed().as_millis(),
+                                                            ),
+                                                        )
+                                                    );
+                                                    degraded_accept(&b, face, &ctx)
+                                                }
+                                                Some(up_w) => match fwd_out_acquire() {
+                                                Ok((slot, waited)) => {
+                                                    let sent = {
+                                                        let mut w = lock_ok(&up_w);
+                                                        send_frame(&mut *w, MSG_HIT, &face).is_ok()
+                                                    };
+                                                    // `slot` releases here (rework R4): the
+                                                    // cap bounds the send attempt itself, not
+                                                    // the response build.
+                                                    drop(slot);
+                                                    if sent {
+                                                        println!(
+                                                            "{}",
+                                                            hitfwd_line(
+                                                                'B',
+                                                                "sent",
+                                                                b.header.height,
+                                                                unix_now_ms(),
+                                                                &format!(
+                                                                    "a2b_ms={} wait_ms={}",
+                                                                    a_instant.elapsed().as_millis(),
+                                                                    waited.as_millis(),
+                                                                ),
+                                                            )
+                                                        );
+                                                        println!(
+                                                            "hit forwarded to ordering h={}",
+                                                            b.header.height
+                                                        );
+                                                        // The miner's wire-equality gate
+                                                        // judges ok:true against the hitr
+                                                        // hash; a forwarded ack without a
+                                                        // hash echo reads as a wire-face
+                                                        // mismatch and kills the miner.
+                                                        // The header hash is a pure local
+                                                        // computation — ride it on the
+                                                        // forwarded ack (additive field;
+                                                        // ordering's accept result still
+                                                        // governs the chain).
+                                                        let fwd_hash =
+                                                            block_hash_v03(&b).map(|h| hexs(&h));
+                                                        serde_json::json!({"hitr": {"ok": true, "forwarded": true,
+                                                            "hash": fwd_hash.as_deref().unwrap_or(""),
+                                                            "height": b.header.height}})
+                                                    } else {
+                                                        println!(
+                                                            "{}",
+                                                            hitfwd_line(
+                                                                'B',
+                                                                "failed",
+                                                                b.header.height,
+                                                                unix_now_ms(),
+                                                                &format!(
+                                                                    "a2b_ms={} wait_ms={} reason=uplink_write_failed",
+                                                                    a_instant.elapsed().as_millis(),
+                                                                    waited.as_millis(),
+                                                                ),
+                                                            )
+                                                        );
+                                                        degraded_accept(&b, face, &ctx)
+                                                    }
+                                                }
+                                                Err(waited) => {
+                                                    // Aging drop candidate: the outbound gate
+                                                    // stayed saturated past the wait cap — the
+                                                    // ordering is stalled (the incident shape),
+                                                    // and a frame departing this late arrives
+                                                    // stale and burns the ordering's accept
+                                                    // slot. Drop loudly + counted, then answer
+                                                    // through the existing degraded face (the
+                                                    // same response vocabulary an unreachable
+                                                    // uplink already produces).
+                                                    lock_ok(&ctx.metrics).fwd_out_drop();
+                                                    println!(
+                                                        "{}",
+                                                        hitfwd_line(
+                                                            'B',
+                                                            "dropped",
+                                                            b.header.height,
+                                                            unix_now_ms(),
+                                                            &format!(
+                                                                "a2b_ms={} wait_ms={} reason=outbound_saturated",
+                                                                a_instant.elapsed().as_millis(),
+                                                                waited.as_millis(),
+                                                            ),
+                                                        )
+                                                    );
+                                                    degraded_accept(&b, face, &ctx)
+                                                }
+                                                }
+                                            }
+                                        };
+                                        outcome
                                     }
                                 }
                             }
                         }
+                    }
                         };
                         hb_done.store(true, Ordering::SeqCst);
                         if let Some(t) = hb_thread {
@@ -11897,7 +15240,17 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                     }
                     Some(k) if k == "acct" => {
                         let a_hex = req["acct"]["a"].as_str().unwrap_or("");
-                        let c = lock_ok(&ctx.chain);
+                        // B1 hotfix ②: bounded chain-lock wait — the busy
+                        // reply is written HERE (the one-line-per-request
+                        // contract holds) and the loop takes the next
+                        // request, so a contended lock never queues another
+                        // thread.
+                        let Some(c) = lock_ok_timeout(&ctx.chain, rpc_chain_lock_wait()) else {
+                            if writeln!(&mut w, "{}", rpc_busy_resp()).is_err() {
+                                break;
+                            }
+                            continue;
+                        };
                         match unhex(a_hex).and_then(|b| {
                             <[u8; 33]>::try_from(b).map_err(|_| "not 33B".to_string())
                         }) {
@@ -11994,8 +15347,27 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                             )})
                                         }
                                         Ok(face) => {
+                                            // B1 hotfix ②: bounded chain-lock
+                                            // wait for the admission lock —
+                                            // busy reply written here, the
+                                            // loop takes the next request.
+                                            // The guard still DROPS inside
+                                            // this block, before the
+                                            // outcome match fans out (the
+                                            // lock-order seam the original
+                                            // shape pinned).
                                             let outcome = {
-                                                let mut c = lock_ok(&ctx.chain);
+                                                let Some(mut c) = lock_ok_timeout(
+                                                    &ctx.chain,
+                                                    rpc_chain_lock_wait(),
+                                                ) else {
+                                                    if writeln!(&mut w, "{}", rpc_busy_resp())
+                                                        .is_err()
+                                                    {
+                                                        break;
+                                                    }
+                                                    continue;
+                                                };
                                                 admit_and_measure(&mut c, &ctx, &face)
                                             };
                                             match outcome {
@@ -12109,7 +15481,14 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                         resp
                     }
                     Some(k) if k == "pool" => {
-                        let c = lock_ok(&ctx.chain);
+                        // B1 hotfix ②: bounded chain-lock wait (busy reply
+                        // written here; one line per request preserved).
+                        let Some(c) = lock_ok_timeout(&ctx.chain, rpc_chain_lock_wait()) else {
+                            if writeln!(&mut w, "{}", rpc_busy_resp()).is_err() {
+                                break;
+                            }
+                            continue;
+                        };
                         let ids: Vec<String> = c
                             .mempool
                             .iter()
@@ -12140,7 +15519,15 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                         // while the carrying height (tip+1) is not activated
                         // — no pre-warming, no parse of hostile bytes on an
                         // inactive verb.
-                        let mut c = lock_ok(&ctx.chain);
+                        // B1 hotfix ②: bounded chain-lock wait (busy reply
+                        // written here; one line per request preserved).
+                        let Some(mut c) = lock_ok_timeout(&ctx.chain, rpc_chain_lock_wait())
+                        else {
+                            if writeln!(&mut w, "{}", rpc_busy_resp()).is_err() {
+                                break;
+                            }
+                            continue;
+                        };
                         let active = vouches_active_at(c.tip_height() + 1);
                         if !active {
                             serde_json::json!({
@@ -12253,7 +15640,16 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                         }) {
                             Err(e) => serde_json::json!({"err": e}),
                             Ok(addr) => {
-                                let c = lock_ok(&ctx.chain);
+                                // B1 hotfix ②: bounded chain-lock wait (busy
+                                // reply written here; one line per request
+                                // preserved).
+                                let Some(c) = lock_ok_timeout(&ctx.chain, rpc_chain_lock_wait())
+                                else {
+                                    if writeln!(&mut w, "{}", rpc_busy_resp()).is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                };
                                 let tip = c.tip_height();
                                 let to = to_req.min(tip);
                                 let from = from.min(to.saturating_add(1));
@@ -12324,7 +15720,17 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                         // local Instant taken once in main — no wall
                         // clock, no persisted state.
                         let (tip_height, tip_hash, mempool_len, slashing, state_root, state_root_height, base_fee, base_fee_next, vouch_participation, pack_reports, pruned_before) = {
-                            let c = lock_ok(&ctx.chain);
+                            // B1 hotfix ②: bounded chain-lock wait — the
+                            // busy reply is written here and the loop takes
+                            // the next request (one line per request holds;
+                            // the tuple block below never evaluates).
+                            let Some(c) = lock_ok_timeout(&ctx.chain, rpc_chain_lock_wait())
+                            else {
+                                if writeln!(&mut w, "{}", rpc_busy_resp()).is_err() {
+                                    break;
+                                }
+                                continue;
+                            };
                             // 31b-a: retained headers only — no recompute
                             let (state_root, state_root_height) =
                                 nearest_checkpoint_root(&c.rows);
@@ -12805,6 +16211,13 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                 c.claim_verified.insert(*digest, rec.clone());
                             }
                             c.snapshot_at = Some(h);
+                            // B1 hotfix ①: the install swaps the whole
+                            // state without moving the tip or the pool —
+                            // bump the epoch so any cached template keyed
+                            // on the pre-apply state dies (fail-closed
+                            // default: rebuild, never serve across a state
+                            // swap).
+                            c.mempool_gen = c.mempool_gen.wrapping_add(1);
                             c.snapshot_anchor = Some(SnapshotAnchor {
                                 height: h,
                                 hash: a_hash,
@@ -13618,6 +17031,13 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                 c.claim_verified.insert(*digest, rec.clone());
                             }
                             c.snapshot_at = Some(h);
+                            // B1 hotfix ①: the install swaps the whole
+                            // state without moving the tip or the pool —
+                            // bump the epoch so any cached template keyed
+                            // on the pre-apply state dies (fail-closed
+                            // default: rebuild, never serve across a state
+                            // swap).
+                            c.mempool_gen = c.mempool_gen.wrapping_add(1);
                             c.snapshot_anchor = Some(SnapshotAnchor {
                                 height: h,
                                 hash: a_hash,
@@ -13858,7 +17278,14 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                     }
                     _ => serde_json::json!({"err": "unknown rpc"}),
                 };
-                if writeln!(&mut w, "{resp}").is_err() {
+                // S2: the rpc relay path answers with the ORDERING's verdict
+                // line byte for byte (U6/U7 contract — re-serializing the
+                // parsed value would reorder keys and break equality).
+                if let Some(raw) = hitr_raw.take() {
+                    if writeln!(&mut w, "{raw}").is_err() {
+                        break;
+                    }
+                } else if writeln!(&mut w, "{resp}").is_err() {
                     break;
                 }
             }
@@ -13911,6 +17338,7 @@ fn next_draw_plan_cli(args: &[String]) {
     let mut height: Option<u64> = None;
     let mut registry: Option<String> = None;
     let mut drill: Option<u64> = None;
+    let mut duty_table = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -13920,6 +17348,7 @@ fn next_draw_plan_cli(args: &[String]) {
             "--height" => height = it.next().and_then(|v| v.parse().ok()),
             "--registry" => registry = it.next().cloned(),
             "--drill-heights" => drill = it.next().and_then(|v| v.parse().ok()),
+            "--duty-table" => duty_table = true,
             other => {
                 eprintln!("next-draw-plan: unknown argument {other}");
                 return;
@@ -13932,6 +17361,10 @@ fn next_draw_plan_cli(args: &[String]) {
     };
     if drill.is_some() && snapshot.is_some() {
         eprintln!("next-draw-plan: --drill-heights rides the synthetic (--weights) mode only");
+        return;
+    }
+    if duty_table && weights.is_some() {
+        eprintln!("next-draw-plan: --duty-table rides the snapshot (true-state) mode only");
         return;
     }
     let reg_path = registry.clone();
@@ -13956,6 +17389,10 @@ fn next_draw_plan_cli(args: &[String]) {
                     return;
                 }
             };
+            if duty_table {
+                ndp_duty_table(&st, h);
+                return;
+            }
             let resolution =
                 reg_path.map(std::path::PathBuf::from).map(NdpResolution::Production);
             match ndp_plan_line(&st, &prev, h, resolution.as_ref()) {
@@ -14064,6 +17501,91 @@ fn ndp_fetch_envelope(addr: &str, h: u64) -> Result<Vec<u8>, String> {
     unhex(hex).map_err(|e| format!("envelope hex: {e}"))
 }
 
+/// The gate-1 duty recompute table (design v3 §7, §5#9; doc 137 §6.3 —
+/// the owner release criterion's data source). Read-only over the loaded
+/// snapshot's own leaves: one JSON line per locked account with its
+/// trailing-window duty stats and the predicate verdict straight from
+/// the shipped [`tnet_core::state_v03::DutyFace`] (no second predicate),
+/// then one summary line. The verdict is the HYPOTHETICAL pin-day shape:
+/// at the measured height the arm is still dormant (`armed` false below
+/// the draw pin), so the rows show what the gate would cull at the pin —
+/// age arm on (it shares the seam), the duty window read at the draw
+/// plan's parent point (`h-1`, doc 137 §4-②), the anti-collapse valve
+/// verdict shared ([`tnet_core::v03::gate1_pool_floor_ok`]).
+/// `dead_weight_pct` (culled locked atoms over the full locked sum) is
+/// the number the §2.5 k=17 residual model is checked against.
+fn ndp_duty_table(st: &StateV03, h: u64) {
+    let read_h = h.saturating_sub(1);
+    let window = tnet_core::v03::STAKE_GATE_WINDOW_W;
+    let armed = tnet_core::v03::verify_draw_active_from(tnet_core::v03::VERIFY_DRAW_HEIGHT, h);
+    let floor = st.min_lock_carry.value;
+    // The shipped faces only: the three-arm count (R1's roster face —
+    // the pool the duty sampling keeps) and the hypothetical four-arm
+    // count through the same valve decision the draw plan consults.
+    let three_arm = tnet_core::v03::eligible_count_at_lock_from(
+        tnet_core::v03::VERIFY_DISPUTE_HEIGHT,
+        st,
+        floor,
+        read_h,
+        false,
+        None,
+    );
+    let hypothetical_face = tnet_core::state_v03::DutyFace::new(&st.duty_log, read_h, window);
+    let four_armed = tnet_core::v03::eligible_count_at_lock_from(
+        tnet_core::v03::VERIFY_DISPUTE_HEIGHT,
+        st,
+        floor,
+        read_h,
+        true,
+        Some(&hypothetical_face),
+    );
+    let valved = tnet_core::v03::gate1_pool_floor_ok(four_armed);
+    let eligible_four_arm = if valved { four_armed } else { three_arm };
+    let total: u128 = st.locked.values().map(|&v| v as u128).sum();
+    let mut culled_n = 0u64;
+    let mut culled_locked: u128 = 0;
+    for (addr, &locked) in st.locked.iter() {
+        let (d, w) = hypothetical_face.trailing_duty_stats(addr);
+        let miss = st.miss_log.get(addr).map(|v| v.len()).unwrap_or(0) as u64;
+        let in_pool = locked as u128 >= floor;
+        let dead = in_pool && !hypothetical_face.pool_attendance_ok(addr);
+        if dead {
+            culled_n = culled_n.saturating_add(1);
+            culled_locked = culled_locked.saturating_add(locked as u128);
+        }
+        println!(
+            "{{\"addr\":\"{}\",\"locked\":{},\"in_pool\":{},\"d\":{},\"w\":{},\"miss\":{},\"dead\":{}}}",
+            hexs(addr),
+            locked,
+            in_pool,
+            d,
+            w,
+            miss,
+            dead
+        );
+    }
+    let dead_weight_pct = if total > 0 {
+        (culled_locked as f64) / (total as f64) * 100.0
+    } else {
+        0.0
+    };
+    println!(
+        "{{\"summary\":{{\"height\":{},\"read_h\":{},\"window\":{},\"armed\":{},\"hypothetical\":true,\"floor\":{},\"eligible_three_arm\":{},\"eligible_four_arm\":{},\"valve_ok\":{},\"culled\":{},\"culled_locked\":{},\"locked_sum\":{},\"dead_weight_pct\":{:.6}}}}}",
+        h,
+        read_h,
+        window,
+        armed,
+        floor,
+        three_arm,
+        eligible_four_arm,
+        valved,
+        culled_n,
+        culled_locked,
+        total,
+        dead_weight_pct
+    );
+}
+
 /// The rider's synthetic pool state (weights mode): every row locks its
 /// weight at its seniority floor (locked_since 0 — the probe's registered
 /// legs are old), carries no status leaves, and keeps the default carry.
@@ -14127,7 +17649,7 @@ fn ndp_plan_line(
     h: u64,
     resolution: Option<&NdpResolution>,
 ) -> Result<String, String> {
-    let plan = st.verifier_draw_plan(prev, h)?;
+    let plan = st.verifier_draw_plan(prev, h, None)?;
     let drawn: Vec<String> = plan
         .drawn
         .as_ref()
@@ -14242,6 +17764,7 @@ fn ndp_drill(st: &StateV03, h0: u64, n: u64, registry: Option<&std::path::Path>)
             tnet_core::v03::VERIFY_DISPUTE_HEIGHT,
             carry.value,
             own.value,
+            None,
         ) {
             Err(e) => {
                 println!("{{\"height\":{h},\"error\":\"{e}\"}}");
@@ -14325,8 +17848,8 @@ mod next_draw_plan_tests {
             let d = sha2::Sha256::digest(b"rider-snapshot-test").into();
             d
         };
-        let direct = st.verifier_draw_plan(&prev, 51).expect("direct plan");
-        let via_snapshot = proj.verifier_draw_plan(&prev, 51).expect("snapshot plan");
+        let direct = st.verifier_draw_plan(&prev, 51, None).expect("direct plan");
+        let via_snapshot = proj.verifier_draw_plan(&prev, 51, None).expect("snapshot plan");
         assert_eq!(direct.drawn, via_snapshot.drawn, "the drawn roster survives the wire");
         assert_eq!(direct.required, via_snapshot.required);
         assert_eq!(direct.eligible, via_snapshot.eligible);
@@ -14450,6 +17973,10 @@ mod next_draw_plan_tests {
 }
 
 fn main() {
+    // Anchor the F3 freshness-grace clock at true process start (before any
+    // serve loop can read it): a follower silent since boot counts its
+    // grace from boot, not from its first template request.
+    let _ = NODE_BOOT.set(std::time::Instant::now());
     // Three-pin same-window init check (owner A-case ruling, 2026-12-20):
     // the verifier schedule pins must arm together at one height or all
     // rest None — refuse the boot otherwise (fail-closed; the compiled
@@ -14471,6 +17998,9 @@ fn main() {
     let mut gossip_addr = "127.0.0.1:9212".to_string();
     let mut gossip_given = false;
     let mut miner_rpc = "127.0.0.1:9222".to_string();
+    // S2: the ordering RPC endpoint for the follower verdict relay
+    // (--uplink-rpc; env TN_HITRL_UPLINK_RPC wins when both are set)
+    let mut uplink_rpc: Option<String> = None;
     let mut verify_pool: Vec<String> = Vec::new();
     let mut verify_allow_extra: Vec<String> = Vec::new();
     // --verify-map "addr_hex=pk_hex=host:port,…" and
@@ -14578,6 +18108,17 @@ fn main() {
                     eprintln!("vidid-genesis: --miner-rpc requires a value");
                     std::process::exit(2);
                 })
+            }
+            // S2 verdict-relay endpoint, CLI form of TN_HITRL_UPLINK_RPC
+            // (the env wins when both are set). NEVER derived from --peer:
+            // the gossip port and the RPC port are different faces. Only
+            // REQUIRED in rpc relay mode, where a missing value is a boot
+            // refusal (fail-closed).
+            "--uplink-rpc" => {
+                uplink_rpc = Some(args.next().unwrap_or_else(|| {
+                    eprintln!("vidid-genesis: --uplink-rpc requires a value");
+                    std::process::exit(2);
+                }))
             }
             // Extra verify endpoints, comma-separated, walked in order
             // after the primary/--miner-rpc on transport failures. Optional —
@@ -14833,6 +18374,7 @@ fn main() {
     {
         let mut c = lock_ok(&chain);
         c.mempool = restored_pool;
+        c.mempool_gen = c.mempool_gen.wrapping_add(1);
         // Seed the incremental tx_id index from the restored pool (one
         // body-hash per tx, once, at boot — never on the submit path).
         c.mempool_ids = c.mempool.iter().filter_map(|t| tx_id_v03(t).ok()).collect();
@@ -14912,6 +18454,49 @@ fn main() {
     // atomic temp+rename persistence, loud-empty on a corrupt file.
     let verify_registry = Arc::new(Mutex::new(verify_registry::VerifyRegistry::load(&data)));
     let verify_registry_size = lock_ok(&verify_registry).size() as u64;
+    // S2 boot face: parse the relay mode and (rpc mode) the ordering RPC
+    // endpoint BEFORE anything binds — a mis-configured follower must
+    // refuse typed here, never half-boot (fail-closed, same class as the
+    // bind-failure exits). The pool is built once and shared by every
+    // miner rpc thread; other modes and the gossip rollback mode carry
+    // None and never dial it.
+    let hit_relay_mode = match hit_relay_mode_from(std::env::var("TN_HIT_RELAY").ok()) {
+        Ok(m) => m,
+        Err(why) => {
+            eprintln!("vidid-genesis: {why}");
+            std::process::exit(2);
+        }
+    };
+    let hitrl_uplink_addr = if hit_relay_mode == HitRelayMode::Rpc {
+        match hitrl_uplink_from(uplink_rpc.clone(), std::env::var("TN_HITRL_UPLINK_RPC").ok()) {
+            Ok(a) => Some(a),
+            Err(why) => {
+                eprintln!("vidid-genesis: {why}");
+                std::process::exit(2);
+            }
+        }
+    } else {
+        None
+    };
+    let node_metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+    let hitrl_pool = if mode == Mode::Follower && hit_relay_mode == HitRelayMode::Rpc {
+        Some(HitrlPool::new(
+            hitrl_uplink_addr
+                .clone()
+                .expect("rpc-mode uplink validated above"),
+            tls_client.clone(),
+            hitrl_pool_depth(),
+            hitrl_checkout_wait(),
+            node_metrics.clone(),
+        ))
+    } else {
+        None
+    };
+    println!(
+        "hit relay: mode={} uplink={}",
+        hit_relay_mode.label(),
+        hitrl_uplink_addr.as_deref().unwrap_or("-")
+    );
     let mut ctx = GossipCtx {
         chain: chain.clone(),
         data: data.clone(),
@@ -14929,13 +18514,23 @@ fn main() {
         tls_client,
         gossip_addr: mode.binds_gossip().then(|| gossip_addr.clone()),
         scores: Arc::new(Mutex::new(peer_score::PeerScore::new())),
-        metrics: Arc::new(Mutex::new(metrics::NodeMetrics::new())),
+        metrics: node_metrics,
         uplink_peer: Arc::new(Mutex::new(None)),
+        uplink_identity: Arc::new(Mutex::new(Vec::new())),
+        uplink_tip: Arc::new(Mutex::new(None)),
         gossip_conns: Arc::new(AtomicUsize::new(0)),
         gossip_conns_per_addr: Arc::new(Mutex::new(HashMap::new())),
+        hit_relay_mode,
+        hitrl: hitrl_pool,
+        template_cache: Arc::new(Mutex::new(None)),
     };
     lock_ok(&ctx.metrics).set_verify_registry_size(verify_registry_size);
     println!("verify registry: {verify_registry_size} leg(s) registered");
+    spawn_rate_key_sweeper();
+    // hotfix 8: the seat lease watchdog (5s cadence) — force-releases
+    // leases past the walk-total+60s budget so a wedged holder cannot pin
+    // an acceptance seat forever
+    spawn_hit_accept_seat_watchdog();
     // gossip threads per mode (contract §1 binding rules)
     if mode.binds_gossip() {
         // Fail-fast bind on the MAIN thread. The old shape bound
@@ -15044,7 +18639,10 @@ fn main() {
         }
         let ctx2 = ctx.clone();
         let peer = peers[0].clone();
-        std::thread::spawn(move || run_follower_connector(ctx2, peer));
+        // The dial face's enforced pins ride with the connector as the
+        // uplink's whitelist identity (B1 follow-up item 6).
+        let pins2 = pins.clone();
+        std::thread::spawn(move || run_follower_connector(ctx2, peer, pins2));
     }
     // heartbeat (60s cadence, contract §2)
     {
@@ -15805,6 +19403,7 @@ mod e5_status_tests {
             body_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
+            mempool_gen: 0,
             mempool_ids: HashSet::new(),
             seal_pool: Default::default(),
             snapshot_at: None,
@@ -15838,6 +19437,7 @@ mod e5_status_tests {
             body_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
+            mempool_gen: 0,
             mempool_ids: HashSet::new(),
             seal_pool: Default::default(),
             snapshot_at: Some(50),
@@ -16276,6 +19876,13 @@ mod e4_e5_wiring_tests {
         assert_eq!(
             classify_block_reject("chain advanced during verification"),
             R::ChainAdvanced
+        );
+        assert_eq!(
+            classify_block_reject("accept busy: chain lock contended"),
+            R::Busy,
+            "hotfix 8: the bounded chain-lock gate's typed busy face is a \
+             pinned contract text — the miner reads it, the classifier \
+             buckets it"
         );
         assert_eq!(classify_block_reject("GPU verify rejected: toks differ"), R::GpuVerifyReject);
         assert_eq!(
@@ -18206,6 +21813,7 @@ mod fee_schedule_tests {
             body_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
+            mempool_gen: 0,
             mempool_ids: HashSet::new(),
             seal_pool: Default::default(),
             snapshot_at: Some(50),
@@ -18262,6 +21870,7 @@ mod mempool_fee_floor_tests {
             body_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
+            mempool_gen: 0,
             mempool_ids: HashSet::new(),
             seal_pool: Default::default(),
             snapshot_at: None,
@@ -18821,6 +22430,7 @@ mod block_index_tests {
             body_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
+            mempool_gen: 0,
             mempool_ids: HashSet::new(),
             seal_pool: Default::default(),
             snapshot_at: None,
@@ -18892,6 +22502,7 @@ mod vouch_gossip_tests {
             body_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
+            mempool_gen: 0,
             mempool_ids: HashSet::new(),
             seal_pool: Default::default(),
             snapshot_at: None,
@@ -19055,8 +22666,13 @@ mod vouch_gossip_tests {
             scores: Arc::new(Mutex::new(peer_score::PeerScore::new())),
             metrics: Arc::new(Mutex::new(metrics::NodeMetrics::new())),
             uplink_peer: Arc::new(Mutex::new(None)),
+            uplink_identity: Arc::new(Mutex::new(Vec::new())),
+            uplink_tip: Arc::new(Mutex::new(None)),
             gossip_conns: Arc::new(AtomicUsize::new(0)),
             gossip_conns_per_addr: Arc::new(Mutex::new(HashMap::new())),
+            hit_relay_mode: HitRelayMode::Gossip,
+            hitrl: None,
+            template_cache: Arc::new(Mutex::new(None)),
         };
         let face = vec![0xAAu8; 16]; // payload content is irrelevant to relay
 
@@ -19089,6 +22705,297 @@ mod vouch_gossip_tests {
             ),
         }
     }
+
+    /// hf9 lock hotfix red test (seed0 stack dump 2026-12-23): a wedged
+    /// peer writer must never weld the fan table. Pre-hotfix the fan-out
+    /// wrote INSIDE the fans-lock retain closure, so one peer stuck in
+    /// write_all (up to FAN_WRITE_TIMEOUT on its TLS session lock) queued
+    /// every other broadcast, fan registration AND refresh_gauges behind
+    /// the same mutex — verify seats were never released and the node
+    /// stalled. Contract here: the fan-out skips a BUSY writer (its
+    /// connection is served by another bounded in-flight holder; receivers
+    /// converge via their pull path), keeps the fan registered, still
+    /// delivers to the healthy fans, and the fans table stays free for
+    /// everyone else.
+    #[test]
+    fn fanout_never_queues_behind_a_wedged_peer_writer() {
+        let dir = std::env::temp_dir().join(format!(
+            "fanwedge_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        // healthy fan B: loopback pair, observable reads
+        let b_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let b_addr = b_listener.local_addr().expect("addr");
+        let b_client = std::net::TcpStream::connect(b_addr).expect("connect");
+        b_client
+            .set_read_timeout(Some(std::time::Duration::from_millis(300)))
+            .expect("read timeout");
+        let b_server = b_listener.accept().expect("accept").0;
+
+        // wedged fan A: another loopback pair whose WRITER MUTEX is held
+        // by a slow holder thread (the mock stands in for a writer stuck
+        // on a wedged TLS session write). The holder signals only after it
+        // owns the lock, so the race is closed deterministically.
+        let a_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let a_addr = a_listener.local_addr().expect("addr");
+        let a_client = std::net::TcpStream::connect(a_addr).expect("connect");
+        a_client
+            .set_read_timeout(Some(std::time::Duration::from_millis(300)))
+            .expect("read timeout");
+        let a_server = a_listener.accept().expect("accept").0;
+        let a_writer = Arc::new(Mutex::new(transport_tls::GossipWriter::Plain(a_server)));
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let w = Arc::clone(&a_writer);
+            std::thread::spawn(move || {
+                let _g = w.lock().expect("holder lock");
+                let _ = locked_tx.send(());
+                std::thread::sleep(std::time::Duration::from_millis(400));
+            })
+        };
+        locked_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("holder owns the writer mutex");
+
+        let ctx = GossipCtx {
+            chain: Arc::new(Mutex::new(chain_empty())),
+            data: dir.clone(),
+            mode: Mode::Ordering,
+            miner_rpc: "127.0.0.1:1".to_string(),
+            verify_pool: vec![],
+            verify_allow_hosts: vec![],
+            verify_map: Default::default(),
+            verify_committee: 1,
+            verify_registry: Arc::new(Mutex::new(verify_registry::VerifyRegistry::in_memory())),
+            wal: Arc::new(MempoolWal::new(dir.join("wal.jsonl"))),
+            uplink: Arc::new(Mutex::new(None)),
+            fans: Arc::new(Mutex::new(vec![
+                (a_addr, Arc::clone(&a_writer)),
+                (
+                    b_addr,
+                    Arc::new(Mutex::new(transport_tls::GossipWriter::Plain(b_server))),
+                ),
+            ])),
+            tls_server: None,
+            tls_client: None,
+            gossip_addr: None,
+            scores: Arc::new(Mutex::new(peer_score::PeerScore::new())),
+            metrics: Arc::new(Mutex::new(metrics::NodeMetrics::new())),
+            uplink_peer: Arc::new(Mutex::new(None)),
+            uplink_identity: Arc::new(Mutex::new(Vec::new())),
+            uplink_tip: Arc::new(Mutex::new(None)),
+            gossip_conns: Arc::new(AtomicUsize::new(0)),
+            gossip_conns_per_addr: Arc::new(Mutex::new(HashMap::new())),
+            hit_relay_mode: HitRelayMode::Gossip,
+            hitrl: None,
+            template_cache: Arc::new(Mutex::new(None)),
+        };
+        let face = vec![0xBBu8; 16];
+
+        // the fan-out with a wedged writer lands WELL under the holder's
+        // 400ms occupancy: it must skip A, not queue behind it
+        let t0 = Instant::now();
+        broadcast_vouch(&ctx, &face, None);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(200),
+            "fanout must skip the busy writer, not queue behind it (took {elapsed:?})"
+        );
+
+        // B received the frame; A received nothing (its writer was never touched)
+        let mut lenb = [0u8; 4];
+        BufReader::new(b_client.try_clone().expect("clone"))
+            .read_exact(&mut lenb)
+            .expect("healthy fan receives the frame");
+        let mut sink = [0u8; 1];
+        match BufReader::new(a_client.try_clone().expect("clone")).read(&mut sink) {
+            Ok(0) | Ok(_) => panic!("the wedged fan must not receive a frame while busy"),
+            Err(e) => assert!(
+                matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ),
+                "timeout, not {e}"
+            ),
+        }
+
+        // both fans stay REGISTERED (busy is not dead), and the fans table
+        // is free for the gauge face and any other lock user
+        assert_eq!(lock_ok(&ctx.fans).len(), 2, "a busy fan is not dropped");
+        refresh_gauges(&ctx);
+        {
+            let m = lock_ok(&ctx.metrics);
+            assert_eq!(m.peer_count(), 2, "gauge reflects the fan table");
+            assert_eq!(m.live_connections(), 2);
+        }
+
+        // once the holder releases, the fan-out reaches A too
+        holder.join().expect("holder thread");
+        broadcast_vouch(&ctx, &face, None);
+        let mut lenb2 = [0u8; 4];
+        BufReader::new(a_client)
+            .read_exact(&mut lenb2)
+            .expect("recovered fan receives the next frame");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// hf9 lock hotfix red test: a POISONED peer writer (a thread panicked
+    /// mid-write) is pruned from the fan table by the fan-out — the
+    /// pre-hotfix retain never observed poisoning separately and the slot
+    /// would linger as a write-probe failure each round; the post-hotfix
+    /// body prunes it in the same batch pass, keeping the healthy fans.
+    #[test]
+    fn poisoned_peer_writer_is_pruned_from_the_fan_table() {
+        let dir = std::env::temp_dir().join(format!(
+            "fanpoison_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let p_addr = listener.local_addr().expect("addr");
+        let p_client = std::net::TcpStream::connect(p_addr).expect("connect");
+        p_client
+            .set_read_timeout(Some(std::time::Duration::from_millis(300)))
+            .expect("read timeout");
+        let p_server = listener.accept().expect("accept").0;
+        let p_writer = Arc::new(Mutex::new(transport_tls::GossipWriter::Plain(p_server)));
+        // poison it deterministically: panic while holding the lock
+        {
+            let w = Arc::clone(&p_writer);
+            let _ = std::thread::spawn(move || {
+                let _g = w.lock().expect("poisoner lock");
+                panic!("mock panic mid-write");
+            })
+            .join();
+        }
+
+        let listener2 = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let b_addr = listener2.local_addr().expect("addr");
+        let b_client = std::net::TcpStream::connect(b_addr).expect("connect");
+        b_client
+            .set_read_timeout(Some(std::time::Duration::from_millis(300)))
+            .expect("read timeout");
+        let b_server = listener2.accept().expect("accept").0;
+
+        let ctx = GossipCtx {
+            chain: Arc::new(Mutex::new(chain_empty())),
+            data: dir.clone(),
+            mode: Mode::Ordering,
+            miner_rpc: "127.0.0.1:1".to_string(),
+            verify_pool: vec![],
+            verify_allow_hosts: vec![],
+            verify_map: Default::default(),
+            verify_committee: 1,
+            verify_registry: Arc::new(Mutex::new(verify_registry::VerifyRegistry::in_memory())),
+            wal: Arc::new(MempoolWal::new(dir.join("wal.jsonl"))),
+            uplink: Arc::new(Mutex::new(None)),
+            fans: Arc::new(Mutex::new(vec![
+                (p_addr, Arc::clone(&p_writer)),
+                (
+                    b_addr,
+                    Arc::new(Mutex::new(transport_tls::GossipWriter::Plain(b_server))),
+                ),
+            ])),
+            tls_server: None,
+            tls_client: None,
+            gossip_addr: None,
+            scores: Arc::new(Mutex::new(peer_score::PeerScore::new())),
+            metrics: Arc::new(Mutex::new(metrics::NodeMetrics::new())),
+            uplink_peer: Arc::new(Mutex::new(None)),
+            uplink_identity: Arc::new(Mutex::new(Vec::new())),
+            uplink_tip: Arc::new(Mutex::new(None)),
+            gossip_conns: Arc::new(AtomicUsize::new(0)),
+            gossip_conns_per_addr: Arc::new(Mutex::new(HashMap::new())),
+            hit_relay_mode: HitRelayMode::Gossip,
+            hitrl: None,
+            template_cache: Arc::new(Mutex::new(None)),
+        };
+
+        let face = vec![0xCCu8; 16]; // payload content is irrelevant to relay
+        broadcast_vouch(&ctx, &face, None);
+
+        // the poisoned slot is gone, the healthy fan survives and receives
+        assert_eq!(lock_ok(&ctx.fans).len(), 1, "poisoned fan pruned");
+        let mut lenb = [0u8; 4];
+        BufReader::new(b_client)
+            .read_exact(&mut lenb)
+            .expect("healthy fan still receives");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// hf9 lock hotfix red test: refresh_gauges runs while a verify seat is
+    /// held (every accept_and_measure caller ends here), so it must never
+    /// queue unboundedly behind the fans table. With the table held
+    /// elsewhere, the gauge face returns within its bounded wait and the
+    /// previous gauge values stand.
+    #[test]
+    fn refresh_gauges_never_queues_behind_the_fans_table() {
+        let dir = std::env::temp_dir().join(format!(
+            "gaugewait_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let ctx = GossipCtx {
+            chain: Arc::new(Mutex::new(chain_empty())),
+            data: dir.clone(),
+            mode: Mode::Ordering,
+            miner_rpc: "127.0.0.1:1".to_string(),
+            verify_pool: vec![],
+            verify_allow_hosts: vec![],
+            verify_map: Default::default(),
+            verify_committee: 1,
+            verify_registry: Arc::new(Mutex::new(verify_registry::VerifyRegistry::in_memory())),
+            wal: Arc::new(MempoolWal::new(dir.join("wal.jsonl"))),
+            uplink: Arc::new(Mutex::new(None)),
+            fans: Arc::new(Mutex::new(Vec::new())),
+            tls_server: None,
+            tls_client: None,
+            gossip_addr: None,
+            scores: Arc::new(Mutex::new(peer_score::PeerScore::new())),
+            metrics: Arc::new(Mutex::new(metrics::NodeMetrics::new())),
+            uplink_peer: Arc::new(Mutex::new(None)),
+            uplink_identity: Arc::new(Mutex::new(Vec::new())),
+            uplink_tip: Arc::new(Mutex::new(None)),
+            gossip_conns: Arc::new(AtomicUsize::new(0)),
+            gossip_conns_per_addr: Arc::new(Mutex::new(HashMap::new())),
+            hit_relay_mode: HitRelayMode::Gossip,
+            hitrl: None,
+            template_cache: Arc::new(Mutex::new(None)),
+        };
+
+        // hold the fans table from the test thread — the pre-hotfix shape
+        // blocked here forever; the bounded wait must ride through
+        let _held = lock_ok(&ctx.fans);
+        let t0 = Instant::now();
+        refresh_gauges(&ctx);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < GAUGE_FANS_LOCK_WAIT + std::time::Duration::from_secs(2),
+            "gauge face must ride its bounded wait, not queue (took {elapsed:?})"
+        );
+        drop(_held);
+
+        // once the table is free, the gauge reads it again
+        refresh_gauges(&ctx);
+        let m = lock_ok(&ctx.metrics);
+        assert_eq!(m.peer_count(), 0, "empty table gauges zero");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 /// The vouch positive path's FIRST execution: blocks that really
@@ -19110,6 +23017,7 @@ mod vouch_acceptance_tests {
             body_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
+            mempool_gen: 0,
             mempool_ids: HashSet::new(),
             seal_pool: Default::default(),
             snapshot_at: None,
@@ -19421,6 +23329,7 @@ mod vouch_participation_tests {
             body_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
+            mempool_gen: 0,
             mempool_ids: HashSet::new(),
             seal_pool: Default::default(),
             snapshot_at: None,
@@ -19738,6 +23647,7 @@ mod batch_vouch_acceptance_tests {
             body_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
+            mempool_gen: 0,
             mempool_ids: HashSet::new(),
             seal_pool: Default::default(),
             snapshot_at: None,
@@ -20057,7 +23967,7 @@ mod batch_vouch_acceptance_tests {
             "acceptance forwards exactly the cap; the fifth defers"
         );
         let mut proj = c.state.clone();
-        state_transition(&mut proj, &blk, &[], &[], &face.duty_pairs)
+        state_transition(&mut proj, &blk, &[], &[], &face.duty_pairs, None)
             .expect("the accept face transitions");
 
         // TEMPLATE face: the real producer entry over the same entries
@@ -20101,7 +24011,7 @@ mod batch_vouch_acceptance_tests {
         let face = batch_acceptance_face(&c, &blk, true).expect("the batch face derives");
         assert_eq!(face.duty_pairs.len(), 4, "within the cap: all four forward");
         let mut proj = c.state.clone();
-        state_transition(&mut proj, &blk, &[], &[], &face.duty_pairs)
+        state_transition(&mut proj, &blk, &[], &[], &face.duty_pairs, None)
             .expect("the accept face transitions");
         let (tpl, _, _) = template_transition(
             &c,
@@ -20155,7 +24065,7 @@ mod batch_vouch_acceptance_tests {
         // the accept side: the transition runs (the duty branch is dead
         // below the stake gate) and writes NO duty leaves
         let mut proj = c.state.clone();
-        state_transition(&mut proj, &blk, &[], &[], &[])
+        state_transition(&mut proj, &blk, &[], &[], &[], None)
             .expect("the core transition ignores vouches below the gate");
         assert!(proj.duty_log.is_empty(), "pre-gate: no duty leaves");
         // the template side: the fail-closed activation gate refuses the
@@ -20701,7 +24611,7 @@ mod batch_vouch_acceptance_tests {
             accept_phase1_with_batch(&c, &blk, false, true, true).expect("accept");
         assert_eq!(face.forwards.len(), 1);
         let mut proj = c.state.clone();
-        state_transition(&mut proj, &blk, &[], &[], &face.duty_pairs).expect("transition");
+        state_transition(&mut proj, &blk, &[], &[], &face.duty_pairs, None).expect("transition");
         commit_row(&mut c, &dir, &wal, &blk, proj, true, &face).expect("commit");
         // the first sighting installed (single live write point)
         assert!(c.claim_verified.contains(&claim_digest_of_full(&v)));
@@ -20786,6 +24696,7 @@ mod gov_tx_tests {
             body_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
+            mempool_gen: 0,
             mempool_ids: HashSet::new(),
             seal_pool: Default::default(),
             snapshot_at: None,
@@ -20934,7 +24845,7 @@ mod gov_tx_tests {
             .expect("phase 1 itself is clean: the tx dies at the state gate");
         let mut proj = c.state.clone();
         assert_eq!(
-            state_transition(&mut proj, &blk, &[], &[], &[]).unwrap_err(),
+            state_transition(&mut proj, &blk, &[], &[], &[], None).unwrap_err(),
             "gov txs are fail-closed to zero until governance activates"
         );
         // VOTE: same refusal on the second kind
@@ -20949,7 +24860,7 @@ mod gov_tx_tests {
         let blk2 = assemble_with_txs(&c2, vec![vote]);
         let mut proj2 = c2.state.clone();
         assert_eq!(
-            state_transition(&mut proj2, &blk2, &[], &[], &[]).unwrap_err(),
+            state_transition(&mut proj2, &blk2, &[], &[], &[], None).unwrap_err(),
             "gov txs are fail-closed to zero until governance activates"
         );
     }
@@ -21115,7 +25026,7 @@ mod gov_tx_tests {
             .expect("phase 1 itself is clean: the tx dies at the state gate");
         let mut proj = c.state.clone();
         assert_eq!(
-            state_transition(&mut proj, &blk, &[], &[], &[]).unwrap_err(),
+            state_transition(&mut proj, &blk, &[], &[], &[], None).unwrap_err(),
             "gov txs are fail-closed to zero until governance activates"
         );
         // and at the admission door, same text
@@ -22034,7 +25945,7 @@ mod pruned_node_tests {
             let mut b = blocks[(200 + k) as usize].clone();
             b.header.prev = prev;
             let mut proj = c.state.clone();
-            state_transition(&mut proj, &b, &[], &[], &[]).expect("transition");
+            state_transition(&mut proj, &b, &[], &[], &[], None).expect("transition");
             commit_row(&mut c, &dir, &wal, &b, proj, true, &VouchBatchFace::default()).expect("commit");
             prev = block_hash_v03(&b).expect("hash");
         }
@@ -22090,7 +26001,7 @@ mod pruned_node_tests {
             let mut b = blk.clone();
             b.header.prev = prev;
             let mut proj = c.state.clone();
-            state_transition(&mut proj, &b, &[], &[], &[]).expect("transition");
+            state_transition(&mut proj, &b, &[], &[], &[], None).expect("transition");
             commit_row(&mut c, &dir, &wal, &b, proj, true, &VouchBatchFace::default()).expect("commit");
             prev = block_hash_v03(&b).expect("hash");
         }
@@ -22483,7 +26394,7 @@ mod pruned_node_tests {
         let mut b = blocks[200].clone();
         b.header.prev = *c.hashes.last().expect("booted hash chain");
         let mut proj = c.state.clone();
-        state_transition(&mut proj, &b, &[], &[], &[]).expect("transition");
+        state_transition(&mut proj, &b, &[], &[], &[], None).expect("transition");
         commit_row(&mut c, &dir, &wal, &b, proj, true, &VouchBatchFace::default()).expect("commit");
         assert_eq!(
             c.prunable_pending,
@@ -22847,7 +26758,7 @@ mod pruned_node_tests {
             let (releases, offenders) =
                 validate_body_seals(&blk, &view).expect("body seals");
             let mut proj = c.state.clone();
-            state_transition(&mut proj, &blk, &releases, &offenders, &[]).expect("transition");
+            state_transition(&mut proj, &blk, &releases, &offenders, &[], None).expect("transition");
             commit_row(&mut c, &dir, &wal, &blk, proj, true, &VouchBatchFace::default()).expect("commit");
             blocks.push(blk);
             hashes.push(hash);
@@ -22955,6 +26866,7 @@ mod pack_report_tests {
             body_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
+            mempool_gen: 0,
             mempool_ids: HashSet::new(),
             seal_pool: Default::default(),
             snapshot_at: None,
@@ -24021,6 +27933,7 @@ mod verify_committee_dynamic_tests {
             total,
             quiet,
             watchdog,
+            None,
         )
     }
 
@@ -24456,6 +28369,7 @@ mod verify_committee_dynamic_tests {
             body_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
+            mempool_gen: 0,
             mempool_ids: HashSet::new(),
             seal_pool: Default::default(),
             snapshot_at: None,
@@ -24725,7 +28639,7 @@ mod verify_committee_dynamic_tests {
         )
         .expect("phase1");
         let mut proj = c.state.clone();
-        state_transition(&mut proj, &blk, &releases, &offenders, &vouch_face.duty_pairs)
+        state_transition(&mut proj, &blk, &releases, &offenders, &vouch_face.duty_pairs, None)
             .expect("transition");
         commit_row(&mut c, &dir, &wal, &blk, proj, false, &VouchBatchFace::default())
             .expect("commit");
@@ -24791,13 +28705,13 @@ mod verify_committee_dynamic_tests {
         assert_eq!(decoded.body.seal_votes.len(), VERIFY_SEAL_QUORUM);
         // POSITIVE: the transition accepts the sealed face
         let mut proj_ok = StateV03::default();
-        state_transition(&mut proj_ok, &sealed, &[], &[], &[])
+        state_transition(&mut proj_ok, &sealed, &[], &[], &[], None)
             .expect("the sealed transition accepts");
         // NEGATIVE: the vote-free candidate is constructively rejected —
         // a vote-less body at/after the pin can never pass (this is exactly
         // the check the follower relay path runs on the faces it is served)
         let mut proj_no = StateV03::default();
-        let err = state_transition(&mut proj_no, &blk, &[], &[], &[])
+        let err = state_transition(&mut proj_no, &blk, &[], &[], &[], None)
             .expect_err("a vote-free body at/after the pin must be refused");
         assert!(
             err.contains("seal-vote quorum not met"),
@@ -24916,6 +28830,7 @@ mod verify_committee_dynamic_tests {
             body_cache: Default::default(),
             state: StateV03::default(),
             mempool: vec![],
+            mempool_gen: 0,
             mempool_ids: HashSet::new(),
             seal_pool: Default::default(),
             snapshot_at: None,
@@ -24994,7 +28909,7 @@ mod verify_committee_dynamic_tests {
                 // the vote-free projection IS the root the checkpoint header
                 // owes
                 let mut proj = StateV03::default();
-                state_transition_template(&mut proj, &blk, &[], &[], &[])
+                state_transition_template(&mut proj, &blk, &[], &[], &[], None)
                     .expect("scratch projection");
                 state_root_v03_at(&proj, h)
             } else {
@@ -25157,10 +29072,10 @@ mod verify_committee_dynamic_tests {
         // and the transition still accepts the sealed face / rejects the
         // vote-free candidate (the quorum half of the chain)
         let mut proj_ok = StateV03::default();
-        state_transition(&mut proj_ok, &sealed, &[], &[], &[])
+        state_transition(&mut proj_ok, &sealed, &[], &[], &[], None)
             .expect("sealed transition accepts");
         let mut proj_no = StateV03::default();
-        let err = state_transition(&mut proj_no, &cand, &[], &[], &[])
+        let err = state_transition(&mut proj_no, &cand, &[], &[], &[], None)
             .expect_err("vote-free body constructively refused");
         assert!(err.contains("seal-vote quorum not met"), "got: {err}");
     }
@@ -25234,6 +29149,7 @@ mod verify_committee_dynamic_tests {
             None,
             st.min_lock_carry.value,
             own.value,
+            None,
         )
         .expect("draw plan derives")
     }
@@ -25333,6 +29249,7 @@ mod verify_committee_dynamic_tests {
             },
             None,
             draw_pin,
+            None,
             None,
         )
     }
@@ -25642,6 +29559,7 @@ mod verify_committee_dynamic_tests {
                 None,
                 proj.min_lock_carry.value,
                 own2,
+                None,
             )
             .expect("the h+1 draw plan derives");
         let drawn2_set = plan2.drawn.clone().expect("drawn");
@@ -25756,6 +29674,445 @@ mod verify_committee_dynamic_tests {
             "the h2150 death line, now enforced end to end: {e}"
         );
     }
+
+    // ---- v0.4.5.1 fix 7: verify draw-pool dead-leg filter ----
+
+    /// A connect-refused endpoint: bind, read the port, drop the listener —
+    /// every later connect fails fast with ECONNREFUSED (the dead-leg shape:
+    /// the endpoint process is gone, the registry row still points there).
+    fn refused_endpoint() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        drop(listener);
+        addr
+    }
+
+    /// Strikes accumulate in the walk's OWN dial threads (which keep their
+    /// re-dispatch loop running past the quorum early-exit), so the test
+    /// waits on the ledger itself instead of guessing a sleep.
+    fn wait_for_strikes(addr: &[u8; 33], at_least: u32) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while verify_leg_strikes(addr) < at_least {
+            assert!(
+                Instant::now() < deadline,
+                "the dead leg never struck out (have {})",
+                verify_leg_strikes(addr)
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// RED v0.4.5.1 fix 7, face 1 (the legacy draw arm): a leg whose dials
+    /// keep failing strikes out of the ledger and is SKIPPED at draw — the
+    /// next walk never dials it (its freshly-recovered endpoint's listener
+    /// records ZERO hits) and the healthy legs seal the quorum alone, so a
+    /// dead registry row can no longer burn promote windows round after
+    /// round. Quorum semantics unchanged: the seal is still 2 distinct keys.
+    #[test]
+    fn dead_leg_is_skipped_at_draw_and_the_healthy_legs_seal() {
+        use std::sync::atomic::Ordering;
+        let (_, _pk_a, addr_hit) = leg_key(0x56);
+        let (sk_b, pk_b, addr_b) = leg_key(0x57);
+        let (sk_c, pk_c, addr_c) = leg_key(0x58);
+        let (sk_d, pk_d, addr_d) = leg_key(0x59);
+        let blk = dyn_block(addr_hit);
+        let st = state_admitting(&[addr_b, addr_c, addr_d]);
+        let dead_ep = refused_endpoint();
+        let ep_b = verify_listener(
+            &dyn_signed_response(&sk_b, &pk_b, &blk, true, 61_000),
+            Duration::ZERO,
+        );
+        let ep_c = verify_listener(
+            &dyn_signed_response(&sk_c, &pk_c, &blk, true, 62_000),
+            Duration::ZERO,
+        );
+        let reg = registry_with(vec![
+            (addr_b, pk_b.clone(), ep_b),
+            (addr_c, pk_c.clone(), ep_c),
+            (addr_d, pk_d.clone(), dead_ep),
+        ]);
+        let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+        // walks 1-3: one failed draw round = one strike (fix 7 rework F3:
+        // the round's whole re-dispatch ladder collapses to a single ledger
+        // note) — three consecutive failed rounds strike the leg out; the
+        // healthy pair seals every round regardless
+        for round in 1..=3 {
+            let faces = run_walk(
+                &blk,
+                &st,
+                &reg,
+                &metrics,
+                Duration::from_secs(2),
+                Duration::from_secs(30),
+                Duration::from_secs(2),
+                Duration::from_secs(3600),
+            )
+            .expect("the healthy legs seal despite the dead leg");
+            assert_eq!(
+                faces.len(),
+                VERIFY_SEAL_QUORUM,
+                "round {round}: quorum semantics unchanged: still 2 distinct keys"
+            );
+        }
+        // the dead leg's ledger holds exactly one strike per failed round
+        wait_for_strikes(&addr_d, 3);
+        // walk 2: the SAME addr, its registry row now pointing at a LIVE
+        // listener — the filter must skip it at draw (zero hits) and the
+        // healthy legs must seal alone
+        let (ep_b2, hits_b2) = verify_listener_counted(
+            &dyn_signed_response(&sk_b, &pk_b, &blk, true, 61_000),
+            Duration::ZERO,
+        );
+        let (ep_c2, hits_c2) = verify_listener_counted(
+            &dyn_signed_response(&sk_c, &pk_c, &blk, true, 62_000),
+            Duration::ZERO,
+        );
+        let (ep_d2, hits_d2) = verify_listener_counted(
+            &dyn_signed_response(&sk_d, &pk_d, &blk, true, 64_000),
+            Duration::ZERO,
+        );
+        let reg2 = registry_with(vec![
+            (addr_b, pk_b.clone(), ep_b2),
+            (addr_c, pk_c.clone(), ep_c2),
+            (addr_d, pk_d.clone(), ep_d2),
+        ]);
+        let metrics2 = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+        let faces2 = run_walk(
+            &blk,
+            &st,
+            &reg2,
+            &metrics2,
+            Duration::from_secs(2),
+            Duration::from_secs(30),
+            Duration::from_secs(2),
+            Duration::from_secs(3600),
+        )
+        .expect("the healthy legs seal with the dead leg skipped");
+        assert_eq!(faces2.len(), VERIFY_SEAL_QUORUM, "the seal is unchanged");
+        assert_eq!(
+            hits_d2.load(Ordering::SeqCst),
+            0,
+            "the struck-out leg is never dialed at draw"
+        );
+        assert!(
+            hits_b2.load(Ordering::SeqCst) >= 1 && hits_c2.load(Ordering::SeqCst) >= 1,
+            "the healthy legs were polled"
+        );
+    }
+
+    /// RED fix 7 rework F2 (the stand-down wall) + the revival path: when
+    /// the alive pool is SHORTER than the quorum (alive=1 < required=2), the
+    /// filter stands down and dials the FULL pool — a dead leg whose
+    /// endpoint has recovered answers the stand-down dial, its ledger
+    /// clears, and its vote seats the quorum. Without the wall the walk
+    /// would Pending at 1/2 forever: never dialed, never revived.
+    #[test]
+    fn short_pool_stand_down_dials_dead_legs_and_a_recovered_one_revives() {
+        use std::sync::atomic::Ordering;
+        let (_, _pk_a, addr_hit) = leg_key(0x5A);
+        let (sk_b, pk_b, addr_b) = leg_key(0x5B);
+        let (sk_c, pk_c, addr_c) = leg_key(0x5C);
+        let (_sk_d, pk_d, addr_d) = leg_key(0x5D);
+        let blk = dyn_block(addr_hit);
+        let st = state_admitting(&[addr_b, addr_c, addr_d]);
+        // Fixture: c and d struck out (three consecutive failed draw rounds
+        // each) — seeded through the ledger API itself, the exact shape
+        // three all-failing rounds leave behind (walks cannot reach this
+        // state for a two-dead pool: the stand-down keeps dialing the dead
+        // legs, one strike per round).
+        for _ in 0..3 {
+            note_verify_leg_dial(&addr_c, false);
+            note_verify_leg_dial(&addr_d, false);
+        }
+        assert_eq!(verify_leg_strikes(&addr_c), 3);
+        assert_eq!(verify_leg_strikes(&addr_d), 3);
+        // The pool: b healthy, c RECOVERED (live listener), d still refused.
+        // alive = {b} — shorter than the quorum 2: the stand-down must fire.
+        let (ep_b, hits_b) = verify_listener_counted(
+            &dyn_signed_response(&sk_b, &pk_b, &blk, true, 61_000),
+            Duration::ZERO,
+        );
+        let (ep_c, hits_c) = verify_listener_counted(
+            &dyn_signed_response(&sk_c, &pk_c, &blk, true, 62_000),
+            Duration::ZERO,
+        );
+        let dead_ep = refused_endpoint();
+        let reg = registry_with(vec![
+            (addr_b, pk_b.clone(), ep_b),
+            (addr_c, pk_c.clone(), ep_c),
+            (addr_d, pk_d.clone(), dead_ep),
+        ]);
+        let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+        let faces = run_walk(
+            &blk,
+            &st,
+            &reg,
+            &metrics,
+            Duration::from_secs(2),
+            Duration::from_secs(30),
+            Duration::from_secs(2),
+            Duration::from_secs(3600),
+        )
+        .expect("the stand-down dial revives c and seats the quorum");
+        assert_eq!(
+            faces.len(),
+            VERIFY_SEAL_QUORUM,
+            "the quorum is seated by b + the revived c"
+        );
+        assert!(
+            hits_c.load(Ordering::SeqCst) >= 1,
+            "the struck-out leg was dialed by the stand-down (no silent removal)"
+        );
+        assert_eq!(
+            verify_leg_strikes(&addr_c),
+            0,
+            "dial success cleared the ledger — the leg is revived"
+        );
+        assert!(
+            verify_leg_strikes(&addr_d) >= 3,
+            "the still-refused leg keeps its strikes (its stand-down note lands at ladder end)"
+        );
+        assert!(
+            faces
+                .iter()
+                .any(|f| f["vr"]["pk"].as_str() == Some(hexs(&pk_c).as_str())),
+            "the revived leg's vote is among the sealing faces"
+        );
+        assert!(hits_b.load(Ordering::SeqCst) >= 1, "the healthy leg was polled");
+    }
+
+    /// RED v0.4.5.1 fix 7, face 3 (the drawn arm): a DRAWN seat whose dials
+    /// keep failing strikes out and is skipped at draw — the walk never dials
+    /// its freshly-recovered endpoint, and the four healthy drawn seats seal
+    /// the drawn quota Q(5)=4 alone (the pool shrinks, the quota does not).
+    #[test]
+    fn drawn_walk_skips_a_struck_out_seat_and_seals_the_drawn_quota() {
+        use std::sync::atomic::Ordering;
+        let h = pin();
+        let seats: Vec<DrawSeat> = (0..DRAW_SEAT_COUNT)
+            .map(|i| draw_seat(0x84 + i as u8))
+            .collect();
+        let blk = dyn_block_at(h, seats[0].addr);
+        let st = draw_state(&seats, h);
+        let plan = draw_plan_at(&st, &blk.header.prev, h);
+        assert_eq!(plan.required, 4, "Q(5)=4");
+        let drawn_set = plan.drawn.clone().expect("the draw regime governs");
+        let drawn: Vec<&DrawSeat> = seats
+            .iter()
+            .filter(|s| drawn_set.contains(&s.addr))
+            .collect();
+        assert_eq!(drawn.len(), 5);
+        let (dead_seat, live) = (&drawn[0], &drawn[1..]);
+        assert_eq!(live.len(), 4, "the four live seats must reach the quota alone");
+        // walks 1-3: the dead seat's endpoint refuses — one failed draw
+        // round per walk strikes the seat out (fix 7 rework F3: one ledger
+        // note per round; the drawn arm's pack-all carries each walk to the
+        // dead ladder's window end, so the strike lands before the walk
+        // returns)
+        let dead_ep = refused_endpoint();
+        let mut reg_rows: Vec<([u8; 33], Vec<u8>, String)> = Vec::new();
+        for s in live {
+            let resp = dyn_signed_response(&s.sk, &s.pk, &blk, true, 71_000);
+            let (ep, _) = verify_listener_counted(&resp, Duration::ZERO);
+            reg_rows.push((s.addr, s.pk.clone(), ep));
+        }
+        reg_rows.push((dead_seat.addr, dead_seat.pk.clone(), dead_ep));
+        let reg = registry_with(reg_rows);
+        let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+        for round in 1..=3 {
+            let plan_r = draw_plan_at(&st, &blk.header.prev, h);
+            let faces = run_walk_drawn(
+                &blk,
+                &st,
+                plan_r,
+                &reg,
+                &metrics,
+                Duration::from_secs(2),
+                Duration::from_secs(30),
+                Duration::from_secs(2),
+                Duration::from_secs(3600),
+            )
+            .expect("the four live drawn seats seal the drawn quota");
+            assert_eq!(
+                faces.len(),
+                4,
+                "round {round}: pack-all: every honest live seat packs"
+            );
+        }
+        wait_for_strikes(&dead_seat.addr, 3);
+        // walk 2: the dead seat's registry row now points at a LIVE listener
+        // — the filter must skip the struck-out seat at draw (zero hits) and
+        // the four healthy seats must seal the drawn quota alone
+        let plan2 = draw_plan_at(&st, &blk.header.prev, h);
+        let (ep_d2, hits_d2) = verify_listener_counted(
+            &dyn_signed_response(&dead_seat.sk, &dead_seat.pk, &blk, true, 72_000),
+            Duration::ZERO,
+        );
+        let mut reg_rows2: Vec<([u8; 33], Vec<u8>, String)> = Vec::new();
+        let mut live_hits: Vec<(&DrawSeat, Arc<std::sync::atomic::AtomicUsize>)> = Vec::new();
+        for s in live {
+            let resp = dyn_signed_response(&s.sk, &s.pk, &blk, true, 71_000);
+            let (ep, hit) = verify_listener_counted(&resp, Duration::ZERO);
+            reg_rows2.push((s.addr, s.pk.clone(), ep));
+            live_hits.push((s, hit));
+        }
+        reg_rows2.push((dead_seat.addr, dead_seat.pk.clone(), ep_d2));
+        let reg2 = registry_with(reg_rows2);
+        let metrics2 = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+        let faces2 = run_walk_drawn(
+            &blk,
+            &st,
+            plan2,
+            &reg2,
+            &metrics2,
+            Duration::from_secs(2),
+            Duration::from_secs(30),
+            Duration::from_secs(2),
+            Duration::from_secs(3600),
+        )
+        .expect("the live seats seal with the dead seat skipped");
+        assert_eq!(faces2.len(), 4, "the drawn quota is unchanged");
+        assert_eq!(
+            hits_d2.load(Ordering::SeqCst),
+            0,
+            "the struck-out drawn seat is never dialed at draw"
+        );
+        for (s, hit) in &live_hits {
+            assert!(
+                hit.load(Ordering::SeqCst) >= 1,
+                "the healthy seat {} was polled",
+                hexs(&s.addr[..4])
+            );
+        }
+    }
+
+    /// RED fix 7 rework F1 (the probe rotation): a struck-out leg is NOT
+    /// silently removed forever — skipped at most
+    /// [`VERIFY_DEADLEG_PROBE_AFTER_DRAWS`] draws in a row, it is then drawn
+    /// once more as a revival probe; a recovered endpoint answers the probe,
+    /// its ledger clears, and the NEXT draw seats it normally again. With
+    /// healthy legs present (alive >= required) the probe is the ONLY path
+    /// back into the pool — skip-only filtering would be a permanent
+    /// removal.
+    #[test]
+    fn struck_out_leg_is_probed_after_three_skipped_draws_and_revives() {
+        use std::sync::atomic::Ordering;
+        let (_, _pk_a, addr_hit) = leg_key(0x52);
+        let (sk_b, pk_b, addr_b) = leg_key(0x53);
+        let (sk_c, pk_c, addr_c) = leg_key(0x5E);
+        let (sk_d, pk_d, addr_d) = leg_key(0x5F);
+        let blk = dyn_block(addr_hit);
+        let st = state_admitting(&[addr_b, addr_c, addr_d]);
+        let dead_ep = refused_endpoint();
+        let ep_b = verify_listener(
+            &dyn_signed_response(&sk_b, &pk_b, &blk, true, 61_000),
+            Duration::ZERO,
+        );
+        let ep_c = verify_listener(
+            &dyn_signed_response(&sk_c, &pk_c, &blk, true, 62_000),
+            Duration::ZERO,
+        );
+        let reg = registry_with(vec![
+            (addr_b, pk_b.clone(), ep_b.clone()),
+            (addr_c, pk_c.clone(), ep_c.clone()),
+            (addr_d, pk_d.clone(), dead_ep),
+        ]);
+        let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+        // walks 1-3: three consecutive failed draw rounds strike d out
+        for round in 1..=3 {
+            let faces = run_walk(
+                &blk,
+                &st,
+                &reg,
+                &metrics,
+                Duration::from_secs(2),
+                Duration::from_secs(30),
+                Duration::from_secs(2),
+                Duration::from_secs(3600),
+            )
+            .expect("the healthy legs seal despite the dead leg");
+            assert_eq!(faces.len(), VERIFY_SEAL_QUORUM, "round {round}");
+        }
+        wait_for_strikes(&addr_d, 3);
+        // walks 4-5: d is skipped at draw (no dial — its endpoint stays
+        // refused); the healthy pair seals; the skip count climbs to two
+        for round in 4..=5 {
+            let metrics_r = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+            let faces = run_walk(
+                &blk,
+                &st,
+                &reg,
+                &metrics_r,
+                Duration::from_secs(2),
+                Duration::from_secs(30),
+                Duration::from_secs(2),
+                Duration::from_secs(3600),
+            )
+            .expect("the healthy legs seal with the dead leg skipped");
+            assert_eq!(faces.len(), VERIFY_SEAL_QUORUM, "round {round}");
+        }
+        // walk 6: the probe is due (three consecutive skipped draws) — d's
+        // registry row now points at a LIVE listener: the probe dial answers
+        let (ep_d6, hits_d6) = verify_listener_counted(
+            &dyn_signed_response(&sk_d, &pk_d, &blk, true, 64_000),
+            Duration::ZERO,
+        );
+        let reg6 = registry_with(vec![
+            (addr_b, pk_b.clone(), ep_b.clone()),
+            (addr_c, pk_c.clone(), ep_c.clone()),
+            (addr_d, pk_d.clone(), ep_d6),
+        ]);
+        let metrics6 = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+        let faces6 = run_walk(
+            &blk,
+            &st,
+            &reg6,
+            &metrics6,
+            Duration::from_secs(2),
+            Duration::from_secs(30),
+            Duration::from_secs(2),
+            Duration::from_secs(3600),
+        )
+        .expect("the probe dial revives the leg");
+        assert_eq!(faces6.len(), VERIFY_SEAL_QUORUM);
+        assert!(
+            hits_d6.load(Ordering::SeqCst) >= 1,
+            "the probe dial reached the struck-out leg"
+        );
+        assert_eq!(
+            verify_leg_strikes(&addr_d),
+            0,
+            "the probe's answer cleared the ledger"
+        );
+        // walk 7: the leg is back in the pool — drawn normally (zero
+        // strikes, no probe), polled alongside its peers
+        let (ep_d7, hits_d7) = verify_listener_counted(
+            &dyn_signed_response(&sk_d, &pk_d, &blk, true, 64_000),
+            Duration::ZERO,
+        );
+        let reg7 = registry_with(vec![
+            (addr_b, pk_b.clone(), ep_b.clone()),
+            (addr_c, pk_c.clone(), ep_c.clone()),
+            (addr_d, pk_d.clone(), ep_d7),
+        ]);
+        let metrics7 = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+        let faces7 = run_walk(
+            &blk,
+            &st,
+            &reg7,
+            &metrics7,
+            Duration::from_secs(2),
+            Duration::from_secs(30),
+            Duration::from_secs(2),
+            Duration::from_secs(3600),
+        )
+        .expect("the revived leg is drawn normally");
+        assert_eq!(faces7.len(), VERIFY_SEAL_QUORUM);
+        assert!(
+            hits_d7.load(Ordering::SeqCst) >= 1,
+            "the revived leg is drawn and polled normally"
+        );
+    }
 }
 
 /// The `{"register"}` RPC face over a REAL GossipCtx: fail-closed signature
@@ -25775,6 +30132,7 @@ mod verify_register_face_tests {
                 body_cache: Default::default(),
                 state,
                 mempool: vec![],
+                mempool_gen: 0,
                 mempool_ids: HashSet::new(),
                 seal_pool: Default::default(),
                 snapshot_at: None,
@@ -25811,8 +30169,13 @@ mod verify_register_face_tests {
             scores: Arc::new(Mutex::new(peer_score::PeerScore::new())),
             metrics: Arc::new(Mutex::new(metrics::NodeMetrics::new())),
             uplink_peer: Arc::new(Mutex::new(None)),
+            uplink_identity: Arc::new(Mutex::new(Vec::new())),
+            uplink_tip: Arc::new(Mutex::new(None)),
             gossip_conns: Arc::new(AtomicUsize::new(0)),
             gossip_conns_per_addr: Arc::new(Mutex::new(HashMap::new())),
+            hit_relay_mode: HitRelayMode::Gossip,
+            hitrl: None,
+            template_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -26183,8 +30546,13 @@ mod seal_transport_tests {
             scores: Arc::new(Mutex::new(peer_score::PeerScore::new())),
             metrics: Arc::new(Mutex::new(metrics::NodeMetrics::new())),
             uplink_peer: Arc::new(Mutex::new(None)),
+            uplink_identity: Arc::new(Mutex::new(Vec::new())),
+            uplink_tip: Arc::new(Mutex::new(None)),
             gossip_conns: Arc::new(AtomicUsize::new(0)),
             gossip_conns_per_addr: Arc::new(Mutex::new(HashMap::new())),
+            hit_relay_mode: HitRelayMode::Gossip,
+            hitrl: None,
+            template_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -26639,6 +31007,7 @@ mod seal_transport_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
     #[test]
     fn template_build_sweeps_a_window_expired_pool_entry() {
         let (x_sk, x_pk) = tnet_core::keys::keypair_from_seed(&[0xBE; 32]);
@@ -26989,8 +31358,13 @@ mod template_deferred_gate_tests {
             scores: Arc::new(Mutex::new(peer_score::PeerScore::new())),
             metrics: Arc::new(Mutex::new(metrics::NodeMetrics::new())),
             uplink_peer: Arc::new(Mutex::new(None)),
+            uplink_identity: Arc::new(Mutex::new(Vec::new())),
+            uplink_tip: Arc::new(Mutex::new(None)),
             gossip_conns: Arc::new(AtomicUsize::new(0)),
             gossip_conns_per_addr: Arc::new(Mutex::new(HashMap::new())),
+            hit_relay_mode: HitRelayMode::Gossip,
+            hitrl: None,
+            template_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -27079,7 +31453,7 @@ mod template_deferred_gate_tests {
     /// transition's plan draw for draw.
     fn drawn_roster(c: &Chain, prev: [u8; 32]) -> std::collections::BTreeSet<[u8; 33]> {
         let floor = c.state.min_lock_carry.value;
-        let candidates = eligible_table_at_lock_from(&c.state, floor, P - 1, Some(P), true);
+        let candidates = eligible_table_at_lock_from(&c.state, floor, P - 1, Some(P), true, None);
         let n = tnet_core::v03::committee_size_for(candidates.len());
         select_committee(&candidates, &prev, P, n, floor as u64)
             .expect("the draw resolves")
@@ -27196,7 +31570,7 @@ mod template_deferred_gate_tests {
         blk.header.unit.seed =
             pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
         let mut proj = c.state.clone();
-        let e = state_transition(&mut proj, &blk, &[], &[], &[]).unwrap_err();
+        let e = state_transition(&mut proj, &blk, &[], &[], &[], None).unwrap_err();
         assert_eq!(
             e,
             "seal-vote quorum not met: 0 distinct valid drawn votes, 4 required of the N=5 drawn committee at/after the draw pin",
@@ -27232,7 +31606,7 @@ mod template_deferred_gate_tests {
         blk.header.unit.seed =
             pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
         let mut proj = c.state.clone();
-        state_transition(&mut proj, &blk, &[], &[], &[])
+        state_transition(&mut proj, &blk, &[], &[], &[], None)
             .expect("the strict happy path accepts Q(5)=4 drawn votes");
         assert!(
             proj.miss_log.is_empty(),
@@ -27255,7 +31629,7 @@ mod template_deferred_gate_tests {
             row_at(&c, hh).map(|r| r.header.ts).unwrap_or(0)
         }) as u8;
         let floor1 = proj.min_lock_carry.value;
-        let candidates1 = eligible_table_at_lock_from(&proj, floor1, P, Some(P + 1), true);
+        let candidates1 = eligible_table_at_lock_from(&proj, floor1, P, Some(P + 1), true, None);
         let n1 = tnet_core::v03::committee_size_for(candidates1.len());
         let roster1: std::collections::BTreeSet<[u8; 33]> =
             select_committee(&candidates1, &hash_p, P + 1, n1, floor1 as u64)
@@ -27287,7 +31661,7 @@ mod template_deferred_gate_tests {
         blk1.header.unit.seed =
             pow_seed_v03(&blk1.header, blk1.header.unit.nonce).expect("seed");
         let mut proj2 = proj.clone();
-        state_transition(&mut proj2, &blk1, &[], &[], &[])
+        state_transition(&mut proj2, &blk1, &[], &[], &[], None)
             .expect("the P+1 accept settles P's attendance");
         let absent = roster
             .iter()
@@ -27300,7 +31674,7 @@ mod template_deferred_gate_tests {
         );
         // the template face at P+1 (built from the same tip state) agrees
         let mut tpl2 = proj.clone();
-        state_transition_template(&mut tpl2, &blk1, &[], &[], &[])
+        state_transition_template(&mut tpl2, &blk1, &[], &[], &[], None)
             .expect("the P+1 template projects the settled boundary");
         assert_eq!(
             state_root_v03_at(&tpl2, P + 1),
@@ -27328,15 +31702,649 @@ mod template_deferred_gate_tests {
         let wire = encode_block_v03(&blk).expect("wire face");
         let decoded = decode_block_v03(&wire).expect("decode");
         let mut proj = c.state.clone();
-        let e = state_transition(&mut proj, &decoded, &[], &[], &[]).unwrap_err();
+        let e = state_transition(&mut proj, &decoded, &[], &[], &[], None).unwrap_err();
         assert_eq!(
             e,
             "seal-vote quorum not met: 0 distinct valid drawn votes, 4 required of the N=5 drawn committee at/after the draw pin",
             "the strict verdict off the decoded wire face"
         );
         let mut proj2 = c.state.clone();
-        state_transition_template(&mut proj2, &decoded, &[], &[], &[])
+        state_transition_template(&mut proj2, &decoded, &[], &[], &[], None)
             .expect("the deferred face projects the same wire face");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Template freshness gate tests (multi-entry asymmetry S4, 2026-12-22;
+// reworked per exit review F2-F6): the follower-side staleness door on the
+// {"template"} serve path. Pins the pure verdict boundaries (lag over / at
+// the limit, the N=0 pin, static over / at the timeout, the same-height
+// hash match, the follower no-observation grace and the role gate), the env
+// parse seams (composed PURELY into behavior — no test in this module
+// writes process env, so the parallel build_template tests can never race
+// a poisoned knob), the observation recording on the TIP face (advance vs
+// keepalive vs reorg, strict re-anchor), and the end-to-end faces through
+// build_template (a stale / reorged / static view refuses through the
+// shared {"err"} arm; a fresh or recovered view serves untouched).
+#[cfg(test)]
+mod template_freshness_gate_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use tnet_core::v03::addr_bytes_of_pk;
+    use tnet_core::START_BITS;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tplfresh_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn ctx_for(chain: Chain, dir: &Path) -> GossipCtx {
+        GossipCtx {
+            chain: Arc::new(Mutex::new(chain)),
+            data: dir.to_path_buf(),
+            mode: Mode::Ordering,
+            miner_rpc: "127.0.0.1:1".to_string(),
+            verify_pool: vec![],
+            verify_allow_hosts: vec![],
+            verify_map: Default::default(),
+            verify_committee: 2,
+            verify_registry: Arc::new(Mutex::new(verify_registry::VerifyRegistry::load(dir))),
+            wal: Arc::new(MempoolWal::new(dir.join("wal.jsonl"))),
+            uplink: Arc::new(Mutex::new(None)),
+            fans: Arc::new(Mutex::new(Vec::new())),
+            tls_server: None,
+            tls_client: None,
+            gossip_addr: None,
+            scores: Arc::new(Mutex::new(peer_score::PeerScore::new())),
+            metrics: Arc::new(Mutex::new(metrics::NodeMetrics::new())),
+            uplink_peer: Arc::new(Mutex::new(None)),
+            uplink_identity: Arc::new(Mutex::new(Vec::new())),
+            uplink_tip: Arc::new(Mutex::new(None)),
+            gossip_conns: Arc::new(AtomicUsize::new(0)),
+            gossip_conns_per_addr: Arc::new(Mutex::new(HashMap::new())),
+            hit_relay_mode: HitRelayMode::Gossip,
+            hitrl: None,
+            template_cache: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Mines `upto` empty-body blocks all by `miner` (the seal-transport
+    /// fixture shape; hashes carry every hash INCLUDING the genesis anchor
+    /// at index 0).
+    fn mine_blocks(
+        c: &mut Chain,
+        hashes: &mut Vec<[u8; 32]>,
+        miner: &[u8; 33],
+        upto: u64,
+    ) {
+        let mut prev_base = c.rows.last().map(|r| r.header.base_fee).unwrap_or(0);
+        for h in (hashes.len() as u64)..=upto {
+            let base = expected_base_fee(h, prev_base, 0);
+            let params = AssembleParams {
+                height: h,
+                prev: hashes[(h - 1) as usize],
+                ts: 1_700_000_000 + h,
+                bits: START_BITS as u8,
+                miner: *miner,
+                state_root: None,
+                base_fee: base,
+                fee_burned: 0,
+            };
+            let mut blk = assemble_block(
+                &params,
+                &BodyV03 {
+                    service_vouches: vec![],
+                    txs: vec![],
+                    seals: vec![],
+                    vouches: vec![],
+                    seal_votes: vec![],
+                },
+            )
+            .expect("assemble replay block");
+            blk.header.unit.seed =
+                pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
+            let hash = block_hash_v03(&blk).expect("hash");
+            let face = encode_block_v03(&blk).expect("face");
+            replay_row(c, blk, hash, false, 0, &face).expect("replay");
+            prev_base = base;
+            hashes.push(hash);
+        }
+    }
+
+    /// An honest chain of `n` blocks by one key's address (pk registered).
+    fn keypair(seed: u8) -> (Vec<u8>, Vec<u8>, [u8; 33]) {
+        let (sk, pk) = tnet_core::keys::keypair_from_seed(&[seed; 32]);
+        let addr = addr_bytes_of_pk(&pk);
+        (sk, pk, addr)
+    }
+
+    fn chain_at(pk: &[u8], addr: &[u8; 33], n: u64) -> (Chain, Vec<[u8; 32]>) {
+        let mut c = fresh_replay_chain();
+        c.state.pubkeys.insert(*addr, pk.to_vec());
+        let mut hashes = vec![genesis_anchor().expect("anchor")];
+        mine_blocks(&mut c, &mut hashes, addr, n);
+        (c, hashes)
+    }
+
+    /// An observation `age` old (how long since its last advance).
+    fn obs(height: u64, hash: [u8; 32], age: Duration) -> UplinkTipObs {
+        UplinkTipObs {
+            height,
+            hash,
+            advanced_at: Instant::now() - age,
+        }
+    }
+
+    #[test]
+    fn verdict_refuses_lag_over_the_limit() {
+        let now = Instant::now();
+        let e = template_freshness_verdict(
+            Mode::Follower,
+            100,
+            [0xaau8; 32],
+            Some(obs(104, [9u8; 32], Duration::ZERO)),
+            1,
+            300,
+            now,
+            now,
+        )
+        .expect_err("lag 4 over the limit 1 must refuse");
+        assert!(e.contains("reason=tip_lag"), "{e}");
+        assert!(e.contains("follower_tip=100"), "{e}");
+        assert!(e.contains("uplink_tip=104"), "{e}");
+        assert!(e.contains("lag=4"), "{e}");
+        assert!(e.contains("max_lag=1"), "{e}");
+    }
+
+    #[test]
+    fn verdict_passes_at_the_lag_boundary() {
+        let now = Instant::now();
+        // lag == N passes (only strictly-greater refuses). The heights
+        // differ, so the F2 hash arm never engages.
+        template_freshness_verdict(
+            Mode::Follower,
+            100,
+            [0xaau8; 32],
+            Some(obs(101, [9u8; 32], Duration::ZERO)),
+            1,
+            300,
+            now,
+            now,
+        )
+        .expect("lag exactly N is fresh enough");
+    }
+
+    #[test]
+    fn verdict_passes_zero_lag_when_the_hashes_agree() {
+        // Zero lag WITH height equality engages the F2 hash arm: agreement
+        // passes (the honest same-height face).
+        let now = Instant::now();
+        template_freshness_verdict(
+            Mode::Follower,
+            100,
+            [0x99u8; 32],
+            Some(obs(100, [0x99u8; 32], Duration::ZERO)),
+            1,
+            300,
+            now,
+            now,
+        )
+        .expect("same height, same hash: fresh");
+    }
+
+    #[test]
+    fn verdict_refuses_any_lag_at_the_zero_limit() {
+        let now = Instant::now();
+        let e = template_freshness_verdict(
+            Mode::Follower,
+            100,
+            [0xaau8; 32],
+            Some(obs(101, [9u8; 32], Duration::ZERO)),
+            0,
+            300,
+            now,
+            now,
+        )
+        .expect_err("N=0 is the strictest pin: even one block of lag refuses");
+        assert!(e.contains("reason=tip_lag"), "{e}");
+        assert!(e.contains("lag=1"), "{e}");
+        assert!(e.contains("max_lag=0"), "{e}");
+    }
+
+    #[test]
+    fn verdict_refuses_a_same_height_hash_mismatch() {
+        // F2: at an equal tip height the hash is the freshness carrier —
+        // the ordering may have reorged to a sibling block this chain has
+        // never seen, and the lag arm alone is blind to that. Independent
+        // reason, NOT folded into tip_lag.
+        let now = Instant::now();
+        let e = template_freshness_verdict(
+            Mode::Follower,
+            100,
+            [0xaau8; 32],
+            Some(obs(100, [0xbbu8; 32], Duration::ZERO)),
+            1,
+            300,
+            now,
+            now,
+        )
+        .expect_err("same height, different hash: the uplink reorged under us");
+        assert!(e.contains("reason=tip_hash"), "{e}");
+        assert!(e.contains("follower_tip=100"), "{e}");
+        assert!(e.contains("uplink_tip=100"), "{e}");
+        assert!(
+            e.contains(&format!("local_hash={}", hexs(&[0xaau8; 32]))),
+            "{e}"
+        );
+        assert!(
+            e.contains(&format!("uplink_hash={}", hexs(&[0xbbu8; 32]))),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn verdict_ignores_the_hash_when_the_ordering_is_behind() {
+        // Below exact height equality there is no shared height to disagree
+        // about: the ordering being BEHIND the follower is not staleness of
+        // the follower's prev, so the hash never compares and the gate
+        // passes.
+        let now = Instant::now();
+        template_freshness_verdict(
+            Mode::Follower,
+            100,
+            [0xaau8; 32],
+            Some(obs(99, [0xbbu8; 32], Duration::ZERO)),
+            1,
+            300,
+            now,
+            now,
+        )
+        .expect("ordering behind the local tip: no hash gate");
+    }
+
+    #[test]
+    fn verdict_refuses_a_static_tip() {
+        // Same-`now` construction: the idle is EXACTLY 301s, so the printed
+        // millisecond idle is the value the assert names (no truncation or
+        // construction jitter in the reported face). The observation hash
+        // matches the local tip hash on purpose: the F2 hash arm must stay
+        // silent so the static arm is what fires (F4 face: idle_ms=).
+        let now = Instant::now();
+        let o = UplinkTipObs {
+            height: 100,
+            hash: [0x99u8; 32],
+            advanced_at: now - Duration::from_secs(301),
+        };
+        let e = template_freshness_verdict(
+            Mode::Follower,
+            100,
+            [0x99u8; 32],
+            Some(o),
+            1,
+            300,
+            now,
+            now,
+        )
+        .expect_err("an unadvanced tip beyond the timeout must refuse");
+        assert!(e.contains("reason=tip_static"), "{e}");
+        assert!(e.contains("follower_tip=100"), "{e}");
+        assert!(e.contains("uplink_tip=100"), "{e}");
+        assert!(e.contains("lag=0"), "{e}");
+        assert!(e.contains("idle_ms=301000"), "{e}");
+        assert!(e.contains("max_idle_ms=300000"), "{e}");
+    }
+
+    #[test]
+    fn verdict_passes_at_and_inside_the_static_boundary() {
+        let now = Instant::now();
+        // idle exactly AT the timeout passes (strictly-greater refuses), as
+        // does a well-within-window observation. Same-height observations,
+        // so the local hash matches and the F2 arm stays silent.
+        let at_limit = UplinkTipObs {
+            height: 100,
+            hash: [0x99u8; 32],
+            advanced_at: now - Duration::from_secs(300),
+        };
+        template_freshness_verdict(
+            Mode::Follower,
+            100,
+            [0x99u8; 32],
+            Some(at_limit),
+            1,
+            300,
+            now,
+            now,
+        )
+        .expect("idle exactly at the timeout is not yet static");
+        template_freshness_verdict(
+            Mode::Follower,
+            100,
+            [0x99u8; 32],
+            Some(obs(100, [0x99u8; 32], Duration::from_secs(10))),
+            1,
+            300,
+            now,
+            now,
+        )
+        .expect("a freshly advanced tip passes");
+    }
+
+    #[test]
+    fn verdict_passes_without_an_observation_within_the_follower_grace() {
+        // F3: a follower inside the grace window (nothing observed since
+        // boot, boot == now here) passes — the pre-TIP face stays open.
+        let now = Instant::now();
+        template_freshness_verdict(Mode::Follower, 0, [0xaau8; 32], None, 1, 300, now, now)
+            .expect("a follower inside the grace window passes");
+    }
+
+    #[test]
+    fn follower_without_any_observation_refuses_once_past_the_grace() {
+        // F3, fail-closed: a follower that has observed NOTHING since boot
+        // and whose grace window (the same static knob, 300s) has expired
+        // refuses — a dead feed, not a slow chain. Elapsed exactly AT the
+        // boundary still passes (strictly-greater refuses, same convention
+        // as the observed-static arm).
+        let now = Instant::now();
+        template_freshness_verdict(
+            Mode::Follower,
+            100,
+            [0xaau8; 32],
+            None,
+            1,
+            300,
+            now - Duration::from_secs(300),
+            now,
+        )
+        .expect("elapsed exactly at the grace window is not yet a dead feed");
+        let e = template_freshness_verdict(
+            Mode::Follower,
+            100,
+            [0xaau8; 32],
+            None,
+            1,
+            300,
+            now - Duration::from_secs(301),
+            now,
+        )
+        .expect_err("a follower silent past the grace window must refuse");
+        assert!(e.contains("reason=tip_static"), "{e}");
+        assert!(e.contains("follower_tip=100"), "{e}");
+        assert!(e.contains("uplink_tip=none"), "{e}");
+        assert!(e.contains("elapsed_ms=301000"), "{e}");
+        assert!(e.contains("max_grace_ms=300000"), "{e}");
+    }
+
+    #[test]
+    fn ordering_and_solo_never_gate_on_a_missing_observation() {
+        // F3 role gate: ordering/solo (and the retention modes) never
+        // observe an uplink, so however long the node has been up, a
+        // missing observation never refuses — the refusal would misfire on
+        // every node that has no feed to lose.
+        let now = Instant::now();
+        let long_boot = now - Duration::from_secs(10_000);
+        for mode in [Mode::Ordering, Mode::Solo, Mode::Archive, Mode::Pruned] {
+            template_freshness_verdict(mode, 100, [0xaau8; 32], None, 1, 300, long_boot, now)
+                .unwrap_or_else(|e| {
+                    panic!("{mode:?} must never gate on a missing observation: {e}")
+                });
+        }
+    }
+
+    #[test]
+    fn env_seams_pin_default_override_and_garbage() {
+        // Lag: default 1, "0" is a legal strictest pin, garbage falls back.
+        assert_eq!(parse_template_max_tip_lag_from_env(None), 1);
+        assert_eq!(parse_template_max_tip_lag_from_env(Some("0".into())), 0);
+        assert_eq!(parse_template_max_tip_lag_from_env(Some("3".into())), 3);
+        assert_eq!(parse_template_max_tip_lag_from_env(Some(" 2 ".into())), 2);
+        assert_eq!(
+            parse_template_max_tip_lag_from_env(Some("not-a-number".into())),
+            1
+        );
+        // Static: default 300, zero is nonsense -> default, garbage and
+        // negative -> default (same positive-filter convention as
+        // verify_promote_window).
+        assert_eq!(parse_template_tip_static_secs_from_env(None), 300);
+        assert_eq!(parse_template_tip_static_secs_from_env(Some("5".into())), 5);
+        assert_eq!(parse_template_tip_static_secs_from_env(Some("0".into())), 300);
+        assert_eq!(parse_template_tip_static_secs_from_env(Some("-4".into())), 300);
+        assert_eq!(
+            parse_template_tip_static_secs_from_env(Some("bogus".into())),
+            300
+        );
+    }
+
+    #[test]
+    fn follower_on_tip_records_advances_and_ignores_keepalives() {
+        let (_sk, pk, addr) = keypair(0xC1);
+        let (c, _hashes) = chain_at(&pk, &addr, 1);
+        let dir = temp_dir("record");
+        let ctx = ctx_for(c, &dir);
+        let h5 = [0x55u8; 32];
+        let h5b = [0x56u8; 32]; // same height, different hash (reorg announce)
+        follower_on_tip(&ctx, 5, h5);
+        let first = lock_ok(&ctx.uplink_tip)
+            .expect("the first TIP must seed the observation");
+        assert_eq!(first.height, 5);
+        assert_eq!(first.hash, h5);
+        // An identical repeated tip is a keepalive: the observation and its
+        // advance anchor stay untouched.
+        follower_on_tip(&ctx, 5, h5);
+        let second = lock_ok(&ctx.uplink_tip).expect("kept");
+        assert_eq!(second.height, first.height);
+        assert_eq!(second.hash, first.hash);
+        assert_eq!(second.advanced_at, first.advanced_at, "a keepalive never moves the anchor");
+        // A reorg announcement (same height, new hash) IS an advance.
+        follower_on_tip(&ctx, 5, h5b);
+        let third = lock_ok(&ctx.uplink_tip).expect("kept");
+        assert_eq!(third.hash, h5b);
+        assert!(
+            third.advanced_at > first.advanced_at,
+            "a reorg advance re-anchors the static clock STRICTLY later — \
+             >= would pass even if the anchor never moved (F5b)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_template_refuses_a_stale_follower_tip_through_the_err_arm() {
+        let (_sk, pk, addr) = keypair(0xC2);
+        let (c, _hashes) = chain_at(&pk, &addr, 2);
+        let dir = temp_dir("refuse");
+        let ctx = ctx_for(c, &dir);
+        *lock_ok(&ctx.uplink_tip) = Some(UplinkTipObs {
+            height: 5,
+            hash: [0x77u8; 32],
+            advanced_at: Instant::now(),
+        });
+        let resp = build_template(&ctx, template_placeholder_miner(), vec![]);
+        // The SAME arm shape every other template refusal rides: a
+        // single-key {"err": <string>} object, no template face.
+        assert!(resp.get("template").is_none(), "{resp}");
+        let obj = resp.as_object().expect("the err arm is an object");
+        assert_eq!(obj.len(), 1, "the refusal carries exactly the err key: {resp}");
+        let e = resp["err"].as_str().expect("err is a string");
+        assert!(e.contains("reason=tip_lag"), "{e}");
+        assert!(e.contains("follower_tip=2"), "{e}");
+        assert!(e.contains("uplink_tip=5"), "{e}");
+        assert!(e.contains("lag=3"), "{e}");
+        assert!(e.contains("max_lag=1"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_template_serves_when_the_ordering_view_is_fresh() {
+        let (_sk, pk, addr) = keypair(0xC3);
+        let (c, hashes) = chain_at(&pk, &addr, 2);
+        let dir = temp_dir("fresh");
+        let ctx = ctx_for(c, &dir);
+        // The ordering tip agrees with the local tip — height AND hash (F2
+        // compares the hash at height equality, so the observation carries
+        // the real local tip hash) — and advanced just now: the gate must
+        // NOT interfere with the honest path.
+        *lock_ok(&ctx.uplink_tip) = Some(UplinkTipObs {
+            height: 2,
+            hash: hashes[2],
+            advanced_at: Instant::now(),
+        });
+        let resp = build_template(&ctx, template_placeholder_miner(), vec![]);
+        assert!(resp.get("err").is_none(), "a fresh view must serve: {resp}");
+        assert_eq!(resp["template"]["height"].as_u64(), Some(3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn env_payload_reaches_verdict_behavior_through_the_seams() {
+        // F5(d): the old set_var/remove_var e2e is gone — NO test in this
+        // module writes process env any more, so the parallel
+        // build_template tests can never read a poisoned knob (the race
+        // suspected behind the dispatch run's 313/1 flake). The override
+        // still reaches behavior, composed through the two pure seams
+        // instead: the parse seam maps the payload "0" to the strictest
+        // pin and the verdict seam refuses lag 1 under it.
+        let now = Instant::now();
+        let max_lag = parse_template_max_tip_lag_from_env(Some("0".into()));
+        assert_eq!(max_lag, 0, "the parse seam maps \"0\" to the strictest pin");
+        let e = template_freshness_verdict(
+            Mode::Follower,
+            100,
+            [0xaau8; 32],
+            Some(obs(101, [9u8; 32], Duration::ZERO)),
+            max_lag,
+            300,
+            now,
+            now,
+        )
+        .expect_err("lag 1 under N=0 must refuse through the composed seams");
+        assert!(e.contains("reason=tip_lag"), "{e}");
+        assert!(e.contains("max_lag=0"), "{e}");
+    }
+
+    #[test]
+    fn build_template_refuses_a_same_height_reorg_through_the_err_arm() {
+        // F2 e2e: the uplink reorged at the LOCAL tip height (lag 0), so
+        // the lag arm is blind — the hash arm refuses through the shared
+        // {"err"} arm and the miner gets the precise reason.
+        let (_sk, pk, addr) = keypair(0xC5);
+        let (c, hashes) = chain_at(&pk, &addr, 2);
+        let dir = temp_dir("reorg");
+        let ctx = ctx_for(c, &dir);
+        *lock_ok(&ctx.uplink_tip) = Some(UplinkTipObs {
+            height: 2,
+            hash: [0x77u8; 32],
+            advanced_at: Instant::now(),
+        });
+        let resp = build_template(&ctx, template_placeholder_miner(), vec![]);
+        assert!(resp.get("template").is_none(), "{resp}");
+        let obj = resp.as_object().expect("the err arm is an object");
+        assert_eq!(obj.len(), 1, "the refusal carries exactly the err key: {resp}");
+        let e = resp["err"].as_str().expect("err is a string");
+        assert!(e.contains("reason=tip_hash"), "{e}");
+        assert!(e.contains("follower_tip=2"), "{e}");
+        assert!(e.contains("uplink_tip=2"), "{e}");
+        assert!(
+            e.contains(&format!("local_hash={}", hexs(&hashes[2]))),
+            "{e}"
+        );
+        assert!(
+            e.contains(&format!("uplink_hash={}", hexs(&[0x77u8; 32]))),
+            "{e}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_template_refuses_a_static_tip_through_the_err_arm() {
+        // F5(a) e2e: the static arm rides the SAME {"err"} face (and the
+        // same `template:` stdout prefix, printed by the gate glue) as
+        // every other refusal. The observation carries the real local tip
+        // hash and the local tip height, so ONLY the static clock fires.
+        let (_sk, pk, addr) = keypair(0xC6);
+        let (c, hashes) = chain_at(&pk, &addr, 2);
+        let dir = temp_dir("statice2e");
+        let ctx = ctx_for(c, &dir);
+        *lock_ok(&ctx.uplink_tip) = Some(UplinkTipObs {
+            height: 2,
+            hash: hashes[2],
+            advanced_at: Instant::now() - Duration::from_secs(301),
+        });
+        let resp = build_template(&ctx, template_placeholder_miner(), vec![]);
+        assert!(resp.get("template").is_none(), "{resp}");
+        let obj = resp.as_object().expect("the err arm is an object");
+        assert_eq!(obj.len(), 1, "the refusal carries exactly the err key: {resp}");
+        let e = resp["err"].as_str().expect("err is a string");
+        assert!(e.contains("reason=tip_static"), "{e}");
+        assert!(e.contains("follower_tip=2"), "{e}");
+        assert!(e.contains("uplink_tip=2"), "{e}");
+        assert!(e.contains("idle_ms=301000"), "{e}");
+        assert!(e.contains("max_idle_ms=300000"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_template_serves_a_follower_inside_the_grace_without_any_observation() {
+        // F3 e2e, role gate: a follower that has observed nothing (no TIP
+        // frame since boot) serves inside the grace window — the refusal
+        // must not misfire on an honest fresh follower. Boot is the real
+        // process start here, far inside the 300s window.
+        let (_sk, pk, addr) = keypair(0xC7);
+        let (c, _hashes) = chain_at(&pk, &addr, 2);
+        let dir = temp_dir("graceok");
+        let mut ctx = ctx_for(c, &dir);
+        ctx.mode = Mode::Follower;
+        let resp = build_template(&ctx, template_placeholder_miner(), vec![]);
+        assert!(
+            resp.get("err").is_none(),
+            "a fresh follower with no observation yet must serve: {resp}"
+        );
+        assert_eq!(resp["template"]["height"].as_u64(), Some(3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lag_two_refuses_then_recovery_serves_after_catch_up() {
+        // F5(c), plan §4.3 verbatim: lag 2 refuses, and the SAME serve flow
+        // recovers once the ordering view catches back up to the local tip.
+        let (_sk, pk, addr) = keypair(0xC8);
+        let (c, hashes) = chain_at(&pk, &addr, 2);
+        let dir = temp_dir("lag2");
+        let ctx = ctx_for(c, &dir);
+        // Behind by exactly 2 (max_lag 1): refuse with the exact boundary
+        // named in the line.
+        *lock_ok(&ctx.uplink_tip) = Some(UplinkTipObs {
+            height: 4,
+            hash: [0x7au8; 32],
+            advanced_at: Instant::now(),
+        });
+        let resp = build_template(&ctx, template_placeholder_miner(), vec![]);
+        assert!(resp.get("template").is_none(), "{resp}");
+        let e = resp["err"].as_str().expect("err is a string");
+        assert!(e.contains("reason=tip_lag"), "{e}");
+        assert!(e.contains("lag=2"), "{e}");
+        assert!(e.contains("max_lag=1"), "{e}");
+        // Catch-up: the ordering view returns to the local tip — height AND
+        // hash (F2) — freshly advanced: the SAME flow now serves.
+        *lock_ok(&ctx.uplink_tip) = Some(UplinkTipObs {
+            height: 2,
+            hash: hashes[2],
+            advanced_at: Instant::now(),
+        });
+        let resp = build_template(&ctx, template_placeholder_miner(), vec![]);
+        assert!(
+            resp.get("err").is_none(),
+            "recovered view must serve: {resp}"
+        );
+        assert_eq!(resp["template"]["height"].as_u64(), Some(3));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -27413,5 +32421,1860 @@ mod gossip_cap_env_tests {
             "unexpected shape: {rpc}"
         );
         assert!(rpc.ends_with("from unknown"), "missing fallback: {rpc}");
+    }
+}
+
+// ---------------- S2+S3 battery: U1-U19 (bin-side unit faces) ----------------
+//
+// Pure-face unit pins for the S2 verdict relay and the S3 identity rate
+// gates. Everything here runs without touching process env (parallel
+// tests share it) and without a GPU; the two-node end-to-end drills live
+// in tests/hit_verdict_relay_tests.rs (D1-D4, D7, D8) and
+// tests/identity_rate_tests.rs (D5, D6).
+#[cfg(test)]
+mod s2s3_hitrl_tests {
+    use super::*;
+    use tnet_core::START_BITS;
+
+    /// A 0x01-prefixed miner pk from a body byte.
+    fn miner_pk(body: u8) -> [u8; 33] {
+        let mut m = [body; 33];
+        m[0] = 0x01;
+        m
+    }
+
+    /// Minimal syntactically-valid v0.3 block with a chosen miner (the
+    /// relay worker tests' recipe; acceptance is never the subject here).
+    fn drill_block_with_miner(miner: [u8; 33]) -> BlockV03 {
+        let params = AssembleParams {
+            height: 9_999_999,
+            prev: [7u8; 32],
+            ts: now_s() + 1,
+            bits: START_BITS as u8,
+            miner,
+            state_root: None,
+            base_fee: 0,
+            fee_burned: 0,
+        };
+        let mut b = assemble_block(
+            &params,
+            &BodyV03 {
+                service_vouches: vec![],
+                txs: vec![],
+                seals: vec![],
+                vouches: vec![],
+                seal_votes: vec![],
+            },
+        )
+        .expect("assemble drill block");
+        b.header.unit.seed = pow_seed_v03(&b.header, b.header.unit.nonce).expect("seed");
+        b
+    }
+
+    // ---- U1 hit_relay_mode_parsing ----
+    #[test]
+    fn u1_hit_relay_mode_parsing() {
+        assert_eq!(hit_relay_mode_from(None), Ok(HitRelayMode::Gossip));
+        assert_eq!(
+            hit_relay_mode_from(Some("".to_string())),
+            Ok(HitRelayMode::Gossip)
+        );
+        assert_eq!(
+            hit_relay_mode_from(Some("gossip".to_string())),
+            Ok(HitRelayMode::Gossip)
+        );
+        assert_eq!(
+            hit_relay_mode_from(Some("rpc".to_string())),
+            Ok(HitRelayMode::Rpc)
+        );
+        assert_eq!(
+            hit_relay_mode_from(Some(" rpc ".to_string())),
+            Ok(HitRelayMode::Rpc),
+            "surrounding whitespace is trimmed"
+        );
+        let err = hit_relay_mode_from(Some("websocket".to_string()))
+            .expect_err("an unknown value is a configuration error");
+        assert!(
+            err.contains("refusing to start"),
+            "the loud face names the refusal: {err}"
+        );
+        // The boot site maps exactly this Err onto its typed exit 2; the
+        // real-process exit code is pinned in tests/hit_verdict_relay_tests.rs
+        // (boot_refuses_bad_hit_relay_value).
+    }
+
+    // ---- U2 hit_relay_rpc_requires_uplink_rpc ----
+    #[test]
+    fn u2_hit_relay_rpc_requires_uplink_rpc() {
+        assert!(
+            hitrl_uplink_from(None, None).is_err(),
+            "rpc mode with neither --uplink-rpc nor the env refuses"
+        );
+        assert!(
+            hitrl_uplink_from(Some("127.0.0.1:9211".to_string()), None).is_ok()
+        );
+        // env wins over the CLI value (documented precedence)
+        assert_eq!(
+            hitrl_uplink_from(
+                Some("127.0.0.1:1".to_string()),
+                Some("127.0.0.2:2".to_string())
+            )
+            .ok(),
+            Some("127.0.0.2:2".to_string())
+        );
+        // a port-less value is a configuration error, never guessed
+        assert!(hitrl_uplink_from(None, Some("seed0".to_string())).is_err());
+        let err = hitrl_uplink_from(None, None).unwrap_err();
+        assert!(
+            err.contains("refusing to start"),
+            "the loud face names the refusal: {err}"
+        );
+    }
+
+    // ---- U3 hitrl_budget_defaults ----
+    #[test]
+    fn u3_hitrl_budget_defaults() {
+        // shipped defaults pinned (B3/B6/B7)
+        assert_eq!(HITRL_WAIT_TOTAL_SECS_DEFAULT, 240);
+        assert_eq!(HITRL_POOL_DEPTH_DEFAULT, 4);
+        assert_eq!(HITRL_CHECKOUT_WAIT_MS_DEFAULT, 10_000);
+        // unset / garbage / zero fall back to the default (parse face)
+        assert_eq!(hitrl_budget_from(None, 240), 240);
+        assert_eq!(hitrl_budget_from(Some("garbage".to_string()), 240), 240);
+        assert_eq!(hitrl_budget_from(Some("0".to_string()), 240), 240);
+        assert_eq!(hitrl_budget_from(Some("-4".to_string()), 240), 240);
+        // an explicit positive value wins
+        assert_eq!(hitrl_budget_from(Some("30".to_string()), 240), 30);
+        // the checkout wait clamps (same shape as the aging-wait face)
+        assert_eq!(HITRL_CHECKOUT_WAIT_MS_MIN, 500);
+        assert_eq!(HITRL_CHECKOUT_WAIT_MS_MAX, 60_000);
+    }
+
+    // ---- U4 hitrl_pool_checkout_exclusive_and_dispose ----
+    #[test]
+    fn u4_hitrl_pool_checkout_exclusive_and_dispose() {
+        let stub = HitrlStub::never_reply();
+        let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+        let pool = HitrlPool::new(
+            stub.addr.clone(),
+            None,
+            2,
+            Duration::from_millis(300),
+            metrics,
+        );
+        let c1 = pool.checkout().expect("first dial");
+        let c2 = pool.checkout().expect("second dial");
+        {
+            let st = lock_ok(&pool.state);
+            assert_eq!(st.total, 2, "both connections dialed");
+            assert_eq!(st.in_use, 2, "checkout is exclusive");
+            assert!(st.idle.is_empty(), "nothing idle at depth");
+        }
+        assert!(
+            matches!(pool.checkout(), Err(HitrlErr::CheckoutTimeout)),
+            "third checkout past depth times out (row 1)"
+        );
+        // RAII return: dropping a checked-out conn hands it back
+        drop(c1);
+        let c3 = pool.checkout().expect("a returned conn serves the next checkout");
+        {
+            let st = lock_ok(&pool.state);
+            assert_eq!(st.total, 2, "a returned conn needs no fresh dial");
+            assert_eq!(st.idle.len(), 0, "the returned conn was taken, not duplicated");
+        }
+        // return the second conn, then take it again as c4
+        drop(c2);
+        let mut c4 = pool.checkout().expect("returned conn serves again");
+        {
+            let st = lock_ok(&pool.state);
+            assert_eq!(st.total, 2);
+            assert_eq!(st.in_use, 2);
+        }
+        // dead-conn dispose: a retired conn frees its slot on drop
+        HitrlPool::retire(&mut c4);
+        drop(c4);
+        {
+            let st = lock_ok(&pool.state);
+            assert_eq!(st.total, 1, "the retired conn freed its slot");
+            assert_eq!(st.in_use, 1, "in-use accounting tracks the dispose");
+        }
+        drop(c3);
+        {
+            let st = lock_ok(&pool.state);
+            assert_eq!(st.total, 1, "healthy returns keep their slot alive");
+            assert_eq!(st.idle.len(), 1, "healthy conns rejoin the idle set");
+        }
+    }
+
+    // ---- U5 hitrl_heartbeat_line_budget ----
+    #[test]
+    fn u5_hitrl_heartbeat_line_budget() {
+        assert_eq!(
+            HIT_HEARTBEAT_SECS,
+            Duration::from_secs(5),
+            "the heartbeat beat is the shared 5s constant"
+        );
+        let lines = HITRL_WAIT_TOTAL_SECS_DEFAULT as u64 / HIT_HEARTBEAT_SECS.as_secs();
+        assert_eq!(lines, 48, "240s budget at a 5s beat = 48 heartbeat lines");
+        // the miner junk cap is 64 lines / 256 KiB (mine_8b_net.rs:8670):
+        // the single heartbeat stream must leave verdict-line margin
+        let junk_cap: u64 = 64;
+        assert!(
+            lines + 1 < junk_cap,
+            "{lines} hitp lines + 1 hitr line must stay under the {junk_cap}-line junk cap"
+        );
+    }
+
+    // ---- U6 hitr_relay_verbatim_ok_true ----
+    #[test]
+    fn u6_hitr_relay_verbatim_ok_true() {
+        let verdict = b"{\"hitr\":{\"hash\":\"deadbeef\",\"height\":5,\"ok\":true}}\n".to_vec();
+        let stub = HitrlStub::replying(vec![verdict.clone()]);
+        let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+        let pool = HitrlPool::new(
+            stub.addr.clone(),
+            None,
+            1,
+            Duration::from_secs(2),
+            metrics,
+        );
+        let req = serde_json::json!({"hit": {"face": "00"}});
+        let got = hitrl_submit_hit(&pool, &req, Duration::from_secs(10), 5)
+            .expect("the ordering verdict relays");
+        assert_eq!(
+            got,
+            String::from_utf8(verdict).unwrap().trim_end_matches('\n'),
+            "the miner receives the ordering's verdict BYTE FOR BYTE"
+        );
+    }
+
+    // ---- U7 hitr_relay_verbatim_ok_false ----
+    #[test]
+    fn u7_hitr_relay_verbatim_ok_false() {
+        let verdict = b"{\"hitr\":{\"err\":\"prev != tip hash\",\"ok\":false}}\n".to_vec();
+        let stub = HitrlStub::replying(vec![verdict.clone()]);
+        let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+        let pool = HitrlPool::new(
+            stub.addr.clone(),
+            None,
+            1,
+            Duration::from_secs(2),
+            metrics,
+        );
+        let req = serde_json::json!({"hit": {"face": "00"}});
+        let got = hitrl_submit_hit(&pool, &req, Duration::from_secs(10), 5)
+            .expect("the ordering refusal relays too");
+        assert_eq!(
+            got,
+            String::from_utf8(verdict).unwrap().trim_end_matches('\n'),
+            "an ok:false verdict travels verbatim as well"
+        );
+    }
+
+    // ---- U8 uplink_unavailable_exact_face ----
+    #[test]
+    fn u8_uplink_unavailable_exact_face() {
+        // a closed port: both dial attempts fail fast (rows 2/3)
+        let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+        let pool = HitrlPool::new(
+            "127.0.0.1:1".to_string(),
+            None,
+            1,
+            Duration::from_millis(300),
+            metrics,
+        );
+        let req = serde_json::json!({"hit": {"face": "00"}});
+        let err = hitrl_submit_hit(&pool, &req, Duration::from_secs(5), 5)
+            .expect_err("a dead uplink cannot produce a verdict");
+        assert_eq!(
+            err.face(),
+            hitrl_hitr_false_face("uplink unavailable"),
+            "the exact row-2/3 face"
+        );
+        assert!(!err.face().contains("\"ok\":true"));
+    }
+
+    // ---- U9 hitrl_timeout_face_no_false_ok ----
+    #[test]
+    fn u9_hitrl_timeout_face_no_false_ok() {
+        // a live but silent stub: the budget expires, the face is honest
+        let stub = HitrlStub::never_reply();
+        let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+        let pool = HitrlPool::new(
+            stub.addr.clone(),
+            None,
+            1,
+            Duration::from_secs(2),
+            metrics,
+        );
+        let req = serde_json::json!({"hit": {"face": "00"}});
+        let err = hitrl_submit_hit(&pool, &req, Duration::from_secs(2), 5)
+            .expect_err("a silent uplink times out (row 4)");
+        let face = err.face();
+        assert!(
+            face.contains("uplink timeout"),
+            "the row-4 face: {face}"
+        );
+        assert!(
+            !face.contains("\"ok\":true"),
+            "no false ok anywhere in the timeout path"
+        );
+        assert!(
+            matches!(err, HitrlErr::Timeout),
+            "the timeout maps to the timeout variant, not a transport error"
+        );
+    }
+
+    // ---- U10 hit_rate_key_miner_pk_and_ip_fallback ----
+    #[test]
+    fn u10_hit_rate_key_miner_pk_and_ip_fallback() {
+        let b = drill_block_with_miner(miner_pk(0x77));
+        let mut want = b"m:".to_vec();
+        want.extend_from_slice(&b.header.miner);
+        assert_eq!(hit_admit_key_of_block(&b), want, "m: ++ 33B miner pk");
+        let ip: IpAddr = "203.0.113.9".parse().expect("test ip");
+        assert_eq!(
+            rpc_hit_admit_key(&Err("decode: x".to_string()), Some(ip)),
+            ip.to_string().into_bytes(),
+            "a decode failure falls to the peer-IP bucket"
+        );
+        assert_eq!(
+            rpc_hit_admit_key(&Err("decode: x".to_string()), None),
+            b"rpc-unattributed".to_vec(),
+            "an unmappable peer uses the shipped marker"
+        );
+    }
+
+    // ---- U11 template_rate_key_req_miner_and_fallback ----
+    #[test]
+    fn u11_template_rate_key_req_miner_and_fallback() {
+        let miner = miner_pk(0x5a);
+        let miner_hex: String = miner.iter().map(|b| format!("{b:02x}")).collect();
+        let mut want = b"t:".to_vec();
+        want.extend_from_slice(&miner);
+        assert_eq!(
+            rpc_template_admit_key(Some(&miner_hex), None),
+            want,
+            "t: ++ the well-formed 33B 0x01-prefixed miner"
+        );
+        let ip: IpAddr = "198.51.100.4".parse().expect("test ip");
+        // missing
+        assert_eq!(
+            rpc_template_admit_key(None, Some(ip)),
+            ip.to_string().into_bytes()
+        );
+        // wrong version byte
+        let bad_ver: String = [0x02u8; 33].iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            rpc_template_admit_key(Some(&bad_ver), Some(ip)),
+            ip.to_string().into_bytes()
+        );
+        // not 33 bytes
+        assert_eq!(
+            rpc_template_admit_key(Some("abcd".to_string().as_str()), Some(ip)),
+            ip.to_string().into_bytes()
+        );
+        // not hex
+        assert_eq!(
+            rpc_template_admit_key(Some("zz".repeat(33).as_str()), Some(ip)),
+            ip.to_string().into_bytes()
+        );
+    }
+
+    // ---- U12 gossip_hit_arm_decode_first_keying ----
+    #[test]
+    fn u12_gossip_hit_arm_decode_first_keying() {
+        // decoded frames key on the miner pk (decode-first re-keying)
+        let b1 = drill_block_with_miner(miner_pk(0x31));
+        let b2 = drill_block_with_miner(miner_pk(0x32));
+        let k1 = hit_admit_key_of_block(&b1);
+        let k2 = hit_admit_key_of_block(&b2);
+        assert_ne!(k1, k2, "distinct miners own distinct windows");
+        // the NAK text is byte-pinned and SHARED by both refusal sites of
+        // the arm (decoded refusal + decode-fail refusal): S3 re-keys the
+        // gate without touching the wire face.
+        assert_eq!(
+            GOSSIP_HIT_RATE_NAK,
+            b"hit rate limited: over 60 MSG_HIT/min per peer ip"
+        );
+        assert_eq!(
+            GOSSIP_GET_RATE_NAK,
+            b"get rate limited: over 120 MSG_GET/min per peer ip"
+        );
+    }
+
+    // ---- U13 per_miner_window_no_crosstalk ----
+    #[test]
+    fn u13_per_miner_window_no_crosstalk() {
+        let mut lim = limits::RateLimiter::new(60, 60);
+        let a = b"m:miner-a".to_vec();
+        let b = b"m:miner-b".to_vec();
+        // a BURST at one timestamp: 60 admits for each miner, all pass
+        for _ in 0..60 {
+            assert!(lim.admit(0, &a), "miner a burst admit");
+            assert!(lim.admit(0, &b), "miner b burst admit");
+        }
+        // still inside the window (events live while ts + 60 > now): the
+        // 61st of the minute refuses for BOTH miners
+        assert!(!lim.admit(59, &a), "miner a's 61st refuses");
+        assert!(!lim.admit(59, &b), "miner b's 61st refuses");
+        // independence: neither miner's window was disturbed by the other's
+        assert_eq!(lim.tracked_keys(), 2);
+        // the trailing window slides: past ts + window both keys drained
+        assert!(
+            lim.admit(61, &a),
+            "miner a's window slid out and admits again"
+        );
+        assert!(
+            lim.admit(61, &b),
+            "miner b's window slid out and admits again"
+        );
+    }
+
+    // ---- U14 per_ip_backstop_fires ----
+    #[test]
+    fn u14_per_ip_backstop_fires() {
+        // the exact double-gate composition the rpc hit face runs:
+        // per-miner primary (60/min) THEN per-IP backstop (small injected
+        // cap here) — same-shaped keyed tables, admitted hits consume both.
+        let mut primary = limits::RateLimiter::new(60, 60);
+        let mut backstop = limits::RateLimiter::new(5, 60);
+        let ip = b"ip:10.0.0.1".to_vec();
+        let miners: Vec<Vec<u8>> = (0..3)
+            .map(|i| format!("m:miner{i}").into_bytes())
+            .collect();
+        let mut admitted = 0;
+        let mut refused = 0;
+        for _ in 0..3 {
+            for mkey in &miners {
+                if primary.admit(1, mkey) && backstop.admit(1, &ip) {
+                    admitted += 1;
+                } else {
+                    refused += 1;
+                }
+            }
+        }
+        assert_eq!(admitted, 5, "the ip aggregate caps at the backstop (5)");
+        assert_eq!(refused, 4, "the remainder refuse through the backstop");
+        // every miner key stayed under the primary cap
+        for mkey in &miners {
+            assert!(primary.admit(1, mkey), "primary has headroom per miner");
+        }
+        // env face: the drill injection wins over the shipped 240
+        assert_eq!(cap_from_env_with(Some("5".to_string()), false, 240), 5);
+        assert_eq!(
+            cap_from_env_with(Some("0".to_string()), false, 240),
+            240,
+            "a zero payload keeps the shipped default"
+        );
+    }
+
+    // ---- U15 global_inflight_seat_blocks ----
+    #[test]
+    fn u15_global_inflight_seat_blocks() {
+        let s1 = hit_accept_seat_acquire_with(2, Duration::from_secs(5))
+            .expect("seat 1");
+        let s2 = hit_accept_seat_acquire_with(2, Duration::from_secs(5))
+            .expect("seat 2");
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        let waiter = std::thread::spawn(move || {
+            let s3 = hit_accept_seat_acquire_with(2, Duration::from_secs(10));
+            tx.send(s3.is_ok()).ok();
+            drop(s3);
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty),
+            "the third acceptance QUEUES (never refuses) while both seats are held"
+        );
+        drop(s1);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(true),
+            "a released seat lets the queued waiter through"
+        );
+        waiter.join().expect("waiter joins");
+        drop(s2);
+        // the process-wide table drains back to zero for the other tests
+        assert_eq!(lock_ok(hit_accept_seat_table()).held, 0);
+    }
+
+    // ---------------- hotfix 8 red tests: seat lease watchdog + σ(a) ----------------
+
+    /// Scratch dir for the on-disk faces the accept-gate red test needs.
+    fn seat_test_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "vidi-seat-{}-{}-{}",
+            tag,
+            std::process::id(),
+            unix_now_ms()
+        ));
+        std::fs::create_dir_all(&d).expect("mkdir");
+        d
+    }
+
+    // R1 watchdog force-release: fill the table, let the leases age past an
+    // injected (tiny) budget, sweep — every seat is freed and a new acquire
+    // succeeds at once; the stale guards drop to a logged no-op.
+    #[test]
+    fn seat_watchdog_force_release_frees_seats_and_new_acquire_succeeds() {
+        let s1 = hit_accept_seat_acquire_with(2, Duration::from_secs(1)).expect("seat 1");
+        let s2 = hit_accept_seat_acquire_with(2, Duration::from_secs(1)).expect("seat 2");
+        assert_eq!(lock_ok(hit_accept_seat_table()).held, 2);
+        std::thread::sleep(Duration::from_millis(50)); // both leases age > 25ms
+        hit_accept_seat_sweep_once_with(Duration::from_millis(25));
+        assert_eq!(
+            lock_ok(hit_accept_seat_table()).held,
+            0,
+            "the watchdog force-released every expired lease"
+        );
+        // both guards are stale now: dropping them must NOT decrement
+        drop(s1);
+        drop(s2);
+        assert_eq!(
+            lock_ok(hit_accept_seat_table()).held,
+            0,
+            "stale guards never double-release"
+        );
+        // a new acquire succeeds immediately against the freed table
+        let s3 = hit_accept_seat_acquire_with(2, Duration::from_secs(1)).expect("seat 3");
+        drop(s3);
+        assert_eq!(lock_ok(hit_accept_seat_table()).held, 0);
+    }
+
+    // R2 generation discipline: a guard whose lease the watchdog already
+    // released must NOT evict the newer holder's seat nor underflow held.
+    #[test]
+    fn stale_guard_after_forced_release_does_not_double_release() {
+        let s1 = hit_accept_seat_acquire_with(1, Duration::from_secs(1)).expect("seat 1");
+        // force-release behind the holder's back (the watchdog shape)
+        let gen1 = s1.generation;
+        {
+            let mut st = lock_ok(hit_accept_seat_table());
+            st.leases.retain(|l| l.generation != gen1);
+            st.held = st.leases.len();
+        }
+        // a new holder takes the freed seat with a LATER generation
+        let s2 = hit_accept_seat_acquire_with(1, Duration::from_secs(1)).expect("seat 2");
+        assert_ne!(s1.generation, s2.generation);
+        drop(s1);
+        {
+            let st = lock_ok(hit_accept_seat_table());
+            assert_eq!(st.held, 1, "the stale guard released nothing");
+            assert_eq!(st.leases.len(), 1);
+            assert_eq!(
+                st.leases[0].generation, s2.generation,
+                "the new holder's lease is untouched"
+            );
+        }
+        drop(s2);
+        assert_eq!(lock_ok(hit_accept_seat_table()).held, 0);
+    }
+
+    // R3 no false release: a seat well inside the budget is never swept,
+    // and the queued waiter still times out honestly at its own deadline.
+    #[test]
+    fn sweep_spares_seats_inside_the_lease_budget() {
+        let s1 = hit_accept_seat_acquire_with(1, Duration::from_secs(1)).expect("seat 1");
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        let waiter = std::thread::spawn(move || {
+            let g = hit_accept_seat_acquire_with(1, Duration::from_millis(400));
+            tx.send(g.is_ok()).ok();
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        hit_accept_seat_sweep_once();
+        {
+            let st = lock_ok(hit_accept_seat_table());
+            assert_eq!(st.held, 1, "a young seat is never swept");
+        }
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(false),
+            "the waiter timed out honestly (nothing was force-released)"
+        );
+        waiter.join().expect("waiter joins");
+        drop(s1);
+        assert_eq!(lock_ok(hit_accept_seat_table()).held, 0);
+    }
+
+    // R4 leak injection: a holder parked forever (wedged accept) is
+    // force-released once its lease ages past the budget, and the queued
+    // waiter proceeds — the cap stays a liveness-safe concurrency limit.
+    #[test]
+    fn watchdog_releases_a_parked_holder_and_the_queued_waiter_proceeds() {
+        let holder =
+            hit_accept_seat_acquire_with(1, Duration::from_secs(1)).expect("holder seat");
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        let waiter = std::thread::spawn(move || {
+            let g = hit_accept_seat_acquire_with(1, Duration::from_secs(10));
+            tx.send(g.is_ok()).ok();
+            drop(g);
+        });
+        std::thread::sleep(Duration::from_millis(200)); // the waiter is queued
+        // inject the leak: sweep with an injected budget the holder's lease
+        // has already outlived (50ms < the 200ms it has been held)
+        hit_accept_seat_sweep_once_with(Duration::from_millis(50));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(true),
+            "the watchdog freed the parked holder's seat and the waiter proceeded"
+        );
+        waiter.join().expect("waiter joins");
+        drop(holder); // stale guard: no double release
+        assert_eq!(lock_ok(hit_accept_seat_table()).held, 0);
+    }
+
+    // R5 σ(a) write bound: rpc_call_verify_budget's request line cannot
+    // wedge forever against a listener that accepts but never reads — the
+    // bounded write timeout fires with the typed send failure, promptly.
+    #[test]
+    fn rpc_verify_write_is_bounded_against_a_silent_listener() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        let sink = std::thread::spawn(move || {
+            // accept and NEVER read — the writer's send buffer fills and an
+            // unbounded write would wedge forever
+            let (_c, _) = listener.accept().expect("accept");
+            std::thread::sleep(Duration::from_secs(4));
+        });
+        // a 16 MiB request line: far beyond every socket send buffer
+        let big = "x".repeat(16 * 1024 * 1024);
+        let req = serde_json::json!({ "vr_req": { "pad": big } });
+        let quiet = Duration::from_millis(500);
+        let t0 = Instant::now();
+        let r = rpc_call_verify_budget(&addr, &req, quiet, Duration::from_secs(10));
+        let elapsed = t0.elapsed();
+        let e = r.expect_err("a listener that never reads must fail the write");
+        assert!(
+            e.contains("rpc send"),
+            "typed write-timeout face, not a read/connect failure: {e}"
+        );
+        assert!(
+            elapsed < quiet + Duration::from_secs(3),
+            "the write budget fired promptly (no wedge): {elapsed:?}"
+        );
+        sink.join().expect("sink joins");
+    }
+
+    // R6 σ(a) chain-lock gate: with the chain lock held past the gate
+    // budget, accept_block answers the typed busy face (pinned text,
+    // classified Busy) and the caller's seat comes home — no seat leak on
+    // the busy path.
+    #[test]
+    fn accept_chain_lock_gate_answers_typed_busy_and_the_seat_comes_home() {
+        let dir = seat_test_dir("acceptbusy");
+        let chain = Arc::new(Mutex::new(fresh_replay_chain()));
+        // hold the chain lock past the (env-shrunk) gate budget
+        let blocker = Arc::clone(&chain);
+        let holder = std::thread::spawn(move || {
+            let _g = lock_ok(&blocker);
+            std::thread::sleep(Duration::from_millis(1500));
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        std::env::set_var("TN_VERIFY_TOTAL_SECS", "1"); // gate budget 1s < the hold
+        let seat = hit_accept_seat_acquire_with(4, Duration::from_secs(2)).expect("seat");
+        let b = BlockV03 {
+            header: HeaderV03 {
+                height: 0,
+                prev: [0u8; 32],
+                ts: 0,
+                bits: 0,
+                unit: tnet_core::v03::UnitV03 {
+                    seed: [0u8; 32],
+                    nonce: 0,
+                    prompt_sha: [0u8; 32],
+                    toks: vec![],
+                    logits_digest: [0u8; 32],
+                    pow_digest: [0u8; 32],
+                },
+                miner: [0u8; 33],
+                tx_count: 0,
+                tx_root: [0u8; 32],
+                state_root: None,
+                seals_count: 0,
+                seals_root: [0u8; 32],
+                vouches_count: 0,
+                vouches_root: [0u8; 32],
+                base_fee: 0,
+                fee_burned: 0,
+            },
+            body: BodyV03 {
+                txs: vec![],
+                seals: vec![],
+                vouches: vec![],
+                service_vouches: vec![],
+                seal_votes: vec![],
+            },
+        };
+        let wal = MempoolWal::new(dir.join("wal.jsonl"));
+        let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+        let registry = Arc::new(Mutex::new(verify_registry::VerifyRegistry::load(&dir)));
+        let r = accept_block(
+            &b,
+            &chain,
+            &dir,
+            &wal,
+            "",
+            None,
+            &[],
+            Mode::Ordering,
+            &std::collections::HashMap::new(),
+            0,
+            &metrics,
+            &registry,
+            Some(&seat),
+        );
+        std::env::remove_var("TN_VERIFY_TOTAL_SECS");
+        let e = r.expect_err("the contended gate must refuse");
+        assert_eq!(e, "accept busy: chain lock contended");
+        assert_eq!(classify_block_reject(&e), metrics::BlockRejectReason::Busy);
+        drop(seat);
+        assert_eq!(
+            lock_ok(hit_accept_seat_table()).held,
+            0,
+            "the seat came home on the busy path"
+        );
+        holder.join().expect("holder joins");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- U16 rate_key_sweep_evicts_idle ----
+    #[test]
+    fn u16_rate_key_sweep_evicts_idle() {
+        // cap 12 so "admit counts unharmed" is observable: a full window
+        // of 10 pre-sweep events still bounds the post-sweep admits.
+        let mut lim = limits::RateLimiter::new(12, 60);
+        let live = b"m:live".to_vec();
+        let idle = b"m:idle".to_vec();
+        // live: a burst of 10 events just before the sweep; idle: 2 events
+        // long past the idle bound
+        for _ in 0..10 {
+            assert!(lim.admit(150, &live));
+        }
+        assert!(lim.admit(0, &idle));
+        assert!(lim.admit(0, &idle));
+        assert_eq!(lim.tracked_keys(), 2);
+        // sweep at t=200 with idle > 2 windows (2 * 60 = 120s): the idle
+        // key's newest event is t=0 (0+120=120 <= 200) -> dropped; the
+        // live key's newest is t=150 (150+120=270 > 200) -> kept.
+        lim.sweep(200, 2);
+        assert_eq!(lim.tracked_keys(), 1, "the idle key vanished");
+        // admit counts INSIDE the window are untouched: the live key still
+        // holds its 10 events (150+60=210 > 200), so admits 11 and 12 pass
+        // and the 13th refuses — exactly as if the sweep never ran.
+        assert!(lim.admit(200, &live), "11th in-window admit passes");
+        assert!(lim.admit(201, &live), "12th in-window admit passes");
+        assert!(!lim.admit(202, &live), "13th refuses: the 10 pre-sweep events still count");
+        // the swept key re-admits with a fresh, full window
+        assert!(lim.admit(200, &idle), "the swept key starts clean");
+    }
+
+    // ---- U17 audit_gate_test_world_unchanged ----
+    #[test]
+    fn u17_audit_gate_test_world_unchanged() {
+        // the shipped test world: skip_gpu widens every cap to 1,000,000
+        assert_eq!(audit_gate_cap_with(true, 60), 1_000_000);
+        assert_eq!(audit_gate_cap_with(false, 60), 60);
+        // no S3 env set -> the audit gate rules (existing tests unaffected)
+        assert_eq!(cap_from_env_with(None, true, 60), 1_000_000);
+        assert_eq!(cap_from_env_with(None, false, 60), 60);
+        // an EXPLICIT env value is operator intent and wins under the gate
+        // too (drill face: small caps under TN_TEST_SKIP_GPU)
+        assert_eq!(cap_from_env_with(Some("30".to_string()), true, 60), 30);
+        // zero/garbage never zero a gate
+        assert_eq!(cap_from_env_with(Some("0".to_string()), true, 60), 1_000_000);
+        assert_eq!(cap_from_env_with(Some("junk".to_string()), false, 60), 60);
+    }
+
+    // ---- U18 rollback_mode_faces_byte_identical ----
+    #[test]
+    fn u18_rollback_mode_faces_byte_identical() {
+        // forwarded ack face (the gossip rollback path's immediate reply):
+        // byte shape pinned against the exact S1 serialization
+        let fwd_hash: Option<&str> = Some("ab");
+        let forwarded = serde_json::json!({"hitr": {"ok": true, "forwarded": true,
+            "hash": fwd_hash.as_deref().unwrap_or(""),
+            "height": 7}})
+        .to_string();
+        assert_eq!(
+            forwarded,
+            r#"{"hitr":{"forwarded":true,"hash":"ab","height":7,"ok":true}}"#,
+            "the rollback forwarded face is byte-identical to 7f73bd17"
+        );
+        // degraded face (degraded_accept)
+        let hash_hex = hexs(&[0xabu8; 32]);
+        let degraded = serde_json::json!({"hitr": {"ok": true, "hash": hash_hex, "height": 3, "degraded": true, "_face_len": 8091}}).to_string();
+        assert_eq!(
+            degraded,
+            format!(
+                r#"{{"hitr":{{"_face_len":8091,"degraded":true,"hash":"{hash_hex}","height":3,"ok":true}}}}"#
+            ),
+            "the rollback degraded face is byte-identical to 7f73bd17"
+        );
+    }
+
+    // ---- U19 no_false_ok_invariant_table ----
+    #[test]
+    fn u19_no_false_ok_invariant_table() {
+        // every LOCALLY-built refuse face of the fail-closed matrix: exact
+        // wording + never an ok:true. The ONLY ok:true a miner can receive
+        // is the verbatim ordering verdict (U6); rows 5/11/12 are
+        // passthrough/rollback behaviors pinned by D2/D7 and the ordering's
+        // own faces.
+        let rows: Vec<(&str, String)> = vec![
+            ("row1 pool busy", HitrlErr::CheckoutTimeout.face()),
+            ("row2/3 unavailable", HitrlErr::Unavailable("dial failed".to_string()).face()),
+            ("row4 timeout", HitrlErr::Timeout.face()),
+            ("row7 rate miner", hitrl_rate_miner_face(60)),
+            ("row7b rate backstop", hitrl_rate_backstop_face(240)),
+            ("row8 missing face", hitrl_hitr_false_face("missing face")),
+            ("row8 bad face hex", hitrl_hitr_false_face("bad face hex")),
+            ("row8 decode", hitrl_hitr_false_face("decode: bad unit")),
+        ];
+        for (name, face) in rows {
+            assert!(
+                !face.contains("\"ok\":true"),
+                "{name} must never claim ok:true: {face}"
+            );
+            assert!(
+                face.contains("\"ok\":false"),
+                "{name} is an explicit refuse: {face}"
+            );
+        }
+        // exact wording (Q5 candidates pinned at the single builders)
+        assert_eq!(
+            HitrlErr::CheckoutTimeout.face(),
+            hitrl_hitr_false_face("uplink busy")
+        );
+        assert_eq!(
+            HitrlErr::Unavailable("whatever".to_string()).face(),
+            hitrl_hitr_false_face("uplink unavailable")
+        );
+        assert_eq!(
+            HitrlErr::Timeout.face(),
+            hitrl_hitr_false_face("uplink timeout")
+        );
+        assert_eq!(
+            hitrl_rate_miner_face(60),
+            hitrl_hitr_false_face("rate limited: over 60/min for this miner")
+        );
+        assert_eq!(
+            hitrl_rate_backstop_face(240),
+            hitrl_hitr_false_face("rate limited: over 240/min for this ip (backstop)")
+        );
+    }
+
+    // ---- local TCP stub for the pool/submit tests ----
+    struct HitrlStub {
+        addr: String,
+        _handle: std::thread::JoinHandle<()>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl HitrlStub {
+        fn never_reply() -> Self {
+            Self::start(Vec::new())
+        }
+
+        fn replying(per_request: Vec<Vec<u8>>) -> Self {
+            Self::start(per_request)
+        }
+
+        fn start(replies: Vec<Vec<u8>>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("stub binds");
+            let addr = listener
+                .local_addr()
+                .expect("stub addr")
+                .to_string();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop2 = stop.clone();
+            let handle = std::thread::spawn(move || {
+                listener.set_nonblocking(true).ok();
+                while !stop2.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((sock, _)) => {
+                            let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
+                            let stop3 = stop2.clone();
+                            let replies = replies.clone();
+                            std::thread::spawn(move || {
+                                let mut r = BufReader::new(&sock);
+                                let mut line = String::new();
+                                for reply in &replies {
+                                    if r.read_line(&mut line).unwrap_or(0) == 0 {
+                                        return;
+                                    }
+                                    line.clear();
+                                    let mut w = &sock;
+                                    if w.write_all(reply).is_err() {
+                                        return;
+                                    }
+                                }
+                                // after the scripted replies the conn stays
+                                // open (a pooled conn is never half-closed):
+                                // read timeouts are HOLD, only a real EOF or
+                                // transport death ends the handler
+                                while !stop3.load(Ordering::SeqCst) {
+                                    match r.read_line(&mut line) {
+                                        Ok(0) => return,
+                                        Ok(_) => line.clear(),
+                                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+                                            || e.kind() == std::io::ErrorKind::TimedOut =>
+                                        {
+                                            continue;
+                                        }
+                                        Err(_) => return,
+                                    }
+                                }
+                            });
+                        }
+                        Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                    }
+                }
+            });
+            HitrlStub {
+                addr,
+                _handle: handle,
+                stop,
+            }
+        }
+    }
+
+    impl Drop for HitrlStub {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            // wake the accept loop with one last connect
+            let _ = std::net::TcpStream::connect(self.addr.as_str());
+        }
+    }
+}
+
+// B1 EMFILE-storm hotfix tests (2026-12-22): the four faces the emergency
+// batch pins — ① the built-template cache (entry creation, hit equality,
+// both invalidation arms), ② the bounded chain-lock wait (unit boundary +
+// the end-to-end busy receipt through the real RPC face), ③ abandoned
+// writes (a dropped client frees its slot; the face keeps serving), and the
+// cached-vs-uncached latency bench the deploy gate reads (ms-level, printed
+// for the receipt). No test here writes process env — the env seams compose
+// into behavior, so parallel tests can never race a knob.
+#[cfg(test)]
+mod b1_emfile_hotfix_tests {
+    use super::*;
+    use std::io::{BufRead, Write};
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+    use tnet_core::v03::addr_bytes_of_pk;
+    use tnet_core::START_BITS;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "b1hot_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn ctx_for(chain: Chain, dir: &Path) -> GossipCtx {
+        GossipCtx {
+            chain: Arc::new(Mutex::new(chain)),
+            data: dir.to_path_buf(),
+            mode: Mode::Ordering,
+            miner_rpc: "127.0.0.1:1".to_string(),
+            verify_pool: vec![],
+            verify_allow_hosts: vec![],
+            verify_map: Default::default(),
+            verify_committee: 2,
+            verify_registry: Arc::new(Mutex::new(verify_registry::VerifyRegistry::load(dir))),
+            wal: Arc::new(MempoolWal::new(dir.join("wal.jsonl"))),
+            uplink: Arc::new(Mutex::new(None)),
+            fans: Arc::new(Mutex::new(Vec::new())),
+            tls_server: None,
+            tls_client: None,
+            gossip_addr: None,
+            scores: Arc::new(Mutex::new(peer_score::PeerScore::new())),
+            metrics: Arc::new(Mutex::new(metrics::NodeMetrics::new())),
+            uplink_peer: Arc::new(Mutex::new(None)),
+            uplink_identity: Arc::new(Mutex::new(Vec::new())),
+            uplink_tip: Arc::new(Mutex::new(None)),
+            gossip_conns: Arc::new(AtomicUsize::new(0)),
+            gossip_conns_per_addr: Arc::new(Mutex::new(HashMap::new())),
+            template_cache: Arc::new(Mutex::new(None)),
+            hit_relay_mode: HitRelayMode::Gossip,
+            hitrl: None,
+        }
+    }
+
+    /// An honest chain of `n` blocks by one key's address (pk registered).
+    fn keypair(seed: u8) -> (Vec<u8>, Vec<u8>, [u8; 33]) {
+        let (sk, pk) = tnet_core::keys::keypair_from_seed(&[seed; 32]);
+        let addr = addr_bytes_of_pk(&pk);
+        (sk, pk, addr)
+    }
+
+    /// Mines `upto` empty-body blocks all by `miner` (hashes carry every
+    /// hash INCLUDING the genesis anchor at index 0).
+    fn mine_blocks(
+        c: &mut Chain,
+        hashes: &mut Vec<[u8; 32]>,
+        miner: &[u8; 33],
+        upto: u64,
+    ) {
+        let mut prev_base = c.rows.last().map(|r| r.header.base_fee).unwrap_or(0);
+        for h in (hashes.len() as u64)..=upto {
+            let base = expected_base_fee(h, prev_base, 0);
+            let params = AssembleParams {
+                height: h,
+                prev: hashes[(h - 1) as usize],
+                ts: 1_700_000_000 + h,
+                bits: START_BITS as u8,
+                miner: *miner,
+                state_root: None,
+                base_fee: base,
+                fee_burned: 0,
+            };
+            let mut blk = assemble_block(
+                &params,
+                &BodyV03 {
+                    service_vouches: vec![],
+                    txs: vec![],
+                    seals: vec![],
+                    vouches: vec![],
+                    seal_votes: vec![],
+                },
+            )
+            .expect("assemble replay block");
+            blk.header.unit.seed =
+                pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
+            let hash = block_hash_v03(&blk).expect("hash");
+            let face = encode_block_v03(&blk).expect("face");
+            replay_row(c, blk, hash, false, 0, &face).expect("replay");
+            prev_base = base;
+            hashes.push(hash);
+        }
+    }
+
+    fn chain_at(pk: &[u8], addr: &[u8; 33], n: u64) -> (Chain, Vec<[u8; 32]>) {
+        let mut c = fresh_replay_chain();
+        c.state.pubkeys.insert(*addr, pk.to_vec());
+        let mut hashes = vec![genesis_anchor().expect("anchor")];
+        mine_blocks(&mut c, &mut hashes, addr, n);
+        (c, hashes)
+    }
+
+    /// A shape-valid, sig-doomed tx: decodeable, fails signature
+    /// resolution inside the transition — the template's worst-case probe
+    /// fuel (binary search over the prefix + the tail scan).
+    fn doomed_tx(nonce: u64) -> TxV03 {
+        TxV03 {
+            htlc: None,
+            kind: 0,
+            from: [0x11u8; 33],
+            nonce,
+            fee: 0,
+            to: [0x22u8; 33],
+            amount: 1,
+            ops: vec![],
+            gov: None,
+            challenge: None,
+            first_pk: None,
+            sig: vec![0xde, 0xad, 0xbe, 0xef],
+        }
+    }
+
+    // ------------------- ① cache: hit path -------------------
+
+    #[test]
+    fn template_cache_stores_and_hits_the_identical_face() {
+        let (_sk, pk, addr) = keypair(0xB1);
+        let (c, _hashes) = chain_at(&pk, &addr, 2);
+        let dir = temp_dir("b1hit");
+        let ctx = ctx_for(c, &dir);
+        let miner = template_placeholder_miner();
+        let first = build_template(&ctx, miner, vec![]);
+        assert!(first.get("template").is_some(), "{first}");
+        // The success face entered the cache keyed on this tip/epoch/miner.
+        let (key_height, key_hash, key_gen) = {
+            let cache = lock_ok(&ctx.template_cache);
+            let entry = cache.as_ref().expect("a success face must be cached");
+            let cc = lock_ok(&ctx.chain);
+            assert_eq!(entry.key.0, cc.tip_height(), "the key pins the tip height");
+            assert_eq!(entry.key.1, cc.tip_hash(), "the key pins the tip hash");
+            assert_eq!(entry.key.2, cc.mempool_gen, "the key pins the mempool epoch");
+            assert_eq!(entry.key.3, miner, "the key pins the miner");
+            (entry.key.0, entry.key.1, entry.key.2)
+        };
+        // The hit path answers the byte-identical face.
+        let second = build_template(&ctx, miner, vec![]);
+        assert_eq!(first, second, "a cache hit must serve the identical face");
+        // A different miner partitions the key (the coinbase credits the
+        // requester — a shared entry across miners would pay the wrong key).
+        let other = {
+            let mut m = miner;
+            m[1] ^= 0xff;
+            m
+        };
+        let third = build_template(&ctx, other, vec![]);
+        assert!(
+            third["template"]["miner"] != second["template"]["miner"],
+            "a different miner must never be served another miner's coinbase"
+        );
+        let cache = lock_ok(&ctx.template_cache);
+        let entry = cache.as_ref().expect("re-cached for the other miner");
+        assert_eq!(entry.key.0, key_height);
+        assert_eq!(entry.key.1, key_hash);
+        assert_eq!(entry.key.2, key_gen);
+        assert_eq!(entry.key.3, other);
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------- ① cache: invalidation arms -------------------
+
+    #[test]
+    fn template_cache_invalidates_when_the_tip_advances() {
+        let (_sk, pk, addr) = keypair(0xB2);
+        let (c, mut hashes) = chain_at(&pk, &addr, 2);
+        let dir = temp_dir("b1tip");
+        let ctx = ctx_for(c, &dir);
+        let miner = template_placeholder_miner();
+        let first = build_template(&ctx, miner, vec![]);
+        assert_eq!(first["template"]["height"].as_u64(), Some(3));
+        let cached_prev = first["template"]["prev"].as_str().expect("prev").to_string();
+        // The tip moves (a block lands on this chain): height AND hash both
+        // change — the cached face must die.
+        {
+            let mut cc = lock_ok(&ctx.chain);
+            mine_blocks(&mut cc, &mut hashes, &addr, 3);
+        }
+        let second = build_template(&ctx, miner, vec![]);
+        assert_eq!(
+            second["template"]["height"].as_u64(),
+            Some(4),
+            "the tip advance must rebuild, not serve the stale face"
+        );
+        assert_ne!(
+            second["template"]["prev"].as_str().expect("prev"),
+            cached_prev,
+            "the rebuilt face pins the NEW tip hash"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn template_cache_invalidates_when_the_mempool_epoch_moves() {
+        let (_sk, pk, addr) = keypair(0xB3);
+        let (c, _hashes) = chain_at(&pk, &addr, 2);
+        let dir = temp_dir("b1gen");
+        let ctx = ctx_for(c, &dir);
+        let miner = template_placeholder_miner();
+        let first = build_template(&ctx, miner, vec![]);
+        assert!(first.get("template").is_some(), "{first}");
+        let cached_gen = {
+            let cache = lock_ok(&ctx.template_cache);
+            cache.as_ref().expect("cached").key.2
+        };
+        // Any mempool mutation bumps the epoch (push / consume / evict /
+        // requeue / restore all bump it); a pure epoch move here pins the
+        // exact key semantics: the SAME tip with a NEW epoch must rebuild.
+        {
+            let mut cc = lock_ok(&ctx.chain);
+            cc.mempool_gen = cc.mempool_gen.wrapping_add(1);
+        }
+        let second = build_template(&ctx, miner, vec![]);
+        assert!(second.get("template").is_some(), "{second}");
+        let _new_gen = {
+            let cache = lock_ok(&ctx.template_cache);
+            let entry = cache.as_ref().expect("re-cached");
+            assert_ne!(
+                entry.key.2, cached_gen,
+                "the epoch move must invalidate, not re-serve"
+            );
+            entry.key.2
+        };
+        // And the rebuilt entry serves the NEXT identical request (hit).
+        let third = build_template(&ctx, miner, vec![]);
+        assert_eq!(second, third, "the rebuilt entry must hit identically");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------- ② bounded chain-lock wait -------------------
+
+    #[test]
+    fn lock_timeout_refuses_only_after_the_budget() {
+        let (_sk, pk, addr) = keypair(0xB4);
+        let (c, _hashes) = chain_at(&pk, &addr, 1);
+        let dir = temp_dir("b1lock");
+        let ctx = ctx_for(c, &dir);
+        // Contended: the guard held here forces the full budget.
+        let g = lock_ok(&ctx.chain);
+        let t0 = Instant::now();
+        let r = lock_ok_timeout(&ctx.chain, Duration::from_millis(120));
+        let took = t0.elapsed();
+        assert!(r.is_none(), "a contended lock must time out to None");
+        assert!(took >= Duration::from_millis(120), "must wait the budget");
+        assert!(took < Duration::from_millis(2_000), "must never wait unbounded");
+        drop(g);
+        let r2 = lock_ok_timeout(&ctx.chain, Duration::from_millis(120));
+        assert!(r2.is_some(), "a free lock admits immediately");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tip_verb_answers_busy_inside_the_bounded_wait_and_recovers() {
+        // End-to-end through the real RPC face: a held chain lock must
+        // answer the tip poll with the busy receipt inside the bounded
+        // wait (default 1500ms) — no unbounded queueing — and the face
+        // must recover once the lock frees.
+        let (_sk, pk, addr) = keypair(0xB5);
+        let (c, _hashes) = chain_at(&pk, &addr, 1);
+        let dir = temp_dir("b1busy");
+        let ctx = ctx_for(c, &dir);
+        let ctx2 = ctx.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let rpc_addr = listener.local_addr().expect("addr").to_string();
+        std::thread::spawn(move || run_node_rpc(listener, ctx2, Instant::now(), false));
+        std::thread::sleep(Duration::from_millis(150));
+        // Contend the chain lock from the test thread.
+        let g = lock_ok(&ctx.chain);
+        let s = std::net::TcpStream::connect(&rpc_addr).expect("connect");
+        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut w = s;
+        let t0 = Instant::now();
+        writeln!(w, r#"{{"tip":null}}"#).expect("send tip");
+        let mut line = String::new();
+        std::io::BufReader::new(w).read_line(&mut line).expect("busy reply");
+        let took = t0.elapsed();
+        let v: serde_json::Value = serde_json::from_str(line.trim()).expect("json");
+        assert_eq!(v["err"], "busy", "{line}");
+        assert_eq!(v["retry_ms"], 250, "{line}");
+        assert!(
+            took >= Duration::from_millis(1500),
+            "the bounded wait must elapse before the busy answer"
+        );
+        assert!(took < Duration::from_millis(5_000), "no unbounded queueing");
+        drop(g);
+        // Recovery: a fresh poll answers the tip face again.
+        let s2 = std::net::TcpStream::connect(&rpc_addr).expect("reconnect");
+        let _ = s2.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut w2 = s2;
+        writeln!(w2, r#"{{"tip":null}}"#).expect("send tip 2");
+        let mut line2 = String::new();
+        std::io::BufReader::new(w2).read_line(&mut line2).expect("tip reply");
+        let v2: serde_json::Value = serde_json::from_str(line2.trim()).expect("json2");
+        assert!(v2.get("tip").is_some(), "{line2}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------- ③ abandoned writes free the slot -------------------
+
+    #[test]
+    fn dropped_clients_free_their_slots_and_the_face_keeps_serving() {
+        // B1 hotfix ③ outcome face: a client that vanishes mid-protocol
+        // must not leak its slot. The default per-IP cap is 16 — after 20
+        // rapid connect+drop cycles, a healthy poll must STILL answer
+        // (16 leaked slots would refuse it).
+        let (_sk, pk, addr) = keypair(0xB6);
+        let (c, _hashes) = chain_at(&pk, &addr, 1);
+        let dir = temp_dir("b1drop");
+        let ctx = ctx_for(c, &dir);
+        let ctx2 = ctx.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let rpc_addr = listener.local_addr().expect("addr").to_string();
+        std::thread::spawn(move || run_node_rpc(listener, ctx2, Instant::now(), false));
+        std::thread::sleep(Duration::from_millis(150));
+        for _ in 0..20 {
+            let s = std::net::TcpStream::connect(&rpc_addr).expect("connect");
+            let mut w = s;
+            // Bad json -> the server writes one reply line; the client
+            // vanishes WITHOUT reading (the abandoned-write face).
+            let _ = writeln!(w, "{{garbage");
+            drop(w);
+        }
+        // Let the abandoned connection threads wind down.
+        std::thread::sleep(Duration::from_millis(400));
+        let s = std::net::TcpStream::connect(&rpc_addr).expect("healthy connect");
+        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut w = s;
+        writeln!(w, r#"{{"tip":null}}"#).expect("send");
+        let mut line = String::new();
+        std::io::BufReader::new(w).read_line(&mut line).expect("tip reply");
+        let v: serde_json::Value = serde_json::from_str(line.trim()).expect("json");
+        assert!(v.get("tip").is_some(), "the face must keep serving: {line}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------- cached vs uncached latency (deploy-gate bench) -------------------
+
+    #[test]
+    fn bench_template_cache_hit_vs_uncached_build() {
+        // The deploy gate reads the printed ms-level comparison: the
+        // uncached face is the template build's worst-case probe shape
+        // (a 40-tx doomed pool -> binary search + tail scan per call);
+        // the cached face is the storm's exact shape (the same request
+        // repeated). Run with -- --nocapture to read the line.
+        let (_sk, pk, addr) = keypair(0xB7);
+        let (c, _hashes) = chain_at(&pk, &addr, 2);
+        let dir = temp_dir("b1bench");
+        let ctx = ctx_for(c, &dir);
+        let miner = template_placeholder_miner();
+        // One warm build so lazily-built faces are hot.
+        let warm = build_template(&ctx, miner, vec![]);
+        assert!(warm.get("template").is_some(), "{warm}");
+        const MISS_ITERS: usize = 20;
+        const HIT_ITERS: usize = 2000;
+        let mut miss_total = Duration::ZERO;
+        for _ in 0..MISS_ITERS {
+            {
+                let mut cc = lock_ok(&ctx.chain);
+                cc.mempool.clear();
+                for i in 0..40u64 {
+                    cc.mempool.push(doomed_tx(i));
+                }
+                cc.mempool_gen = cc.mempool_gen.wrapping_add(1);
+            }
+            // Force the full build path (the cache must not serve).
+            *lock_ok(&ctx.template_cache) = None;
+            let t = Instant::now();
+            let r = build_template(&ctx, miner, vec![]);
+            miss_total += t.elapsed();
+            assert!(r.get("template").is_some(), "{r}");
+        }
+        let mut hit_total = Duration::ZERO;
+        for _ in 0..HIT_ITERS {
+            let t = Instant::now();
+            let r = build_template(&ctx, miner, vec![]);
+            hit_total += t.elapsed();
+            assert!(r.get("template").is_some(), "{r}");
+        }
+        let miss_ms = miss_total.as_secs_f64() * 1000.0 / MISS_ITERS as f64;
+        let hit_us = hit_total.as_secs_f64() * 1_000_000.0 / HIT_ITERS as f64;
+        println!(
+            "B1 bench: uncached build {miss_ms:.3} ms/call vs cached hit {hit_us:.1} us/call \
+             (doomed-pool 40 tx worst case, {} miss iters / {} hit iters)",
+            MISS_ITERS, HIT_ITERS
+        );
+        assert!(
+            hit_us * 10.0 < miss_ms * 1000.0,
+            "the cached hit must be at least 10x under the build: {miss_ms} ms vs {hit_us} us"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// Fleet seed whitelist + uplink guard tests (B1 follow-up items 5+6,
+// 2026-12-23): the follower's only ordering link is never banned by a
+// vouch burst (the self-lockout anti-pattern), and fleet seed identities
+// (built-in cert pins + the ops env) are never scored — while unknown
+// peers keep scoring exactly as before. The env seams are pinned through
+// PURE functions (no test writes process env except the two identity
+// tests, which use documentation-range IPs no other test touches).
+#[cfg(test)]
+mod fleet_seed_guard_tests {
+    use super::*;
+    use std::path::Path;
+    use tnet_core::v03::addr_bytes_of_pk;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "seedguard_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn ctx_for(chain: Chain, dir: &Path) -> GossipCtx {
+        GossipCtx {
+            chain: Arc::new(Mutex::new(chain)),
+            data: dir.to_path_buf(),
+            mode: Mode::Follower,
+            miner_rpc: "127.0.0.1:1".to_string(),
+            hit_relay_mode: HitRelayMode::Gossip,
+            hitrl: None,
+            verify_pool: vec![],
+            verify_allow_hosts: vec![],
+            verify_map: Default::default(),
+            verify_committee: 2,
+            verify_registry: Arc::new(Mutex::new(verify_registry::VerifyRegistry::load(dir))),
+            wal: Arc::new(MempoolWal::new(dir.join("wal.jsonl"))),
+            uplink: Arc::new(Mutex::new(None)),
+            fans: Arc::new(Mutex::new(Vec::new())),
+            tls_server: None,
+            tls_client: None,
+            gossip_addr: None,
+            scores: Arc::new(Mutex::new(peer_score::PeerScore::new())),
+            metrics: Arc::new(Mutex::new(metrics::NodeMetrics::new())),
+            uplink_peer: Arc::new(Mutex::new(None)),
+            uplink_identity: Arc::new(Mutex::new(Vec::new())),
+            uplink_tip: Arc::new(Mutex::new(None)),
+            gossip_conns: Arc::new(AtomicUsize::new(0)),
+            gossip_conns_per_addr: Arc::new(Mutex::new(HashMap::new())),
+            template_cache: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn chain_one(pk: &[u8], addr: &[u8; 33]) -> Chain {
+        let mut c = fresh_replay_chain();
+        c.state.pubkeys.insert(*addr, pk.to_vec());
+        c
+    }
+
+    // ---------------- pure env seams ----------------
+
+    #[test]
+    fn vouch_rate_cap_env_seam() {
+        // Default relaxed to 1000/min (item 5); garbage and non-positive
+        // fall back fail-safe; the window limiter stays.
+        assert_eq!(gossip_vouch_rate_cap_from_env(None), 1000);
+        assert_eq!(gossip_vouch_rate_cap_from_env(Some("1000")), 1000);
+        assert_eq!(gossip_vouch_rate_cap_from_env(Some("50")), 50);
+        assert_eq!(gossip_vouch_rate_cap_from_env(Some(" 200 ")), 200);
+        assert_eq!(gossip_vouch_rate_cap_from_env(Some("abc")), 1000);
+        assert_eq!(gossip_vouch_rate_cap_from_env(Some("0")), 1000);
+        assert_eq!(gossip_vouch_rate_cap_from_env(Some("-5")), 1000);
+    }
+
+    #[test]
+    fn seed_whitelist_env_seam() {
+        // The three built-in fleet pins are ALWAYS whitelisted.
+        let base = seed_whitelist_from_env_value(None);
+        assert_eq!(base.len(), 3, "{base:?}");
+        for pin in SEED_WHITELIST_PINS {
+            assert!(base.contains(pin), "{base:?}");
+        }
+        // The env appends pins or IPs, verbatim-trimmed; empty entries skip.
+        let ext = seed_whitelist_from_env_value(Some("203.0.113.9, 1e7104982aa9584a ,"));
+        assert!(ext.contains("203.0.113.9"), "{ext:?}");
+        assert!(ext.contains("1e7104982aa9584a"), "{ext:?}");
+        assert_eq!(ext.len(), 4, "{ext:?}");
+        // An empty env value leaves exactly the built-ins.
+        assert_eq!(seed_whitelist_from_env_value(Some("")).len(), 3);
+    }
+
+    // ---------------- item 5: the uplink is never banned by a vouch burst ----------------
+
+    #[test]
+    fn uplink_vouch_burst_is_recorded_never_scored() {
+        // The catch-up-burst drill at the enforcement seam: the rx path on an
+        // over-cap vouch frame is exactly [rate gate fails -> NAK ->
+        // score_uplink_event(VouchRateExcess)]. Drive that sequence at
+        // burst scale (500 excess frames; the old face accumulated
+        // -10/frame and banned at -100 within ten) and assert the
+        // follower's only ordering link is untouched: no score entry, no
+        // ban, no throttle — the connector gate stays open (catch-up
+        // continues).
+        let (_sk, pk, addr) = {
+            let (sk, pk) = tnet_core::keys::keypair_from_seed(&[0x51; 32]);
+            let addr = addr_bytes_of_pk(&pk);
+            (sk, pk, addr)
+        };
+        let c = chain_one(&pk, &addr);
+        let dir = temp_dir("uplinkburst");
+        let ctx = ctx_for(c, &dir);
+        // A non-whitelisted uplink identity: the guard under test is item
+        // 5 itself, not the whitelist.
+        *lock_ok(&ctx.uplink_peer) = Some(peer_score::PeerId(0xA17u64));
+        *lock_ok(&ctx.uplink_identity) = vec!["198.51.100.7".to_string()];
+        for _ in 0..500 {
+            score_uplink_event(&ctx, peer_score::ScoreEvent::VouchRateExcess);
+        }
+        let id = peer_score::PeerId(0xA17u64);
+        let now = unix_now_s();
+        assert_eq!(
+            lock_ok(&ctx.scores).verdict_at(id, now),
+            peer_score::Verdict::Accept,
+            "a vouch burst must never ban the only ordering link"
+        );
+        assert!(
+            lock_ok(&ctx.scores).score_at(id, now).is_none(),
+            "the burst must not score the uplink at all"
+        );
+        assert!(lock_ok(&ctx.scores).ban_until_at(id, now).is_none());
+        assert!(lock_ok(&ctx.scores).recent_events(id).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uplink_other_faults_still_score_unchanged() {
+        // Item 5 is scoped to VouchRateExcess: other fault classes keep
+        // the documented weights and thresholds (boundaries stay pinned).
+        let (_sk, pk, addr) = {
+            let (sk, pk) = tnet_core::keys::keypair_from_seed(&[0x52; 32]);
+            let addr = addr_bytes_of_pk(&pk);
+            (sk, pk, addr)
+        };
+        let c = chain_one(&pk, &addr);
+        let dir = temp_dir("uplinkother");
+        let ctx = ctx_for(c, &dir);
+        *lock_ok(&ctx.uplink_peer) = Some(peer_score::PeerId(0xa11 as u64));
+        *lock_ok(&ctx.uplink_identity) = vec!["198.51.100.8".to_string()];
+        // 6 timeouts x -10 = -60: past throttle (-50), under ban (-100).
+        for _ in 0..6 {
+            score_uplink_event(&ctx, peer_score::ScoreEvent::Timeout);
+        }
+        let id = peer_score::PeerId(0xa11 as u64);
+        let now = unix_now_s();
+        assert_eq!(
+            lock_ok(&ctx.scores).verdict_at(id, now),
+            peer_score::Verdict::Throttle,
+            "other fault classes still throttle the uplink (unchanged)"
+        );
+        // 6 more: -120, clamped at the -200 floor -> Ban verdict stands.
+        for _ in 0..6 {
+            score_uplink_event(&ctx, peer_score::ScoreEvent::Timeout);
+        }
+        assert!(
+            matches!(
+                lock_ok(&ctx.scores).verdict_at(id, now),
+                peer_score::Verdict::Ban { .. }
+            ),
+            "non-vouch-rate faults still reach a ban (unchanged semantics)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------------- item 6: fleet seed identities are never scored ----------------
+
+    #[test]
+    fn uplink_whitelisted_pin_is_never_scored() {
+        // The built-in seed pin identity (the dial-enforced cert pin) —
+        // any event class, however heavy, never scores the uplink.
+        let (_sk, pk, addr) = {
+            let (sk, pk) = tnet_core::keys::keypair_from_seed(&[0x53; 32]);
+            let addr = addr_bytes_of_pk(&pk);
+            (sk, pk, addr)
+        };
+        let c = chain_one(&pk, &addr);
+        let dir = temp_dir("seedpin");
+        let ctx = ctx_for(c, &dir);
+        *lock_ok(&ctx.uplink_peer) = Some(peer_score::PeerId(0xa12 as u64));
+        *lock_ok(&ctx.uplink_identity) = vec![SEED_WHITELIST_PINS[0].to_string()];
+        for _ in 0..30 {
+            score_uplink_event(&ctx, peer_score::ScoreEvent::ContradictedAnnouncements);
+        }
+        let id = peer_score::PeerId(0xa12 as u64);
+        let now = unix_now_s();
+        assert_eq!(lock_ok(&ctx.scores).verdict_at(id, now), peer_score::Verdict::Accept);
+        assert!(lock_ok(&ctx.scores).score_at(id, now).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inbound_whitelisted_ip_is_never_scored_and_unknown_peers_still_score() {
+        // Anti-over-breadth pair: a whitelisted IP is exempt;
+        // the SAME fault from an unknown peer scores and bans exactly as
+        // before. The env value uses a documentation-range IP no other
+        // test touches (set -> assert -> unset inside this test).
+        let (_sk, pk, addr) = {
+            let (sk, pk) = tnet_core::keys::keypair_from_seed(&[0x54; 32]);
+            let addr = addr_bytes_of_pk(&pk);
+            (sk, pk, addr)
+        };
+        let c = chain_one(&pk, &addr);
+        let dir = temp_dir("inboundip");
+        let ctx = ctx_for(c, &dir);
+        std::env::set_var("TN_SEED_WHITELIST", "203.0.113.9");
+        // Whitelisted source: the heaviest fault class, twice past any
+        // threshold — recorded, not scored.
+        let w: std::net::SocketAddr = "203.0.113.9:40000".parse().expect("ip");
+        score_event(&ctx, w, peer_score::ScoreEvent::BadBlock {
+            reason: peer_score::BadBlockReason::LinkageBreak,
+        });
+        score_event(&ctx, w, peer_score::ScoreEvent::BadBlock {
+            reason: peer_score::BadBlockReason::LinkageBreak,
+        });
+        let now = unix_now_s();
+        assert!(
+            lock_ok(&ctx.scores).score_at(peer_id_of(w), now).is_none(),
+            "a whitelisted peer must not score"
+        );
+        // Unknown source: the SAME fault bans (one LinkageBreak is -50 —
+        // throttle; two reach -100 — ban).
+        let u: std::net::SocketAddr = "198.51.100.77:40001".parse().expect("ip2");
+        score_event(&ctx, u, peer_score::ScoreEvent::BadBlock {
+            reason: peer_score::BadBlockReason::LinkageBreak,
+        });
+        score_event(&ctx, u, peer_score::ScoreEvent::BadBlock {
+            reason: peer_score::BadBlockReason::LinkageBreak,
+        });
+        assert!(matches!(
+            lock_ok(&ctx.scores).verdict_at(peer_id_of(u), now),
+            peer_score::Verdict::Ban { .. }
+        ), "unknown peers must keep scoring exactly as before");
+        std::env::remove_var("TN_SEED_WHITELIST");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod dead_conn_reap_tests {
+    use super::*;
+
+    /// Ordering/follower ctx for the reaper tests (same shape as the relay
+    /// worker rig's ctx; the reaper touches no disk beyond the WAL dir).
+    fn reap_rig(mode: Mode) -> (GossipCtx, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "dead_conn_reap_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("rig temp dir");
+        let ctx = GossipCtx {
+            chain: Arc::new(Mutex::new(fresh_replay_chain())),
+            data: dir.clone(),
+            mode,
+            miner_rpc: "127.0.0.1:1".to_string(),
+            hit_relay_mode: HitRelayMode::Gossip,
+            hitrl: None,
+            verify_pool: vec![],
+            verify_allow_hosts: vec![],
+            verify_map: Default::default(),
+            verify_committee: 2,
+            verify_registry: Arc::new(Mutex::new(verify_registry::VerifyRegistry::load(&dir))),
+            wal: Arc::new(MempoolWal::new(dir.join("wal.jsonl"))),
+            uplink: Arc::new(Mutex::new(None)),
+            fans: Arc::new(Mutex::new(Vec::new())),
+            tls_server: None,
+            tls_client: None,
+            gossip_addr: None,
+            scores: Arc::new(Mutex::new(peer_score::PeerScore::new())),
+            metrics: Arc::new(Mutex::new(metrics::NodeMetrics::new())),
+            uplink_peer: Arc::new(Mutex::new(None)),
+            uplink_identity: Arc::new(Mutex::new(Vec::new())),
+            uplink_tip: Arc::new(Mutex::new(None)),
+            gossip_conns: Arc::new(AtomicUsize::new(0)),
+            gossip_conns_per_addr: Arc::new(Mutex::new(HashMap::new())),
+            template_cache: Arc::new(Mutex::new(None)),
+        };
+        (ctx, dir)
+    }
+
+    /// THE CRITERION TEST (dead-connection auto-cleanup): 500 accepted
+    /// gossip connections that stay INBOUND-silent — the half-open shape a
+    /// NAT drop or cable pull leaves behind, no FIN, no RST — must all be
+    /// reaped by the idle reaper: every admitted connection slot returns
+    /// (gossip_conns -> 0), the fan table and the per-addr bookkeeping
+    /// drain, and every per-connection thread (the holder of the socket fd)
+    /// exits. Before the reaper this state was permanent — a fleet of dead
+    /// conns welded the slots shut.
+    #[test]
+    fn five_hundred_idle_dead_conns_are_reaped_and_slots_fall() {
+        let (ctx, dir) = reap_rig(Mode::Ordering);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("loopback addr");
+        const N: usize = 500;
+        let gate = Arc::new(AtomicBool::new(false));
+        let mut handles = Vec::with_capacity(N);
+        let mut clients = Vec::with_capacity(N);
+        for _ in 0..N {
+            let client = std::net::TcpStream::connect(addr).expect("dial loopback");
+            let (server, peer) = listener.accept().expect("accept loopback");
+            let ip = peer.ip();
+            // Admission books the slot exactly as the accept loop does:
+            // both counters bump BEFORE the thread spawns.
+            ctx.gossip_conns.fetch_add(1, Ordering::SeqCst);
+            lock_ok(&ctx.gossip_conns_per_addr)
+                .entry(ip)
+                .and_modify(|c| *c += 1)
+                .or_insert(1);
+            let link = transport_tls::GossipLink::Plain(server);
+            let writer = Arc::new(Mutex::new(
+                link.writer_handle().expect("writer handle"),
+            ));
+            let guard = GossipConnGuard {
+                total: ctx.gossip_conns.clone(),
+                per_addr: ctx.gossip_conns_per_addr.clone(),
+                ip: Some(ip),
+            };
+            let ctx2 = ctx.clone();
+            let gate2 = gate.clone();
+            handles.push(std::thread::spawn(move || {
+                let _conn = guard; // slot returns when this thread ends
+                let _fan = FanGuard::register(&ctx2, peer, writer);
+                // The gate sits AFTER registration: the pre-reap face (all
+                // slots held, all fans registered) must be observable while
+                // every loop is parked, not spinning.
+                while !gate2.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                ordering_conn_loop(
+                    BufReader::new(link),
+                    peer,
+                    ctx2,
+                    Duration::from_millis(400),
+                );
+            }));
+            // The dead peer: connected, never sends, never closes.
+            clients.push(client);
+        }
+        // Pre-reap face: all N slots are HELD (this is the leak the reaper
+        // fixes) and all N fans are registered.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ctx.gossip_conns.load(Ordering::SeqCst) != N {
+            assert!(
+                Instant::now() < deadline,
+                "admission bookkeeping never reached {N}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Fan registration happens INSIDE each spawned thread, so it races
+        // the spawn loop on a loaded scheduler — await the same target
+        // (all N registered) with the same deadline instead of asserting
+        // the count instantaneously.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while lock_ok(&ctx.fans).len() != N {
+            assert!(
+                Instant::now() < deadline,
+                "fan registration never reached {N}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Open the gate: each conn loop now ticks idle past the 400ms cap
+        // and must reap. Every counter must fall back to its empty face.
+        gate.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while ctx.gossip_conns.load(Ordering::SeqCst) != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "dead connections were not all reaped in time"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            lock_ok(&ctx.fans).is_empty(),
+            "the fan table must drain with the reaped conns"
+        );
+        assert!(
+            lock_ok(&ctx.gossip_conns_per_addr).is_empty(),
+            "per-addr bookkeeping returns to empty"
+        );
+        for h in handles {
+            h.join().expect("conn thread joins"); // every fd holder exited
+        }
+        drop(clients);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The reaper must not kill a LIVE peer: inbound frames keep refreshing
+    /// the silence window, so a conn fed inside the cap stays up, and only
+    /// genuine silence past the cap ends it.
+    #[test]
+    fn frames_refresh_the_reap_window_and_silence_still_reaps() {
+        let (ctx, dir) = reap_rig(Mode::Ordering);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("loopback addr");
+        let client = std::net::TcpStream::connect(addr).expect("dial loopback");
+        let (server, peer) = listener.accept().expect("accept loopback");
+        let link = transport_tls::GossipLink::Plain(server);
+        let writer = Arc::new(Mutex::new(link.writer_handle().expect("writer handle")));
+        // The guard MUST stay bound for the whole test: an unnamed
+        // FanGuard::register return value drops at the end of the
+        // statement, un-registering the fan before the loop even starts
+        // (the loop returns on the missing writer and the client reads a
+        // RST mid-send).
+        let _keeper = FanGuard::register(&ctx, peer, writer);
+        let ctx2 = ctx.clone();
+        let handle = std::thread::spawn(move || {
+            ordering_conn_loop(
+                BufReader::new(link),
+                peer,
+                ctx2,
+                Duration::from_millis(500),
+            )
+        });
+        // The live peer: one inbound TIP request every 150ms, well inside
+        // the 500ms cap — 10 sends span ~1.5s without a reap.
+        let mut sender = transport_tls::GossipWriter::Plain(client.try_clone().expect("clone"));
+        for _ in 0..10 {
+            send_frame(&mut sender, MSG_TIP, &[0u8; 33]).expect("send tip frame");
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        assert!(
+            !handle.is_finished(),
+            "a peer fed inside the cap must NOT be reaped"
+        );
+        // Genuine silence: no more frames — the loop must reap within a few
+        // cap windows.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !handle.is_finished() {
+            assert!(Instant::now() < deadline, "silent conn was not reaped");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        handle.join().expect("conn thread joins");
+        drop(client);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The follower face reaps too: an uplink INBOUND-silent past the cap
+    /// returns the typed reap error, so the connector clears the uplink
+    /// slot and dials afresh instead of ticking on a half-open corpse.
+    #[test]
+    fn follower_loop_reaps_a_silent_uplink() {
+        let (ctx, dir) = reap_rig(Mode::Follower);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("loopback addr");
+        let client = std::net::TcpStream::connect(addr).expect("dial loopback");
+        let (server, _peer) = listener.accept().expect("accept loopback");
+        // The uplink writer: the follower's cadence TIP writes through it
+        // (the frames park in the kernel buffer; the silent peer never
+        // reads) — exactly the connector's wiring.
+        let writer = Arc::new(Mutex::new(
+            transport_tls::GossipLink::Plain(client.try_clone().expect("clone"))
+                .writer_handle()
+                .expect("writer handle"),
+        ));
+        *lock_ok(&ctx.uplink) = Some(writer);
+        let ctx2 = ctx.clone();
+        let handle = std::thread::spawn(move || {
+            follower_conn_loop(
+                BufReader::new(transport_tls::GossipLink::Plain(server)),
+                ctx2,
+                Duration::from_millis(300),
+            )
+        });
+        let err = handle.join().expect("follower loop joins");
+        assert!(
+            err.contains("reaped"),
+            "the reap must surface as the typed error, got: {err}"
+        );
+        drop(client);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The env parse fails closed to the shipped default: unset, junk,
+    /// zero and negative all keep the default; only a positive integer
+    /// overrides.
+    #[test]
+    fn reap_cap_parse_fails_closed_to_the_default() {
+        assert_eq!(parse_conn_idle_reap_secs(None), GOSSIP_CONN_IDLE_REAP);
+        assert_eq!(
+            parse_conn_idle_reap_secs(Some("junk".to_string())),
+            GOSSIP_CONN_IDLE_REAP
+        );
+        assert_eq!(
+            parse_conn_idle_reap_secs(Some("0".to_string())),
+            GOSSIP_CONN_IDLE_REAP
+        );
+        assert_eq!(
+            parse_conn_idle_reap_secs(Some("-5".to_string())),
+            GOSSIP_CONN_IDLE_REAP
+        );
+        assert_eq!(
+            parse_conn_idle_reap_secs(Some("45".to_string())),
+            Duration::from_secs(45)
+        );
+        assert_eq!(GOSSIP_CONN_IDLE_REAP, Duration::from_secs(120));
     }
 }

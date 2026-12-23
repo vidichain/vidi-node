@@ -4,6 +4,30 @@ Notable milestones of the vidi node lineage. Releases carry full
 notes on the releases page; this file records the line's activation
 history and durable behavior changes in one place.
 
+## 2026-12-23 — v0.4.6: slow-peer stall fixes, rate gates and the verifier alive window
+
+- Relayed-hit acceptance moves off the ordering read loop onto a bounded
+  per-connection worker; follower forwarding decouples from the tip
+  cadence and stays bounded in depth.
+- Follower templates are gated on the ordering view: a lagging, static or
+  hash-conflicting uplink tip refuses the draft fail-closed.
+- RPC verbs bound chain-lock waits with a typed busy answer and retry
+  hint, cache built templates keyed by tip, mempool epoch, miner and seal
+  ids, and bound reply writes.
+- Hit and verify rate gates key on miner identity with per-IP backstops;
+  silent gossip connections are reaped and fleet seed pins are never
+  peer-scored.
+- Gossip frames fan out per peer outside the peer-table lock and skip
+  wedged writers; chain-lock waits are bounded with a typed busy
+  rejection and a request deadline for hit commit and template reads.
+- Verifier seats are leased by generation with a watchdog force-release;
+  a leg that stays unreachable across draws stops being drawn.
+- The gate-1 pool draws only legs with an ok seal vote in the last 128
+  blocks (floor of two); the auditor mirrors the same window with a
+  duty-table dump, and the indexer and scanner replay the same alive
+  window so their duty state matches the node past the draw pin.
+- Crate manifests move to 0.4.6.
+
 ## 2026-12-22 — v0.4.5.1: gossip accept loop and verify walk hardening
 
 - Gossip TLS handshakes move off the accept thread to per-connection

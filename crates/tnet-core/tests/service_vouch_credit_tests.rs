@@ -566,7 +566,7 @@ fn run_duty_replay() -> ReplayRun {
             served: &step.served,
             seal_votes: &[],
         };
-        st.advance_block_v03_duty(step.height, miner, &step.txs, 0, &[], &duty)
+        st.advance_block_v03_duty(step.height, miner, &step.txs, 0, &[], &duty, None)
             .unwrap_or_else(|e| panic!("h={} duty advance: {e}", step.height));
         if step.height >= 300 {
             // in-block balance moves (the send) net to zero; fees are 0.
@@ -625,7 +625,7 @@ fn run_empty_duty_replay() -> ReplayRun {
             served: &[],
             seal_votes: &[],
         };
-        st.advance_block_v03_duty(step.height, miner, &step.txs, 0, &[], &duty)
+        st.advance_block_v03_duty(step.height, miner, &step.txs, 0, &[], &duty, None)
             .unwrap_or_else(|e| panic!("h={} empty-duty advance: {e}", step.height));
         roots.push(state_root_v03(&st));
         snaps.push(st.clone());
