@@ -56,9 +56,7 @@ fn now_unix() -> u64 {
         .as_secs()
 }
 
-fn to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{:02x}", b)).collect()
-}
+use tnet_core::hex_encode as to_hex;
 
 static DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
 

@@ -536,6 +536,13 @@ fn mixed_sequence_ends_at_exact_numbers() {
             "received_total": 0,
             "missing_total": 0,
             "last_digest": null
+        },
+        // I-38 chain-actor face: additive segment, always present (zero is
+        // the healthy baseline — no refusals, no drops, the writer idle).
+        "actor": {
+            "queue_full_total": 0,
+            "deadline_dropped_total": 0,
+            "busy_ratio_pct": 0
         }
     });
     assert_eq!(m.snapshot(), expected, "report must match exactly");

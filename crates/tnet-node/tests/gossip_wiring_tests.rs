@@ -242,9 +242,7 @@ fn rpc_raw(addr: &str, request: &str) -> Value {
 
 // ---------------- small utilities ----------------
 
-fn to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
+use tnet_core::hex_encode as to_hex;
 
 fn now_unix() -> u64 {
     SystemTime::now()

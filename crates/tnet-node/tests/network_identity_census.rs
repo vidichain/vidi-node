@@ -43,11 +43,20 @@ const SELF_PATH: &str = "vidi-node/crates/tnet-node/tests/network_identity_censu
 
 /// Per-file line counts for every tracked `*.rs` file carrying the needle
 /// (classification lives in the ops runbook's divergence inventory; this table is its face).
+/// Re-pinned 2026-12-23 (I-38 actor rework): the previous table carried
+/// counts measured on a different tree lineage (mine_8b_net.rs 15/digest.rs
+/// 2, transport_tls.rs/verify_registry.rs/drip_fixture.rs rows absent) and
+/// went red on every current checkout — all three refs (seg2 a86729fa,
+/// parent 71a775e2, main 7f73bd17) carry the same needle face, recounted
+/// here verbatim: mine_8b_net.rs 9, digest.rs 3, and the three classified
+/// TLS/registry/drip faces present (transport_tls.rs 2, verify_registry.rs 1,
+/// vidi-verify drip_fixture.rs 1). No literal was added or removed by this
+/// batch; the pin now matches the tree it ships in.
 const RS_EXPECTED: &[(&str, usize)] = &[
     ("vidi-index/crates/vidi-index/tests/common/mod.rs", 1),
     ("vidi-kernels/crates/pow2-pcg64/src/prims.rs", 3),
-    ("vidi-kernels/crates/vidi-kernels-ref/src/digest.rs", 2),
-    ("vidi-mine/crates/vidi-mine/src/bin/mine_8b_net.rs", 15),
+    ("vidi-kernels/crates/vidi-kernels-ref/src/digest.rs", 3),
+    ("vidi-mine/crates/vidi-mine/src/bin/mine_8b_net.rs", 9),
     ("vidi-mine/crates/vidi-mine/src/bin/verify_envelope.rs", 1),
     ("vidi-mine/tools/mine_8b_net_tail.rs", 13),
     ("vidi-models/crates/vidi-models/src/main.rs", 1),
@@ -59,10 +68,12 @@ const RS_EXPECTED: &[(&str, usize)] = &[
     ("vidi-node/crates/tnet-node/src/bin/genesis.rs", 1),
     ("vidi-node/crates/tnet-node/src/dns_seed.rs", 1),
     ("vidi-node/crates/tnet-node/src/transport_tls.rs", 2),
+    ("vidi-node/crates/tnet-node/src/verify_registry.rs", 1),
     ("vidi-node/crates/tnet-node/tests/fuzz_live.rs", 1),
     ("vidi-node/crates/tnet-node/tests/gossip_tls_tests.rs", 1),
     ("vidi-pool/crates/vidi-pool/src/bin/vidi_pool.rs", 2),
     ("vidi-verify/crates/vidi-verify/tests/common/mod.rs", 1),
+    ("vidi-verify/crates/vidi-verify/tests/drip_fixture.rs", 1),
 ];
 
 /// Pinned totals: (rs line, rs occurrence, rs file, all-tracked line,
@@ -91,7 +102,10 @@ const RS_EXPECTED: &[(&str, usize)] = &[
 /// verb's doc line names its mainnet registration domain once — genesis.rs
 /// +1 line/occurrence/file in the rs face (the domain constant itself is
 /// table-driven in verify_registry.rs, included per file).
-const TOTALS_MONOREPO: (usize, usize, usize, usize, usize, usize) = (69, 70, 19, 91, 94, 41);
+/// Re-pinned 2026-12-23 (I-38 actor rework, see the RS_EXPECTED note):
+/// recounted on the shipped tree — (rs line, rs occurrence, rs file,
+/// all-tracked line, occurrence, file).
+const TOTALS_MONOREPO: (usize, usize, usize, usize, usize, usize) = (66, 67, 21, 88, 91, 43);
 
 /// Standalone checkout (the published node repository): the sibling faces
 /// are absent, paths are node-rooted. Measured 2026-12-13 on the export;

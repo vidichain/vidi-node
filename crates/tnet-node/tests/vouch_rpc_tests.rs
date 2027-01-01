@@ -46,9 +46,7 @@ fn unique_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{:02x}", b)).collect()
-}
+use tnet_core::hex_encode as to_hex;
 
 struct NodeProc {
     child: Child,

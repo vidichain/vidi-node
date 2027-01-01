@@ -1,38 +1,13 @@
-// Copyright 2026 The VIDI Project Authors
-// SPDX-License-Identifier: Apache-2.0
-// Licensed under the Apache License, Version 2.0 — see the LICENSE file
-// shipped alongside this crate. You may not use this file except in
-// compliance with the License.
-
-//! Gate-1 duty-arm ARMED-FACE pins (DEAD-LEG-DESIGN §9 tests 7/3/1/2/4/5/6,
-//! TDD order 7 → 3 → 1/2/4/5 → 6).
-//!
-//! compile-pending: lands with the gate-1 duty arm. This file pins the
-//! PLANNED post-arm API, so it CANNOT compile on the pre-arm tree — that
-//! is the accepted TDD-inversion state, same convention as
-//! `tests/p1c_ladder_pins.rs`. It runs the moment the duty arm fuses,
-//! against the public API only.
-//!
-//! # Planned seams this file pins (design v3 `577c290e` §5, base
-//! wf-draw-plan1@8d75868; line numbers per doc 137 — symbols are
-//! authoritative, numbers drift)
-//!
-//! | # | seam | 8d75868 location | planned change |
-//! |---|---|---|---|
-//! | 0 | R1: duty sampling = THREE-arm | v03.rs:599-632 (`stake_gate_roster_eligible_at_floor`, armed call :630), v03.rs:697-741 (`stake_gate_roster_pool_at_floor`, maps call :732-740), state_v03.rs:2794-2798 | the two roster faces pass `duty_face = None` ALWAYS (before and after the arm) — the attendance-roster pool never runs the fourth arm |
-//! | 1 | `eligible_pred_at_lock` | state_v03.rs:852-866 (three-arm closure, body 861-865) | trailing `duty_face: Option<&DutyFace>` after `locked_since`; body gains the fourth arm; `None` = byte-equivalent legacy closure |
-//! | 2 | `eligible_count_at_lock_maps` / `eligible_table_at_lock_maps` | state_v03.rs:874 / :901 | thread `duty_face` into the one closure |
-//! | 3 | `eligible_count_at_lock_from` / `eligible_table_at_lock_from` | v03.rs:1213 / state_v03.rs:936 | duty arm armed iff `verify_draw_active_from(VERIFY_DRAW_HEIGHT, h)` (v03.rs:723/:800); pre-arm passes `None` |
-//! | 4 | verifier draw surfaces = FOUR-arm | state_v03.rs:1409 (`parent_min_lock_and_eligible`, parent read h-1), :1590 (`verifier_draw_plan_from`), :1013 (`draw_adjudicators_from`, ride h+1), v03.rs:1385/:1434/:1464 (fallback verdicts), :1320 (`MinLockCarry::step_from`), :1496 (alert family) | same duty face + anti-collapse valve (§5#8) |
-//! | 5 | vidi-verify replay sync | vidi-verify/crates/vidi-verify/src/main.rs:1167/:1204/:1241 | closure call sites thread `duty_face` |
-//!
 //! Semantics under test (design §2.1, amended by G5-B 2026-12-23, branch
-//! order written into the predicate): `d == 0` keeps (never sampled is no
-//! evidence), `w >= 1` keeps (any one vouch/served/relief self-heals), and
+//! order written into the predicate; basis switched to the v3.1 verify
+//! committee): `d == 0` keeps (never sampled is no evidence), `w >= 1`
+//! keeps (any one vote/vouch/served/relief self-heals), and
 //! `d >= 1 && w == 0` culls — a single sampled absence is a death verdict
-//! (the sole removal branch). `d`/`w` are the trailing
-//! `STAKE_GATE_WINDOW_W` (= 20, v03.rs:467) counts over
-//! `st.duty_log`'s drawn/vouched∪served∪relief sets.
+//! (the sole removal branch). `d` = the trailing `STAKE_GATE_WINDOW_W`
+//! (= 20, v03.rs:467) count of settled `verify.called` rows; `w` = the
+//! trailing count of `verify.voted` ∪ vouched ∪ served ∪ relief on those
+//! same settled rows (rows without a settled verify face contribute
+//! zero — the None-height fallback).
 //!
 //! The two adapter fns below are the ONLY call sites the implementation
 //! batch should need to touch if the final signature or the `DutyFace`
@@ -40,7 +15,9 @@
 
 use std::collections::BTreeMap;
 
-use tnet_core::state_v03::{eligible_table_at_lock_from, DutyBlock, DutyFace, StateV03};
+use tnet_core::state_v03::{
+    eligible_table_at_lock_from, DutyBlock, DutyFace, StateV03, VerifyAttendance,
+};
 use tnet_core::v03::{
     eligible_count_at_lock_from, gate1_duty_face_at, stake_gate_roster_eligible_at_floor,
     stake_gate_roster_pool_at_floor, STAKE_GATE_WINDOW_W, VERIFIER_MIN_LOCK, VERIFY_DRAW_HEIGHT,
@@ -97,6 +74,24 @@ fn mark_duty(st: &mut StateV03, addr: [u8; 33], h: u64, draws: u32, vouches: u32
         if i < vouches {
             blk.vouched.insert(addr);
         }
+        // v3.1 committee basis (merged): the (d, w) faces read the
+        // settled verify attendance rows — `draws` arms the called face,
+        // `vouches` arms the voted face (the drawn/vouched marks ride the
+        // duty-roster and claim faces only).
+        blk.verify = Some(VerifyAttendance {
+            called: {
+                let mut s = std::collections::BTreeSet::new();
+                s.insert(addr);
+                s
+            },
+            voted: {
+                let mut s = std::collections::BTreeSet::new();
+                if i < vouches {
+                    s.insert(addr);
+                }
+                s
+            },
+        });
         st.duty_log.insert(hh, blk);
     }
 }
@@ -251,9 +246,10 @@ fn culled_leg_stays_in_the_duty_roster_faces_and_d_does_not_reset() {
 /// §9 9c (served stays empty in production — doc 137 §4-①): production
 /// never writes `served` (genesis.rs:3385 boot replay and :4515 live
 /// transition both pass `served: &[]` on this line), so the production
-/// `w` face is `vouched` alone. The predicate still reads the
-/// vouched∪served union (design §2.1); this test pins that a vouch
-/// alone self-heals with every served set empty, and documents the
+/// `w` face rides the voted/vouched/relief arms of the settled verify
+/// rows. The predicate still reads the voted∪vouched∪served union
+/// (design §2.1, v3.1 basis); this test pins that a vouch alone
+/// self-heals with every served set empty, and documents the
 /// union read with a served-only contrast production never writes
 /// (enabling verify duty in `served` is a separate reviewed work item).
 #[test]
@@ -263,12 +259,22 @@ fn production_served_stays_empty_and_vouch_alone_self_heals() {
     let mut st = locked_state(4);
     mark_duty(&mut st, fx_addr(0), H_ARMED, 3, 1);
     assert_eq!(armed_count(&st, H_ARMED, true, Some(&face_of(&st, H_ARMED))), 4);
-    // Union read (design §2.1): a served-only block would count as
-    // attendance too — production never writes it; documents semantics.
+    // Union read (design §2.1, v3.1 basis): the served arm counts on a
+    // settled verify row — a called row carrying `served` (never voted,
+    // never vouched) still self-heals. Production never writes it;
+    // documents semantics.
     let mut served_only = locked_state(4);
     for i in 0..3u64 {
         let mut blk = DutyBlock::default();
         blk.drawn.insert(fx_addr(0));
+        blk.verify = Some(VerifyAttendance {
+            called: {
+                let mut s = std::collections::BTreeSet::new();
+                s.insert(fx_addr(0));
+                s
+            },
+            voted: std::collections::BTreeSet::new(),
+        });
         if i == 2 {
             blk.served.insert(fx_addr(0)); // served once, never vouched
         }
@@ -378,4 +384,122 @@ fn pool_below_the_amended_floor_stands_the_duty_arm_down() {
     assert!(face.is_none());
     assert_eq!(armed_count(&st, H_ARMED, true, None), 2);
     assert_eq!(armed_table(&st, H_ARMED, true, None).len(), 2);
+}
+/// the discrimination pin under the FLEET-CERTIFIED basis
+/// (the wire-sync unification): an account drawn by the DUTY roster with NO settled
+/// verify face is a SAMPLED ABSENCE — trailing_duty_stats counts drawn
+/// marks into d even when the verify face never landed, so the
+/// duty-roster drawn marks alone DO cull (the cull predicate d >= 1 &&
+/// w == 0). The replay-parity evidence: the mainnet boot recomputes the
+/// era pools only under this basis (the h10005 roster-mismatch class).
+#[test]
+fn roster_drawn_but_never_called_is_a_sampled_absence_under_the_certified_basis() {
+    let mut st = locked_state(4);
+    let leg = fx_addr(0);
+    // duty-roster drawn marks only (no verify face ever settles)
+    for i in 0..5u64 {
+        let mut blk = DutyBlock::default();
+        blk.drawn.insert(leg);
+        st.duty_log.insert(H_ARMED - 1 - i, blk);
+    }
+    assert_eq!(
+        armed_count(&st, H_ARMED, true, Some(&face_of(&st, H_ARMED))),
+        3,
+        "the drawn-but-never-called leg is a sampled absence and culls"
+    );
+}
+
+/// S13 (discrimination): the w=d property for an honest voter (every
+/// called height carries a valid vote) vs the suppression shape
+/// (called without votes) — the two fixtures MUST answer differently,
+/// giving the (d,w) faces discriminating power.
+#[test]
+fn honest_voter_and_suppressed_voter_discriminate() {
+    // honest: called twice, voted twice -> w=d -> kept
+    let mut honest = locked_state(4);
+    mark_duty(&mut honest, fx_addr(0), H_ARMED, 2, 2);
+    assert_eq!(
+        armed_count(&honest, H_ARMED, true, Some(&face_of(&honest, H_ARMED))),
+        4
+    );
+    // suppressed: called twice, both votes withheld -> d=2, w=0 -> culled
+    let mut suppressed = locked_state(4);
+    mark_duty(&mut suppressed, fx_addr(0), H_ARMED, 2, 0);
+    assert_eq!(
+        armed_count(&suppressed, H_ARMED, true, Some(&face_of(&suppressed, H_ARMED))),
+        3,
+        "the suppression shape culls the called-but-unvoted leg"
+    );
+    // the union single-count ruling (doc 145 §4 P1): a row carrying BOTH
+    // voted and vouched marks counts ONE earn hit, not two — the w face
+    // counts HEIGHTS with attendance, not events
+    let mut double_hit = locked_state(4);
+    {
+        let vf = VerifyAttendance {
+            called: {
+                let mut s = std::collections::BTreeSet::new();
+                s.insert(fx_addr(0));
+                s
+            },
+            voted: {
+                let mut s = std::collections::BTreeSet::new();
+                s.insert(fx_addr(0));
+                s
+            },
+        };
+        let mut blk = DutyBlock::default();
+        blk.vouched.insert(fx_addr(0));
+        blk.verify = Some(vf);
+        double_hit.duty_log.insert(H_ARMED - 1, blk);
+    }
+    let face_dh = face_of(&double_hit, H_ARMED);
+    let (d_dh, w_dh) = face_dh.trailing_duty_stats(&fx_addr(0));
+    assert_eq!(
+        (d_dh, w_dh),
+        (1, 1),
+        "the same-row voted+vouched double hit still counts w=1"
+    );
+    assert_eq!(
+        armed_count(&double_hit, H_ARMED, true, Some(&face_dh)),
+        4,
+        "the double-hit row keeps the leg (w=1 suffices)"
+    );
+}
+
+/// S10 (vote suppression, v3.1 MINOR⑤): the censored-voter shape — called
+/// at every height of the window, valid votes signed but omitted from the
+/// carry (the proposer's quorum headroom makes omission structurally
+/// free, quorum_for(9)=6) — the gate culls the honest voter; the
+/// registered mitigations are the claim redundancy (a roster-gated claim
+/// on a post-pin row re-admits — the contrast arm) and the ~20-height
+/// window decay re-entry. The suppression PREMISE is registered in
+/// §8.1; this test pins the behavior the premise describes.
+#[test]
+fn vote_suppression_culls_and_the_claim_contrast_re_admits() {
+    // suppression: called 5x, all votes omitted -> culled
+    let mut st = locked_state(4);
+    mark_duty(&mut st, fx_addr(0), H_ARMED, 5, 0);
+    assert_eq!(armed_count(&st, H_ARMED, true, Some(&face_of(&st, H_ARMED))), 3);
+    // contrast arm: one roster-gated claim lands on a post-pin row -> w>=1
+    // -> re-admitted (the claim fixture forces the roster coupling by
+    // writing the vouched mark on the same height, mirroring
+    // duty_vouched_set's drawn.contains gate)
+    let mut rescued = locked_state(4);
+    mark_duty(&mut rescued, fx_addr(0), H_ARMED, 5, 0);
+    // the claim contrast fixture precondition (doc 145 §4 P1): the claim
+    // credit is roster-gated (duty_vouched_set counts a carried claim only
+    // when drawn.contains(signer), state_v03.rs:464) — the claim row MUST
+    // also carry the drawn mark, or the face is an unreachable production
+    // state
+    let mut blk = rescued
+        .duty_log
+        .get_mut(&(H_ARMED - 1))
+        .expect("the marked height exists");
+    blk.drawn.insert(fx_addr(0));
+    blk.vouched.insert(fx_addr(0));
+    assert_eq!(
+        armed_count(&rescued, H_ARMED, true, Some(&face_of(&rescued, H_ARMED))),
+        4,
+        "one roster-gated claim re-admits the suppressed leg"
+    );
 }

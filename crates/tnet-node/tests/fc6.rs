@@ -63,13 +63,7 @@ fn now_unix() -> u64 {
 }
 
 /// Lowercase hex encoding of a byte slice.
-fn to_hex(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        s.push_str(&format!("{:02x}", b));
-    }
-    s
-}
+use tnet_core::hex_encode as to_hex;
 
 /// First 8 hex chars of a hash string, for compact progress output only.
 fn short_hash(h: &str) -> String {

@@ -141,9 +141,7 @@ fn pool_size(addr: &str) -> u64 {
 
 // ---------------- hex / template helpers ----------------
 
-fn to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
+use tnet_core::hex_encode as to_hex;
 
 fn hex32(s: &str) -> [u8; 32] {
     let b = tx::hex_to_bytes(s).unwrap_or_else(|e| panic!("bad hex32 {s}: {e}"));

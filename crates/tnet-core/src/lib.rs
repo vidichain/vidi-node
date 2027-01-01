@@ -22,6 +22,11 @@ pub mod committee;
 /// activation-gated dead code until a height is set; see the module docs for
 /// the red-line-1 governable-set statement.
 pub mod gov;
+/// Ordering-seat rotation: the equal-weight designation draw, the typed
+/// producer-rule door, the static eligibility gate, the penalty ladder, the
+/// mempool-dump merge, and the dial-orientation validation — pure
+/// consensus faces, no node types; see the module docs.
+pub mod rotation;
 /// v0.3 native consensus state: bytes-native state machine + native state root.
 pub mod state_v03;
 pub mod tx;
@@ -81,28 +86,45 @@ pub struct Block {
     pub sig: String, // internal hex, 4627B miner signature (base64 on the wire, see wire)
 }
 
+/// The single hex decoder for the whole fleet (unified 2026-12-24: the
+/// former lib.rs/stake.rs/tx.rs triplet now delegates here; tx::hex_to_bytes
+/// and stake::hex_to_bytes are pub-use aliases of this function).
+///
 /// Result-based hex decoding (hardened 2026-11-16: invalid hex on peer input is
 /// always fail-closed, never a panic — in-block prev/miner/seed/pk/sig all go through
-/// this path).
-fn hex_to_bytes(s: &str) -> Result<Vec<u8>, String> {
-    // Same hardening as tx::hex_to_bytes: even-BYTE multibyte input
-    // panicked at the byte slice below ("byte index 2 is not a char
-    // boundary") — and every in-block prev/miner/seed/pk/sig goes through
-    // this path. ASCII precheck first, then per-digit validation over raw
-    // bytes (no str slicing at all). Odd length and invalid digits keep
-    // their existing typed Err wording.
+/// this path). Even-BYTE multibyte input once panicked at the byte slice
+/// ("byte index 2 is not a char boundary"); the ASCII precheck and per-digit
+/// validation over raw bytes (no str slicing at all) keep every invalid
+/// shape a typed Err. Acceptance of valid hex — uppercase or lowercase,
+/// exactly as `from_str_radix(_, 16)` behaved — is unchanged; "" still maps
+/// to an empty vec.
+///
+/// Input ceiling: 1 MiB, matched to the node's RPC line cap — far above
+/// every legitimate face (the largest known is an ML-DSA-87 signature at
+/// ~9.3 KiB of hex), and it bounds the output allocation of a pathological
+/// input instead of echoing the caller's carelessness. A caller needing
+/// more must justify it against this bound.
+pub const HEX_MAX_INPUT: usize = 1_048_576;
+
+pub fn hex_to_bytes(s: &str) -> Result<Vec<u8>, String> {
     if !s.is_ascii() {
         return Err("hex must be ASCII".into());
     }
+    if s.len() > HEX_MAX_INPUT {
+        return Err(format!(
+            "hex input {}B exceeds the {HEX_MAX_INPUT}B cap",
+            s.len()
+        ));
+    }
     if !s.len().is_multiple_of(2) {
-        return Err(format!("odd hex length: len={}", s.len()));
+        return Err("odd hex length".into());
     }
     fn half(b: u8) -> Result<u8, String> {
         match b {
             b'0'..=b'9' => Ok(b - b'0'),
             b'a'..=b'f' => Ok(b - b'a' + 10),
             b'A'..=b'F' => Ok(b - b'A' + 10),
-            _ => Err(format!("invalid hex char {:?}", b as char)),
+            _ => Err(format!("invalid hex digit {:?}", b as char)),
         }
     }
     let mut out = Vec::with_capacity(s.len() / 2);
@@ -112,7 +134,12 @@ fn hex_to_bytes(s: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn bytes_hex(b: &[u8]) -> String {
+/// The single hex encoder for the whole fleet (unified 2026-12-24: the
+/// former tx::hex / stake::hex / bytes_hex / tnet-node snapshot.rs and
+/// verify_registry.rs hex_encode / bench-cpu hex_encode copies now all
+/// delegate here). Lowercase hex, byte-for-byte identical output across
+/// every former copy.
+pub fn hex_encode(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
@@ -192,7 +219,7 @@ pub fn block_hash(b: &Block) -> [u8; 32] {
 }
 
 pub fn block_hash_hex(b: &Block) -> String {
-    bytes_hex(&block_hash(b))
+    hex_encode(&block_hash(b))
 }
 
 /// coinbase 70/30 (never to developers — protocol invariant; integer atoms). D3 remainder clause: if the 7/10 split
@@ -306,7 +333,7 @@ pub mod validate {
         for t in &toks {
             h.update(t.to_le_bytes());
         }
-        Ok(bytes_hex(&h.finalize()))
+        Ok(hex_encode(&h.finalize()))
     }
 
     /// pow_digest formula consistency: fx.digest(toks, tag="vidi/mainnet/v0/pow/v1|"+logits_digest)
@@ -368,7 +395,7 @@ pub mod validate {
             return Err("prev/miner length is not 32B".into());
         }
         let seed = pow_seed_with_domain(DOM_SEED_TEST, &pb, &mb, nonce, height, &[0u8; 32]);
-        Ok(bytes_hex(&seed))
+        Ok(hex_encode(&seed))
     }
 
     /// Full cheap-layer check. `tip_prev`/`tip_height`/`tip_ts` = the current chain tip
@@ -389,7 +416,7 @@ pub mod validate {
             ));
         }
         if b.height == 1 {
-            if b.prev != bytes_hex(&GENESIS_PREV) {
+            if b.prev != hex_encode(&GENESIS_PREV) {
                 return Err("block1 prev != genesis".into());
             }
         } else if b.prev != tip_prev_hex {

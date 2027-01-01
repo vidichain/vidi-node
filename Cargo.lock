@@ -1145,7 +1145,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tnet-core"
-version = "0.4.7"
+version = "0.5.0"
 dependencies = [
  "fips204",
  "pow2-pcg64",
@@ -1158,8 +1158,9 @@ dependencies = [
 
 [[package]]
 name = "tnet-node"
-version = "0.4.7"
+version = "0.5.0"
 dependencies = [
+ "getrandom 0.4.3",
  "hickory-resolver",
  "rcgen",
  "rustls",
@@ -1167,6 +1168,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tnet-core",
+ "zeroize",
 ]
 
 [[package]]
@@ -1300,6 +1302,16 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vidi-verify"
+version = "0.1.0"
+dependencies = [
+ "rustls",
+ "serde_json",
+ "sha2",
+ "tnet-core",
+]
 
 [[package]]
 name = "wait-timeout"

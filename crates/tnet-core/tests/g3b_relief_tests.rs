@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use tnet_core::committee::select_committee;
 use tnet_core::state_v03::{
     duty_relief_set, eligible_table_at_lock_from, BlockDuty, DutyBlock, DutyFace, SealGateMode,
-    StateV03,
+    StateV03, VerifyAttendance,
 };
 use tnet_core::v03::{
     eligible_count_at_lock_from, lock_age_ok_at, stake_gate_roster_eligible_at, stake_gate_roster_floor_at,
@@ -113,7 +113,21 @@ fn run_block(
         VERIFY_DISPUTE_HEIGHT,
         SealGateMode::DEFERRED,
         None,
+        None,
     )
+}
+
+/// v3.1 settle-at-h+1: production writes the settled verify face one block
+/// later (called = the block's drawn roster, voted = the carried ok voters
+/// — none here, the fixture carries no seal votes). The fixture arms that
+/// face directly so the read points see settled rows (a None row
+/// contributes zero on BOTH faces under the merged gate).
+fn arm_settled_verify(st: &mut StateV03, h: u64) {
+    let called = st.duty_log[&h].drawn.clone();
+    st.duty_log.get_mut(&h).unwrap().verify = Some(VerifyAttendance {
+        called,
+        voted: Default::default(),
+    });
 }
 
 /// Pure rule table for [`duty_relief_set`]: window arithmetic, base_ok,
@@ -166,6 +180,13 @@ fn g3_1_culled_roster_miss_self_claim_relieves_next_read() {
     let target = actor(0);
     let mut seed = DutyBlock::default();
     seed.drawn.insert(target);
+    // v3.1 committee basis (merged): "sampled and absent" is the settled
+    // verify row — called arms the owe face, the empty voted set leaves w
+    // at zero (G5-B reads these rows, None rows contribute zero).
+    seed.verify = Some(VerifyAttendance {
+        called: std::iter::once(target).collect(),
+        voted: Default::default(),
+    });
     st.duty_log.insert(H - 1, seed);
 
     let (pool, size, floor) = settle_roster(&st, H);
@@ -175,6 +196,7 @@ fn g3_1_culled_roster_miss_self_claim_relieves_next_read() {
     // Baseline: same block, no carried claim.
     let mut without = st.clone();
     run_block(&mut without, H, prev, &[]).expect("baseline transition");
+    arm_settled_verify(&mut without, H);
     let without_entry = &without.duty_log[&H];
     assert!(without_entry.relief.is_empty(), "no claim -> no relief");
     assert!(without_entry.drawn.contains(&target) == false, "roster miss");
@@ -186,6 +208,7 @@ fn g3_1_culled_roster_miss_self_claim_relieves_next_read() {
     let mut with = st.clone();
     let pairs = [(target, H - 1)];
     run_block(&mut with, H, prev, &pairs).expect("relief transition");
+    arm_settled_verify(&mut with, H);
     let entry = &with.duty_log[&H];
     assert_eq!(entry.relief, exclude, "relief carries the culled signer");
     assert!(!entry.drawn.contains(&target), "roster miss preserved");
@@ -290,6 +313,12 @@ fn g3_3_base_admission_failures_refuse_relief() {
     for a in [suspended, banned, young, low, control] {
         seed.drawn.insert(a);
     }
+    // v3.1 committee basis (merged): the culled face reads the settled
+    // verify rows — all five sampled (called), none attended (voted).
+    seed.verify = Some(VerifyAttendance {
+        called: seed.drawn.clone(),
+        voted: Default::default(),
+    });
     st.duty_log.insert(H - 1, seed);
 
     let (pool, size, floor) = settle_roster(&st, H);

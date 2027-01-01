@@ -233,9 +233,7 @@ fn wait_log_line(kid: &Kid, t0: Instant, needle: &str, cap_secs: u64) -> Duratio
     }
 }
 
-fn to_hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
+use tnet_core::hex_encode as to_hex;
 
 /// One JSON-line rpc call, tolerating a server that drops the connection
 /// without a reply (the over-cap-line face: the node refuses a request line

@@ -169,53 +169,12 @@ pub fn verify_tx_sig(tx: &Tx) -> Result<(), String> {
         .ok_or_else(|| "tx signature verification failed".to_string())
 }
 
-pub fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-/// Input ceiling for `hex_to_bytes`: 1 MiB, matched to the node's RPC line
-/// cap — far above every legitimate face (the largest known is an
-/// ML-DSA-87 signature at ~9.3 KiB of hex), and it bounds the output
-/// allocation of a pathological input instead of echoing the caller's
-/// carelessness. A caller needing more must justify it against this bound.
-const HEX_MAX_INPUT: usize = 1_048_576;
-
-pub fn hex_to_bytes(s: &str) -> Result<Vec<u8>, String> {
-    // Hardening (audit finding): the byte-indexed slicing below panicked on
-    // even-BYTE multibyte input (e.g. "\u{4E2D}\u{4E2D}" — byte index 2 is not a char
-    // boundary), a remote panic reachable from unauthenticated faces (vault
-    // approve, wallet args, payroll roster, invoice acta fields). ASCII
-    // precheck before any indexing; per-digit validation over bytes (no
-    // str slicing at all). Odd length and invalid digits keep their typed
-    // Errs; acceptance of valid hex — uppercase or lowercase, exactly as
-    // `from_str_radix(_, 16)` behaved — is unchanged; "" still maps to an
-    // empty vec.
-    if !s.is_ascii() {
-        return Err("hex must be ASCII".into());
-    }
-    if s.len() > HEX_MAX_INPUT {
-        return Err(format!(
-            "hex input {}B exceeds the {HEX_MAX_INPUT}B cap",
-            s.len()
-        ));
-    }
-    if !s.len().is_multiple_of(2) {
-        return Err("odd hex length".into());
-    }
-    fn half(b: u8) -> Result<u8, String> {
-        match b {
-            b'0'..=b'9' => Ok(b - b'0'),
-            b'a'..=b'f' => Ok(b - b'a' + 10),
-            b'A'..=b'F' => Ok(b - b'A' + 10),
-            _ => Err(format!("invalid hex digit {:?}", b as char)),
-        }
-    }
-    let mut out = Vec::with_capacity(s.len() / 2);
-    for pair in s.as_bytes().as_chunks::<2>().0 {
-        out.push(half(pair[0])? << 4 | half(pair[1])?);
-    }
-    Ok(out)
-}
+// Unified hex faces (2026-12-24): the former tx::hex / tx::hex_to_bytes
+// bodies moved to the single fleet implementations crate::hex_encode /
+// crate::hex_to_bytes; these pub-use aliases keep every `tx::hex(...)` call
+// site — internal and external — compiling unchanged against the one body.
+pub use crate::hex_encode as hex;
+pub use crate::hex_to_bytes;
 
 #[cfg(test)]
 mod tests {

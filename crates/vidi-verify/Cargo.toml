@@ -1,0 +1,27 @@
+[package]
+name = "vidi-verify"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/vidichain/vidi-node"
+homepage = "https://vidichain.com"
+description = "Independent chain auditor for VIDI: full rule replay + fair-launch red-line audit"
+keywords = ["audit", "blockchain", "verifier", "fair-launch"]
+categories = ["command-line-utilities", "development-tools"]
+
+[[bin]]
+name = "vidi-verify"
+path = "src/main.rs"
+
+[dependencies]
+tnet-core = { path = "../tnet-core" }
+sha2 = "0.10"
+serde_json = "1"
+
+[dev-dependencies]
+# pinned-TLS dial face for the cross-tool drills (mainnet identity: the node
+# RPC is TLS-only; ring provider — no aws-lc build surface, mirrors tnet-node)
+rustls = { version = "=0.23.48", default-features = false, features = ["ring", "std", "logging"] }
+
+[lints.rust]
+unsafe_code = "forbid"

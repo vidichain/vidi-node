@@ -24,7 +24,9 @@
 
 use std::collections::BTreeSet;
 use tnet_core::keys;
-use tnet_core::state_v03::{state_root_v03, state_root_v03_from, state_root_v03_legacy, StateV03};
+use tnet_core::state_v03::{
+    state_root_v03_at, state_root_v03_from, state_root_v03_legacy, StateV03,
+};
 use tnet_core::v03::{
     addr_bytes_of_pk, seal_vote_sign, verify_schedule_pins_consistent,
     verify_schedule_pins_consistent_from, VERIFIER_MIN_LOCK, VERIFIER_MIN_LOCK_HEIGHT,
@@ -90,9 +92,7 @@ fn vote(a: &Actor, h: u64) -> tnet_core::v03::SealVoteV03 {
     .expect("vote signs")
 }
 
-fn to_hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
+use tnet_core::hex_encode as to_hex;
 
 /// The lifetime count CONTINUES across two separate suspension windows:
 /// the first window's three misses arm trigger 1 at D(1) = 64; the misses
@@ -110,14 +110,16 @@ fn lifetime_count_continues_across_windows_and_escalates() {
     assert!(
         st.settle_verifier_attendance(100, &r, &[])
             .unwrap()
+            .0
             .is_empty()
     );
     assert!(
         st.settle_verifier_attendance(101, &r, &[])
             .unwrap()
+            .0
             .is_empty()
     );
-    let fired1 = st.settle_verifier_attendance(102, &r, &[]).unwrap();
+    let (fired1, _attended) = st.settle_verifier_attendance(102, &r, &[]).unwrap();
     assert_eq!(fired1.len(), 1, "the third miss fires trigger 1");
     assert_eq!(st.trigger_count[&a.addr], 1, "the lifetime count is born at 1");
     assert_eq!(fired1[0].duration, 64, "D(1) = 64");
@@ -132,14 +134,16 @@ fn lifetime_count_continues_across_windows_and_escalates() {
     assert!(
         st.settle_verifier_attendance(200, &r, &[])
             .unwrap()
+            .0
             .is_empty()
     );
     assert!(
         st.settle_verifier_attendance(201, &r, &[])
             .unwrap()
+            .0
             .is_empty()
     );
-    let fired2 = st.settle_verifier_attendance(202, &r, &[]).unwrap();
+    let (fired2, _attended) = st.settle_verifier_attendance(202, &r, &[]).unwrap();
     assert_eq!(fired2.len(), 1, "the third fresh miss fires trigger 2");
     assert_eq!(
         st.trigger_count[&a.addr], 2,
@@ -205,7 +209,7 @@ fn lifetime_count_never_resets_across_intervening_heights() {
     // misses, arming early)
     st.settle_verifier_attendance(171, &r, &[]).unwrap();
     st.settle_verifier_attendance(172, &r, &[]).unwrap();
-    let fired2 = st.settle_verifier_attendance(173, &r, &[]).unwrap();
+    let (fired2, _attended) = st.settle_verifier_attendance(173, &r, &[]).unwrap();
     assert_eq!(fired2.len(), 1);
     assert_eq!(
         st.trigger_count[&a.addr], 2,
@@ -238,7 +242,12 @@ fn trigger_count_leaf_folds_into_canonical_root_and_legacy_excludes_it() {
     const PIN: u64 = 1_000;
 
     let mut st = StateV03::default();
-    let root_before = state_root_v03(&st);
+    // The shipped world arms the draw pin (Some(6000), owner "follow the
+    // actual" ruling 2027-01-01 19:48), so the HEIGHTLESS form evaluates
+    // at the tip posture = armed. The pre-pin legs of this test therefore
+    // pin the HEIGHT-AWARE genesis face (h=0 < the pin): the derivation is
+    // the old-canonical one, byte-identical to the pre-A-case chain.
+    let root_before = state_root_v03_at(&st, 0);
     let legacy_before = state_root_v03_legacy(&st);
     assert_eq!(
         to_hex(&root_before),
@@ -254,7 +263,7 @@ fn trigger_count_leaf_folds_into_canonical_root_and_legacy_excludes_it() {
     // mutate the fifth leaf: one entry, then a different value
     let key = fx_addr(0xAA);
     st.trigger_count.insert(key, 1);
-    let root_one = state_root_v03(&st);
+    let root_one = state_root_v03_at(&st, 0);
     assert_eq!(
         root_one, root_before,
         "pre-pin: the gate keeps the fifth leaf inert (the root never moves)"

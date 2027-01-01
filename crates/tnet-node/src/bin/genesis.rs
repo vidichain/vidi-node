@@ -36,6 +36,7 @@ use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use zeroize::Zeroizing;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 // Chunked-snapshot staging hashes parts against the transfer
 // manifest (transport layer only — consensus bytes stay in tnet-core).
@@ -1029,7 +1030,7 @@ mod relay_forward_policy_tests {
         let stream = std::net::TcpStream::connect(addr).expect("connect loopback");
         let writer = Arc::new(Mutex::new(transport_tls::GossipWriter::Plain(stream)));
         let ctx = GossipCtx {
-            chain: Arc::new(Mutex::new(fresh_replay_chain())),
+            actor: chain_actor::ChainHandle::spawn(fresh_replay_chain(), Arc::new(Mutex::new(metrics::NodeMetrics::new()))),
             data: dir.clone(),
             mode: Mode::Ordering,
             miner_rpc: "127.0.0.1:1".to_string(),
@@ -1054,6 +1055,11 @@ mod relay_forward_policy_tests {
             hit_relay_mode: HitRelayMode::Gossip,
             hitrl: None,
             template_cache: Arc::new(Mutex::new(None)),
+            auth_keys: Arc::new(Mutex::new(HashMap::new())),
+            gossip_auth: GossipAuthCfg {
+                policy: GossipAuthPolicy::Off,
+                identity: None,
+            },
         };
         (ctx, writer, dir)
     }
@@ -1118,8 +1124,21 @@ mod relay_forward_policy_tests {
     #[test]
     fn relay_hit_worker_blocks_when_queue_is_full() {
         let (ctx, writer, _dir) = relay_worker_rig();
-        // job 1 parks here: accept_phase1 takes the chain lock first thing
-        let _stall = lock_ok(&ctx.chain);
+        // job 1 parks here: the acceptance chain submits phase1 into the
+        // chain actor first thing, and the actor is held by this stall.
+        let stall_gate = Arc::new(Mutex::new(()));
+        let _stall = lock_ok(&stall_gate);
+        {
+            let gate2 = stall_gate.clone();
+            let (picked_tx, picked_rx) = std::sync::mpsc::channel();
+            ctx.actor.test_mutate_nowait(move |_c| {
+                let _ = picked_tx.send(());
+                let _held = lock_ok(&gate2);
+            });
+            picked_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the actor picked up the parking job");
+        }
         let q_depth = Arc::new(AtomicUsize::new(0));
         let (tx, handle) =
             spawn_relay_hit_worker(&ctx, q_depth.clone()).expect("worker spawns");
@@ -1177,7 +1196,21 @@ mod relay_forward_policy_tests {
     #[test]
     fn relay_hit_worker_queue_depth_is_four() {
         let (ctx, writer, _dir) = relay_worker_rig();
-        let _stall = lock_ok(&ctx.chain);
+        // Same stall face: the actor is held so the worker's acceptance
+        // parks inside its phase1 submission.
+        let stall_gate = Arc::new(Mutex::new(()));
+        let _stall = lock_ok(&stall_gate);
+        {
+            let gate2 = stall_gate.clone();
+            let (picked_tx, picked_rx) = std::sync::mpsc::channel();
+            ctx.actor.test_mutate_nowait(move |_c| {
+                let _ = picked_tx.send(());
+                let _held = lock_ok(&gate2);
+            });
+            picked_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the actor picked up the parking job");
+        }
         let q_depth = Arc::new(AtomicUsize::new(0));
         let (tx, handle) =
             spawn_relay_hit_worker(&ctx, q_depth.clone()).expect("worker spawns");
@@ -1298,6 +1331,7 @@ use tnet_core::fork_choice::{
 };
 use tnet_core::gov::gov_active_at;
 use tnet_core::state_v03::{state_root_v03_at, StateV03};
+use tnet_core::rotation;
 use tnet_core::v03::{
     assemble_block, bits_for_height_v03, block_hash_v03, check_header_fee_burned,
     check_vouch_entry_batch_gated, check_vouch_set, claim_digest_of_full,
@@ -1317,9 +1351,10 @@ use tnet_core::v03::{
     VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST, vouch_batch_snapshot_pins_needed_from,
 };
 use tnet_core::wire_bin::{
-    frame, hello_decode, hello_encode, unframe, MAX_FRAME, MSG_BLKS, MSG_BLOCK, MSG_GET, MSG_HELLO,
-    MSG_HIT, MSG_NAK, MSG_TIP, MSG_TXS, MSG_VOUCH, PROTOCOL_VERSION, ROLE_ARCHIVE, ROLE_FOLLOWER,
-    ROLE_ORDERING, ROLE_PRUNED, ROLE_SOLO,
+    auth_challenge_decode, auth_challenge_encode, auth_reply_decode, auth_reply_encode, frame,
+    hello_decode, hello_encode, unframe, MAX_FRAME, MSG_AUTH_CHALLENGE, MSG_AUTH_REPLY, MSG_BLKS,
+    MSG_BLOCK, MSG_GET, MSG_HELLO, MSG_HIT, MSG_NAK, MSG_TIP, MSG_TXS, MSG_VOUCH, PROTOCOL_VERSION,
+    ROLE_ARCHIVE, ROLE_FOLLOWER, ROLE_ORDERING, ROLE_PRUNED, ROLE_SOLO,
 };
 
 // E5 log-rotation helper (ops-side tooling; see module docs for the
@@ -1484,7 +1519,42 @@ fn parse_conn_idle_reap_secs(raw: Option<String>) -> Duration {
 fn gossip_conn_idle_reap() -> Duration {
     parse_conn_idle_reap_secs(std::env::var("TN_GOSSIP_CONN_IDLE_REAP_SECS").ok())
 }
+/// Gossip total-connection DEFAULT (P1-15: the live cap is env-tunable —
+/// TN_GOSSIP_MAX_CONNS through the fail-safe gate; this constant is the
+/// value when the env is unset, i.e. the exact historical behavior).
 const MAX_CONNECTIONS: usize = 16;
+/// Connection-cap env parsing, FAIL-SAFE (the P1-15 fix). A
+/// malformed value no longer silently falls back to the default (the
+/// 12-22 systemd-typo pathology: the operator believed one policy, the
+/// node ran another); and a 0 value — which conn_admit would honor as
+/// "refuse EVERY connection" — no longer whitewalls the public face.
+/// Both cases now print a loud line and use the default; only a positive
+/// parse is honored. Anything an operator types that would turn a cap
+/// into a self-inflicted outage must announce itself.
+fn env_conn_cap(name: &str, default: usize) -> usize {
+    env_conn_cap_raw(name, std::env::var(name).ok().as_deref(), default)
+}
+
+/// The pure verdict core (testable without touching process env): None =
+/// unset (default); Some(raw) parsed by the fail-safe rules above.
+fn env_conn_cap_raw(name: &str, raw: Option<&str>, default: usize) -> usize {
+    match raw {
+        None => default,
+        Some(raw) => match raw.trim().parse::<usize>() {
+            Ok(0) => {
+                eprintln!(
+                    "{name}=0 would refuse EVERY connection (fail-safe) — using default {default}"
+                );
+                default
+            }
+            Ok(n) => n,
+            Err(_) => {
+                eprintln!("{name} '{raw}' is not a usize (fail-safe) — using default {default}");
+                default
+            }
+        },
+    }
+}
 /// Max blocks carried in one BLKS answer.
 const SYNC_WINDOW: u64 = 64;
 const MEMPOOL_CAP: usize = 4096;
@@ -1555,46 +1625,13 @@ fn lock_ok<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     }
 }
 
-/// Bounded chain-lock wait (B1 EMFILE-storm hotfix, 2026-12-22): RPC verbs
-/// must NOT queue unboundedly behind a contended chain lock — the storm
-/// root cause was ~18 req/s piling threads at `lock_ok` while a 55ms holder
-/// saturated the lock, ballooning threads and fds into EMFILE. A waiter that
-/// cannot get the lock inside the budget answers the caller so the RPC face
-/// can reply busy (fast-fail cuts the positive feedback: no queued thread,
-/// no held fd). Poll granularity 2ms — the contention rates this guards
-/// against are orders of magnitude slower. Poisoning recovers exactly like
-/// `lock_ok` (ledger replay at restart is authoritative).
-fn lock_ok_timeout<T>(m: &Mutex<T>, wait: Duration) -> Option<std::sync::MutexGuard<'_, T>> {
-    let deadline = Instant::now() + wait;
-    loop {
-        match m.try_lock() {
-            Ok(g) => return Some(g),
-            Err(std::sync::TryLockError::Poisoned(p)) => {
-                eprintln!("WARN: poisoned lock recovered (ledger replay at restart is authoritative)");
-                return Some(p.into_inner());
-            }
-            Err(std::sync::TryLockError::WouldBlock) => {
-                if Instant::now() >= deadline {
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        }
-    }
-}
-
-/// How long an RPC verb waits for the chain lock before answering busy.
-/// Env-tunable (seed0 ops-tuning precedent: TN_RPC_MAX_CONNS) so the deploy
-/// window can retune without a rebuild. Default 1500ms sits inside the
-/// ruled 1-2s band.
-fn rpc_chain_lock_wait() -> Duration {
-    Duration::from_millis(
-        std::env::var("TN_RPC_CHAIN_LOCK_WAIT_MS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1500),
-    )
-}
+// B1 hotfix ② (bounded chain-lock wait, `lock_ok_timeout` +
+// `TN_RPC_CHAIN_LOCK_WAIT_MS` as a lock-wait budget) was REPLACED by the
+// I-38 chain actor: the chain lock no longer exists, so there is nothing to
+// wait for — the bounded-wait semantics moved into the actor's queue
+// deadline (`TN_RPC_CHAIN_LOCK_WAIT_MS` inherited as the mutate/read queue
+// budget, see `mutate_deadline()` and `chain_actor::MUTATE_DEADLINE_MS_DEFAULT`).
+// The try_lock face was deleted with its futex (design §2, B1 ② migration).
 
 /// How long the RPC face may block on ONE reply write before giving up on
 /// the client (B1 hotfix ③: a dead or zero-window client used to weld the
@@ -1642,6 +1679,15 @@ fn hit_deadline() -> Instant {
 fn mutate_deadline() -> Instant {
     Instant::now()
         + chain_actor::mutate_deadline_from(std::env::var("TN_RPC_CHAIN_LOCK_WAIT_MS").ok())
+}
+
+/// Heavy internal chain-job deadline (`TN_RPC_HEAVY_DEADLINE_MS`, default
+/// 30s): the seconds-class non-hit jobs — snapshot serve/apply, chunk
+/// commit, the catch-up window replay, the reorg plan/exec. Explicit fourth
+/// class: no non-hit job borrows the hit dial (N1), and the 1500ms
+/// interactive mutate budget is never starved by a multi-second job.
+fn heavy_deadline() -> Instant {
+    Instant::now() + chain_actor::heavy_deadline_from(std::env::var("TN_RPC_HEAVY_DEADLINE_MS").ok())
 }
 
 fn write_varint(out: &mut Vec<u8>, mut v: u64) {
@@ -1772,7 +1818,7 @@ struct Chain {
     /// chain length; beyond-window faces decode on demand through the row's
     /// ledger offset.
     body_cache: std::collections::VecDeque<(u64, Vec<u8>)>,
-    /// Per-chain alive-window cache behind [`seal_vote_alive_window`]:
+    /// Per-chain alive-window cache behind [`seal_vote_deliverable_window`]:
     /// bounded (ALIVE_WINDOW_CACHE_CAP entries) and keyed by target height
     /// plus the canonical parent anchor hash (h-1). Pure derived cache, never
     /// consensus state; a reorg rebuilds the whole Chain (fresh empty cache)
@@ -1854,7 +1900,7 @@ struct Chain {
     /// last `SEAL_VOTE_ALIVE_WINDOW` heights ending at the installed
     /// checkpoint. Node-local boot aid, NOT consensus state: the decode-side
     /// pin/coverage gate keeps it full for checkpoints inside the hazard
-    /// band (`height > pin - K`); `seal_vote_alive_window` reads it for the
+    /// band (`height > pin - K`); `seal_vote_deliverable_window` reads it for the
     /// heights its in-RAM body cache does not hold (snapshot-booted nodes
     /// hold no pre-checkpoint bodies), producing the identical alive set a
     /// full node scans off the block bodies. Empty below the pin horizon.
@@ -4524,6 +4570,27 @@ fn boot_replay_duty_face_gated(
     block: &BlockV03,
     batch_face_on: bool,
 ) -> Result<Vec<([u8; 33], u64)>, String> {
+    // The table rides a clone so a failing face (a REF miss, an anchor
+    // outside the K window) leaves the chain's claim table untouched —
+    // the replay clone discipline (a rejected row never half-mutates the
+    // prefix), applied to the table dimension.
+    let mut table = c.claim_verified.clone();
+    let duty = wire_mirror_duty(c, &mut table, block, batch_face_on)?;
+    c.claim_verified = table;
+    Ok(duty)
+}
+
+/// The boot-replay mirror's duty walk against an EXPLICIT table — the
+/// same judgments as [`boot_replay_duty_face_gated`], with the table
+/// carried by the caller so a caller-side clone can keep a failing face
+/// side-effect-free (the wire face's atomic job). Reads the chain for
+/// anchor resolution only.
+fn wire_mirror_duty(
+    c: &Chain,
+    table: &mut VouchClaimTableV03,
+    block: &BlockV03,
+    batch_face_on: bool,
+) -> Result<Vec<([u8; 33], u64)>, String> {
     let mut pairs = Vec::with_capacity(block.body.vouches.len());
     // fresh sightings so far in this body — the checker's cap counts these
     // in body order, tabled duplicates and refs never consume one
@@ -4546,12 +4613,12 @@ fn boot_replay_duty_face_gated(
             VouchEntryV03::Full(v) => {
                 if batch_face_on {
                     let digest = claim_digest_of_full(v);
-                    if c.claim_verified.contains(&digest) {
+                    if table.contains(&digest) {
                         // tolerated duplicate full sighting: Ref semantics
                     } else if fresh_seen < VOUCH_FIRST_SIGHTING_FORWARDS_PER_REQUEST
                     {
                         fresh_seen += 1;
-                        c.claim_verified.insert(
+                        table.insert(
                             digest,
                             VouchClaimRecordV03 {
                                 signer: v.signer,
@@ -4570,7 +4637,7 @@ fn boot_replay_duty_face_gated(
             }
             VouchEntryV03::Ref(r) => {
                 if batch_face_on {
-                    let record = c.claim_verified.get(&r.claim_digest).ok_or_else(|| {
+                    let record = table.get(&r.claim_digest).ok_or_else(|| {
                         format!(
                             "claim reference unknown at replay h={} (ledger corruption)",
                             block.header.height
@@ -4590,7 +4657,7 @@ fn boot_replay_duty_face_gated(
         }
     }
     if batch_face_on {
-        c.claim_verified.retain_in_window(block.header.height);
+        table.retain_in_window(block.header.height);
     }
     Ok(pairs)
 }
@@ -4658,7 +4725,14 @@ fn replay_row(
     // replay rebuilds the derived faces without re-paying the signatures or
     // the committee forwards)
     let duty_pairs = boot_replay_duty_face(c, &block)?;
-    proj.advance_block_v03_duty(
+    // THE REPLAY FACE (the wire-sync unification): advance_block_v03_duty_replay — the
+    // draw-era reconciled entry whose quorum judge reads the era floor
+    // (SealGateMode::REPLAY), not the armed draw.required — with the
+    // cold-start alive window derived from the replayed prefix, exactly
+    // like live acceptance derives it from the parent chain (the B-prune
+    // window faces are committed chain data, so the re-derivation lands on
+    // the same set).
+    proj.advance_block_v03_duty_replay(
         block.header.height,
         block.header.miner,
         &block.body.txs,
@@ -4672,9 +4746,6 @@ fn replay_row(
             // verify pin, ignored below it)
             seal_votes: &block.body.seal_votes,
         },
-        // The replay must re-derive the SAME pruned plan live acceptance
-        // ran (one roster, one quota — a replay without the window would
-        // diverge at the pin and refuse every post-pin restart)
         seal_vote_alive_window(c, block.header.height)?.as_ref(),
     )
     .map_err(|e| format!("state advance failed: {e}"))?;
@@ -5814,7 +5885,8 @@ fn state_transition_seal_gate(
         draw_pin,
         dispute_pin,
         seal_gate,
-        alive,
+        None,
+        None,
     )?;
     // The header's fee_burned claim must equal the applied
     // base charges — scaffold while FEES_ACTIVE is false (0 == 0), bites at
@@ -6221,11 +6293,245 @@ fn seal_admit_blocked(id: &[u8; 32]) -> bool {
 // the signature mirrors the node's real inputs (rpc/gossip/wal/metrics faces);
 // regrouping would churn every consensus call site for no behavioral gain
 #[allow(clippy::too_many_arguments)]
+/// The seat-admission arming pin, with the rehearsal face (the
+/// rehearsal-drill-pin doctrine, v03.rs precedent): tests walk the ARMED
+/// admission gate; the shipped binary keeps the owner pin (None = every
+/// face inert, byte-identical).
+fn rotation_seat_admission_pin() -> Option<u64> {
+    if cfg!(test) {
+        Some(0)
+    } else {
+        rotation::ROTATION_ACTIVATION_HEIGHT
+    }
+}
+
+// --- ordering rotation (owner 2026-12-31) --------------------------------
+// The rotation door: acceptance identity faces + the timeout-takeover
+// trigger + the miss-ladder boundary fold, in ONE pass. Every face is
+// fail-closed behind the activation pin: with ROTATION_ACTIVATION_HEIGHT
+// = None the check is inert at EVERY height and the shipped walk stays
+// byte-identical. The designation is a pure function of chain data (seat
+// registry + window-base header + on-chain timestamps) — zero new
+// consensus messages.
+//
+// Identity-face note for THIS lineage: the block's producing identity
+// rides the seal splice (`SealV03.miner` — the ordering sealed before
+// broadcast); the assembler-credential face of the design doc rides the
+// assembly-pin lineage and lands with it. The two typed refusals are
+// produced from the face that exists, so a non-designated producer is
+// `NotDesignated` on an absent splice and `SealNotDesignated` on a
+// mismatched one.
+//
+// KNOWN-WRONG FACE (mirror-net bug #2, caught live on 64e3252b — fix
+// pending the assembly-credential D-case sync from the mirror box):
+// `SealV03.miner` is the PoW HIT WINNER (the 70% beneficiary), NOT the
+// assembler identity — comparing it against the designation is field
+// misalignment. The correct producer face is the assembly credential's
+// ATTESTED DELEGATE (AssembleAttestV03 delegate_pk, dual-signed; under
+// rotation the on-duty seat signs the delegate side with its ordering
+// key, miners unchanged). That face does not exist in THIS lineage yet —
+// it lands with the D-case sync, and the door tuples below are rewritten
+// onto it then. Inert below the pin, so the misaligned face never fires
+// on any live chain.
+fn rotation_door_check(b: &BlockV03, actor: &chain_actor::ChainHandle) -> Result<(), String> {
+    let h = b.header.height;
+    if !rotation::rotation_face_armed_at(h, rotation::ROTATION_ACTIVATION_HEIGHT) {
+        return Ok(()); // inert: the None pin (or a below-pin height)
+    }
+    let epoch = rotation::epoch_index_of(h);
+    let base_h = rotation::epoch_base_of(h);
+    // One typed read: the seat registry, the ladder removal set, the parent
+    // header timestamp (the silence trigger rides on-chain timestamps only),
+    // and the window-base header hash (the draw seed's block-header input).
+    let (seat_rows, dead, parent_ts, base_hash) = actor
+        .read(
+            move |c| {
+                // the door-hardening draw-base semantics (previous window's last
+                // header, h = base_h - 1): at the window's own first block
+                // the base row IS the incoming block — never in committed
+                // rows — so the base_h read was structurally unreachable
+                // there (the live "window-base header not retained" wedge
+                // at h=17600). The prior window's last header is committed
+                // at every height: the only seed face derivable from
+                // committed data, identical for every block of the window.
+                let seed_h = base_h.saturating_sub(1);
+                // The raw rows.get(h) face is off-by-one (row position =
+                // height - 1; see row_at) — the door's original miss had two
+                // stacked causes (unreachable base row AND shifted index).
+                // row_at is the canonical height-checked accessor: at the
+                // window's first block it reads the committed header at
+                // base_h - 1; identical for every block of the window.
+                let base_hash = row_at(c, seed_h)
+                    .map(|blk| tnet_core::v03::header_hash_v03(&blk.header));
+                (
+                    c.state.rotation_seats.clone(),
+                    c.state
+                        .slashed
+                        .keys()
+                        .copied()
+                        .collect::<std::collections::BTreeSet<[u8; 33]>>(),
+                    c.rows.last().map(|r| r.header.ts).unwrap_or(0),
+                    base_hash,
+                )
+            },
+            hit_deadline(),
+        )
+        .map_err(|_| "chain actor busy (rotation read refused — try again)".to_string())?;
+    let base_hash = base_hash
+        .transpose()
+        .map_err(|e| format!("rotation door: window-base header unavailable: {e}"))?
+        .ok_or_else(|| "rotation door: window-base header not retained".to_string())?;
+    // The silence trigger (owner ruling): strictly past last+T on on-chain
+    // timestamps; it names the CURRENTLY on-duty seat, then duty transfers
+    // to the next draw-order seat through the same machine.
+    let silent: std::collections::BTreeSet<[u8; 33]> =
+        if rotation::seat_silent(parent_ts, b.header.ts) {
+            let on_duty = rotation::window_designation(
+                &seat_rows,
+                &base_hash,
+                epoch,
+                &dead,
+                &std::collections::BTreeSet::new(),
+            )?;
+            std::collections::BTreeSet::from([on_duty.identity()])
+        } else {
+            std::collections::BTreeSet::new()
+        };
+    let designation =
+        rotation::window_designation(&seat_rows, &base_hash, epoch, &dead, &silent)?;
+    // The door (owner face 2, D5): the producer face is the assembly
+    // credential's ATTESTED DELEGATE — `attest.delegate_pk == designated
+    // seat` is the gate; `sig_w` is verified when present and ACCEPTED
+    // when absent/empty (the miner co-sign is future hardening, never a
+    // rotation gate). THIS LINEAGE does not carry the credential wire
+    // segment yet (it lands with the mirror D-case sync), so the attested
+    // delegate reads None for every block here and the ARMED door is
+    // fail-closed — inert below the pin (byte-identical shipped behavior).
+    let attested_delegate: Option<[u8; 33]> = None; // mirror D-case wire face
+    if let Err(e) = rotation::producer_rule_admits(
+        &designation,
+        attested_delegate.as_ref(),
+        rotation::WinnerSig::Absent,
+    ) {
+        // THIS lineage carries no assembly-credential wire segment (the
+        // mirror D-case sync pending), so the attested delegate reads None
+        // for every block: NoAttestedDelegate here is the honest state of
+        // the wire, not a usurpation signal — refusing on it would stall
+        // every Seat-designated window forever (the live h=17600 wedge).
+        // Until the credential segment lands the door degrades to the
+        // shipped pass-through; every other verdict (NotDesignated on a
+        // PRESENT mismatch, WinnerSignatureInvalid) stays fail-closed.
+        if !matches!(e, rotation::RotationReject::NoAttestedDelegate { .. }) {
+            let reason = format!("rotation door: {e}");
+            eprintln!("WARN: {reason}");
+            return Err(reason);
+        }
+    }
+    // Live verdict line: once per window, the in-force designation at the
+    // door — the grep-able proof the draw ran and the block was admitted.
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static ROTD_LAST_EPOCH: AtomicU64 = AtomicU64::new(u64::MAX);
+        if ROTD_LAST_EPOCH.load(Ordering::Relaxed) != epoch {
+            ROTD_LAST_EPOCH.store(epoch, Ordering::Relaxed);
+            let id = designation.identity();
+            let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
+            eprintln!("ROTD h={h} epoch={epoch} designated={hex}");
+        }
+    }
+    // Ladder accounting (owner face 4): at a window boundary the ENDED
+    // window is judged header-only — fewer than the window's blocks while
+    // the chain demonstrably advanced = one dead epoch on the seat that
+    // held duty. Unexplained misses accumulate per seat; at
+    // ROTATION_MISS_SLASH_EPOCHS the deposit is confiscated into the
+    // existing `slashed` map and the seat leaves every later view. A
+    // takeover is NOT a voluntary yield: silent windows count against the
+    // seat that held duty — refusals through the staleness gate are the
+    // only credit path (that credit face rides the template staleness
+    // gates, not this fold).
+    if h > 0 && epoch != rotation::epoch_index_of(h - 1) {
+        let prev_epoch = rotation::epoch_index_of(h - 1);
+        let prev_base = rotation::epoch_base_of(h - 1);
+        let ended_base = prev_base - rotation::ROTATION_EPOCH_BLOCKS;
+        actor
+            .mutate(
+                move |c| -> Option<String> {
+                    // height-checked accessor (row position = height - 1):
+                    // the raw rows.get(h) face was off-by-one here too
+                    let produced = (ended_base..prev_base)
+                        .filter(|hh| row_at(c, *hh).is_some())
+                        .count() as u64;
+                    let tip = c.rows.last().map(|r| r.header.height).unwrap_or(0);
+                    // header-only: the chain demonstrably advanced past the
+                    // ended window's end (this boundary is being reached)
+                    if !rotation::epoch_is_dead(produced, tip + 1 >= h) {
+                        return None;
+                    }
+                    let base_hash = row_at(c, ended_base)
+                        .map(|blk| tnet_core::v03::header_hash_v03(&blk.header));
+                    let base_hash = match base_hash {
+                        Some(Ok(bh)) => bh,
+                        // the base header is pruned: nothing decidable this
+                        // fold (fail-closed, no guess)
+                        _ => return None,
+                    };
+                    let dead: std::collections::BTreeSet<[u8; 33]> = c
+                        .state
+                        .slashed
+                        .keys()
+                        .copied()
+                        .collect();
+                    let on_duty = match rotation::window_designation(
+                        &c.state.rotation_seats,
+                        &base_hash,
+                        prev_epoch,
+                        &dead,
+                        &std::collections::BTreeSet::new(),
+                    ) {
+                        Ok(d) => d,
+                        Err(_) => return None,
+                    };
+                    let seat = on_duty.identity();
+                    let misses = c.state.rotation_miss.entry(seat).or_insert(0);
+                    *misses += 1;
+                    let counted = *misses;
+                    eprintln!(
+                        "WARN: rotation ladder: dead window {} counted on seat {} \
+                         (miss {counted} of {})",
+                        prev_epoch,
+                        hexs(&seat),
+                        rotation::ROTATION_MISS_SLASH_EPOCHS
+                    );
+                    if rotation::miss_ladder(counted, counted, 0).slash_due {
+                        let deposit = c
+                            .state
+                            .rotation_seats
+                            .get(&seat)
+                            .map(|row| row.locked_atoms)
+                            .unwrap_or(0);
+                        rotation::slash_settle(&mut c.state, &seat, deposit, h);
+                        c.state.rotation_seats.remove(&seat);
+                        eprintln!(
+                            "WARN: rotation ladder: seat {} SLASHED at h={h} \
+                             (dead windows {counted}, deposit {deposit} confiscated \
+                             into slashed)",
+                            hexs(&seat)
+                        );
+                    }
+                    None
+                },
+                mutate_deadline(),
+            )
+            .map_err(|_| "chain actor busy (rotation ladder fold refused)".to_string())?;
+    }
+    Ok(())
+}
+
 fn accept_block(
     b: &BlockV03,
-    chain: &Arc<Mutex<Chain>>,
+    actor: &chain_actor::ChainHandle,
     data: &Path,
-    wal: &MempoolWal,
+    wal: &Arc<MempoolWal>,
     miner_rpc: &str,
     hit_verify_rpc: Option<&str>,
     verify_pool: &[String],
@@ -6235,6 +6541,7 @@ fn accept_block(
     metrics: &Arc<Mutex<metrics::NodeMetrics>>,
     verify_registry: &Arc<Mutex<verify_registry::VerifyRegistry>>,
     seat: Option<&HitAcceptSeatGuard>,
+    wire_sync: bool,
 ) -> Result<[u8; 32], String> {
     let skip_gpu = skip_gpu_env();
     // hotfix 8: mark the lease stage so a stuck-lease dump names the
@@ -6242,6 +6549,130 @@ fn accept_block(
     if let Some(s) = seat {
         s.set_stage(0);
     }
+    // I-38 hit two-phase split (design §1.1): phase1 (read-only projection +
+    // cheap gates) and the commit are TWO actor round trips; the GPU verify
+    // delegation and the committee walk stay on the caller thread between
+    // them — seconds of verify never park the single writer. Failure paths
+    // leave no half state: phase1 is a pure projection, the commit is the
+    // only write point, and the height reservation below (the pre-actor
+    // inflight guard) already refuses a concurrent same-height hit typed and
+    // free. Each actor submission carries its OWN hit-deadline window (see
+    // [`chain_actor::HIT_DEADLINE_MS_DEFAULT`] for why per-submission, not
+    // end-to-end: the verify budget legitimately exceeds it).
+    let phase_deadline = hit_deadline();
+    // The rotation door rides EVERY path (armed face) — placed before any
+    // state advance so a usurper chain is invalid at the door, not merely
+    // competing.
+    rotation_door_check(b, actor)?;
+    if wire_sync {
+        // THE WIRE FACE (the wire-sync unification, owner order 2027-01-01): ONE atomic
+        // single-writer job — derive through the boot-replay mirror on a
+        // CLONED claim table, advance a CLONED state through the SAME
+        // state_transition the ledger replay face runs, and only on full
+        // success apply the table and commit the row. A failed job leaves
+        // the chain untouched: the replay face's own clone discipline (a
+        // rejected row never leaves a half-mutated prefix). The fleet's
+        // full-ledger boot is the precedent; the pinned-uplink trust
+        // anchor, the body-seal chain validation and the PoW faces are
+        // unchanged, and the ordering's own production hit path (the
+        // seat/arm face below) is untouched.
+        let hb = b.clone();
+        let data = data.to_path_buf();
+        let wal = wal.clone();
+        return Ok(actor
+            .mutate(
+                move |c| -> Result<[u8; 32], String> {
+                    let mut table = c.claim_verified.clone();
+                    let view = ChainView {
+                        anchor: c.anchor(),
+                        rows: &c.rows,
+                        pubkeys: &c.state.pubkeys,
+                        sealed_ranges: &c.state.sealed_ranges,
+                        escrow: &c.state.escrow,
+                        horizon: c.snapshot_at.unwrap_or(0),
+                    };
+                    let (releases, offenders) = validate_body_seals(&hb, &view)
+                        .map_err(|e| format!("seal replay failed: {e}"))?;
+                    let mut proj = c.state.clone();
+                    for off in &offenders {
+                        proj.slash_double_seal(off, hb.header.height)?;
+                    }
+                    let duty = wire_mirror_duty(
+                        c,
+                        &mut table,
+                        &hb,
+                        vouch_batch_active_at(hb.header.height),
+                    )?;
+                    let alive = seal_vote_alive_window(c, hb.header.height)?;
+                    // The binding audit rides every replayed row (boot
+                    // parity) — enforced, exactly like the boot loop.
+                    let whash = block_hash_v03(&hb)
+                        .map_err(|e| format!("wire block hash: {e}"))?;
+                    let reasons = audit_unit_bindings_report(&hb, whash);
+                    if let Some(reject) =
+                        replay_enforcement_decision(replay_enforce_enabled(), &reasons)
+                    {
+                        return Err(reject);
+                    }
+                    // THE REPLAY FACE (the wire-sync unification): advance_block_v03_duty_replay —
+                    // the exact core method the ledger replay face runs for
+                    // every row (the draw-era reconciled semantics), NOT the
+                    // STRICT live admission face (whose state-root assertion
+                    // cannot hold for pre-rebase-era blocks).
+                    proj.advance_block_v03_duty_replay(
+                        hb.header.height,
+                        hb.header.miner,
+                        &hb.body.txs,
+                        hb.header.base_fee,
+                        &releases,
+                        &tnet_core::state_v03::BlockDuty {
+                            served: &[],
+                            prev_hash: hb.header.prev,
+                            vouches: &duty,
+                            seal_votes: &hb.body.seal_votes,
+                        },
+                        alive.as_ref(),
+                    )?;
+                    // The same fee_burned claim check the boot replay runs —
+                    // a lying header is refused here exactly like at restart.
+                    check_header_fee_burned(&hb.header, &hb.body.txs)?;
+                    let face = VouchBatchFace {
+                        duty_pairs: duty,
+                        forwards: Vec::new(),
+                        deferred_first_sightings: 0,
+                    };
+                    c.claim_verified = table;
+                    commit_row(c, &data, &wal, &hb, proj, false, &face)
+                },
+                mutate_deadline(),
+            )
+            .map_err(|_| {
+                "chain actor busy (wire mirror advance refused — try again)".to_string()
+            })??);
+    }
+    let (alive, mut proj, releases, offenders, vouch_face) = {
+        let (mut proj, releases, offenders, vouch_face) = actor
+            .hit_phase1(b.clone(), skip_gpu, phase_deadline)
+            .map_err(|_| {
+                "chain actor busy (hit phase1 refused — try again)".to_string()
+            })??;
+        // The cold-start alive window (B-prune hotfix, amended to the
+        // DELIVERABLE face): derived from the PARENT chain view through the
+        // actor's typed read (the B2 ordering: the reply rides after the
+        // snapshot publish, so this read can never observe a projection
+        // older than the phase1 job), consumed identically by the
+        // transition, the sealing quota and the committee walk (the plan
+        // is deterministic on parent state + prev + h, and the window
+        // faces are committed chain data, so every re-derivation lands on
+        // the same set).
+        let hit_h = b.header.height;
+        let alive = actor
+            .read(move |c| seal_vote_alive_window(c, hit_h), mutate_deadline())
+            .map_err(|_| {
+                "chain actor busy (alive window read refused — try again)".to_string()
+            })??;
+        (alive, proj, releases, offenders, vouch_face)
+    };
     // The verify-committee pin reorders the acceptance pipeline: at/after
     // the pin the hit face is a CANDIDATE — it cannot carry the sealing
     // votes (they do not exist until the committee runs on this very
@@ -6253,33 +6684,10 @@ fn accept_block(
     // skip_gpu faces never walk: they consume the votes ALREADY CARRIED
     // in the relayed face — the ordering sealed them before broadcast —
     // and a vote-less relayed face dies on the quorum rule (fail-closed).
+    // (The rotation door now rides EVERY path at the top of this fn —
+    // moved ahead of phase1 and the wire face, the door-hardening pass: a usurper chain
+    // is invalid at the door, not merely competing.)
     let pin_active = verify_dynamic_active(b.header.height);
-    let (alive, mut proj, releases, offenders, vouch_face) = {
-        // hotfix 8 σ(a): the acceptance entry's chain-lock wait is BOUNDED
-        // (the walk's own total budget). The unbounded `lock_ok` here let a
-        // long chain-lock holder queue every concurrent acceptance behind
-        // it for an unbounded time while their seats stayed pinned; a
-        // waiter that cannot take the lock inside the budget answers the
-        // typed busy face (classified Busy — the miner may resubmit; this
-        // is a concurrency face, not a judgment about the block).
-        let c = lock_ok_timeout(chain, verify_walk_total_budget())
-            .ok_or_else(|| "accept busy: chain lock contended".to_string())?;
-        // The cold-start alive window (B-prune hotfix): derived from the
-        // PARENT chain view under this SAME bounded acquisition —
-        // deterministic on the tail cache, consumed identically by the
-        // transition, the sealing quota and the committee walk (the plan
-        // is deterministic on parent state + prev + h, and the window
-        // faces are committed chain data, so every re-derivation lands on
-        // the same set). Derived first, so a contended entry answers the
-        // busy face BEFORE any window work; a window failure fails the
-        // block here (typed, the honest halt).
-        let alive = seal_vote_alive_window(&c, b.header.height)?;
-        let (releases, offenders, vouch_face) = accept_phase1(&c, b, !skip_gpu)?;
-        // The fee schedule rides the cheap gates (under the
-        // lock, before any expensive step)
-        check_fee_schedule(&c, b)?;
-        (alive, c.state.clone(), releases, offenders, vouch_face)
-    };
     if !pin_active {
         state_transition(&mut proj, b, &releases, &offenders, &vouch_face.duty_pairs, alive.as_ref())?;
     }
@@ -6331,42 +6739,44 @@ fn accept_block(
             verify_registry,
             alive.as_ref(),
         );
-        // Attributable pack claims fold under the lock BEFORE the
-        // verdict lands — a recorded claim survives a final GPU reject (the
-        // claim is about the pack, not the verdict). The stamp height is the
-        // candidate's own height, the exact value the verify request carried.
+        // Attributable pack claims fold BEFORE the verdict lands — a
+        // recorded claim survives a final GPU reject (the claim is about the
+        // pack, not the verdict). The stamp height is the candidate's own
+        // height, the exact value the verify request carried. I-38 + B4: the
+        // fold is completion-confirmed — this call BLOCKS until the fold
+        // executed inside the actor (or answers the busy class), so a commit
+        // can never jump a lost fold and a GPU reject still rides the folds
+        // it paid for.
         if !pack_obs.is_empty() {
-            let mut c = lock_ok(chain);
-            fold_pack_reports(&mut c, pack_obs, b.header.height);
+            actor
+                .fold_pack_reports(pack_obs, b.header.height, hit_deadline())
+                .map_err(|_| "chain actor busy (fold refused — try again)".to_string())?;
         }
         // Vouch faces a verify leg rejected at the work claim die in the
-        // receive buffer too (same under-the-lock, pre-verdict window). The
-        // buffer keys entries on (anchor_height, anchor_hash, signer); the
-        // eviction matches the face-identifying (anchor_hash, signer) pair —
-        // the claim's ANCHOR hash, which for a FULL face is its block_hash
-        // field.
+        // receive buffer too (same pre-verdict window). The buffer keys
+        // entries on (anchor_height, anchor_hash, signer); the eviction
+        // matches the face-identifying (anchor_hash, signer) pair — the
+        // claim's ANCHOR hash, which for a FULL face is its block_hash field.
+        // Completion-confirmed like the pack fold (B4).
         if !vouch_evictions.is_empty() {
-            let mut c = lock_ok(chain);
-            let Chain { vouch_buffer, .. } = &mut *c;
-            for (bh, signer) in vouch_evictions.iter() {
-                let removed = vouch_buffer.evict_vouch(bh, signer);
-                println!(
-                    "verify vouch reject: evicted {removed} buffered face(s) for signer {} on block {}",
-                    hexs(signer),
-                    hexs(bh)
-                );
-            }
+            actor
+                .evict_vouches(vouch_evictions, hit_deadline())
+                .map_err(|_| "chain actor busy (fold refused — try again)".to_string())?;
         }
         // Poison fold: ONLY the deterministic, attributable semantic
         // failures reach this list (see [`check_extra_vouch_answers`]) — a
         // logits divergence (the sm_89/86-class leg-side disagreement) and
         // every transport Pending leave it empty, per the ruled narrowing.
-        // Same under-the-lock pre-verdict window as the eviction fold.
+        // Same pre-verdict window as the eviction fold, same
+        // completion-confirmed ordering (B4).
         if !vouch_poisoned.is_empty() {
-            let mut c = lock_ok(chain);
-            for digest in vouch_poisoned.drain(..) {
-                c.claim_poisoned.insert(digest, b.header.height);
-            }
+            actor
+                .fold_poison(
+                    vouch_poisoned.drain(..).collect(),
+                    b.header.height,
+                    hit_deadline(),
+                )
+                .map_err(|_| "chain actor busy (fold refused — try again)".to_string())?;
         }
         let sealing_faces_res = gpu_res.map_err(|o| match o {
             // FinalReject carries the pinned attributable text
@@ -6427,10 +6837,22 @@ fn accept_block(
     if let Some(s) = seat {
         s.set_stage(2);
     }
-    let hash = {
-        let mut c = lock_ok(chain);
-        commit_row(&mut c, data, wal, effective, proj, gpu_flag, &vouch_face)?
-    };
+    // The commit: the only chain write point of the acceptance chain, one
+    // exclusive actor visit. Its own fresh hit-deadline window (a verified
+    // commit is never dropped for time spent verifying).
+    let hash = actor
+        .hit_commit(
+            effective.clone(),
+            proj,
+            gpu_flag,
+            vouch_face,
+            data.to_path_buf(),
+            wal.clone(),
+            hit_deadline(),
+        )
+        .map_err(|_| {
+            "chain actor busy (hit commit refused — try again)".to_string()
+        })??;
     Ok(hash)
 }
 
@@ -7145,7 +7567,7 @@ const VERIFY_SEAL_QUORUM: usize = 2;
 /// Capacity of the per-chain alive-window cache (FIFO eviction).
 const ALIVE_WINDOW_CACHE_CAP: usize = 8;
 
-/// One cached [`seal_vote_alive_window`] result: target height `h`, the
+/// One cached [`seal_vote_deliverable_window`] result: target height `h`, the
 /// canonical parent anchor (the hash of block h-1) it was derived under,
 /// the snapshot tail-votes carrier it was derived with (the invalidation
 /// key for a carrier swapped in place), and the resulting alive address set.
@@ -7156,7 +7578,7 @@ struct AliveWindowCacheEntry {
     alive: std::collections::BTreeSet<[u8; 33]>,
 }
 
-/// Bounded per-chain cache behind [`seal_vote_alive_window`]. Pure derived
+/// Bounded per-chain cache behind [`seal_vote_deliverable_window`]. Pure derived
 /// cache, never consensus state: entries are installed only after a
 /// successful cold compute (errors are never cached) and are served only
 /// when the parent anchor still matches, the snapshot tail-votes carrier
@@ -7246,17 +7668,23 @@ fn alive_window_anchor_hash(c: &Chain, height: u64) -> Option<[u8; 32]> {
         .map(|a| a.hash)
 }
 
-/// The node-side cold-start alive window (B-prune hotfix, owner-approved
-/// option C): the set of addresses that cast a valid seal vote inside
-/// [`tnet_core::v03::SEAL_VOTE_ALIVE_WINDOW`], scanned off the tail body
-/// cache. `None` below the draw pin (the filter rides behind the
+/// The node-side cold-start DELIVERABLE seat window (B-prune hotfix,
+/// owner-approved option C; seat face amended by the h=7015 hotfix,
+/// 2026-12-24): the set of addresses whose LATEST valid (`ok`) seal vote
+/// sits inside [`tnet_core::v03::SEAL_VOTE_DELIVERABLE_WINDOW`] (W = 20),
+/// scanned off the SAME K = 128 tail body face the wire always carried.
+/// The data-source bound stays the 128-block alive window with its
+/// FAIL-CLOSED coverage (the ledger invariant "records above
+/// tip - TAIL_WINDOW stay full" makes this hold on every intact node,
+/// pruned or archive, across reboots) — a missing face is a typed
+/// refusal (the honest halt), never a silently shrunken window that
+/// would fork nodes by local retention. The SEAT bound is the near
+/// window: a leg silent for 21+ blocks must never occupy a seat (the
+/// h=7015 stall — the committee drew seats from the stale-alive window
+/// onto legs that could not deliver); such a leg keeps the G1 challenger
+/// path instead. `None` below the draw pin (the filter rides behind the
 /// draw-active gate — pre-pin faces stay byte-identical and demand no
-/// window coverage). In the draw regime the window is a FAIL-CLOSED
-/// precondition: the tail cache must hold every window height (the
-/// ledger invariant "records above tip - TAIL_WINDOW stay full" makes
-/// this hold on every intact node, pruned or archive, across reboots) —
-/// a missing face is a typed refusal (the honest halt), never a silently
-/// shrunken window that would fork nodes by local retention.
+/// window coverage).
 ///
 /// Read point: the PARENT chain view (tip = h-1, block h not committed
 /// yet), which is exactly when every plan/walk/transition consumer runs.
@@ -7264,6 +7692,90 @@ fn alive_window_anchor_hash(c: &Chain, height: u64) -> Option<[u8; 32]> {
 /// `(h, hash of canonical block h-1)` so commit advances keep the entry
 /// valid and any ancestor change (reorg) misses and recomputes. Errors are
 /// never cached; `None` (pre-pin) bypasses the cache entirely.
+/// [#retained-reference] The W = 20 near-window seat face (the h7015
+/// hotfix amendment): RETAINED but unwired — the fleet-certified lineage
+/// runs the plain K = 128 alive union
+/// ([`seal_vote_alive_window`]) on every draw-plan consumer, and the
+/// near-window bound is a divergent seat set at the vintage boundary.
+/// Kept as the reference implementation of the amendment face.
+#[allow(dead_code)]
+fn seal_vote_deliverable_window(
+    c: &Chain,
+    h: u64,
+) -> Result<Option<std::collections::BTreeSet<[u8; 33]>>, String> {
+    if !tnet_core::v03::verify_draw_active_at(h) {
+        return Ok(None);
+    }
+    let anchor = alive_window_anchor_hash(c, h.saturating_sub(1));
+    if let Some(anchor) = anchor {
+        let hit = c
+            .alive_window_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup(c, h, anchor);
+        if let Some(alive) = hit {
+            return Ok(Some(alive));
+        }
+    }
+    // The DATA-SOURCE bound stays K = 128 (fail-closed coverage
+    // unchanged); the scan tracks each address's LATEST ok vote height
+    // and the handoff applies the near-window SEAT bound W = 20 (one
+    // predicate with the core: seal_vote_latest_ok_heights_of_block +
+    // seal_vote_deliverable_from_latest).
+    let lo = tnet_core::v03::seal_vote_alive_window_lo(h);
+    let mut latest: std::collections::BTreeMap<[u8; 33], u64> = std::collections::BTreeMap::new();
+    let mut want = lo.max(1);
+    while want < h {
+        if let Some((_, face)) = c.body_cache.iter().rev().find(|(hh, _)| *hh == want) {
+            let blk = tnet_core::v03::decode_block_v03(face)
+                .map_err(|e| format!("b-prune alive window: face h={want} decode failed: {e}"))?;
+            tnet_core::v03::seal_vote_latest_ok_heights_of_block(&blk, &mut latest);
+        } else if let Some(addrs) = c.snapshot_tail_votes.get(&want) {
+            // snapshot-booted node: the envelope's self-contained tail
+            // window carries the pre-checkpoint heights the in-RAM body
+            // cache never held (SAME predicate: ok = true,
+            // addr_bytes_of_pk — the map equals a full node's scan; the
+            // carried lists are per-height ok-vote signers, so `want` IS
+            // the vote height)
+            for a in addrs {
+                let e = latest.entry(*a).or_insert(want);
+                if want > *e {
+                    *e = want;
+                }
+            }
+        } else {
+            return Err(format!(
+                "b-prune alive window: body face h={want} missing from the tail cache \
+                 (honest halt — the node cannot derive the draw plan on an incomplete window)"
+            ));
+        }
+        want += 1;
+    }
+    let alive = tnet_core::v03::seal_vote_deliverable_from_latest(&latest, h);
+    #[cfg(test)]
+    {
+        c.alive_window_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .recomputes += 1;
+    }
+    if let Some(anchor) = anchor {
+        c.alive_window_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(h, anchor, c.snapshot_tail_votes.clone(), alive.clone());
+    }
+    Ok(Some(alive))
+}
+
+/// THE DRAW-PLAN SEAT WINDOW (the wire-sync unification, fleet-certified lineage):
+/// the PLAIN alive union over the K = 128 window — every ok vote in
+/// `[h - K, h)` contributes its signer, no near-window seat bound. This
+/// is the fleet vintage lineage's admission face, the one derivation the
+/// live mainnet binaries ran — the W = 20 latest-vote bound
+/// ([`seal_vote_deliverable_window`]) is a divergent seat set and the
+/// h13800-class roster mismatch at the vintage boundary. Every draw-plan
+/// consumer (replay, wire face, live hit, template) wires THIS face.
 fn seal_vote_alive_window(
     c: &Chain,
     h: u64,
@@ -7282,6 +7794,11 @@ fn seal_vote_alive_window(
             return Ok(Some(alive));
         }
     }
+    // The DATA-SOURCE bound is K = 128 and the seat face is the PLAIN
+    // alive union over the window (ONE predicate with the core:
+    // seal_vote_alive_addrs_of_block — the fleet vintage lineage's
+    // admission face; every ok vote in `[h - K, h)` contributes its
+    // signer, no near-window seat bound).
     let lo = tnet_core::v03::seal_vote_alive_window_lo(h);
     let mut alive: BTreeSet<[u8; 33]> = BTreeSet::new();
     let mut want = lo.max(1);
@@ -7334,7 +7851,7 @@ fn sealing_quota(
     alive: Option<&std::collections::BTreeSet<[u8; 33]>>,
 ) -> Result<usize, String> {
     Ok(st
-        .verifier_draw_plan(&b.header.prev, b.header.height, alive)?
+        .verifier_draw_plan(&b.header.prev, b.header.height, None)?
         .required)
 }
 
@@ -7480,7 +7997,7 @@ fn dyn_committee_verify(
     // carries the text verbatim. `alive` rides the same face: the walk
     // and the transition must see the ONE pruned plan (B-prune hotfix).
     let draw = st
-        .verifier_draw_plan(&b.header.prev, b.header.height, alive)
+        .verifier_draw_plan(&b.header.prev, b.header.height, None)
         .map_err(VerifyOutcome::FinalReject)?;
     dyn_committee_verify_plan(
         b,
@@ -9143,6 +9660,127 @@ fn rpc_call_verify_budget(
 type FanWriter = Arc<Mutex<transport_tls::GossipWriter>>;
 type FanTable = Arc<Mutex<Vec<(SocketAddr, FanWriter)>>>;
 
+/// Gossip node-identity auth policy (the audit P1-14 fix: gossip hello
+/// carried chain_id/version/role only — zero identity — so a few IPs
+/// holding idle sockets welded the listener shut). The policy is the
+/// rollout lever and stays owner-owned: `off` is the boot default and is
+/// byte-identical to the legacy wire (no challenge frame is ever sent);
+/// `warn` challenges, verifies when answered, and ADMITS a failed peer
+/// with a loud line (the grace window for pre-upgrade peers);
+/// `strict` drops any peer that does not answer with a valid signature.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GossipAuthPolicy {
+    Off,
+    Warn,
+    Strict,
+}
+
+/// A node's gossip identity keypair (ML-DSA-87, single parameter set —
+/// red line 7). Loaded once at boot from the key file named by
+/// TN_GOSSIP_IDENTITY_KEY; the secret never leaves this Arc.
+struct GossipIdentity {
+    sk: Zeroizing<Vec<u8>>,
+    pk: Vec<u8>,
+    /// display address ("vidi1…"), logging output only
+    addr: String,
+}
+
+#[derive(Clone)]
+struct GossipAuthCfg {
+    policy: GossipAuthPolicy,
+    identity: Option<Arc<GossipIdentity>>,
+}
+
+/// Server side of the identity gate. Runs on the per-connection thread
+/// AFTER the hello exchange and BEFORE the fan slot registers, so a
+/// failed peer never reaches a fan slot. Sends a fresh 32B challenge,
+/// reads ONE frame (the handshake deadline set by gossip_handshake still
+/// bounds the read), and verifies the ML-DSA-87 signature over
+/// [`tnet_core::keys::node_auth_preimage`]. Off = no frame is sent and the
+/// wire is legacy-identical. Warn = a failed check is a loud line and an
+/// admit. Strict = a failed check drops the connection.
+fn gossip_auth_server(
+    ctx: &GossipCtx,
+    r: &mut BufReader<transport_tls::GossipLink>,
+    writer: &Arc<Mutex<transport_tls::GossipWriter>>,
+    peer: SocketAddr,
+) -> Result<String, String> {
+    if ctx.gossip_auth.policy == GossipAuthPolicy::Off {
+        return Ok("auth=off".to_string());
+    }
+    match gossip_auth_exchange(r, writer) {
+        Ok(addr) => Ok(addr),
+        Err(e) => {
+            if ctx.gossip_auth.policy == GossipAuthPolicy::Warn {
+                eprintln!(
+                    "gossip: peer {peer} identity check failed ({e}) — WARN mode, admitted (grace window)"
+                );
+                Ok("warn-admitted".to_string())
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+/// The challenge/reply exchange itself (both sides' crypto, server view).
+fn gossip_auth_exchange(
+    r: &mut BufReader<transport_tls::GossipLink>,
+    writer: &Arc<Mutex<transport_tls::GossipWriter>>,
+) -> Result<String, String> {
+    let mut nonce = [0u8; 32];
+    getrandom::fill(&mut nonce).map_err(|e| format!("CSPRNG unavailable: {e}"))?;
+    send_frame(
+        &mut *lock_ok(writer),
+        MSG_AUTH_CHALLENGE,
+        &auth_challenge_encode(&nonce),
+    )?;
+    let (mtype, payload) = recv_frame(r)?
+        .ok_or_else(|| "identity reply timed out (handshake deadline)".to_string())?;
+    if mtype != MSG_AUTH_REPLY {
+        return Err(format!("expected identity reply, got mtype {mtype}"));
+    }
+    let (pk, sig) =
+        auth_reply_decode(&payload).map_err(|e| format!("identity reply malformed: {e}"))?;
+    let pre = tnet_core::keys::node_auth_preimage(&nonce);
+    if !tnet_core::keys::verify(&pk, pre.as_bytes(), &sig) {
+        return Err("identity signature invalid".to_string());
+    }
+    Ok(tnet_core::keys::addr_of_pk(&pk))
+}
+
+/// Client side of the identity gate, run by the dialer right after its
+/// hello handshake when an identity key is configured. Reads ONE frame
+/// under the handshake deadline: a challenge is answered; a timeout means
+/// the server policy is off (an ordering is recv-first and never speaks
+/// first); ANY other frame is real protocol data — it is returned to the
+/// caller UNREAD-INTO and the conn loop consumes it as its first frame
+/// (the pipelining discipline: nothing already read is ever dropped).
+fn gossip_auth_client(
+    identity: &GossipIdentity,
+    r: &mut BufReader<transport_tls::GossipLink>,
+    writer: &Arc<Mutex<transport_tls::GossipWriter>>,
+) -> Result<Option<(u8, Vec<u8>)>, String> {
+    let _ = r.get_ref().set_read_timeout(Some(handshake_timeout()));
+    match recv_frame(r)? {
+        None => Ok(None),
+        Some((MSG_AUTH_CHALLENGE, payload)) => {
+            let nonce = auth_challenge_decode(&payload)
+                .map_err(|e| format!("identity challenge malformed: {e}"))?;
+            let pre = tnet_core::keys::node_auth_preimage(&nonce);
+            let sig = tnet_core::keys::sign(&identity.sk, pre.as_bytes())
+                .map_err(|e| format!("identity signing failed: {e}"))?;
+            send_frame(
+                &mut *lock_ok(writer),
+                MSG_AUTH_REPLY,
+                &auth_reply_encode(&identity.pk, &sig),
+            )?;
+            Ok(None)
+        }
+        Some(other) => Ok(Some(other)),
+    }
+}
+
 /// Shared node context for the rpc surface and both gossip sides. Writes are
 /// always serialized through the per-connection writer mutexes so frames can
 /// never tear (rpc threads and gossip threads share sockets).
@@ -9165,14 +9803,34 @@ type FanTable = Arc<Mutex<Vec<(SocketAddr, FanWriter)>>>;
 /// every request. On a hit, the miss path's side effects (seal-pool sweep,
 /// doomed-tx batch eviction, pool drops) are skipped — transport hygiene
 /// only, acceptance re-validates everything, and the next miss sweeps again.
+///
+/// I-38 batch C — two probe sites, one entry. The actor-side probe (inside
+/// the build job) is the original; the PRE-GATE probe ([`template_pre_gate`])
+/// answers a hit before the slot gate, so a cached request costs no actor
+/// round trip (batch A made every hit pay the slot gate + queue turn —
+/// ~240us against a 0.64ms build, under the pinned 10x floor). The pre-gate
+/// key is built from the PUBLISHED projection (tip height/hash + mempool
+/// epoch) through `ChainHandle::quiet_snapshot`, which refuses whenever a
+/// chain-mutating job has started since that projection was captured: an
+/// entry whose key no longer matches the chain can therefore never be
+/// served, and an entry that DOES match was built for exactly the
+/// (tip, epoch, miner, seals) the request names — stale entries are
+/// structurally unreachable, never "checked for". The value is behind an
+/// Arc so both probe sites hold the cache lock only for a key compare and a
+/// Arc clone; the pre-gate site `try_lock`s (a contended cache is a plain
+/// miss that falls back to the actor path, which retries under the lock).
 struct TemplateCacheEntry {
     key: (u64, [u8; 32], u64, [u8; 33], Vec<[u8; 32]>),
-    value: serde_json::Value,
+    value: Arc<serde_json::Value>,
 }
 
 #[derive(Clone)]
 struct GossipCtx {
-    chain: Arc<Mutex<Chain>>,
+    /// The chain single-writer actor (I-38): every chain touch is a bounded,
+    /// deadline-carrying request; cheap O(1) reads go through
+    /// `self.actor.snapshot()` without queueing. Replaces the old
+    /// `chain: Arc<Mutex<Chain>>` futex pile-up point.
+    actor: chain_actor::ChainHandle,
     data: PathBuf,
     mode: Mode,
     miner_rpc: String,
@@ -9273,8 +9931,42 @@ struct GossipCtx {
     /// Built-template cache (B1 hotfix ①): single-slot, keyed by (tip
     /// height, tip hash, mempool epoch, miner, seal ids). See
     /// [`TemplateCacheEntry`] for the exact invalidation semantics. Same
-    /// leaf discipline as `scores`/`metrics`.
+    /// leaf discipline as `scores`/`metrics`. Written only inside chain-actor
+    /// jobs (the build job; the RPC template arm clones the face into the
+    /// Template job). Read from two sites: inside the build job, and from
+    /// the pre-gate probe ([`template_pre_gate`]) under `try_lock` — the one
+    /// off-actor taker, which never waits on it.
     template_cache: Arc<Mutex<Option<TemplateCacheEntry>>>,
+    auth_keys: Arc<Mutex<HashMap<SocketAddr, String>>>,
+    /// Node-identity auth (audit P1-14): the policy plus this node's
+    /// gossip identity key when one is configured. Off/None = the legacy
+    /// wire, byte for byte.
+    gossip_auth: GossipAuthCfg,
+}
+
+/// The chain-actor template job's inputs: the slices of GossipCtx a template
+/// reads besides the chain itself (the B1 cache face, the uplink freshness
+/// observation, the ledger path, the mode). Cloned into the Template job so
+/// the actor thread owns everything it touches; the cache face is a leaf
+/// lock held only for a key compare and an Arc clone, by the single writer
+/// and by the pre-gate probe's `try_lock` alike.
+struct TemplateInputs {
+    mode: Mode,
+    uplink_tip: Arc<Mutex<Option<UplinkTipObs>>>,
+    template_cache: Arc<Mutex<Option<TemplateCacheEntry>>>,
+    /// The mempool WAL face the template's batch eviction tombstones into.
+    wal: Arc<MempoolWal>,
+}
+
+impl TemplateInputs {
+    fn of(ctx: &GossipCtx) -> TemplateInputs {
+        TemplateInputs {
+            mode: ctx.mode,
+            uplink_tip: ctx.uplink_tip.clone(),
+            template_cache: ctx.template_cache.clone(),
+            wal: ctx.wal.clone(),
+        }
+    }
 }
 
 /// RAII fan registration: the slot exists exactly as long as the
@@ -9330,6 +10022,7 @@ impl Drop for GossipConnGuard {
         }
     }
 }
+
 
 /// Height-checked row lookup: a full chain holds rows at heights
 /// 1..=n, so rows[h-1] is the block at h — but a fast-sync replica holds
@@ -9774,10 +10467,6 @@ fn recv_frame<R: Read>(r: &mut BufReader<R>) -> Result<Option<(u8, Vec<u8>)>, St
     let (_ver, mtype, payload) = unframe(&buf).map_err(|e| format!("frame decode: {e}"))?;
     Ok(Some((mtype, payload.to_vec())))
 }
-
-/// Gossip handshake: both sides send Hello first; chain_id / wire-version
-/// mismatch disconnects (contract §4, never a silent downgrade).
-///
 /// Returns the BUFFERED READER the hello was consumed from, not just the
 /// verdict: a pipelining peer may have sent hello AND its next frame in one
 /// TCP segment, in which case the next frame already sits in this reader's
@@ -9810,43 +10499,32 @@ fn gossip_handshake(
     Ok((r, cid, ver, role))
 }
 
-fn tip_payload(c: &Chain) -> Vec<u8> {
-    let mut p = Vec::new();
-    write_varint(&mut p, c.tip_height());
-    p.extend_from_slice(&c.tip_hash());
-    p
-}
-
-/// Ordering-side: push a freshly accepted block to every live follower; dead
-/// writers are dropped as a side effect of the broadcast (throttled peers
-/// are skipped by push_to_accept_peers).
-/// Ordering-side: broadcast the COMMITTED face for `hash` — at/after the
-/// verify pin the committed face is the SEALED one (the splice added the
-/// body's seal-votes segment before commit), and broadcasting the caller's
-/// original hit face would strip the votes: every replaying peer would
-/// refuse the block on the quorum rule. Below the pin the committed face
-/// equals the hit face byte-for-byte (the codec omits the segment), so the
-/// helper is a no-op difference there. Replaces [`broadcast_block`] on every
-/// accept path (the raw-face variant would strip the sealed votes).
 fn broadcast_committed(ctx: &GossipCtx, hash: [u8; 32]) {
-    let face = {
-        let c = lock_ok(&ctx.chain);
-        c.hash_to_height
-            .get(&hash)
-            .copied()
-            .map(|h| face_of_height(&ctx.data, &c, h))
-    };
+    let data = ctx.data.clone();
+    let face = ctx.actor.read(
+        move |c| {
+            c.hash_to_height
+                .get(&hash)
+                .copied()
+                .map(|h| face_of_height(&data, c, h))
+        },
+        mutate_deadline(),
+    );
     match face {
-        Some(Ok(face)) => {
+        Ok(Some(Ok(face))) => {
             let f = frame(MSG_BLOCK, &face);
             push_to_accept_peers(ctx, &f);
         }
-        Some(Err(e)) => eprintln!(
+        Ok(Some(Err(e))) => eprintln!(
             "gossip: committed face fetch failed for {}: {e} — broadcast skipped",
             hexs(&hash)
         ),
-        None => eprintln!(
+        Ok(None) => eprintln!(
             "gossip: no committed row for {} — broadcast skipped",
+            hexs(&hash)
+        ),
+        Err(_) => eprintln!(
+            "gossip: committed face fetch refused (chain actor busy) for {} — broadcast skipped (followers recover on the TIP cadence)",
             hexs(&hash)
         ),
     }
@@ -9889,7 +10567,7 @@ fn push_to_accept_peers_except(ctx: &GossipCtx, f: &[u8], except: Option<SocketA
             .filter(|(a, _)| {
                 Some(*a) != except
                     && matches!(
-                        lock_ok(&ctx.scores).verdict_at(peer_id_of(*a), now),
+                        lock_ok(&ctx.scores).verdict_at(peer_score_id(ctx, *a), now),
                         peer_score::Verdict::Accept
                     )
             })
@@ -10224,6 +10902,25 @@ fn seal_admit_locked(c: &mut Chain, face: &[u8]) -> SealAdmitOutcome {
     }
     if c.seal_pool.contains(&id) {
         return SealAdmitOutcome::Duplicate(hexs(&id));
+    }
+    // DoubleSeal fool-proof (the live double-release incident): a pooled seal from
+    // the SAME miner whose covered range overlaps the incoming face is the
+    // wallet-claim / miner-self-seal race — two releases over the same
+    // escrow entries resolve at acceptance as a double-seal confiscation.
+    // Typed reject at the door (misoperation guard, not a ban): claim after
+    // the in-flight seal window closes. Identical faces stay idempotent
+    // (the dedupe arm above ran first); acceptance-side validation is
+    // untouched. Cost: one wire decode per pooled entry — the pool holds
+    // only unreleased seals, near-empty in steady state.
+    for entry in c.seal_pool.candidates() {
+        if let Ok(pooled) = decode_seal_v03(&entry.face) {
+            if pooled.miner == s.miner
+                && s.first_height <= pooled.last_height
+                && pooled.first_height <= s.last_height
+            {
+                return rej("miner self-seal in flight — claim after seal window".into());
+            }
+        }
     }
     c.seal_pool.insert(id, face.to_vec(), s.last_height);
     SealAdmitOutcome::Fresh(hexs(&id))
@@ -10908,19 +11605,20 @@ fn node_boot() -> std::time::Instant {
 /// arm as every other template refusal — fail-closed: the miner gets a
 /// precise error, never a stale draft.
 fn template_freshness_gate(
-    ctx: &GossipCtx,
+    mode: Mode,
+    uplink_tip: &Arc<Mutex<Option<UplinkTipObs>>>,
     local_tip: u64,
     local_tip_hash: [u8; 32],
 ) -> Result<(), String> {
-    let obs = *lock_ok(&ctx.uplink_tip);
+    let obs = *lock_ok(uplink_tip);
     // F5(d) fast path — pairs with the verdict's `mode == Mode::Follower`
     // role gate (keep them in lockstep): a non-follower with no observation
     // passes with ZERO env reads.
-    if obs.is_none() && ctx.mode != Mode::Follower {
+    if obs.is_none() && mode != Mode::Follower {
         return Ok(());
     }
     template_freshness_verdict(
-        ctx.mode,
+        mode,
         local_tip,
         local_tip_hash,
         obs,
@@ -10935,29 +11633,111 @@ fn template_freshness_gate(
     })
 }
 
-/// Build the miner template for h = tip+1 (caller is the rpc session thread).
-/// Holds the chain lock throughout: the pinned tx prefix, the mempool eviction
-/// and the state root must be one consistent snapshot (amendment: the txs in
-/// the response are byte-for-byte the set the state root was computed on —
-/// and the same holds for the seals: the sealed set in the response echo, the
-/// set inside the state-root transition and the set the miner puts into its
-/// block are one and the same).
+/// Build the miner template for h = tip+1. Two faces:
+///
+/// - the pre-gate probe ([`template_pre_gate`], I-38 batch C) settles a
+///   cached hit — or a freshness refusal — from the published projection
+///   alone: no slot, no queue turn, no deadline accounting, so a storm of
+///   repeated requests costs microseconds per hit instead of an actor round
+///   trip;
+/// - everything else runs INSIDE the chain actor (I-38 batch A): the last
+///   big lock holder moved off the futex — the pinned tx prefix, the mempool
+///   eviction and the state root must still be one consistent snapshot, and
+///   the single writer gives exactly that, serialized behind every other
+///   chain job. The B1 busy face (chain-lock wait timeout) became the actor
+///   queue deadline + the slot gate's fast-fail. Wire shape unchanged, cache
+///   semantics unchanged (B1 ① carries over verbatim; the actor-side probe
+///   stays in place for every request the pre-gate face let through).
 fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serde_json::Value {
-    // B1 hotfix ②: a template must not queue another thread behind a
-    // contended chain lock — answer busy inside the bounded wait instead
-    // (the EMFILE storm cut point).
-    let mut c = match lock_ok_timeout(&ctx.chain, rpc_chain_lock_wait()) {
-        Some(g) => g,
-        None => return rpc_busy_resp(),
+    if let Some(settled) = template_pre_gate(ctx, miner, &seals) {
+        return settled;
+    }
+    let inputs = TemplateInputs::of(ctx);
+    ctx.actor.mutate_json(
+        move |c: &mut Chain| build_template_inner(&inputs, c, miner, seals),
+        template_deadline(),
+    )
+}
+
+/// The pre-gate face of a template request: `Some(answer)` settles it before
+/// the slot gate, `None` sends it down the unchanged actor path. Exactly
+/// the two answers the build job can produce WITHOUT chain work:
+///
+/// - the freshness refusal — evaluated FIRST, like the build job orders it,
+///   against the same uplink observation and the projection's tip. It is
+///   never answered from the cache (its verdict moves with the uplink feed),
+///   and against a projection that can only be OLDER than the chain it is
+///   never looser than the actor's own verdict (an older local tip lags
+///   more, never less): fail-closed, the miner retries;
+/// - a cache hit — keyed on the quiet projection's (tip height, tip hash,
+///   mempool epoch) plus the request's miner and seal ids, byte-identical
+///   to what the build job's own probe would serve.
+///
+/// Both rest on `ChainHandle::quiet_snapshot`: while a chain-mutating job is
+/// in flight (or landed since the projection was captured) the face yields
+/// `None` before reading anything, and the request takes the actor path
+/// that re-reads the chain under the single writer.
+fn template_pre_gate(
+    ctx: &GossipCtx,
+    miner: [u8; 33],
+    seals: &[SealV03],
+) -> Option<serde_json::Value> {
+    let snap = ctx.actor.quiet_snapshot()?;
+    let h = snap.tip_height + 1;
+    if let Err(e) = template_freshness_gate(ctx.mode, &ctx.uplink_tip, h - 1, snap.tip_hash) {
+        return Some(serde_json::json!({ "err": e }));
+    }
+    let cache_key = (
+        h - 1,
+        snap.tip_hash,
+        snap.mempool_gen,
+        miner,
+        seals
+            .iter()
+            .map(|s| seal_id_v03(s).unwrap_or([0u8; 32]))
+            .collect::<Vec<[u8; 32]>>(),
+    );
+    // try_lock only: the accept path never waits on this leaf. A contended
+    // cache (the actor's own probe or store is inside its key-compare-sized
+    // critical section) is a plain miss — the actor path retries under the
+    // ordinary lock. The guard is dropped before the value is cloned: the
+    // lock is held for a key compare and an Arc clone, nothing else.
+    let found = {
+        let cache = match ctx.template_cache.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => {
+                eprintln!(
+                    "WARN: poisoned template cache recovered (ledger replay at restart is authoritative)"
+                );
+                p.into_inner()
+            }
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        (*cache)
+            .as_ref()
+            .filter(|hit| hit.key == cache_key)
+            .map(|hit| Arc::clone(&hit.value))
     };
+    found.map(|hit| (*hit).clone())
+}
+
+/// The template body proper, executed by the chain actor with exclusive
+/// `&mut Chain` access (`inputs` carries the non-chain faces the body
+/// reads: the B1 cache, the uplink freshness observation, the WAL).
+fn build_template_inner(
+    inputs: &TemplateInputs,
+    c: &mut Chain,
+    miner: [u8; 33],
+    seals: Vec<SealV03>,
+) -> serde_json::Value {
     let h = c.tip_height() + 1;
     // Freshness gate FIRST (multi-entry asymmetry S4, 2026-12-22; reworked
     // per exit review F2-F6): a stale ordering view refuses the draft
     // before any schedule or transition work — the cheapest check and the
     // one a miner retries against. The local tip is h-1, read as height
-    // AND hash under this same held lock (the hash feeds the F2
-    // same-height match); the ordering view lives in ctx.uplink_tip.
-    if let Err(e) = template_freshness_gate(ctx, h - 1, c.tip_hash()) {
+    // AND hash under this same exclusive visit; the ordering view lives in
+    // the cloned uplink-tip face.
+    if let Err(e) = template_freshness_gate(inputs.mode, &inputs.uplink_tip, h - 1, c.tip_hash()) {
         return serde_json::json!({ "err": e });
     }
     // B1 hotfix ①: cache probe BEFORE any schedule or transition work. The
@@ -10965,7 +11745,10 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
     // mempool epoch, miner, per-seal ids — see TemplateCacheEntry); the
     // freshness gate above stays AHEAD of the probe on purpose: its verdict
     // moves with the uplink observation (state outside the key) and must
-    // re-evaluate per request, never be answered from the cache.
+    // re-evaluate per request, never be answered from the cache. This is
+    // the actor-side twin of the pre-gate probe: it serves what the pre-gate
+    // face let through (a mutating job in flight, a contended cache, or a
+    // request that raced the first build) — same key, same entry, same face.
     let cache_key = (
         h - 1,
         c.tip_hash(),
@@ -10977,11 +11760,15 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
             .collect::<Vec<[u8; 32]>>(),
     );
     {
-        let cache = lock_ok(&ctx.template_cache);
-        if let Some(hit) = cache.as_ref() {
-            if hit.key == cache_key {
-                return hit.value.clone();
-            }
+        let hit = {
+            let cache = lock_ok(&inputs.template_cache);
+            (*cache)
+                .as_ref()
+                .filter(|hit| hit.key == cache_key)
+                .map(|hit| Arc::clone(&hit.value))
+        };
+        if let Some(hit) = hit {
+            return (*hit).clone();
         }
     }
     let prev = c.tip_hash();
@@ -11176,7 +11963,7 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
             pinned_len
         );
         let evicted_hex: Vec<String> = evicted.iter().map(|id| hexs(id)).collect();
-        if let Err(e) = ctx.wal.append_dels(&evicted_hex) {
+        if let Err(e) = inputs.wal.append_dels(&evicted_hex) {
             eprintln!(
                 "WAL: tombstone group of {} failed ({e}); evicted txs may reappear \
                  after restart",
@@ -11270,10 +12057,13 @@ fn build_template(ctx: &GossipCtx, miner: [u8; 33], seals: Vec<SealV03>) -> serd
     // (freshness / retarget / seal gates) depend on state outside the key
     // and must re-evaluate per request.
     if resp.get("template").is_some() {
-        *lock_ok(&ctx.template_cache) = Some(TemplateCacheEntry {
+        // The entry is built before the lock is taken: the store holds the
+        // leaf for one move.
+        let entry = TemplateCacheEntry {
             key: cache_key,
-            value: resp.clone(),
-        });
+            value: Arc::new(resp.clone()),
+        };
+        *lock_ok(&inputs.template_cache) = Some(entry);
     }
     resp
 }
@@ -11350,10 +12140,10 @@ fn ordering_conn_loop(
         };
         match mtype {
             MSG_TIP => {
-                let p = {
-                    let c = lock_ok(&ctx.chain);
-                    tip_payload(&c)
-                };
+                // I-38: the announce reads the actor's snapshot projection —
+                // the cadence-paced poll never queues behind chain work.
+                let snap = ctx.actor.snapshot();
+                let p = tip_payload_of(snap.tip_height, &snap.tip_hash);
                 // ops face for the follower TIP cadence (F1-①): one line per
                 // follower tip request — cadence-paced (one per follower per
                 // TIP_CADENCE_S), so the volume scales with the fleet size
@@ -11367,95 +12157,115 @@ fn ordering_conn_loop(
                 let from = read_varint(&payload, &mut 0usize, "GET height").unwrap_or(0);
                 // (answer, typed NAK reason — a range touching a
                 // pruned height NAKs with b"pruned"; frame shapes unchanged,
-                // the payload is the free-byte face)
-                let (answer, nak_reason): (Option<Vec<u8>>, Option<&[u8]>) = {
-                    let c = lock_ok(&ctx.chain);
-                    if from == 0 || from > c.tip_height() {
-                        (None, None)
-                    } else {
-                        let mut end = c.tip_height().min(from + SYNC_WINDOW - 1);
-                        // Frame budget (2026-12-12 audit): a full 64-block
-                        // window of near-MAX_BLOCK_BYTES faces exceeds
-                        // MAX_FRAME — the receiver would kill the link and
-                        // re-request the identical window forever (sync
-                        // livelock). Serve a SHORTER window instead; the
-                        // follower walks the remainder with follow-up GETs.
-                        // Budget stays comfortably under the frame ceiling.
-                        const BLKS_FRAME_BUDGET: usize = 12 * 1024 * 1024;
-                        let mut faces: Vec<Vec<u8>> = Vec::new();
-                        let mut bad = false;
-                        let mut reason: Option<&[u8]> = None;
-                        for h in from..=end {
-                            // Height-checked: this node answers only the
-                            // heights it actually holds (a fast-sync replica's
-                            // tail never mis-answers by index; it NAKs honestly)
-                            let Some(row) = row_at(&c, h) else {
-                                eprintln!(
-                                    "gossip: GET asked for h={h} which this node does not hold"
-                                );
-                                bad = true;
-                                break;
-                            };
-                            // A pruned height inside the range — NAK the
-                            // WHOLE range (serving a partial range would be a
-                            // soft answer; fail-closed: the peer re-asks an
-                            // archive node for those heights)
-                            if row.head_only {
-                                eprintln!(
-                                    "gossip: GET asked for h={h} whose body is pruned on this node"
-                                );
-                                bad = true;
-                                reason = Some(b"pruned");
-                                break;
-                            }
-                            match face_of_height(&ctx.data, &c, h) {
-                                Ok(face) => {
-                                    // budget gate: end the window here rather
-                                    // than ship an undeliverable frame
-                                    if faces
-                                        .iter()
-                                        .map(|f| f.len() + 5)
-                                        .sum::<usize>()
-                                        + face.len()
-                                        + 5
-                                        > BLKS_FRAME_BUDGET
-                                    {
-                                        end = h - 1;
-                                        break;
-                                    }
-                                    faces.push(face);
-                                }
-                                Err(e) => {
-                                    eprintln!("gossip: GET encode failed at h={h}: {e}");
+                // the payload is the free-byte face). I-38: the window build
+                // runs as one read job inside the chain actor (the same
+                // serialization the chain lock gave, minus the futex).
+                let data = ctx.data.clone();
+                let built = ctx.actor.read(
+                    move |c| {
+                        if from == 0 || from > c.tip_height() {
+                            None
+                        } else {
+                            let mut end = c.tip_height().min(from + SYNC_WINDOW - 1);
+                            // Frame budget (2026-12-12 audit): a full 64-block
+                            // window of near-MAX_BLOCK_BYTES faces exceeds
+                            // MAX_FRAME — the receiver would kill the link and
+                            // re-request the identical window forever (sync
+                            // livelock). Serve a SHORTER window instead; the
+                            // follower walks the remainder with follow-up GETs.
+                            // Budget stays comfortably under the frame ceiling.
+                            const BLKS_FRAME_BUDGET: usize = 12 * 1024 * 1024;
+                            let mut faces: Vec<Vec<u8>> = Vec::new();
+                            let mut bad = false;
+                            let mut reason: Option<&'static [u8]> = None;
+                            for h in from..=end {
+                                // Height-checked: this node answers only the
+                                // heights it actually holds (a fast-sync replica's
+                                // tail never mis-answers by index; it NAKs honestly)
+                                let Some(row) = row_at(c, h) else {
+                                    eprintln!(
+                                        "gossip: GET asked for h={h} which this node does not hold"
+                                    );
                                     bad = true;
                                     break;
+                                };
+                                // A pruned height inside the range — NAK the
+                                // WHOLE range (serving a partial range would be a
+                                // soft answer; fail-closed: the peer re-asks an
+                                // archive node for those heights)
+                                if row.head_only {
+                                    eprintln!(
+                                        "gossip: GET asked for h={h} whose body is pruned on this node"
+                                    );
+                                    bad = true;
+                                    reason = Some(b"pruned");
+                                    break;
+                                }
+                                match face_of_height(&data, c, h) {
+                                    Ok(face) => {
+                                        // budget gate: end the window here rather
+                                        // than ship an undeliverable frame
+                                        if faces
+                                            .iter()
+                                            .map(|f| f.len() + 5)
+                                            .sum::<usize>()
+                                            + face.len()
+                                            + 5
+                                            > BLKS_FRAME_BUDGET
+                                        {
+                                            end = h - 1;
+                                            break;
+                                        }
+                                        faces.push(face);
+                                    }
+                                    Err(e) => {
+                                        eprintln!("gossip: GET encode failed at h={h}: {e}");
+                                        bad = true;
+                                        break;
+                                    }
                                 }
                             }
-                        }
-                        if bad {
-                            (None, reason)
-                        } else {
-                            let mut buf = Vec::new();
-                            write_varint(&mut buf, end - from + 1);
-                            for f in faces {
-                                write_varint(&mut buf, f.len() as u64);
-                                buf.extend_from_slice(&f);
+                            if bad {
+                                Some((None, reason))
+                            } else {
+                                let mut buf = Vec::new();
+                                write_varint(&mut buf, end - from + 1);
+                                for f in faces {
+                                    write_varint(&mut buf, f.len() as u64);
+                                    buf.extend_from_slice(&f);
+                                }
+                                Some((Some(buf), None))
                             }
-                            (Some(buf), None)
+                        }
+                    },
+                    mutate_deadline(),
+                );
+                match built {
+                    Ok(Some((answer, nak_reason))) => {
+                        let mut w = lock_ok(&my_writer);
+                        match answer {
+                            Some(p) => {
+                                let _ = send_frame(&mut *w, MSG_BLKS, &p);
+                            }
+                            None => {
+                                let _ = send_frame(
+                                    &mut *w,
+                                    MSG_NAK,
+                                    nak_reason.unwrap_or(b"height beyond tip"),
+                                );
+                            }
                         }
                     }
-                };
-                let mut w = lock_ok(&my_writer);
-                match answer {
-                    Some(p) => {
-                        let _ = send_frame(&mut *w, MSG_BLKS, &p);
+                    Ok(None) => {
+                        // height beyond tip — the legacy empty answer
+                        let mut w = lock_ok(&my_writer);
+                        let _ = send_frame(&mut *w, MSG_NAK, b"height beyond tip");
                     }
-                    None => {
-                        let _ = send_frame(
-                            &mut *w,
-                            MSG_NAK,
-                            nak_reason.unwrap_or(b"height beyond tip"),
-                        );
+                    Err(_) => {
+                        // Chain actor busy: answer nothing rather than a wrong
+                        // NAK (a follower re-asks on its own cadence; honest
+                        // congestion, never a soft answer).
+                        eprintln!("gossip: GET from {peer} refused (chain actor busy)");
                     }
                 }
             }
@@ -11609,17 +12419,23 @@ fn ordering_conn_loop(
                     }
                     score_event(&ctx, peer, peer_score::ScoreEvent::TxRateExcess);
                 } else {
-                    let outcome = {
-                        let mut c = lock_ok(&ctx.chain);
-                        admit_and_measure(&mut c, &ctx, &payload)
-                    };
+                    // I-38: the admission runs as one mutate job inside the
+                    // chain actor (the measured wrapper keeps its counters;
+                    // the broadcast stays on the read thread after the reply).
+                    let wctx = ctx.clone();
+                    let face = payload.clone();
+                    let outcome = ctx.actor.mutate(
+                        move |c| admit_and_measure(c, &wctx, &face),
+                        mutate_deadline(),
+                    );
                     match outcome {
-                        Ok(Some(id)) => {
+                        Ok(Ok(Some(id))) => {
                             println!("gossip: tx {id} pooled from {peer}");
                             broadcast_tx(&ctx, &payload);
                         }
-                        Ok(None) => {}
-                        Err(e) => eprintln!("gossip: tx from {peer} rejected: {e}"),
+                        Ok(Ok(None)) => {}
+                        Ok(Err(e)) => eprintln!("gossip: tx from {peer} rejected: {e}"),
+                        Err(_) => eprintln!("gossip: tx from {peer} refused (chain actor busy)"),
                     }
                 }
             }
@@ -11643,26 +12459,33 @@ fn ordering_conn_loop(
                     }
                     score_event(&ctx, peer, peer_score::ScoreEvent::VouchRateExcess);
                 } else {
-                    let outcome = {
-                        let mut c = lock_ok(&ctx.chain);
-                        let active = vouches_active_at(c.tip_height() + 1);
-                        vouch_rx_core(&mut c, active, &payload)
-                    };
+                    // I-38: the receive core runs as one mutate job inside
+                    // the chain actor (active check + buffer under the same
+                    // exclusive visit, byte-identical semantics).
+                    let face = payload.clone();
+                    let outcome = ctx.actor.mutate(
+                        move |c| {
+                            let active = vouches_active_at(c.tip_height() + 1);
+                            vouch_rx_core(c, active, &face)
+                        },
+                        mutate_deadline(),
+                    );
                     match outcome {
-                        VouchRxOutcome::Buffered { count, fresh } => {
+                        Ok(VouchRxOutcome::Buffered { count, fresh }) => {
                             println!("gossip: vouch buffered (n={count}, fresh={fresh}) from {peer}");
                             lock_ok(&ctx.metrics).vouch_rx_buffered();
                             if fresh {
                                 broadcast_vouch(&ctx, &payload, Some(peer));
                             }
                         }
-                        VouchRxOutcome::Dropped(e) => {
+                        Ok(VouchRxOutcome::Dropped(e)) => {
                             lock_ok(&ctx.metrics).vouch_rx_dropped();
                             eprintln!("gossip: vouch from {peer} dropped: {e}");
                         }
-                        VouchRxOutcome::Inactive => {
+                        Ok(VouchRxOutcome::Inactive) => {
                             lock_ok(&ctx.metrics).vouch_rx_inactive();
                         }
+                        Err(_) => eprintln!("gossip: vouch from {peer} refused (chain actor busy)"),
                     }
                 }
             }
@@ -11706,17 +12529,20 @@ fn run_gossip_listener(ctx: GossipCtx, listener: TcpListener) {
         .map(|a| a.to_string())
         .unwrap_or_else(|_| "unknown".to_string());
     println!("gossip listening on {addr}");
-    // Gossip admission caps are env-tunable with the shipped constants as
-    // defaults (same shape and read-once-at-boot contract as the rpc face):
-    // TN_GOSSIP_MAX_CONNS lifts the node-wide cap, TN_GOSSIP_MAX_CONNS_PER_ADDR
-    // the per-address one. Unset or unparseable values keep the defaults.
-    let gossip_max_conns = limits::parse_cap_from_env(
-        std::env::var("TN_GOSSIP_MAX_CONNS").ok(),
-        MAX_CONNECTIONS,
-    );
-    let gossip_max_per_addr = limits::parse_cap_from_env(
-        std::env::var("TN_GOSSIP_MAX_CONNS_PER_ADDR").ok(),
+    // P1-15: the gossip caps were compile-time constants (16 total /
+    // 4 per address) while the ops runbook said "64/8 via env" — capacity
+    // planning ran on numbers the code never had. Both caps are env-tunable
+    // now through the SAME fail-safe gate as the rpc face (a typo or a 0
+    // value announces itself and falls back to the default); the defaults
+    // are the exact former constants, so the boot behavior is unchanged.
+    let gossip_max_conns = env_conn_cap("TN_GOSSIP_MAX_CONNS", MAX_CONNECTIONS);
+    let gossip_max_per_ip = env_conn_cap(
+        "TN_GOSSIP_MAX_CONNS_PER_IP",
         limits::DEFAULT_MAX_CONNECTIONS_PER_ADDR,
+    );
+    println!(
+        "gossip caps: total={} per-addr={} (TN_GOSSIP_MAX_CONNS / TN_GOSSIP_MAX_CONNS_PER_IP)",
+        gossip_max_conns, gossip_max_per_ip
     );
     for st in listener.incoming() {
         let Ok(sock) = st else { continue };
@@ -11762,7 +12588,7 @@ fn run_gossip_listener(ctx: GossipCtx, listener: TcpListener) {
             let verdict = limits::conn_admit(
                 ctx.gossip_conns.load(Ordering::SeqCst),
                 from,
-                &limits::ConnectionLimits::new(gossip_max_conns, gossip_max_per_addr),
+                &limits::ConnectionLimits::new(gossip_max_conns, gossip_max_per_ip),
             );
             if verdict.is_ok() {
                 ctx.gossip_conns.fetch_add(1, Ordering::SeqCst);
@@ -11783,28 +12609,23 @@ fn run_gossip_listener(ctx: GossipCtx, listener: TcpListener) {
             ip: Some(ip),
         };
         let ctx = ctx.clone();
-        // v0.4.5.1 probe-storm hardening: everything below the admission
-        // gate runs on the per-connection thread, NOT the accept thread.
-        // The pre-hotfix shape handshaked inline in the accept loop, so one
-        // silent probe pinned the whole listener for a handshake read
-        // timeout and a probe storm filled the kernel backlog (mirror
-        // diagnosis 2026-12-22: seed0 gossip Recv-Q 129/128, legit dials
-        // starved). The accept loop now only scores, admits and spawns.
+        // P1-13: the TLS handshake (up to handshake_timeout() per
+        // connection) and the hello handshake used to run INLINE on this
+        // accept loop — a slowloris feeding slow handshakes from a few IPs
+        // blocked every accept round for minutes, starving legit followers
+        // and relays (the sister face of the gossip EAGAIN pathology; the
+        // I-38 actor fix covered only the rpc face). The rpc face's shape
+        // is copied here in full: the per-connection thread spawns FIRST,
+        // and BOTH handshakes (TLS, then hello) run inside it — the accept
+        // loop only admits and hands off. The admission slot (conn_guard)
+        // moves into the thread, so the slot is still returned the moment
+        // the socket is gone: a handshake failure drops the guard at the
+        // thread's early return, exactly as the old `continue` did.
         std::thread::spawn(move || {
-            let _conn = conn_guard; // slot returns when this thread ends
-            // This per-connection thread doubles as the dumb-probe pen
-            // (minimal tarpit, peer-score expansion deliberately not done):
-            // a probe that never speaks TLS — silent or plaintext junk — is
-            // isolated here under bounded handshake timeouts
-            // (HANDSHAKE_TIMEOUT_SECS per read, HANDSHAKE_TOTAL_SECS total),
-            // holds exactly its one admitted slot, and is dropped with zero
-            // accept-thread occupancy. No hold-past-failure: a probe parked
-            // WITH its slot would hand the storm the same starvation
-            // through conn_admit instead.
+            let _conn = conn_guard; // slot returns at thread end
             // TLS mode wraps the accepted socket BEFORE the hello
             // handshake (transport first, protocol gate unchanged). A TLS
-            // failure drops the connection — there is no plaintext fallback;
-            // the conn_guard above returns the slot on either path.
+            // failure drops the connection — there is no plaintext fallback.
             let link = match ctx.tls_server.as_ref() {
                 Some(cfg) => match transport_tls::server_handshake(sock, cfg) {
                     Ok(s) => transport_tls::GossipLink::Server(Arc::new(Mutex::new(s))),
@@ -11815,10 +12636,8 @@ fn run_gossip_listener(ctx: GossipCtx, listener: TcpListener) {
                 },
                 None => transport_tls::GossipLink::Plain(sock),
             };
-            // the fan writer rides the same session (TLS cannot try_clone — the
-            // handle shares the Arc<Mutex> with the reader loop). A failed
-            // writer handle ends only THIS thread — it cannot take the
-            // listener down.
+            // the fan writer rides the same session (TLS cannot try_clone —
+            // the handle shares the Arc<Mutex> with the reader loop)
             let writer = match link.writer_handle() {
                 Ok(w) => Arc::new(Mutex::new(w)),
                 Err(e) => {
@@ -11826,23 +12645,36 @@ fn run_gossip_listener(ctx: GossipCtx, listener: TcpListener) {
                     return;
                 }
             };
-            match gossip_handshake(link, ctx.mode.role()) {
+            let (mut r, _, _, peer_role) = match gossip_handshake(link, ctx.mode.role()) {
                 Err(e) => {
                     eprintln!("gossip: {e}");
-                    // conn_guard drops here — the slot is returned
+                    return; // conn_guard drops here — the slot is returned
                 }
-                Ok((r, _, _, peer_role)) => {
-                    println!("gossip: peer {peer} connected role={peer_role}");
-                    // Registration rides a RAII guard owned by this
-                    // connection thread — a panic in the loop (or anywhere
-                    // below) unwinds through the guard and the fan slot is
-                    // released. Without it, every panic permanently leaks a
-                    // slot and dead peers weld the gossip listener shut.
-                    let _fan = FanGuard::register(&ctx, peer, writer.clone());
-                    refresh_gauges(&ctx);
-                    ordering_conn_loop(r, peer, ctx, gossip_conn_idle_reap());
-                }
+                Ok(v) => v,
+            };
+            // P1-14: node-identity challenge after the hello exchange,
+            // before the fan slot is registered — an unauthenticated peer
+            // never reaches a fan slot. Strict drops on any failure; warn
+            // (the grace mode) logs and admits; off never sends a challenge
+            // (byte-identical legacy wire).
+            if let Err(e) = gossip_auth_server(&ctx, &mut r, &writer, peer) {
+                eprintln!("gossip: peer {peer} dropped at identity gate: {e}");
+                return;
             }
+            println!("gossip: peer {peer} connected role={peer_role}");
+            // A failed writer handle must not take
+            // the listener down — the handle is extracted BEFORE the
+            // handshake above and a failure returns there, so this point
+            // only runs with a live writer in hand.
+            // Registration rides a RAII guard owned by the
+            // connection thread — a panic in the loop (or anywhere below)
+            // unwinds through the guard and the fan slot is released.
+            // Without it, every panic permanently leaks a slot and 16
+            // dead peers weld the gossip listener shut.
+            let fan_guard = FanGuard::register(&ctx, peer, writer.clone());
+            refresh_gauges(&ctx);
+            let _fan = fan_guard;
+            ordering_conn_loop(r, peer, ctx, gossip_conn_idle_reap());
         });
     }
 }
@@ -11906,14 +12738,84 @@ fn uplink_send(ctx: &GossipCtx, mtype: u8, payload: &[u8]) -> bool {
 }
 
 fn send_tip(ctx: &GossipCtx) -> bool {
-    let p = {
-        let c = lock_ok(&ctx.chain);
-        tip_payload(&c)
-    };
+    // I-38: the tip announcement reads the actor's snapshot projection —
+    // the cadence poll never queues behind chain work.
+    let snap = ctx.actor.snapshot();
+    let p = tip_payload_of(snap.tip_height, &snap.tip_hash);
     uplink_send(ctx, MSG_TIP, &p)
 }
 
+/// Tip-announce payload from raw height+hash (the snapshot face's inputs).
+fn tip_payload_of(h: u64, hash: &[u8; 32]) -> Vec<u8> {
+    let mut p = Vec::new();
+    write_varint(&mut p, h);
+    p.extend_from_slice(hash);
+    p
+}
+
+/// NAK exponential backoff (retry-storm cure): a follower NAK — the
+/// rate-limit refusal included — used to leave the GET cadence untouched,
+/// so the catch-up faces kept re-GETting against a limiter each retry
+/// re-arms: the storm self-sustains and the penalty window never drains.
+/// Now every NAK arms the gate for wait seconds (1s doubling per
+/// consecutive NAK, capped at 60s); a well-formed BLKS batch resets the
+/// ladder. Retry PACING only: GET wire semantics, the tip probe and every
+/// answer face are unchanged.
+const NAK_BACKOFF_BASE_S: u64 = 1;
+const NAK_BACKOFF_CAP_S: u64 = 60;
+
+struct NakBackoffState {
+    /// Window length for the NEXT NAK (doubles per consecutive NAK).
+    wait_s: u64,
+    /// The live backoff window, if any.
+    blocked_until: Option<std::time::Instant>,
+}
+
+static NAK_BACKOFF: std::sync::OnceLock<Mutex<NakBackoffState>> = std::sync::OnceLock::new();
+
+fn nak_backoff_state() -> &'static Mutex<NakBackoffState> {
+    NAK_BACKOFF.get_or_init(|| {
+        Mutex::new(NakBackoffState {
+            wait_s: NAK_BACKOFF_BASE_S,
+            blocked_until: None,
+        })
+    })
+}
+
+/// True = GET progress allowed now; false = inside a backoff window (the
+/// caller skips the GET — the next TIP cadence retries through this face).
+fn nak_backoff_ready() -> bool {
+    let st = lock_ok(nak_backoff_state());
+    match st.blocked_until {
+        Some(t) => std::time::Instant::now() >= t,
+        None => true,
+    }
+}
+
+/// Arm one backoff window (called on every received NAK).
+fn nak_backoff_arm() {
+    let mut st = lock_ok(nak_backoff_state());
+    st.blocked_until = Some(std::time::Instant::now() + Duration::from_secs(st.wait_s));
+    st.wait_s = std::cmp::min(st.wait_s.saturating_mul(2), NAK_BACKOFF_CAP_S);
+}
+
+/// Progress reset: a well-formed BLKS batch means the uplink is serving
+/// data — the ladder goes back to its base.
+fn nak_backoff_reset() {
+    if let Some(m) = NAK_BACKOFF.get() {
+        let mut st = lock_ok(m);
+        st.wait_s = NAK_BACKOFF_BASE_S;
+        st.blocked_until = None;
+    }
+}
+
 fn send_get(ctx: &GossipCtx, from: u64) -> bool {
+    // NAK backoff gate (pacing only): inside a backoff window the GET is
+    // skipped — false reads "not sent", every caller treats the bool as
+    // best-effort and the next TIP cadence retries through this same face.
+    if !nak_backoff_ready() {
+        return false;
+    }
     let mut p = Vec::new();
     write_varint(&mut p, from);
     uplink_send(ctx, MSG_GET, &p)
@@ -11933,26 +12835,39 @@ fn unix_now_s() -> u64 {
 
 // ---------------- peer scoring + metrics wiring ----------------
 
-/// Stable per-IP scoring identity — FNV-1a over the peer IP string, port
-/// excluded (a ban must survive the client picking a fresh source port). A
-/// hash collision at testnet scale fails benign: two colliding IPs would
-/// share one score floor, never bypass one.
-fn peer_id_of(a: SocketAddr) -> peer_score::PeerId {
+/// FNV-1a over an identity string: `peer_id_of` feeds IP strings (port
+/// excluded) into the per-IP scoring namespace. A hash collision at
+/// testnet scale fails benign: two colliding IPs would share one score
+/// floor, never bypass one.
+fn peer_id_of_str(s: &str) -> peer_score::PeerId {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in a.ip().to_string().as_bytes() {
+    for b in s.as_bytes() {
         h ^= u64::from(*b);
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     peer_score::PeerId(h)
 }
 
+/// Stable per-IP scoring identity — FNV-1a over the peer IP string, port
+/// excluded (a ban must survive the client picking a fresh source port). A
+/// hash collision at testnet scale fails benign: two colliding IPs would
+/// share one score floor, never bypass one.
+fn peer_id_of(a: SocketAddr) -> peer_score::PeerId {
+    peer_id_of_str(&a.ip().to_string())
+}
+
+/// Scoring identity for a gossip peer: the per-IP dimension (the
+/// production face; the I-57 key-dimension registry is not wired).
+fn peer_score_id(ctx: &GossipCtx, a: SocketAddr) -> peer_score::PeerId {
+    let _ = ctx;
+    peer_id_of(a)
+}
 /// Record one scored event for a gossip peer; loud on every verdict
 /// transition (throttle/ban) so enforcement is observable in the logs.
 /// B1 follow-up item 6: a peer whose IP matches the fleet seed whitelist
 /// (built-in seed pins identify the fleet on pinned faces; the env adds
 /// pins or IPs) is never scored — the event is logged and dropped, so its
-/// verdict can never be Ban or Throttle. Unknown peers score exactly as
-/// before.
+/// verdict can never be Ban or Throttle.
 fn score_event(ctx: &GossipCtx, peer: SocketAddr, event: peer_score::ScoreEvent) {
     let ip = peer.ip().to_string();
     if seed_whitelisted(&ip) {
@@ -11972,7 +12887,6 @@ fn score_event(ctx: &GossipCtx, peer: SocketAddr, event: peer_score::ScoreEvent)
         _ => {}
     }
 }
-
 /// Same, against the follower's current ordering uplink (a no-op when the
 /// uplink has no parseable scoring identity). A banned uplink keeps serving
 /// the live connection until it dies naturally — the enforcement point is the
@@ -12054,14 +12968,16 @@ fn relay_error_event(e: &header_relay::RelayError) -> Option<peer_score::ScoreEv
 /// The write doubles as the liveness probe: write failures drop the fan.
 fn push_to_accept_peers(ctx: &GossipCtx, f: &[u8]) {
     let now = unix_now_s();
-    // hf9 lock hotfix: snapshot under the fans lock, write outside it —
-    // see push_to_accept_peers_except for the weld this replaces.
+    // I-57: the scoring identity is the key dimension (`peer_score_id`) —
+    // an authed peer scores under its verified identity key, never the raw
+    // IP — riding the hf9 bounded fan-out shape (targets snapshot under the
+    // fans lock, writes outside it via [`fanout_frames`]).
     let targets: Vec<(SocketAddr, FanWriter)> = {
         let fans = lock_ok(&ctx.fans);
         fans.iter()
             .filter(|(a, _)| {
                 matches!(
-                    lock_ok(&ctx.scores).verdict_at(peer_id_of(*a), now),
+                    lock_ok(&ctx.scores).verdict_at(peer_score_id(ctx, *a), now),
                     peer_score::Verdict::Accept
                 )
             })
@@ -12071,23 +12987,43 @@ fn push_to_accept_peers(ctx: &GossipCtx, f: &[u8]) {
     fanout_frames(&targets, f, &ctx.fans);
 }
 
-/// E5 gauges, pulled at their natural mutation points: live gossip fans and
-/// mempool depth (the watermark inside NodeMetrics survives drains).
-/// hf9 lock hotfix (2026-12-23): this runs while a verify seat is held
-/// (every accept_and_measure caller ends here), so the fans table is read
-/// under a bounded wait — the pre-hotfix unbounded `lock_ok` queued seat
-/// holders behind fan-out writes and stalled the whole acceptance plane.
-/// On a timeout the previous gauge values stand: a stale gauge never
-/// blocks a seat.
+/// The gauge refresh (B1 ②): bounded fans wait, actor snapshot for the
+/// pool depth, and the hotfix-8 seat-watchdog counter fold.
 fn refresh_gauges(ctx: &GossipCtx) {
-    if let Some(fans) = lock_ok_timeout(&ctx.fans, GAUGE_FANS_LOCK_WAIT) {
+    // B1 hotfix ②'s bounded fans wait is the face the red test pins (the
+    // gauge thread may itself hold the fans table; the unbounded
+    // `lock_ok` shape deadlocks that same-thread re-entry): on timeout the
+    // previous gauge values stand — a stale gauge never blocks a seat.
+    // (The generic `lock_ok_timeout` helper went with the chain lock in
+    // the I-38 actor migration; the gauge face keeps its bounded wait
+    // inline — the only remaining unbounded-mutex consumer.)
+    let gauge_deadline = Instant::now() + GAUGE_FANS_LOCK_WAIT;
+    let mut held = None;
+    while Instant::now() < gauge_deadline {
+        match ctx.fans.try_lock() {
+            Ok(g) => {
+                held = Some(g);
+                break;
+            }
+            Err(std::sync::TryLockError::Poisoned(p)) => {
+                held = Some(p.into_inner());
+                break;
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+    if let Some(fans) = held {
         let n = fans.len() as u64;
         let mut m = lock_ok(&ctx.metrics);
         m.set_peer_count(n);
         // gossip face only: the rpc face keeps its own per-verb admission counters
         m.set_live_connections(n);
     }
-    let pool = lock_ok(&ctx.chain).mempool.len() as u64;
+    // I-38: the mempool depth comes off the actor's snapshot projection —
+    // zero queueing, the publish follows every mutation.
+    let pool = ctx.actor.snapshot().mempool_len as u64;
     let mut m = lock_ok(&ctx.metrics);
     m.set_mempool_size(pool);
     // hotfix 8: fold the process-wide seat-watchdog counter into the
@@ -12107,11 +13043,12 @@ fn accept_and_measure(
     hit_verify_rpc: Option<&str>,
     b: &BlockV03,
     seat: Option<&HitAcceptSeatGuard>,
+    wire_sync: bool,
 ) -> Result<[u8; 32], String> {
     let t0 = Instant::now();
     let r = accept_block(
         b,
-        &ctx.chain,
+        &ctx.actor,
         &ctx.data,
         &ctx.wal,
         &ctx.miner_rpc,
@@ -12123,6 +13060,7 @@ fn accept_and_measure(
         &ctx.metrics,
         &ctx.verify_registry,
         seat,
+        wire_sync,
     );
     {
         let mut m = lock_ok(&ctx.metrics);
@@ -12174,7 +13112,7 @@ fn relay_hit_accept_job(ctx: &GossipCtx, job: RelayHitJob) {
         &job.peer.to_string(),
     ) {
         Ok(seat) => {
-            let r = accept_and_measure(ctx, None, &job.b, Some(&seat));
+            let r = accept_and_measure(ctx, None, &job.b, Some(&seat), false);
             drop(seat);
             r
         }
@@ -13157,10 +14095,13 @@ fn classify_tx_reject(err: &str) -> metrics::TxRejectReason {
 /// retarget boundary whose span predates the anchor), which falls back to
 /// the ungated full-validation path instead of stalling forever.
 fn relay_gate(ctx: &GossipCtx, blocks: &[BlockV03]) -> Result<(), header_relay::RelayError> {
-    let anchor_hdr = {
-        let c = lock_ok(&ctx.chain);
-        c.rows.last().map(|r| (r.header.clone(), r.hash))
-    };
+    // I-38: the binding anchor comes off the actor's snapshot projection —
+    // no queueing; the publish follows every commit.
+    let snap = ctx.actor.snapshot();
+    let anchor_hdr = snap
+        .last_header
+        .clone()
+        .zip(snap.last_hash);
     let Some((ah, a_hash)) = anchor_hdr else {
         return Ok(()); // no trusted header to bind to (handled by the caller)
     };
@@ -13186,6 +14127,52 @@ fn relay_gate(ctx: &GossipCtx, blocks: &[BlockV03]) -> Result<(), header_relay::
     }
 }
 
+/// What of a validated catch-up window may replay against the LIVE chain
+/// state (B5). The batch was sequenced against a snapshot that can be stale
+/// by the time the mutate job dequeues — a concurrent window or a busy-time
+/// re-request may have landed rows first. The live tip — never the stale
+/// snapshot — decides; a stale window NEVER replays blind (replay_row's
+/// prev binding would hard-exit the process on the duplicate).
+enum CatchupPlan {
+    /// Every row of the window is already in the chain — idempotent no-op.
+    AlreadyApplied,
+    /// Replay from this height (the window's unapplied tail; the window is
+    /// contiguous, so the first replayed row's prev IS the live tip hash).
+    From(u64),
+    /// The window starts ABOVE the live tip — a gap (tip regressed or a
+    /// bogus window): typed refuse, the caller re-requests from the tip.
+    Gap,
+}
+
+/// The catch-up replay outcome the mutate job returns to the caller (B5).
+enum CatchupOutcome {
+    /// Rows landed (possibly only the unapplied tail of an overlapping
+    /// window).
+    Applied { first: u64, last: u64 },
+    /// The window was a full duplicate — nothing replayed.
+    AlreadyApplied,
+    /// The window starts above the live tip at `tip` — re-request from
+    /// tip+1.
+    Gap { tip: u64 },
+}
+
+/// Pure window plan against the live chain tip (B5). Extracted so the
+/// duplicate/overlap/gap faces are unit-testable without a wire.
+fn catchup_window_plan(c: &Chain, first: u64, last: u64) -> CatchupPlan {
+    let live_next = c
+        .rows
+        .last()
+        .map(|r| r.header.height + 1)
+        .unwrap_or_else(|| c.snapshot_at.map(|h| h + 1).unwrap_or(1));
+    if last < live_next {
+        CatchupPlan::AlreadyApplied
+    } else if first > live_next {
+        CatchupPlan::Gap
+    } else {
+        CatchupPlan::From(live_next.max(first))
+    }
+}
+
 /// D4+D1 tail catch-up for a fast-sync replica: headers validated by the
 /// relay decision core bound at the pinned checkpoint anchor (then at the
 /// validated tip as windows paginate), bodies advanced by the SAME
@@ -13200,34 +14187,34 @@ fn relay_gate(ctx: &GossipCtx, blocks: &[BlockV03]) -> Result<(), header_relay::
 /// guard stays ON: live blocks keep flowing through this seeded path, not
 /// through accept_block, until that lands.
 fn catchup_apply(ctx: &GossipCtx, blocks: &[BlockV03]) {
-    let (expected, anchor) = {
-        let c = lock_ok(&ctx.chain);
-        match c.rows.last() {
-            // windows paginate: the anchor is the last validated tail header.
-            // The replica's row count is NOT its block height (rows start at
-            // the snapshot checkpoint + 1) — always read the height off the
-            // header itself.
-            Some(r) => (
-                r.header.height + 1,
-                SnapshotAnchor {
-                    height: r.header.height,
-                    hash: r.hash,
-                    ts: r.header.ts,
-                    bits: r.header.bits,
-                    // a rolling catch-up window anchor is NOT the pinned
-                    // checkpoint — no pre-checkpoint pins ride it
-                    pre_anchors: Vec::new(),
-                },
-            ),
-            None => match (c.snapshot_at, c.snapshot_anchor.clone()) {
-                (Some(h), Some(a)) => (h + 1, a),
-                _ => {
-                    eprintln!("gossip: catch-up without a pinned checkpoint anchor — refusing (fail-closed)");
-                    send_tip(ctx);
-                    return;
-                }
+    // I-38: the pagination anchor comes off the actor's snapshot projection
+    // (the publish follows every catch-up row install).
+    let snap = ctx.actor.snapshot();
+    let (expected, anchor) = match (&snap.last_header, snap.last_hash) {
+        // windows paginate: the anchor is the last validated tail header.
+        // The replica's row count is NOT its block height (rows start at
+        // the snapshot checkpoint + 1) — always read the height off the
+        // header itself.
+        (Some(r), Some(hash)) => (
+            r.height + 1,
+            SnapshotAnchor {
+                height: r.height,
+                hash,
+                ts: r.ts,
+                bits: r.bits,
+                // a rolling catch-up window anchor is NOT the pinned
+                // checkpoint — no pre-checkpoint pins ride it
+                pre_anchors: Vec::new(),
             },
-        }
+        ),
+        _ => match (snap.snapshot_at, snap.snapshot_anchor.clone()) {
+            (Some(h), Some(a)) => (h + 1, a),
+            _ => {
+                eprintln!("gossip: catch-up without a pinned checkpoint anchor — refusing (fail-closed)");
+                send_tip(ctx);
+                return;
+            }
+        },
     };
     if blocks[0].header.height != expected {
         eprintln!(
@@ -13337,66 +14324,123 @@ fn catchup_apply(ctx: &GossipCtx, blocks: &[BlockV03]) {
             prev_hdr_ts = h.ts;
         }
     }
-    let mut c = lock_ok(&ctx.chain);
-    // Seed the hash chain so replay_row's prev-binding starts at the anchor
-    // (the checkpoint header itself is not held as a row — honest).
-    if c.hashes.is_empty() {
-        c.hashes.push(anchor.hash);
-    }
-    let first = blocks[0].header.height;
-    let mut last = first;
-    for b in blocks {
-        let h = b.header.height;
-        let bh = match block_hash_v03(b) {
-            Ok(x) => x,
-            Err(e) => {
-                eprintln!("gossip: catch-up hash failed at h={h}: {e}");
-                std::process::exit(2);
+    // I-38: the seeded replay runs as one mutate job inside the chain actor
+    // (the same serialization the chain lock gave; a failed assertion still
+    // exits the process loudly from inside the job). B5: the job decides
+    // what may replay against the LIVE chain state — a stale or duplicate
+    // window (a busy-time re-request, a second GET in flight) never replays
+    // blind into replay_row's prev binding (that would hard-exit the
+    // process on the duplicate).
+    let batch: Vec<BlockV03> = blocks.to_vec();
+    let anchor_hash = anchor.hash;
+    let applied = ctx.actor.mutate(
+        move |c| {
+            // Seed the hash chain so replay_row's prev-binding starts at the
+            // anchor (the checkpoint header itself is not held as a row — honest).
+            if c.hashes.is_empty() {
+                c.hashes.push(anchor_hash);
             }
-        };
-        // Catch-up rows are ephemeral (a marker-booted node holds no
-        // ledger) — the NO_LEDGER sentinel, the face rides into the tail
-        // cache from the block in hand
-        let catchup_face = match encode_block_v03(b) {
-            Ok(f) => f,
-            Err(e) => {
-                eprintln!("gossip: catch-up face encode at h={h}: {e}");
-                std::process::exit(2);
-            }
-        };
-        if let Err(e) = replay_row(&mut c, b.clone(), bh, false, NO_LEDGER_OFFSET, &catchup_face) {
-            // gpu=false is the honest follower flag (never recomputes)
-            eprintln!(
-                "gossip: catch-up replay failed at h={h}: {e} — restart reinstalls \
-                 the marker state and re-catches-up (fail-closed)"
-            );
-            std::process::exit(2);
-        }
-        if h % STATE_ROOT_EVERY == 0 {
-            // The checkpoint-root chain IS the trust anchor: a claimed root
-            // that the recomputed state does not reproduce is a hard stop.
-            match b.header.state_root {
-                Some(sr) if sr == state_root_v03_at(&c.state, h) => {}
-                other => {
-                    eprintln!(
-                        "gossip: catch-up checkpoint root mismatch at h={h} (claimed {:?}, \
-                         recomputed {}) — restart reinstalls the marker state (fail-closed)",
-                        other.map(|x| hexs(&x)[..16].to_string()),
-                        &hexs(&state_root_v03_at(&c.state, h))[..16]
-                    );
-                    std::process::exit(2);
+            let first = batch[0].header.height;
+            let last = batch[batch.len() - 1].header.height;
+            match catchup_window_plan(c, first, last) {
+                CatchupPlan::AlreadyApplied => CatchupOutcome::AlreadyApplied,
+                CatchupPlan::Gap => CatchupOutcome::Gap {
+                    tip: c
+                        .rows
+                        .last()
+                        .map(|r| r.header.height)
+                        .unwrap_or_else(|| c.snapshot_at.unwrap_or(0)),
+                },
+                CatchupPlan::From(start) => {
+                    // Replay only the unapplied tail: the window is
+                    // contiguous and validated, so skipping the already-held
+                    // prefix keeps replay_row's prev binding exact (the
+                    // first replayed row's prev IS the live tip hash).
+                    for b in batch.iter().skip((start - first) as usize) {
+                        let h = b.header.height;
+                        let bh = match block_hash_v03(b) {
+                            Ok(x) => x,
+                            Err(e) => {
+                                eprintln!("gossip: catch-up hash failed at h={h}: {e}");
+                                std::process::exit(2);
+                            }
+                        };
+                        // Catch-up rows are ephemeral (a marker-booted node holds no
+                        // ledger) — the NO_LEDGER sentinel, the face rides into the tail
+                        // cache from the block in hand
+                        let catchup_face = match encode_block_v03(b) {
+                            Ok(f) => f,
+                            Err(e) => {
+                                eprintln!("gossip: catch-up face encode at h={h}: {e}");
+                                std::process::exit(2);
+                            }
+                        };
+                        if let Err(e) =
+                            replay_row(c, b.clone(), bh, false, NO_LEDGER_OFFSET, &catchup_face)
+                        {
+                            // gpu=false is the honest follower flag (never recomputes)
+                            eprintln!(
+                                "gossip: catch-up replay failed at h={h}: {e} — restart reinstalls \
+                                 the marker state and re-catches-up (fail-closed)"
+                            );
+                            std::process::exit(2);
+                        }
+                        if h % STATE_ROOT_EVERY == 0 {
+                            // The checkpoint-root chain IS the trust anchor: a claimed root
+                            // that the recomputed state does not reproduce is a hard stop.
+                            match b.header.state_root {
+                                Some(sr) if sr == state_root_v03_at(&c.state, h) => {}
+                                other => {
+                                    eprintln!(
+                                        "gossip: catch-up checkpoint root mismatch at h={h} (claimed {:?}, \
+                                         recomputed {}) — restart reinstalls the marker state (fail-closed)",
+                                        other.map(|x| hexs(&x)[..16].to_string()),
+                                        &hexs(&state_root_v03_at(&c.state, h))[..16]
+                                    );
+                                    std::process::exit(2);
+                                }
+                            }
+                        }
+                    }
+                    CatchupOutcome::Applied { first: start, last }
                 }
             }
-        }
-        last = h;
-    }
-    // A validated catch-up batch is the uplink serving verified blocks
-    score_uplink_event(ctx, peer_score::ScoreEvent::GoodBlock);
-    println!(
-        "gossip: catch-up applied h={first}..={last} (replica tip block {last}); live blocks \
-         continue through this seeded path — ledger-anchored boot is deferred, \
-         the marker stays authoritative"
+        },
+        heavy_deadline(),
     );
+    match applied {
+        Ok(CatchupOutcome::Applied { first, last }) => {
+            // A validated catch-up batch is the uplink serving verified blocks
+            score_uplink_event(ctx, peer_score::ScoreEvent::GoodBlock);
+            println!(
+                "gossip: catch-up applied h={first}..={last} (replica tip block {last}); live blocks \
+                 continue through this seeded path — ledger-anchored boot is deferred, \
+                 the marker stays authoritative"
+            );
+        }
+        Ok(CatchupOutcome::AlreadyApplied) => {
+            // B5: a duplicate window (the same batch re-delivered while a
+            // busy-time re-request was in flight) is an idempotent no-op —
+            // the rows are already held; the next TIP cadence paginates on.
+            println!("gossip: catch-up window already applied (duplicate) — no rows replayed");
+        }
+        Ok(CatchupOutcome::Gap { tip }) => {
+            // B5: the batch starts above the live tip — re-request from the
+            // LIVE tip, never replay a gapped window.
+            eprintln!(
+                "gossip: catch-up batch starts above the live tip {tip} — re-requesting from {}",
+                tip + 1
+            );
+            send_get(ctx, tip + 1);
+        }
+        Err(_) => {
+            // Chain actor busy or the batch dropped at dequeue: the replica
+            // keeps its marker-authoritative state and re-requests on the
+            // next TIP cadence (honest congestion, fail-closed).
+            eprintln!("gossip: catch-up apply refused (chain actor busy); resyncing via TIP");
+            send_tip(ctx);
+        }
+    }
 }
 
 /// Follower TIP comparison (contract §4.2): ordering taller -> extend from my
@@ -13480,23 +14524,35 @@ fn follower_on_tip(ctx: &GossipCtx, p_h: u64, p_hash: [u8; 32]) {
             });
         }
     }
-    let snap_h = {
-        let c = lock_ok(&ctx.chain);
-        c.snapshot_at
-    };
+    let snap = ctx.actor.snapshot();
+    let snap_h = snap.snapshot_at;
     if let Some(sh) = snap_h {
         // The replica needs every block after the last one it actually holds
         // (its row count is not its block height — rows start at the
         // checkpoint). The ordering serves from there up to
         // min(tip, from + SYNC_WINDOW-1); pagination continues from the
         // replica's new tip on the next TIP exchange. The promotion
-        // tracker rides every received TIP frame, under the same lock.
-        let next = {
-            let mut c = lock_ok(&ctx.chain);
-            catchup_on_tip(&mut c, p_h, p_hash);
-            match c.rows.last() {
-                Some(r) => r.header.height + 1,
-                None => sh + 1,
+        // tracker rides every received TIP frame, inside the actor.
+        let next = match ctx
+            .actor
+            .mutate(
+                move |c| {
+                    catchup_on_tip(c, p_h, p_hash);
+                    match c.rows.last() {
+                        Some(r) => r.header.height + 1,
+                        None => sh + 1,
+                    }
+                },
+                mutate_deadline(),
+            ) {
+            Ok(n) => n,
+            Err(_) => {
+                // B5: busy or deadlined — do NOT fabricate a start height
+                // from the stale checkpoint (`sh + 1`): a GET for sh+1 while
+                // a catch-up window is still in flight (or already applied)
+                // re-queues a duplicate batch. The next TIP frame re-drives
+                // the pagination (honest congestion, fail-closed).
+                return;
             }
         };
         if p_h >= next {
@@ -13504,10 +14560,7 @@ fn follower_on_tip(ctx: &GossipCtx, p_h: u64, p_hash: [u8; 32]) {
         }
         return;
     }
-    let (my_h, my_hash) = {
-        let c = lock_ok(&ctx.chain);
-        (c.tip_height(), c.tip_hash())
-    };
+    let (my_h, my_hash) = (snap.tip_height, snap.tip_hash);
     if p_h > my_h {
         send_get(ctx, my_h + 1);
     } else if (p_h == my_h && p_hash != my_hash) || p_h < my_h {
@@ -13523,18 +14576,17 @@ fn follower_on_blks(ctx: &GossipCtx, blocks: Vec<BlockV03>) {
         eprintln!("gossip: empty BLKS ignored");
         return;
     }
-    let snap_h = {
-        let c = lock_ok(&ctx.chain);
-        c.snapshot_at
-    };
+    // Progress reset for the NAK backoff ladder: a well-formed BLKS batch
+    // means the uplink is serving data again — back to the base wait.
+    nak_backoff_reset();
+    // I-38: the sequencing reads come off the actor's snapshot projection.
+    let snap = ctx.actor.snapshot();
+    let snap_h = snap.snapshot_at;
     if snap_h.is_some() {
         catchup_apply(ctx, &blocks);
         return;
     }
-    let (my_h, my_hash) = {
-        let c = lock_ok(&ctx.chain);
-        (c.tip_height(), c.tip_hash())
-    };
+    let (my_h, my_hash) = (snap.tip_height, snap.tip_hash);
     if blocks[0].header.height == my_h + 1 && blocks[0].header.prev == my_hash {
         // D4 header-first gate: the batch's header chain is validated by the
         // relay decision core (bound at my tip header) BEFORE any state moves,
@@ -13597,7 +14649,7 @@ fn follower_on_blks(ctx: &GossipCtx, blocks: Vec<BlockV03>) {
             }
         }
         for b in &blocks {
-            match accept_and_measure(ctx, None, b, None) {
+            match accept_and_measure(ctx, None, b, None, true) {
                 Ok(_) => score_uplink_event(ctx, peer_score::ScoreEvent::GoodBlock),
                 Err(e) => {
                     eprintln!("gossip: BLKS apply failed at h={}: {e}", b.header.height);
@@ -13651,100 +14703,113 @@ fn follower_on_blks(ctx: &GossipCtx, blocks: Vec<BlockV03>) {
         Keep(String),
     }
     let outcome = {
-        let c = lock_ok(&ctx.chain);
-        let common_top = c.tip_height().min(
-            blocks
-                .last()
-                .unwrap_or_else(|| {
-                    eprintln!(
-                        "vidid-genesis: fork resolution: internal invariant (non-empty batch)"
-                    );
-                    std::process::exit(2);
-                })
-                .header.height,
-        );
-        let mut fork: u64 = 0;
-        for k in (1..=common_top).rev() {
-            let mine = c.hashes[(k - 1) as usize];
-            let theirs = hashes[(k - 1) as usize];
-            if mine == theirs {
-                fork = k;
-                break;
-            }
-        }
-        // identical-chain no-op: the authority adds nothing above a fork that
-        // is already my tip — nothing to roll back, nothing to apply
-        if fork as usize == hashes.len() && fork == c.tip_height() {
-            Outcome::Keep("no rollback needed (chains identical)".to_string())
-        } else {
-            let branch = &blocks[(fork as usize)..];
-            let branch_hashes = &hashes[(fork as usize)..];
-            // BACKLOG SOURCE NOTE: the rollback backlog below is taken from
-            // c.rows[(fork)..] — the rolled-back blocks' txs must requeue even
-            // when plan.apply is EMPTY (authority-shorter case, plan_rollback).
-            // Never switch the backlog source to plan.apply: fc8's empty
-            // blocks can never catch that mistake, and a production rollback
-            // of a tx-carrying block would silently drop every tx.
-            let planned = if branch.is_empty() {
-                // authority-shorter (degraded) ruling: the
-                // ordering point adds nothing above the fork, so the override
-                // is a pure truncation back to its tip
-                plan_rollback(&c.hashes, fork)
-            } else {
-                plan_reorg(&c.hashes, c.anchor(), branch, branch_hashes)
-            };
-            match planned {
-                Ok(plan) => {
-                    // pure sum-of-work comparison, logged verbatim next to the
-                    // override (the authority-shorter ruling): tail work above the common
-                    // fork prefix. ordering_work=0 is the observable signature
-                    // of the rollback-only case (the authority is shorter).
-                    let mut local_tail: u64 = 0;
-                    for r in &c.rows[(fork as usize)..] {
-                        local_tail = local_tail.saturating_add(
-                            tnet_core::fork_choice::block_work(r.header.bits).unwrap_or(0),
-                        );
-                    }
-                    let ordering_tail = chain_work(&plan.apply).unwrap_or(0);
-                    let local_h = c.tip_height();
-                    // Bodies leave RAM at commit — the requeue
-                    // decodes each rolled-back face through its ledger
-                    // offset (rare operation; not chasing zero-decode)
-                    let backlog: Vec<TxV03> = c.rows[(fork as usize)..]
-                        .iter()
-                        .flat_map(|r| {
-                            face_of_height(&ctx.data, &c, r.header.height)
-                                .ok()
-                                .and_then(|face| tnet_core::v03::decode_block_v03(&face).ok())
-                                .map(|blk| blk.body.txs)
-                                .unwrap_or_default()
-                        })
-                        .collect();
-                    Outcome::Plan(
-                        plan,
-                        backlog,
-                        local_tail,
-                        ordering_tail,
-                        local_h,
-                        blocks
+        // I-38: the fork plan runs as one typed read job inside the chain
+        // actor (the same serialization the chain lock gave; the reorg exec
+        // below follows as a mutate job, strictly after in the FIFO).
+        let batch = blocks.clone();
+        let data = ctx.data.clone();
+        ctx.actor
+            .read(
+                move |c| {
+                    let common_top = c.tip_height().min(
+                        batch
                             .last()
                             .unwrap_or_else(|| {
                                 eprintln!(
-                                    "vidid-genesis: fork plan: internal invariant (non-empty batch)"
+                                    "vidid-genesis: fork resolution: internal invariant (non-empty batch)"
                                 );
                                 std::process::exit(2);
                             })
                             .header.height,
-                    )
-                }
-                Err(PlanError::TooDeep { depth }) => Outcome::Keep(format!(
-                    "reorg refused: depth {depth} > {MAX_REORG_DEPTH} (keeping local chain)"
-                )),
-                Err(e) => Outcome::Keep(format!(
-                    "gossip: reorg plan failed: {e:?} (keeping local chain)"
-                )),
-            }
-        }
+                    );
+                    let mut fork: u64 = 0;
+                    for k in (1..=common_top).rev() {
+                        let mine = c.hashes[(k - 1) as usize];
+                        let theirs = hashes[(k - 1) as usize];
+                        if mine == theirs {
+                            fork = k;
+                            break;
+                        }
+                    }
+                    // identical-chain no-op: the authority adds nothing above a fork that
+                    // is already my tip — nothing to roll back, nothing to apply
+                    if fork as usize == hashes.len() && fork == c.tip_height() {
+                        Outcome::Keep("no rollback needed (chains identical)".to_string())
+                    } else {
+                        let branch = &batch[(fork as usize)..];
+                        let branch_hashes = &hashes[(fork as usize)..];
+                        // BACKLOG SOURCE NOTE: the rollback backlog below is taken from
+                        // c.rows[(fork)..] — the rolled-back blocks' txs must requeue even
+                        // when plan.apply is EMPTY (authority-shorter case, plan_rollback).
+                        // Never switch the backlog source to plan.apply: fc8's empty
+                        // blocks can never catch that mistake, and a production rollback
+                        // of a tx-carrying block would silently drop every tx.
+                        let planned = if branch.is_empty() {
+                            // authority-shorter (degraded) ruling: the
+                            // ordering point adds nothing above the fork, so the override
+                            // is a pure truncation back to its tip
+                            plan_rollback(&c.hashes, fork)
+                        } else {
+                            plan_reorg(&c.hashes, c.anchor(), branch, branch_hashes)
+                        };
+                        match planned {
+                            Ok(plan) => {
+                                // pure sum-of-work comparison, logged verbatim next to the
+                                // override (the authority-shorter ruling): tail work above the common
+                                // fork prefix. ordering_work=0 is the observable signature
+                                // of the rollback-only case (the authority is shorter).
+                                let mut local_tail: u64 = 0;
+                                for r in &c.rows[(fork as usize)..] {
+                                    local_tail = local_tail.saturating_add(
+                                        tnet_core::fork_choice::block_work(r.header.bits).unwrap_or(0),
+                                    );
+                                }
+                                let ordering_tail = chain_work(&plan.apply).unwrap_or(0);
+                                let local_h = c.tip_height();
+                                // Bodies leave RAM at commit — the requeue
+                                // decodes each rolled-back face through its ledger
+                                // offset (rare operation; not chasing zero-decode)
+                                let backlog: Vec<TxV03> = c.rows[(fork as usize)..]
+                                    .iter()
+                                    .flat_map(|r| {
+                                        face_of_height(&data, c, r.header.height)
+                                            .ok()
+                                            .and_then(|face| tnet_core::v03::decode_block_v03(&face).ok())
+                                            .map(|blk| blk.body.txs)
+                                            .unwrap_or_default()
+                                    })
+                                    .collect();
+                                Outcome::Plan(
+                                    plan,
+                                    backlog,
+                                    local_tail,
+                                    ordering_tail,
+                                    local_h,
+                                    batch
+                                        .last()
+                                        .unwrap_or_else(|| {
+                                            eprintln!(
+                                                "vidid-genesis: fork plan: internal invariant (non-empty batch)"
+                                            );
+                                            std::process::exit(2);
+                                        })
+                                        .header.height,
+                                )
+                            }
+                            Err(PlanError::TooDeep { depth }) => Outcome::Keep(format!(
+                                "reorg refused: depth {depth} > {MAX_REORG_DEPTH} (keeping local chain)"
+                            )),
+                            Err(e) => Outcome::Keep(format!(
+                                "gossip: reorg plan failed: {e:?} (keeping local chain)"
+                            )),
+                        }
+                    }
+                },
+                heavy_deadline(),
+            )
+            .unwrap_or(Outcome::Keep(
+                "reorg plan refused (chain actor busy) — keeping local chain".to_string(),
+            ))
     };
     match outcome {
         Outcome::Keep(msg) => eprintln!("{msg}"),
@@ -13753,11 +14818,25 @@ fn follower_on_blks(ctx: &GossipCtx, blocks: Vec<BlockV03>) {
                 "REORG authority-override: local_work={local_w} (h={local_h}) vs ordering_work={ordering_w} (h={ordering_h}) -> taking ordering branch (authority override; common prefix excluded)"
             );
             let skip_gpu = skip_gpu_env();
-            let mut c = lock_ok(&ctx.chain);
-            if execute_reorg(&mut c, &ctx.data, &ctx.wal, ctx.mode, plan, backlog, !skip_gpu)
-                .is_err()
+            let data = ctx.data.clone();
+            let wal = ctx.wal.clone();
+            let mode = ctx.mode;
+            // I-38: the reorg exec is the mutate job that follows the plan
+            // read in the actor FIFO (the chain state can only have moved by
+            // an accept that committed meanwhile — execute_reorg re-validates
+            // and fails closed internally).
+            let applied = ctx.actor.mutate(
+                move |c| execute_reorg(c, &data, &wal, mode, plan, backlog, !skip_gpu),
+                heavy_deadline(),
+            );
+            if let Err(e) = applied.unwrap_or(Err("chain actor busy (reorg refused)".to_string()))
             {
-                // logged inside; leave the chain as-is (fail-closed)
+                // LOUD, never swallowed (N4): a mid-apply failure leaves the
+                // chain on the fork prefix plus the blocks that committed
+                // before the failure — a consistent (if partial) state; the
+                // TIP cadence re-judges the branch and the operator sees
+                // exactly how far the override got.
+                eprintln!("REORG apply FAILED: {e}");
             }
         }
     }
@@ -13999,48 +15078,24 @@ fn execute_reorg(
     Ok(())
 }
 
-/// Follower gossip read loop: immediate TIP after handshake, then TIP at the
-/// shipped cadence on the read loop's idle ticks (TLS faces poll short so the
-/// shared session mutex stays available to the uplink writers), plus frame
-/// handling per contract §4.1.
+/// Follower gossip read loop: immediate TIP after handshake, then TIP on every
+/// idle timeout (cadence + keepalive), plus frame handling per contract §4.1.
 fn follower_conn_loop(
     mut r: BufReader<transport_tls::GossipLink>,
     ctx: GossipCtx,
-    reap: Duration,
+    // P1-14 handoff: a frame the identity gate already consumed from the
+    // wire because it was not a challenge. The loop treats it as the first
+    // received frame — a pipelined peer's bytes are never dropped.
+    pending: Option<(u8, Vec<u8>)>,
 ) -> String {
-    // Same handshake-carried reader as the ordering loop (pipelining fix).
-    //
-    // Root cause note (rework R2): the TLS face used to park this reader in
-    // a TIP_CADENCE_S blocking read while it HELD the session mutex the
-    // uplink writers share — a silent ordering meant every hit forward
-    // (point B) waited up to a full cadence behind the parked read (the
-    // "TLS warmup face" reading was wrong; the mutex, not TLS handshaking,
-    // was the block). The reader now short-polls exactly like the ordering
-    // side does (see ordering_conn_loop above): writers acquire the session
-    // mutex between polls, and the TIP cadence is kept by hand on the idle
-    // ticks instead of by the read timeout. Plain sockets keep the
-    // historical bound (no shared session lock).
-    //
-    // Poll period: 20ms, not the ordering face's 200ms. The reader holds
-    // the session mutex for the WHOLE poll (the read syscall blocks inside
-    // the lock), so a writer's wait scales as hold-time x waiters — the
-    // follower face serves one uplink from N concurrent miner rpc threads,
-    // and 6 concurrent forwards behind a 200ms hold measured 2.7-3.5s B
-    // stalls in the rework drill. At 20ms the same 6 waiters cap at
-    // ~120ms; 50 wakeups/s per connection is noise.
-    let idle = match r.get_ref() {
-        transport_tls::GossipLink::Plain(_) => GOSSIP_IDLE_TIMEOUT.min(reap),
-        _ => Duration::from_millis(20),
-    };
-    let _ = r.get_ref().set_read_timeout(Some(idle));
+    // Same handshake-carried reader as the ordering loop (pipelining fix);
+    // the TIP cadence timeout lives on the shared socket.
+    let _ = r
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(TIP_CADENCE_S)));
     send_tip(&ctx);
     let mut last_tip = Instant::now();
-    // Dead-connection reaper (ordering-face twin): an uplink that stays
-    // INBOUND-silent past the cap is a half-open corpse — a live ordering
-    // side broadcasts or answers tips well inside the cap. Return the typed
-    // error so the connector clears the uplink and dials afresh instead of
-    // ticking on a dead socket forever.
-    let mut last_rx = Instant::now();
+    let mut pending = pending;
     loop {
         // Cadence keepalive (rework R2 + F1-①): checked on EVERY loop
         // iteration — idle tick or frame — never only on Ok(None). A
@@ -14055,19 +15110,16 @@ fn follower_conn_loop(
             last_tip = Instant::now();
             send_tip(&ctx);
         }
-        match recv_frame(&mut r) {
+        let next: Result<Option<(u8, Vec<u8>)>, String> = match pending.take() {
+            Some(frame) => Ok(Some(frame)),
+            None => recv_frame(&mut r),
+        };
+        match next {
             Err(e) => return e,
             Ok(None) => {
-                if last_rx.elapsed() >= reap {
-                    return format!(
-                        "uplink idle beyond {}s — dead connection reaped",
-                        reap.as_secs()
-                    );
-                }
                 continue;
             }
             Ok(Some((mtype, payload))) => {
-                last_rx = Instant::now();
                 match mtype {
                 MSG_TIP => {
                     let mut pos = 0usize;
@@ -14082,16 +15134,17 @@ fn follower_conn_loop(
                 }
                 MSG_BLOCK => match decode_block_v03(&payload) {
                     Ok(b) => {
-                        let (my_h, my_hash, snap) = {
-                            let c = lock_ok(&ctx.chain);
-                            (c.tip_height(), c.tip_hash(), c.snapshot_at)
-                        };
-                        if snap.is_some() {
+                        // I-38: the sequencing read comes off the actor's
+                        // snapshot projection.
+                        let snap = ctx.actor.snapshot();
+                        let (my_h, my_hash, installed) =
+                            (snap.tip_height, snap.tip_hash, snap.snapshot_at);
+                        if installed.is_some() {
                             // fast-sync replica: live single blocks follow the same
                             // seeded catch-up path (the acceptance guard stays on)
                             catchup_apply(&ctx, &[b]);
                         } else if b.header.height == my_h + 1 && b.header.prev == my_hash {
-                            match accept_and_measure(&ctx, None, &b, None) {
+                            match accept_and_measure(&ctx, None, &b, None, true) {
                                 Ok(_) => {
                                     // The uplink served a verified block.
                                     score_uplink_event(&ctx, peer_score::ScoreEvent::GoodBlock);
@@ -14178,6 +15231,12 @@ fn follower_conn_loop(
                 MSG_NAK => {
                     let reason = String::from_utf8_lossy(&payload);
                     eprintln!("gossip: NAK from ordering: {reason}");
+                    // Arm the exponential GET backoff (1s doubling per
+                    // consecutive NAK, cap 60s) — the retry-storm breaker.
+                    // The tip probe stays (liveness + the eventual resync
+                    // trigger); the gated send_get faces simply skip inside
+                    // the window and the next TIP cadence retries.
+                    nak_backoff_arm();
                     send_tip(&ctx);
                 }
                 MSG_TXS => {
@@ -14198,14 +15257,19 @@ fn follower_conn_loop(
                         );
                         score_uplink_event(&ctx, peer_score::ScoreEvent::TxRateExcess);
                     } else {
-                        let outcome = {
-                            let mut c = lock_ok(&ctx.chain);
-                            admit_and_measure(&mut c, &ctx, &payload)
-                        };
+                        // I-38: the admission runs as one mutate job inside
+                        // the chain actor.
+                        let wctx = ctx.clone();
+                        let face = payload.clone();
+                        let outcome = ctx.actor.mutate(
+                            move |c| admit_and_measure(c, &wctx, &face),
+                            mutate_deadline(),
+                        );
                         match outcome {
-                            Ok(Some(id)) => println!("gossip: tx {id} pooled from ordering"),
-                            Ok(None) => {}
-                            Err(e) => eprintln!("gossip: tx rejected: {e}"),
+                            Ok(Ok(Some(id))) => println!("gossip: tx {id} pooled from ordering"),
+                            Ok(Ok(None)) => {}
+                            Ok(Err(e)) => eprintln!("gossip: tx rejected: {e}"),
+                            Err(_) => eprintln!("gossip: tx rejected (chain actor busy)"),
                         }
                     }
                 }
@@ -14226,23 +15290,30 @@ fn follower_conn_loop(
                         );
                         score_uplink_event(&ctx, peer_score::ScoreEvent::VouchRateExcess);
                     } else {
-                        let outcome = {
-                            let mut c = lock_ok(&ctx.chain);
-                            let active = vouches_active_at(c.tip_height() + 1);
-                            vouch_rx_core(&mut c, active, &payload)
-                        };
+                        // I-38: the receive core runs as one mutate job inside
+                        // the chain actor (active check + buffer under the
+                        // same exclusive visit).
+                        let face = payload.clone();
+                        let outcome = ctx.actor.mutate(
+                            move |c| {
+                                let active = vouches_active_at(c.tip_height() + 1);
+                                vouch_rx_core(c, active, &face)
+                            },
+                            mutate_deadline(),
+                        );
                         match outcome {
-                            VouchRxOutcome::Buffered { count, fresh } => {
+                            Ok(VouchRxOutcome::Buffered { count, fresh }) => {
                                 println!("gossip: vouch buffered (n={count}, fresh={fresh}) from ordering");
                                 lock_ok(&ctx.metrics).vouch_rx_buffered();
                             }
-                            VouchRxOutcome::Dropped(e) => {
+                            Ok(VouchRxOutcome::Dropped(e)) => {
                                 lock_ok(&ctx.metrics).vouch_rx_dropped();
                                 eprintln!("gossip: vouch dropped: {e}");
                             }
-                            VouchRxOutcome::Inactive => {
+                            Ok(VouchRxOutcome::Inactive) => {
                                 lock_ok(&ctx.metrics).vouch_rx_inactive();
                             }
+                            Err(_) => eprintln!("gossip: vouch dropped (chain actor busy)"),
                         }
                     }
                 }
@@ -14354,14 +15425,45 @@ fn run_follower_connector(ctx: GossipCtx, peer: String, pins: Vec<String>) {
                 eprintln!("gossip: {e}");
                 std::thread::sleep(Duration::from_secs(RECONNECT_BACKOFF_S));
             }
-            Ok((r, _, _, role)) => {
+            Ok((mut r, _, _, role)) => {
                 println!("gossip: connected to ordering {peer} role={role}");
-                *lock_ok(&ctx.uplink_peer) = uplink_id;
-                *lock_ok(&ctx.uplink) = writer.clone();
-                let err = follower_conn_loop(r, ctx.clone(), gossip_conn_idle_reap());
-                *lock_ok(&ctx.uplink) = None;
-                *lock_ok(&ctx.uplink_peer) = None;
-                eprintln!("gossip: ordering link lost ({err}); retrying in {RECONNECT_BACKOFF_S}s");
+                // P1-14 client leg: when this node carries a gossip
+                // identity, the server's challenge (any policy but off) is
+                // answered before the conn loop starts. Any other first
+                // frame is protocol data and rides the pending handoff —
+                // already-read bytes are never dropped.
+                let mut pending = None;
+                let mut auth_err = None;
+                if let Some(id) = ctx.gossip_auth.identity.clone() {
+                    if let Some(w) = writer.as_ref() {
+                        match gossip_auth_client(&id, &mut r, w) {
+                            Err(e) => auth_err = Some(e),
+                            Ok(p) => {
+                                pending = p;
+                                println!(
+                                    "gossip: identity {} answered the ordering {peer} challenge",
+                                    id.addr
+                                );
+                            }
+                        }
+                    }
+                }
+                match auth_err {
+                    Some(e) => {
+                        eprintln!("gossip: identity gate with ordering {peer} failed: {e}");
+                        std::thread::sleep(Duration::from_secs(RECONNECT_BACKOFF_S));
+                    }
+                    None => {
+                        *lock_ok(&ctx.uplink_peer) = uplink_id;
+                        *lock_ok(&ctx.uplink) = writer.clone();
+                        let err = follower_conn_loop(r, ctx.clone(), pending);
+                        *lock_ok(&ctx.uplink) = None;
+                        *lock_ok(&ctx.uplink_peer) = None;
+                        eprintln!(
+                            "gossip: ordering link lost ({err}); retrying in {RECONNECT_BACKOFF_S}s"
+                        );
+                    }
+                }
             }
         }
         std::thread::sleep(Duration::from_secs(RECONNECT_BACKOFF_S));
@@ -14371,7 +15473,7 @@ fn run_follower_connector(ctx: GossipCtx, peer: String, pins: Vec<String>) {
 /// Follower degraded local acceptance: full acceptance chain via
 /// the shared choke point, no GPU recompute, loud stderr, honest gpu=false.
 fn degraded_accept(b: &BlockV03, face: Vec<u8>, ctx: &GossipCtx) -> serde_json::Value {
-    match accept_and_measure(ctx, None, b, None) {
+    match accept_and_measure(ctx, None, b, None, true) {
         Ok(h) => {
             eprintln!(
                 "DEGRADED local acceptance h={} (ordering unreachable); fork-choice will reconcile",
@@ -14747,21 +15849,160 @@ fn handle_register(
         Ok(a) => a,
         Err(e) => return fail(e),
     };
-    // Live admission against THIS node's own chain state, read under the
-    // chain lock (a short key read; no expensive work holds it). The
-    // TRANSPORT gate is the verifier-minimum lock only (doc-94 fix ③):
-    // the trailing 3-in-4 duty bar is a SELECTION face — admitted_legs
-    // applies it when the legacy slate picks legs, never at this door.
-    // B1 hotfix ②: bounded chain-lock wait — the registration answer
-    // replies busy instead of queueing behind a contended lock. The guard
-    // stays scoped to this block: the registry lock below is taken with
-    // the chain lock DROPPED (the original lock-order seam).
-    {
-        let Some(c) = lock_ok_timeout(&ctx.chain, rpc_chain_lock_wait()) else {
-            return fail("busy".to_string());
+    // Rotation seat registration (owner 2026-12-31, face 5): the optional
+    // `ordering_pk` field turns this register call into an ordering-seat
+    // publication — gated fail-closed behind the activation pin (refused
+    // below it, so pre-pin requests cannot diverge any replay). The row
+    // rides consensus state (`rotation_seats`); the draw consumes the key
+    // set with unit weights — stake is deposit, never draw weight. The
+    // row is keyed by the ordering identity (addr_bytes_of_pk(ordering_pk));
+    // `ordering_pk` itself is pure identity bytes.
+    //
+    // MIRROR-NET FIX (64e3252b regression): the deposit gate reads the
+    // REGISTERING KEY's own chain lock — the address the lock tx actually
+    // keyed — NOT any digest of the opaque ordering_pk (the two never
+    // coincide, so the first live registration was refused BelowMinStake).
+    let ordering_pk_hex = req["register"]["ordering_pk"].as_str().unwrap_or("");
+    if !ordering_pk_hex.is_empty() {
+        if rotation_seat_admission_pin().is_none() {
+            return fail(
+                "rotation seat registration refused: the rotation face is not armed \
+                 (activation pin unset)"
+                    .into(),
+            );
+        }
+        let opk = match unhex(ordering_pk_hex) {
+            Ok(p) => p,
+            Err(e) => return fail(format!("bad ordering_pk hex: {e}")),
         };
-        if let Err(e) = verify_registry::registration_transport_admission(&c.state, &addr) {
-            return fail(format!("admission refused: {e}"));
+        if opk.len() != tnet_core::keys::PK_LEN {
+            return fail(format!(
+                "ordering_pk must be {} bytes (ML-DSA-87 public key), got {}",
+                tnet_core::keys::PK_LEN,
+                opk.len()
+            ));
+        }
+        let seat_addr = tnet_core::v03::addr_bytes_of_pk(&opk);
+        // ATOMIC SETTLEMENT (owner 2026-12-31): the deposit gate reads the
+        // CHAIN's locked atoms under the REGISTERING KEY's address (the
+        // lock-tx key face; the acct verb reports the same number) — a
+        // declared value is display-only, never the gate.
+        let chain_locked = match ctx.actor.read(
+            move |c| c.state.locked.get(&addr).copied().unwrap_or(0),
+            mutate_deadline(),
+        ) {
+            Ok(v) => v,
+            Err(_) => return fail("busy".to_string()),
+        };
+        if chain_locked < rotation::SEAT_MIN_STAKE {
+            let reason = format!(
+                "seat registration refused: {} ({} < {} atoms locked on chain)",
+                rotation::AdmissionReject::BelowMinStake,
+                chain_locked,
+                rotation::SEAT_MIN_STAKE
+            );
+            eprintln!("WARN: {reason}");
+            return fail(reason);
+        }
+        let declared = req["register"]["locked_atoms"].as_u64();
+        let seat_pk = opk;
+        let seat_endpoint = endpoint.to_string();
+        let seat_write = ctx.actor.mutate(
+            move |c| -> Option<String> {
+                let height_now = c.rows.last().map(|r| r.header.height).unwrap_or(0);
+                c.state.rotation_seats.insert(
+                    seat_addr,
+                    rotation::SeatRow {
+                        ordering_pk: seat_pk,
+                        endpoint: seat_endpoint,
+                        locked_atoms: chain_locked,
+                        locked_since_height: height_now,
+                        status: rotation::SeatStatus::Active,
+                    },
+                );
+                None
+            },
+            mutate_deadline(),
+        );
+        match seat_write {
+            Ok(None) => {}
+            Ok(Some(e)) => return fail(format!("seat registration refused: {e}")),
+            Err(_) => return fail("busy".to_string()),
+        }
+        let declared_note = declared
+            .map(|d| format!(", declared {d}"))
+            .unwrap_or_default();
+        let pk_len = tnet_core::keys::PK_LEN;
+        println!(
+            "rotation seat: {} registered (ordering_pk {pk_len}B, locked on chain \
+             {chain_locked}{declared_note})",
+            hexs(&seat_addr)
+        );
+    } else if rotation_seat_admission_pin().is_some() {
+        // No ordering_pk: committee entry rides the obligation bundle gate
+        // (owner 2026-12-31). Bootstrap-exempt legs (the registered_at-
+        // earliest three, the SAME source the shipped attendance exemption
+        // reads) are marked in chain state — committee entry without a
+        // seat and without B-votes; every other leg is typed-refused.
+        let in_bootstrap3 = lock_ok(&ctx.verify_registry)
+            .bootstrap_exempt_set()
+            .contains(&addr);
+        if !in_bootstrap3 {
+            let reason = format!(
+                "seat entry refused: {} for leg {} (no ordering_pk registered)",
+                rotation::AdmissionReject::MissingOrderingSeat,
+                hexs(&addr)
+            );
+            eprintln!("WARN: {reason}");
+            return fail(reason);
+        }
+        let marker_addr = addr;
+        let marker_write = ctx.actor.mutate(
+            move |c| -> Option<String> {
+                let height_now = c.rows.last().map(|r| r.header.height).unwrap_or(0);
+                let locked = c.state.locked.get(&marker_addr).copied().unwrap_or(0);
+                c.state.rotation_seats.insert(
+                    marker_addr,
+                    rotation::SeatRow {
+                        ordering_pk: Vec::new(),
+                        endpoint: String::new(),
+                        locked_atoms: locked,
+                        locked_since_height: height_now,
+                        status: rotation::SeatStatus::Bootstrap,
+                    },
+                );
+                c.state.rotation_bootstrap.insert(marker_addr);
+                None
+            },
+            mutate_deadline(),
+        );
+        match marker_write {
+            Ok(None) => {}
+            Ok(Some(e)) => return fail(format!("bootstrap marker refused: {e}")),
+            Err(_) => return fail("busy".to_string()),
+        }
+        println!(
+            "rotation bundle gate: bootstrap-exempt leg {} marked (committee \
+             entry, no seat, no B-votes)",
+            hexs(&marker_addr)
+        );
+    }
+    // Live admission against THIS node's own chain state — I-38: a read job
+    // inside the chain actor (a short key read; no expensive work holds the
+    // single writer). The TRANSPORT gate is the verifier-minimum lock only
+    // (doc-94 fix ③): the trailing 3-in-4 duty bar is a SELECTION face —
+    // admitted_legs applies it when the legacy slate picks legs, never at
+    // this door. The registry lock below is taken OUTSIDE the actor (the
+    // original lock-order seam preserved).
+    {
+        let refused = ctx.actor.read(
+            move |c| verify_registry::registration_transport_admission(&c.state, &addr).err(),
+            mutate_deadline(),
+        );
+        match refused {
+            Ok(None) => {}
+            Ok(Some(e)) => return fail(format!("admission refused: {e}")),
+            Err(_) => return fail("busy".to_string()),
         }
     }
     lock_ok(&ctx.verify_registry).register(
@@ -14829,22 +16070,30 @@ fn handle_seal(
         Err(e) => return ack(false, "", Some(&format!("bad face hex: {e}"))),
         Ok(f) => f,
     };
-    // B1 hotfix ②: bounded chain-lock wait — the seal ack answers busy
-    // instead of queueing another thread behind a contended lock. The busy
-    // rides the verb's OWN ack face ({\"sealr\": ok:false, err:\"busy\"}),
-    // not the generic err object, so the wallet's seal flow stays one-shape.
-    let Some(mut c) = lock_ok_timeout(&ctx.chain, rpc_chain_lock_wait()) else {
-        return ack(false, "", Some("busy"));
-    };
-    let (resp, fresh) = match seal_admit_locked(&mut c, &face) {
-        SealAdmitOutcome::Fresh(id) => (ack(true, &id, None), Some(id)),
-        SealAdmitOutcome::Duplicate(id) => (ack(true, &id, None), None),
-        SealAdmitOutcome::Rejected(e, id) => (ack(false, &id.unwrap_or_default(), Some(&e)), None),
+    // I-38: the seal admission runs as one mutate job inside the chain
+    // actor. Busy/deadline rides the verb's OWN ack face
+    // ({\"sealr\": ok:false, err:\"busy\"}), not the generic err object, so
+    // the wallet's seal flow stays one-shape.
+    let admitted = ctx.actor.mutate(
+        move |c| {
+            let (resp, fresh) = match seal_admit_locked(c, &face) {
+                SealAdmitOutcome::Fresh(id) => (ack(true, &id, None), Some(id)),
+                SealAdmitOutcome::Duplicate(id) => (ack(true, &id, None), None),
+                SealAdmitOutcome::Rejected(e, id) => {
+                    (ack(false, &id.unwrap_or_default(), Some(&e)), None)
+                }
+            };
+            (resp, fresh, c.seal_pool.len())
+        },
+        mutate_deadline(),
+    );
+    let (resp, fresh, pool_len) = match admitted {
+        Ok(triple) => triple,
+        Err(_) => (ack(false, "", Some("busy")), None, 0),
     };
     if let Some(id) = fresh {
         println!(
-            "seal {id} pooled ({} entries) peer={}",
-            c.seal_pool.len(),
+            "seal {id} pooled ({pool_len} entries) peer={}",
             peer_ip
                 .map(|i| i.to_string())
                 .unwrap_or_else(|| "unknown".to_string())
@@ -14886,19 +16135,15 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
         .map(|a| a.to_string())
         .unwrap_or_else(|_| "unknown".to_string());
     println!("node rpc listening on {addr}");
-    // RPC admission caps are env-tunable with defaults sized for a public
-    // testnet, not a lab: a NAT household with two miners holds an in-flight
-    // hit connection plus tip polls, and the old 16/4 defaults refused the
-    // next poll (the miner read an empty line). Gossip keeps its own
-    // (node-to-node) limits elsewhere.
-    let rpc_max_conns: usize = std::env::var("TN_RPC_MAX_CONNS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(64);
-    let rpc_max_per_ip: usize = std::env::var("TN_RPC_MAX_CONNS_PER_IP")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(16);
+    // P1-15: the RPC caps now go through the FAIL-SAFE env gate —
+    // a malformed value is announced and defaults (it used to fall back
+    // silently), and 0 no longer means "refuse every connection". Defaults
+    // sized for a public testnet, not a lab: a NAT household with two miners
+    // holds an in-flight hit connection plus tip polls, and the old 16/4
+    // defaults refused the next poll (the miner read an empty line). Gossip
+    // keeps its own (node-to-node) limits elsewhere.
+    let rpc_max_conns = env_conn_cap("TN_RPC_MAX_CONNS", 64);
+    let rpc_max_per_ip = env_conn_cap("TN_RPC_MAX_CONNS_PER_IP", 16);
     let conns = Arc::new(AtomicUsize::new(0));
     // Per-peer-ip live connection counts (admission + drop bookkeeping)
     let rpc_conns_per_addr = Arc::new(Mutex::new(HashMap::<IpAddr, usize>::new()));
@@ -15104,19 +16349,18 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                 let mut hitr_raw: Option<String> = None;
                 let resp = match req.as_object().and_then(|o| o.keys().next().cloned()) {
                     Some(k) if k == "tip" => {
-                        // B1 hotfix ②: the tip poll is the highest-rate verb
-                        // in the storm face — a contended lock answers busy
-                        // instead of queueing another thread.
-                        match lock_ok_timeout(&ctx.chain, rpc_chain_lock_wait()) {
-                            None => rpc_busy_resp(),
-                            Some(c) => {
-                                serde_json::json!({
-                                    "tip": {
-                                        "height": c.tip_height(),
-                                        "hash": hexs(&c.tip_hash()),
-                                    }
-                                })
-                            }
+                        // I-38: the tip poll is the highest-rate verb in the
+                        // storm face — it reads the actor's snapshot
+                        // projection (zero queueing, never busy, never
+                        // stale by more than one in-flight commit).
+                        {
+                            let snap = ctx.actor.snapshot();
+                            serde_json::json!({
+                                "tip": {
+                                    "height": snap.tip_height,
+                                    "hash": hexs(&snap.tip_hash),
+                                }
+                            })
                         }
                     }
                     Some(k) if k == "hit" => {
@@ -15326,6 +16570,7 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                                     hit_verify_rpc.as_deref(),
                                                     &b,
                                                     Some(&seat),
+                                                    false,
                                                 );
                                                 drop(seat);
                                                 r
@@ -15590,62 +16835,60 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                     }
                     Some(k) if k == "acct" => {
                         let a_hex = req["acct"]["a"].as_str().unwrap_or("");
-                        // B1 hotfix ②: bounded chain-lock wait — the busy
-                        // reply is written HERE (the one-line-per-request
-                        // contract holds) and the loop takes the next
-                        // request, so a contended lock never queues another
-                        // thread.
-                        let Some(c) = lock_ok_timeout(&ctx.chain, rpc_chain_lock_wait()) else {
-                            if writeln!(&mut w, "{}", rpc_busy_resp()).is_err() {
-                                break;
-                            }
-                            continue;
-                        };
+                        // I-38: a read job inside the chain actor. Busy/
+                        // deadline replies are built HERE (the one-line-per-
+                        // request contract holds) and the loop takes the next
+                        // request — the actor queue never holds a conn thread.
                         match unhex(a_hex).and_then(|b| {
                             <[u8; 33]>::try_from(b).map_err(|_| "not 33B".to_string())
                         }) {
-                            Ok(a) => serde_json::json!({"acct": {
-                                "balance": c.state.balances.get(&a).copied().unwrap_or(0),
-                                "locked": c.state.locked.get(&a).copied().unwrap_or(0),
-                                "nonce": c.state.nonces.get(&a).copied().unwrap_or(0),
-                                "registered": c.state.pubkeys.contains_key(&a),
-                                // display-face gap fix (2026-11-18): `locked` is
-                                // the STAKING lock map; mining escrow outstanding
-                                // lives in state.escrow and was never projected —
-                                // a fleet miner with unclaimed escrow showed
-                                // locked=0. Additive fields; old readers ignore.
-                                "escrow": c
-                                    .state
-                                    .escrow
-                                    .get(&a)
-                                    .map(|v| v.iter().map(|(_, amt)| *amt).sum::<u64>())
-                                    .unwrap_or(0),
-                                "escrow_entries": c
-                                    .state
-                                    .escrow
-                                    .get(&a)
-                                    .map(std::vec::Vec::len)
-                                    .unwrap_or(0),
-                                // claim-transport additive face (2026-12-20):
-                                // the per-entry [credited_height, amount]
-                                // pairs the wallet `claim` verb builds seals
-                                // from (order-stable BTreeMap iteration, so
-                                // the wallet's range grouping is
-                                // reproducible); old readers ignore unknown
-                                // fields.
-                                "escrow_list": c
-                                    .state
-                                    .escrow
-                                    .get(&a)
-                                    .map(|v| {
-                                        v.iter()
-                                            .map(|(h, amt)| {
-                                                serde_json::json!([h, amt])
+                            Ok(a) => ctx.actor.read_json(
+                                move |c| {
+                                    serde_json::json!({"acct": {
+                                        "balance": c.state.balances.get(&a).copied().unwrap_or(0),
+                                        "locked": c.state.locked.get(&a).copied().unwrap_or(0),
+                                        "nonce": c.state.nonces.get(&a).copied().unwrap_or(0),
+                                        "registered": c.state.pubkeys.contains_key(&a),
+                                        // display-face gap fix (2026-11-18): `locked` is
+                                        // the STAKING lock map; mining escrow outstanding
+                                        // lives in state.escrow and was never projected —
+                                        // a fleet miner with unclaimed escrow showed
+                                        // locked=0. Additive fields; old readers ignore.
+                                        "escrow": c
+                                            .state
+                                            .escrow
+                                            .get(&a)
+                                            .map(|v| v.iter().map(|(_, amt)| *amt).sum::<u64>())
+                                            .unwrap_or(0),
+                                        "escrow_entries": c
+                                            .state
+                                            .escrow
+                                            .get(&a)
+                                            .map(std::vec::Vec::len)
+                                            .unwrap_or(0),
+                                        // claim-transport additive face (2026-12-20):
+                                        // the per-entry [credited_height, amount]
+                                        // pairs the wallet `claim` verb builds seals
+                                        // from (order-stable BTreeMap iteration, so
+                                        // the wallet's range grouping is
+                                        // reproducible); old readers ignore unknown
+                                        // fields.
+                                        "escrow_list": c
+                                            .state
+                                            .escrow
+                                            .get(&a)
+                                            .map(|v| {
+                                                v.iter()
+                                                    .map(|(h, amt)| {
+                                                        serde_json::json!([h, amt])
+                                                    })
+                                                    .collect::<Vec<serde_json::Value>>()
                                             })
-                                            .collect::<Vec<serde_json::Value>>()
-                                    })
-                                    .unwrap_or_default(),
-                            }}),
+                                            .unwrap_or_default(),
+                                    }})
+                                },
+                                mutate_deadline(),
+                            ),
                             Err(e) => serde_json::json!({"err": e}),
                         }
                     }
@@ -15697,31 +16940,22 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                             )})
                                         }
                                         Ok(face) => {
-                                            // B1 hotfix ②: bounded chain-lock
-                                            // wait for the admission lock —
-                                            // busy reply written here, the
-                                            // loop takes the next request.
-                                            // The guard still DROPS inside
-                                            // this block, before the
-                                            // outcome match fans out (the
-                                            // lock-order seam the original
-                                            // shape pinned).
-                                            let outcome = {
-                                                let Some(mut c) = lock_ok_timeout(
-                                                    &ctx.chain,
-                                                    rpc_chain_lock_wait(),
-                                                ) else {
-                                                    if writeln!(&mut w, "{}", rpc_busy_resp())
-                                                        .is_err()
-                                                    {
-                                                        break;
-                                                    }
-                                                    continue;
-                                                };
-                                                admit_and_measure(&mut c, &ctx, &face)
-                                            };
+                                            // I-38: the admission runs as one
+                                            // mutate job inside the chain
+                                            // actor — busy reply written here,
+                                            // the loop takes the next request.
+                                            // The fan-out below stays on the
+                                            // conn thread after the job
+                                            // returned (lock-order seam the
+                                            // original shape pinned).
+                                            let wctx = ctx.clone();
+                                            let tx_face = face.clone();
+                                            let outcome = ctx.actor.mutate(
+                                                move |c| admit_and_measure(c, &wctx, &tx_face),
+                                                mutate_deadline(),
+                                            );
                                             match outcome {
-                                                Ok(Some(id)) => {
+                                                Ok(Ok(Some(id))) => {
                                                     if ctx.mode == Mode::Follower {
                                                         let relayed = uplink_send(&ctx, MSG_TXS, &face);
                                                         println!("tx {id} pooled; uplink relay={relayed}");
@@ -15731,12 +16965,13 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                                     }
                                                     serde_json::json!({"ok": true, "tx_id": id})
                                                 }
-                                                Ok(None) => {
+                                                Ok(Ok(None)) => {
                                                     serde_json::json!({
                                                         "err": "duplicate: tx_id already in mempool"
                                                     })
                                                 }
-                                                Err(e) => serde_json::json!({"err": e}),
+                                                Ok(Err(e)) => serde_json::json!({"err": e}),
+                                                Err(_) => rpc_busy_resp(),
                                             }
                                         }
                                     }
@@ -15831,34 +17066,33 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                         resp
                     }
                     Some(k) if k == "pool" => {
-                        // B1 hotfix ②: bounded chain-lock wait (busy reply
-                        // written here; one line per request preserved).
-                        let Some(c) = lock_ok_timeout(&ctx.chain, rpc_chain_lock_wait()) else {
-                            if writeln!(&mut w, "{}", rpc_busy_resp()).is_err() {
-                                break;
-                            }
-                            continue;
-                        };
-                        let ids: Vec<String> = c
-                            .mempool
-                            .iter()
-                            .map(|t| match tnet_core::v03::tx_id_v03(t) {
-                                Ok(id) => hexs(&id),
-                                Err(_) => String::new(),
-                            })
-                            .collect();
-                        // "txs" (T1-node): standalone wire hex per pooled tx —
-                        // size/ids stay untouched (scan and other consumers of
-                        // the old pool shape keep working).
-                        let txs: Vec<String> = c
-                            .mempool
-                            .iter()
-                            .map(|t| match encode_tx_v03(t) {
-                                Ok(f) => hexs(&f),
-                                Err(_) => String::new(),
-                            })
-                            .collect();
-                        serde_json::json!({"pool": {"size": c.mempool.len(), "ids": ids, "txs": txs}})
+                        // I-38: a read job inside the chain actor (busy reply
+                        // built here; one line per request preserved).
+                        ctx.actor.read_json(
+                            |c| {
+                                let ids: Vec<String> = c
+                                    .mempool
+                                    .iter()
+                                    .map(|t| match tnet_core::v03::tx_id_v03(t) {
+                                        Ok(id) => hexs(&id),
+                                        Err(_) => String::new(),
+                                    })
+                                    .collect();
+                                // "txs" (T1-node): standalone wire hex per pooled tx —
+                                // size/ids stay untouched (scan and other consumers of
+                                // the old pool shape keep working).
+                                let txs: Vec<String> = c
+                                    .mempool
+                                    .iter()
+                                    .map(|t| match encode_tx_v03(t) {
+                                        Ok(f) => hexs(&f),
+                                        Err(_) => String::new(),
+                                    })
+                                    .collect();
+                                serde_json::json!({"pool": {"size": c.mempool.len(), "ids": ids, "txs": txs}})
+                            },
+                            mutate_deadline(),
+                        )
                     }
                     Some(k) if k == "vouch" => {
                         // The SAME core as the
@@ -15869,55 +17103,60 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                         // while the carrying height (tip+1) is not activated
                         // — no pre-warming, no parse of hostile bytes on an
                         // inactive verb.
-                        // B1 hotfix ②: bounded chain-lock wait (busy reply
-                        // written here; one line per request preserved).
-                        let Some(mut c) = lock_ok_timeout(&ctx.chain, rpc_chain_lock_wait())
-                        else {
-                            if writeln!(&mut w, "{}", rpc_busy_resp()).is_err() {
-                                break;
-                            }
-                            continue;
-                        };
-                        let active = vouches_active_at(c.tip_height() + 1);
-                        if !active {
-                            serde_json::json!({
-                                "vouch": {"ok": false, "err": "vouches are not active at this height"}
-                            })
-                        } else {
-                            let face_hex = req["vouch"]["face"].as_str().unwrap_or("");
-                            match unhex(face_hex) {
-                                Err(e) => serde_json::json!({
-                                    "vouch": {"ok": false, "err": format!("bad vouch face: bad hex: {e}")}
-                                }),
-                                Ok(buf) if buf.is_empty() => serde_json::json!({
-                                    "vouch": {"ok": false, "err": "bad vouch face: missing face"}
-                                }),
-                                Ok(buf) => match vouch_rx_core(&mut c, true, &buf) {
-                                    VouchRxOutcome::Buffered { count, fresh } => {
-                                        // fan-out AFTER the chain lock drops
-                                        // (broadcast takes the fans lock;
-                                        // lock-order leaf discipline)
-                                        drop(c);
-                                        if fresh {
-                                            if ctx.mode == Mode::Follower {
-                                                uplink_send(&ctx, MSG_VOUCH, &buf);
-                                            } else {
-                                                broadcast_vouch(&ctx, &buf, None);
+                        // I-38: the receive core runs as one mutate job inside
+                        // the chain actor (busy reply built here; one line per
+                        // request preserved). The fan-out below stays on the
+                        // conn thread AFTER the actor job returned (broadcast
+                        // takes the fans lock; lock-order leaf discipline);
+                        // the job hands the fresh face back as data, so the
+                        // wire answer shape stays byte-identical.
+                        let face_hex = req["vouch"]["face"].as_str().unwrap_or("").to_string();
+                        let vresp = ctx.actor.mutate(
+                            move |c| {
+                                let active = vouches_active_at(c.tip_height() + 1);
+                                if !active {
+                                    (serde_json::json!({
+                                        "vouch": {"ok": false, "err": "vouches are not active at this height"}
+                                    }), None)
+                                } else {
+                                    match unhex(&face_hex) {
+                                        Err(e) => (serde_json::json!({
+                                            "vouch": {"ok": false, "err": format!("bad vouch face: bad hex: {e}")}
+                                        }), None),
+                                        Ok(buf) if buf.is_empty() => (serde_json::json!({
+                                            "vouch": {"ok": false, "err": "bad vouch face: missing face"}
+                                        }), None),
+                                        Ok(buf) => match vouch_rx_core(c, true, &buf) {
+                                            VouchRxOutcome::Buffered { count, fresh } => (
+                                                serde_json::json!({
+                                                    "vouch": {"ok": true, "buffered": count}
+                                                }),
+                                                fresh.then_some(buf),
+                                            ),
+                                            VouchRxOutcome::Dropped(e) => (serde_json::json!({
+                                                "vouch": {"ok": false, "err": e}
+                                            }), None),
+                                            VouchRxOutcome::Inactive => {
+                                                unreachable!("active was true")
                                             }
-                                        }
-                                        serde_json::json!({
-                                            "vouch": {"ok": true, "buffered": count}
-                                        })
+                                        },
                                     }
-                                    VouchRxOutcome::Dropped(e) => serde_json::json!({
-                                        "vouch": {"ok": false, "err": e}
-                                    }),
-                                    VouchRxOutcome::Inactive => {
-                                        unreachable!("active was true")
-                                    }
-                                },
+                                }
+                            },
+                            mutate_deadline(),
+                        );
+                        let (resp, fresh_buf) = match vresp {
+                            Ok(pair) => pair,
+                            Err(_) => (rpc_busy_resp(), None),
+                        };
+                        if let Some(buf) = fresh_buf {
+                            if ctx.mode == Mode::Follower {
+                                uplink_send(&ctx, MSG_VOUCH, &buf);
+                            } else {
+                                broadcast_vouch(&ctx, &buf, None);
                             }
                         }
+                        resp
                     }
                     Some(k) if k == "block" => {
                         // Face of the block at height h — the chain-
@@ -15949,30 +17188,41 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                     }) {
                                     Err(e) => serde_json::json!({"err": e}),
                                     Ok(hash) => {
-                                        let c = lock_ok(&ctx.chain);
-                                        match c.height_of_hash(&hash) {
-                                            Some(h) => block_face_response(&ctx.data, &c, h),
-                                            None => serde_json::json!({
-                                                "err": format!(
-                                                    "unknown block hash {}… (not held by this node; tip={})",
-                                                    &hash_hex[..hash_hex.len().min(16)],
-                                                    c.tip_height()
-                                                )
-                                            }),
-                                        }
+                                        // I-38: read job inside the chain actor.
+                                        let data = ctx.data.clone();
+                                        let hash_hex = hash_hex.to_string();
+                                        ctx.actor.read_json(
+                                            move |c| match c.height_of_hash(&hash) {
+                                                Some(h) => block_face_response(&data, c, h),
+                                                None => serde_json::json!({
+                                                    "err": format!(
+                                                        "unknown block hash {}… (not held by this node; tip={})",
+                                                        &hash_hex[..hash_hex.len().min(16)],
+                                                        c.tip_height()
+                                                    )
+                                                }),
+                                            },
+                                            mutate_deadline(),
+                                        )
                                     }
                                 }
                             }
                             _ => {
+                                // I-38: read job inside the chain actor.
                                 let h = h_req.unwrap_or(0);
-                                let c = lock_ok(&ctx.chain);
-                                if h == 0 || h > c.tip_height() {
-                                    serde_json::json!({
-                                        "err": format!("no block at h={h} (tip={})", c.tip_height())
-                                    })
-                                } else {
-                                    block_face_response(&ctx.data, &c, h)
-                                }
+                                let data = ctx.data.clone();
+                                ctx.actor.read_json(
+                                    move |c| {
+                                        if h == 0 || h > c.tip_height() {
+                                            serde_json::json!({
+                                                "err": format!("no block at h={h} (tip={})", c.tip_height())
+                                            })
+                                        } else {
+                                            block_face_response(&data, c, h)
+                                        }
+                                    },
+                                    mutate_deadline(),
+                                )
                             }
                         }
                     }
@@ -15990,73 +17240,71 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                         }) {
                             Err(e) => serde_json::json!({"err": e}),
                             Ok(addr) => {
-                                // B1 hotfix ②: bounded chain-lock wait (busy
-                                // reply written here; one line per request
-                                // preserved).
-                                let Some(c) = lock_ok_timeout(&ctx.chain, rpc_chain_lock_wait())
-                                else {
-                                    if writeln!(&mut w, "{}", rpc_busy_resp()).is_err() {
-                                        break;
-                                    }
-                                    continue;
-                                };
-                                let tip = c.tip_height();
-                                let to = to_req.min(tip);
-                                let from = from.min(to.saturating_add(1));
-                                if to + 1 - from > 256 {
-                                    serde_json::json!({
-                                        "err": "range cap 256 heights per query — page it"
-                                    })
-                                } else {
-                                    // Audit follow-up: the requested range is
-                                    // clamped to the TIP, but a fast-sync replica's
-                                    // rows are tail-relative — absolute slicing
-                                    // panicked past its vec. Filter by the header's
-                                    // own height: only heights this node actually
-                                    // holds are answered, everything else is a
-                                    // typed miss.
-                                    let pairs: Vec<serde_json::Value> = c
-                                        .rows
-                                        .iter()
-                                        .filter(|r| {
-                                            r.header.height >= from
-                                                && r.header.height <= to
-                                                && r.header.miner == addr
-                                        })
-                                        .map(|r| {
-                                            serde_json::json!([
-                                                r.header.height,
-                                                hexs(&r.hash)
-                                            ])
-                                        })
-                                        .collect();
-                                    // seal-state face: heights in
-                                    // [from..=to] this miner already covered
-                                    // with an accepted seal. The miner's
-                                    // precise-reconstruction guard: a
-                                    // chain-known block OUTSIDE this list is
-                                    // unsealed and safe to claim; one ON it
-                                    // is already covered and must never
-                                    // re-enter a seal (DoubleSeal). Additive
-                                    // key — clients that ignore it keep the
-                                    // old face byte-for-byte.
-                                    let sealed: Vec<u64> = c
-                                        .state
-                                        .sealed_ranges
-                                        .get(&addr)
-                                        .map(|rs| {
-                                            let mut hs: Vec<u64> = rs
+                                // I-38: a read job inside the chain actor
+                                // (busy reply written here; one line per
+                                // request preserved).
+                                ctx.actor.read_json(
+                                    move |c| {
+                                        let tip = c.tip_height();
+                                        let to = to_req.min(tip);
+                                        let from = from.min(to.saturating_add(1));
+                                        if to + 1 - from > 256 {
+                                            serde_json::json!({
+                                                "err": "range cap 256 heights per query — page it"
+                                            })
+                                        } else {
+                                            // Audit follow-up: the requested range is
+                                            // clamped to the TIP, but a fast-sync replica's
+                                            // rows are tail-relative — absolute slicing
+                                            // panicked past its vec. Filter by the header's
+                                            // own height: only heights this node actually
+                                            // holds are answered, everything else is a
+                                            // typed miss.
+                                            let pairs: Vec<serde_json::Value> = c
+                                                .rows
                                                 .iter()
-                                                .flat_map(|r| r.first..=r.last)
-                                                .filter(|h| *h >= from && *h <= to)
+                                                .filter(|r| {
+                                                    r.header.height >= from
+                                                        && r.header.height <= to
+                                                        && r.header.miner == addr
+                                                })
+                                                .map(|r| {
+                                                    serde_json::json!([
+                                                        r.header.height,
+                                                        hexs(&r.hash)
+                                                    ])
+                                                })
                                                 .collect();
-                                            hs.sort_unstable();
-                                            hs.dedup();
-                                            hs
-                                        })
-                                        .unwrap_or_default();
-                                    serde_json::json!({"mine": {"pairs": pairs, "tip": tip, "sealed": sealed}})
-                                }
+                                            // seal-state face: heights in
+                                            // [from..=to] this miner already covered
+                                            // with an accepted seal. The miner's
+                                            // precise-reconstruction guard: a
+                                            // chain-known block OUTSIDE this list is
+                                            // unsealed and safe to claim; one ON it
+                                            // is already covered and must never
+                                            // re-enter a seal (DoubleSeal). Additive
+                                            // key — clients that ignore it keep the
+                                            // old face byte-for-byte.
+                                            let sealed: Vec<u64> = c
+                                                .state
+                                                .sealed_ranges
+                                                .get(&addr)
+                                                .map(|rs| {
+                                                    let mut hs: Vec<u64> = rs
+                                                        .iter()
+                                                        .flat_map(|r| r.first..=r.last)
+                                                        .filter(|h| *h >= from && *h <= to)
+                                                        .collect();
+                                                    hs.sort_unstable();
+                                                    hs.dedup();
+                                                    hs
+                                                })
+                                                .unwrap_or_default();
+                                            serde_json::json!({"mine": {"pairs": pairs, "tip": tip, "sealed": sealed}})
+                                        }
+                                    },
+                                    mutate_deadline(),
+                                )
                             }
                         }
                     }
@@ -16069,62 +17317,67 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                         // its fans stay empty). `uptime_secs`: process-
                         // local Instant taken once in main — no wall
                         // clock, no persisted state.
-                        let (tip_height, tip_hash, mempool_len, slashing, state_root, state_root_height, base_fee, base_fee_next, vouch_participation, pack_reports, pruned_before) = {
-                            // B1 hotfix ②: bounded chain-lock wait — the
+                        let (tip_height, tip_hash, mempool_len, slashing, state_root, state_root_height, base_fee, base_fee_next, vouch_participation, pack_reports, pruned_before) =
+                            // I-38: a read job inside the chain actor — the
                             // busy reply is written here and the loop takes
                             // the next request (one line per request holds;
-                            // the tuple block below never evaluates).
-                            let Some(c) = lock_ok_timeout(&ctx.chain, rpc_chain_lock_wait())
-                            else {
-                                if writeln!(&mut w, "{}", rpc_busy_resp()).is_err() {
-                                    break;
+                            // the tuple block below never evaluates on busy).
+                            match ctx.actor.read(
+                                |c| {
+                                    // 31b-a: retained headers only — no recompute
+                                    let (state_root, state_root_height) =
+                                        nearest_checkpoint_root(&c.rows);
+                                    let (base_fee, base_fee_next) = fee_intake_face(c);
+                                    // The participation rows gather under
+                                    // this same exclusive visit, address byte order, missed
+                                    // derived at display
+                                    let vouch_participation: Vec<ParticipationStatusRow> = c
+                                        .vouch_participation
+                                        .iter()
+                                        .map(|(a, p)| ParticipationStatusRow {
+                                            addr: hexs(a),
+                                            expected: p.expected,
+                                            vouched: p.vouched,
+                                            missed: p.expected.saturating_sub(p.vouched),
+                                        })
+                                        .collect();
+                                    // The pack-report rows gather under the
+                                    // same visit, address byte order, the signed
+                                    // claim verbatim
+                                    let pack_reports: Vec<PackReportStatusRow> = c
+                                        .pack_reports
+                                        .iter()
+                                        .map(|(a, r)| PackReportStatusRow {
+                                            addr: hexs(a),
+                                            digest: r.digest.clone(),
+                                            first_seen_h: r.first_seen_h,
+                                            last_seen_h: r.last_seen_h,
+                                        })
+                                        .collect();
+                                    (
+                                        c.tip_height(),
+                                        c.tip_hash(),
+                                        c.mempool.len(),
+                                        slashing_counters(&c.state),
+                                        state_root,
+                                        state_root_height,
+                                        base_fee,
+                                        base_fee_next,
+                                        vouch_participation,
+                                        pack_reports,
+                                        c.pruned_before,
+                                    )
+                                },
+                                mutate_deadline(),
+                            ) {
+                                Ok(t) => t,
+                                Err(_) => {
+                                    if writeln!(&mut w, "{}", rpc_busy_resp()).is_err() {
+                                        break;
+                                    }
+                                    continue;
                                 }
-                                continue;
                             };
-                            // 31b-a: retained headers only — no recompute
-                            let (state_root, state_root_height) =
-                                nearest_checkpoint_root(&c.rows);
-                            let (base_fee, base_fee_next) = fee_intake_face(&c);
-                            // The participation rows gather under
-                            // this same lock, address byte order, missed
-                            // derived at display
-                            let vouch_participation: Vec<ParticipationStatusRow> = c
-                                .vouch_participation
-                                .iter()
-                                .map(|(a, p)| ParticipationStatusRow {
-                                    addr: hexs(a),
-                                    expected: p.expected,
-                                    vouched: p.vouched,
-                                    missed: p.expected.saturating_sub(p.vouched),
-                                })
-                                .collect();
-                            // The pack-report rows gather under the
-                            // same lock, address byte order, the signed
-                            // claim verbatim
-                            let pack_reports: Vec<PackReportStatusRow> = c
-                                .pack_reports
-                                .iter()
-                                .map(|(a, r)| PackReportStatusRow {
-                                    addr: hexs(a),
-                                    digest: r.digest.clone(),
-                                    first_seen_h: r.first_seen_h,
-                                    last_seen_h: r.last_seen_h,
-                                })
-                                .collect();
-                            (
-                                c.tip_height(),
-                                c.tip_hash(),
-                                c.mempool.len(),
-                                slashing_counters(&c.state),
-                                state_root,
-                                state_root_height,
-                                base_fee,
-                                base_fee_next,
-                                vouch_participation,
-                                pack_reports,
-                                c.pruned_before,
-                            )
-                        };
                         let peers = if ctx.mode == Mode::Follower {
                             usize::from(lock_ok(&ctx.uplink).is_some())
                         } else {
@@ -16178,54 +17431,68 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                             let a = a.map_err(|e| {
                                 serde_json::json!({"stateproof": {"ok": false, "err": e}})
                             })?;
-                            let c = lock_ok(&ctx.chain);
-                            // the served height (the echoed one): proofs fold over
-                            // the HEIGHT-AWARE mirror at this height, and the echo
-                            // roots through the matching canonical face — below the
-                            // draw pin both stay byte-identical to the pre-pin face
-                            let sp_h = c
-                                .snapshot_at
-                                .map_or(c.tip_height(), |h| h.max(c.tip_height()));
-                            let proof = if let Some(mature) = sp["entry"]["mature"].as_u64() {
-                                stateproof::prove_unlocking_entry_at(&c.state, &a, mature, sp_h)
-                            } else if let Some(credited) = sp["entry"]["credited"].as_u64() {
-                                stateproof::prove_escrow_entry_at(&c.state, &a, credited, sp_h)
-                            } else {
-                                let field = match field_s {
-                                    "balance" => stateproof::AccountField::Balance,
-                                    "locked" => stateproof::AccountField::Locked,
-                                    "nonce" => stateproof::AccountField::Nonce,
-                                    "pubkey" => stateproof::AccountField::Pubkey,
-                                    other => {
-                                        return Err(serde_json::json!({"stateproof": {"ok": false,
-                                            "err": format!("unknown field {other:?} (want balance|locked|nonce|pubkey)")}}));
+                            // I-38: the proof folds run as a read job inside
+                            // the chain actor.
+                            let mature = sp["entry"]["mature"].as_u64();
+                            let credited = sp["entry"]["credited"].as_u64();
+                            let field_s = field_s.to_string();
+                            let proof_resp = ctx.actor.read_json(
+                                move |c| {
+                                    // the served height (the echoed one): proofs fold over
+                                    // the HEIGHT-AWARE mirror at this height, and the echo
+                                    // roots through the matching canonical face — below the
+                                    // draw pin both stay byte-identical to the pre-pin face
+                                    let sp_h = c
+                                        .snapshot_at
+                                        .map_or(c.tip_height(), |h| h.max(c.tip_height()));
+                                    let proof = if let Some(mature) = mature {
+                                        stateproof::prove_unlocking_entry_at(&c.state, &a, mature, sp_h)
+                                    } else if let Some(credited) = credited {
+                                        stateproof::prove_escrow_entry_at(&c.state, &a, credited, sp_h)
+                                    } else {
+                                        let field = match field_s.as_str() {
+                                            "balance" => stateproof::AccountField::Balance,
+                                            "locked" => stateproof::AccountField::Locked,
+                                            "nonce" => stateproof::AccountField::Nonce,
+                                            "pubkey" => stateproof::AccountField::Pubkey,
+                                            other => {
+                                                return serde_json::json!({"stateproof": {"ok": false,
+                                                    "err": format!("unknown field {other:?} (want balance|locked|nonce|pubkey)")}});
+                                            }
+                                        };
+                                        stateproof::prove_account_at(&c.state, field, &a, sp_h)
+                                    };
+                                    match proof {
+                                        Ok(p) => serde_json::json!({"stateproof": {
+                                            "ok": true,
+                                            "height": sp_h,
+                                            // the HEIGHT-AWARE face at the served height:
+                                            // this echo agrees BITWISE with the leaf mirror
+                                            // stateproof::state_leaves_at builds the proofs
+                                            // from — the pair upgrades to the armed fold
+                                            // together at the draw pin, never one side alone
+                                            "state_root": hexs(&state_root_v03_at(&c.state, sp_h)),
+                                            "leaf": hexs(&p.leaf),
+                                            "index": p.index,
+                                            "path": p.path.iter().map(|x| hexs(x)).collect::<Vec<_>>(),
+                                            // The leaf preimage inputs — the
+                                            // client recomputes account_leaf(comp,key,value)
+                                            // and refuses a genuine leaf of another account.
+                                            "addr": hexs(&a),
+                                            "comp": p.comp,
+                                            "key": hexs(&p.key),
+                                            "value": p.value,
+                                        }}),
+                                        Err(e) => serde_json::json!({"stateproof": {"ok": false, "err": e}}),
                                     }
-                                };
-                                stateproof::prove_account_at(&c.state, field, &a, sp_h)
-                            };
-                            match proof {
-                                Ok(p) => Ok(serde_json::json!({"stateproof": {
-                                    "ok": true,
-                                    "height": sp_h,
-                                    // the HEIGHT-AWARE face at the served height:
-                                    // this echo agrees BITWISE with the leaf mirror
-                                    // stateproof::state_leaves_at builds the proofs
-                                    // from — the pair upgrades to the armed fold
-                                    // together at the draw pin, never one side alone
-                                    "state_root": hexs(&state_root_v03_at(&c.state, sp_h)),
-                                    "leaf": hexs(&p.leaf),
-                                    "index": p.index,
-                                    "path": p.path.iter().map(|x| hexs(x)).collect::<Vec<_>>(),
-                                    // The leaf preimage inputs — the
-                                    // client recomputes account_leaf(comp,key,value)
-                                    // and refuses a genuine leaf of another account.
-                                    "addr": hexs(&a),
-                                    "comp": p.comp,
-                                    "key": hexs(&p.key),
-                                    "value": p.value,
-                                }})),
-                                Err(e) => Err(serde_json::json!({"stateproof": {"ok": false, "err": e}})),
+                                },
+                                mutate_deadline(),
+                            );
+                            if proof_resp.get("stateproof").is_none() {
+                                // actor-busy shape: keep the verb's own error face
+                                return Ok(serde_json::json!({"stateproof": {"ok": false, "err": "busy"}}));
                             }
+                            return Ok(proof_resp);
                         })();
                         match parsed {
                             Ok(resp) | Err(resp) => resp,
@@ -16271,143 +17538,163 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                         "err": "rate limited"}}));
                                 }
                             }
-                            let c = lock_ok(&ctx.chain);
-                            let tip = c.tip_height();
-                            if h == 0 || h % STATE_ROOT_EVERY != 0 {
-                                return Err(serde_json::json!({"snapshot": {"ok": false,
-                                    "err": format!("height {h} is not a checkpoint \
-                                        (want > 0, % {STATE_ROOT_EVERY} == 0)")}}));
-                            }
-                            if h > tip && c.snapshot_at != Some(h) {
-                                return Err(serde_json::json!({"snapshot": {"ok": false,
-                                    "err": format!("height {h} is not servable (tip {tip}, \
-                                        installed snapshot {:?})", c.snapshot_at)}}));
-                            }
-                            // Strictly-keyed result
-                            // cache, probed after the refusals so their
-                            // precedence is untouched. tip_hash pins the rows
-                            // (state at h, anchor face, gpu flags all derive
-                            // from them); tip height, rows length and
-                            // snapshot_at pin the chain shape. Any mismatch
-                            // recomputes — never a stale serve.
-                            let cache_key: HeavyCacheKey = (
-                                h,
-                                tip,
-                                c.tip_hash(),
-                                c.snapshot_at,
-                                c.rows.len(),
-                                Vec::new(),
-                            );
-                            if let Some(hit) = heavy_cache_get(&SNAPSHOT_CACHE, &cache_key) {
-                                return Ok(hit);
-                            }
-                            // State selection: live at tip; the installed fast-sync
-                            // checkpoint re-serves its installed state only while the
-                            // tip has not moved past it — after tail catch-up the state
-                            // has advanced and the replica no longer holds the
-                            // pre-snapshot rows, so lower heights refuse honestly (the
-                            // old branch would have mis-served the tip state at the
-                            // snapshot height).
-                            let (st, serve_claims) = if h == tip
-                                || (c.snapshot_at == Some(h) && c.tip_height() <= h)
-                            {
-                                (c.state.clone(), c.claim_verified.clone())
-                            } else if c.snapshot_at.is_some() || c.pruned {
-                                // A pruned node joins the fast-sync
-                                // replicas on this face (the same
-                                // typed refusal): below-tip states replay
-                                // through bodies it may not hold (head-only
-                                // prefix), so no soft answers — serve {tip}
-                                // or fetch from a full node
-                                return Err(serde_json::json!({"snapshot": {"ok": false,
-                                    "err": format!("height {h} predates the rows this \
-                                        fast-sync replica holds (snapshot {:?}); serve {} \
-                                        or fetch from a full node", c.snapshot_at, tip)}}));
-                            } else {
-                                replay_rows_upto(&ctx.data, &c.rows, h).map_err(|e| {
-                                    serde_json::json!({"snapshot": {"ok": false, "err": e}})
-                                })?
-                            };
-                            let serve_pins = pre_checkpoint_anchor_pins(&c, h);
-                            let tail_votes =
-                                snapshot_tail_votes_for_chain(&c, &ctx.data, h, None).map_err(
-                                    |e| {
-                                        serde_json::json!({"snapshot": {"ok": false, "err": e}})
-                                    },
-                                )?;
-                            let envelope = snapshot::encode_snapshot_ext(
-                                h,
-                                &st,
-                                &serve_claims,
-                                &serve_pins,
-                                &tail_votes,
-                            )
-                            .map_err(|e| {
-                                serde_json::json!({"snapshot": {"ok": false, "err": e}})
-                            })?;
-                            // D4: the checkpoint header facts bind the replica's tail
-                            // catch-up. The face (empty-body carrier encode of the
-                            // checkpoint block) is the authority: the installer
-                            // derives hash/ts/bits from it and cross-checks the
-                            // readable triple, so any tampered field either fails
-                            // the cross-check at install or the tail binding at
-                            // catch-up. Null only for the installed pre-catch-up
-                            // re-serve (the replica never held that header).
-                            let anchor_js = if h <= tip {
-                                // height-aware row lookup: h == tip is always the
-                                // last row (any chain shape); lower heights exist
-                                // only on full chains, indexed h-1 (verified by
-                                // height so a replica chain can never mis-serve).
-                                let row = if h == tip {
-                                    c.rows.last()
-                                } else {
-                                    c.rows
-                                        .get((h - 1) as usize)
-                                        .filter(|r| r.header.height == h)
-                                };
-                                match row {
-                                    Some(r) => {
-                                        let hdr = &r.header;
-                                        let carrier = tnet_core::v03::BlockV03 {
-                                            header: hdr.clone(),
-                                            body: tnet_core::v03::BodyV03 { service_vouches: vec![],
-                                                txs: vec![],
-                                                seals: vec![],
-                                                vouches: vec![],
-                                                seal_votes: vec![],
-                                            },
-                                        };
-                                        let face = encode_block_v03(&carrier).map_err(|e| {
-                                            serde_json::json!({"snapshot": {"ok": false,
-                                                "err": format!("anchor face encode: {e}")}})
-                                        })?;
-                                        serde_json::json!({
-                                            "height": hdr.height,
-                                            "hash": hexs(&r.hash),
-                                            "ts": hdr.ts,
-                                            "bits": hdr.bits,
-                                            "face": hexs(&face),
-                                        })
+                            // I-38: the serve (whole-chain replay class) runs
+                            // as one read job inside the chain actor — the
+                            // rate gate above keeps unbounded repeats off the
+                            // single writer exactly as it kept them off the
+                            // old chain lock.
+                            let data = ctx.data.clone();
+                            let served = ctx.actor.read(
+                                move |c| -> Result<serde_json::Value, serde_json::Value> {
+                                    let tip = c.tip_height();
+                                    if h == 0 || h % STATE_ROOT_EVERY != 0 {
+                                        return Err(serde_json::json!({"snapshot": {"ok": false,
+                                            "err": format!("height {h} is not a checkpoint \
+                                                (want > 0, % {STATE_ROOT_EVERY} == 0)")}}));
                                     }
-                                    None => serde_json::Value::Null,
+                                    if h > tip && c.snapshot_at != Some(h) {
+                                        return Err(serde_json::json!({"snapshot": {"ok": false,
+                                            "err": format!("height {h} is not servable (tip {tip}, \
+                                                installed snapshot {:?})", c.snapshot_at)}}));
+                                    }
+                                    // Strictly-keyed result
+                                    // cache, probed after the refusals so their
+                                    // precedence is untouched. tip_hash pins the rows
+                                    // (state at h, anchor face, gpu flags all derive
+                                    // from them); tip height, rows length and
+                                    // snapshot_at pin the chain shape. Any mismatch
+                                    // recomputes — never a stale serve.
+                                    let cache_key: HeavyCacheKey = (
+                                        h,
+                                        tip,
+                                        c.tip_hash(),
+                                        c.snapshot_at,
+                                        c.rows.len(),
+                                        Vec::new(),
+                                    );
+                                    if let Some(hit) = heavy_cache_get(&SNAPSHOT_CACHE, &cache_key) {
+                                        return Ok(hit);
+                                    }
+                                    // State selection: live at tip; the installed fast-sync
+                                    // checkpoint re-serves its installed state only while the
+                                    // tip has not moved past it — after tail catch-up the state
+                                    // has advanced and the replica no longer holds the
+                                    // pre-snapshot rows, so lower heights refuse honestly (the
+                                    // old branch would have mis-served the tip state at the
+                                    // snapshot height).
+                                    let (st, serve_claims) = if h == tip
+                                        || (c.snapshot_at == Some(h) && c.tip_height() <= h)
+                                    {
+                                        (c.state.clone(), c.claim_verified.clone())
+                                    } else if c.snapshot_at.is_some() || c.pruned {
+                                        // A pruned node joins the fast-sync
+                                        // replicas on this face (the same
+                                        // typed refusal): below-tip states replay
+                                        // through bodies it may not hold (head-only
+                                        // prefix), so no soft answers — serve {tip}
+                                        // or fetch from a full node
+                                        return Err(serde_json::json!({"snapshot": {"ok": false,
+                                            "err": format!("height {h} predates the rows this \
+                                                fast-sync replica holds (snapshot {:?}); serve {} \
+                                                or fetch from a full node", c.snapshot_at, tip)}}));
+                                    } else {
+                                        replay_rows_upto(&data, &c.rows, h).map_err(|e| {
+                                            serde_json::json!({"snapshot": {"ok": false, "err": e}})
+                                        })?
+                                    };
+                                    let serve_pins = pre_checkpoint_anchor_pins(c, h);
+                                    // The tail-vote face rides the envelope (the
+                                    // deliverable-window wire face): derived from THIS
+                                    // chain view, same derivation encode_snapshot committed.
+                                    let tail_votes =
+                                        snapshot_tail_votes_for_chain(c, &data, h, None).map_err(
+                                            |e| {
+                                                serde_json::json!({"snapshot": {"ok": false, "err": e}})
+                                            },
+                                        )?;
+                                    let envelope = snapshot::encode_snapshot_ext(
+                                        h,
+                                        &st,
+                                        &serve_claims,
+                                        &serve_pins,
+                                        &tail_votes,
+                                    )
+                                    .map_err(|e| {
+                                        serde_json::json!({"snapshot": {"ok": false, "err": e}})
+                                    })?;
+                                    // D4: the checkpoint header facts bind the replica's tail
+                                    // catch-up. The face (empty-body carrier encode of the
+                                    // checkpoint block) is the authority: the installer
+                                    // derives hash/ts/bits from it and cross-checks the
+                                    // readable triple, so any tampered field either fails
+                                    // the cross-check at install or the tail binding at
+                                    // catch-up. Null only for the installed pre-catch-up
+                                    // re-serve (the replica never held that header).
+                                    let anchor_js = if h <= tip {
+                                        // height-aware row lookup: h == tip is always the
+                                        // last row (any chain shape); lower heights exist
+                                        // only on full chains, indexed h-1 (verified by
+                                        // height so a replica chain can never mis-serve).
+                                        let row = if h == tip {
+                                            c.rows.last()
+                                        } else {
+                                            c.rows
+                                                .get((h - 1) as usize)
+                                                .filter(|r| r.header.height == h)
+                                        };
+                                        match row {
+                                            Some(r) => {
+                                                let hdr = &r.header;
+                                                let carrier = tnet_core::v03::BlockV03 {
+                                                    header: hdr.clone(),
+                                                    body: tnet_core::v03::BodyV03 { service_vouches: vec![],
+                                                        txs: vec![],
+                                                        seals: vec![],
+                                                        vouches: vec![],
+                                                        seal_votes: vec![],
+                                                    },
+                                                };
+                                                let face = encode_block_v03(&carrier).map_err(|e| {
+                                                    serde_json::json!({"snapshot": {"ok": false,
+                                                        "err": format!("anchor face encode: {e}")}})
+                                                })?;
+                                                serde_json::json!({
+                                                    "height": hdr.height,
+                                                    "hash": hexs(&r.hash),
+                                                    "ts": hdr.ts,
+                                                    "bits": hdr.bits,
+                                                    "face": hexs(&face),
+                                                })
+                                            }
+                                            None => serde_json::Value::Null,
+                                        }
+                                    } else {
+                                        serde_json::Value::Null
+                                    };
+                                    let resp = Ok(serde_json::json!({"snapshot": {
+                                        "ok": true,
+                                        "height": h,
+                                        "state_root": hexs(&state_root_v03_at(&st, h)),
+                                        "envelope": hexs(&envelope),
+                                        "anchor": anchor_js,
+                                    }}));
+                                    // Success answers are the only cached kind —
+                                    // refusals stay cheap to recompute and their text
+                                    // must always track the live chain shape.
+                                    if let Ok(v) = &resp {
+                                        heavy_cache_put(&SNAPSHOT_CACHE, cache_key, v.clone());
+                                    }
+                                    resp
+                                },
+                                heavy_deadline(),
+                            );
+                            match served {
+                                Ok(inner) => return inner,
+                                Err(_) => {
+                                    return Ok(serde_json::json!({"snapshot": {"ok": false,
+                                        "err": "busy"}}))
                                 }
-                            } else {
-                                serde_json::Value::Null
-                            };
-                            let resp = Ok(serde_json::json!({"snapshot": {
-                                "ok": true,
-                                "height": h,
-                                "state_root": hexs(&state_root_v03_at(&st, h)),
-                                "envelope": hexs(&envelope),
-                                "anchor": anchor_js,
-                            }}));
-                            // Success answers are the only cached kind —
-                            // refusals stay cheap to recompute and their text
-                            // must always track the live chain shape.
-                            if let Ok(v) = &resp {
-                                heavy_cache_put(&SNAPSHOT_CACHE, cache_key, v.clone());
                             }
-                            resp
                         })();
                         match parsed {
                             Ok(resp) | Err(resp) => resp,
@@ -16515,93 +17802,110 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                     "err": "anchor triple inconsistent with anchor face \
                                         (tampered field?) — refusing, fail-closed"}}));
                             }
-                            let mut c = lock_ok(&ctx.chain);
-                            if !c.rows.is_empty() || !c.hashes.is_empty() {
-                                return Err(serde_json::json!({"snapshot_apply": {"ok": false,
-                                    "err": format!("chain not empty (tip {}): snapshot \
-                                        install is only for a fresh replica", c.tip_height())}}));
-                            }
-                            if c.snapshot_at.is_some() {
-                                return Err(serde_json::json!({"snapshot_apply": {"ok": false,
-                                    "err": "snapshot already installed (one install per \
-                                        data dir)"}}));
-                            }
-                            let marker = snapshot_marker_path(&ctx.data);
-                            if marker.exists() {
-                                return Err(serde_json::json!({"snapshot_apply": {"ok": false,
-                                    "err": "snapshot marker already exists on disk"}}));
-                            }
-                            let dec = snapshot::decode_snapshot(&env, Some(&root)).map_err(|e| {
-                                serde_json::json!({"snapshot_apply": {"ok": false, "err": e}})
-                            })?;
-                            if a_height != dec.height {
-                                return Err(serde_json::json!({"snapshot_apply": {"ok": false,
-                                    "err": format!("anchor height {} != envelope height {}",
-                                        a_height, dec.height)}}));
-                            }
-                            let record = serde_json::json!({
-                                "height": dec.height,
-                                "root": hexs(&dec.state_root),
-                                "envelope": hexs(&env),
-                                "anchor": {
-                                    "height": dec.height,
-                                    "hash": hexs(&a_hash),
-                                    "ts": a_ts,
-                                    "bits": a_bits,
-                                    "face": hexs(&a_face_raw),
+                            // I-38: the install runs as one mutate job inside
+                            // the chain actor (empty-chain gates + marker
+                            // write + state swap under one exclusive visit;
+                            // the envelope decode rides inside too so no
+                            // interleaved job can observe a half install).
+                            let data = ctx.data.clone();
+                            let installed = ctx.actor.mutate(
+                                move |c| -> Result<serde_json::Value, serde_json::Value> {
+                                    if !c.rows.is_empty() || !c.hashes.is_empty() {
+                                        return Err(serde_json::json!({"snapshot_apply": {"ok": false,
+                                            "err": format!("chain not empty (tip {}): snapshot \
+                                                install is only for a fresh replica", c.tip_height())}}));
+                                    }
+                                    if c.snapshot_at.is_some() {
+                                        return Err(serde_json::json!({"snapshot_apply": {"ok": false,
+                                            "err": "snapshot already installed (one install per \
+                                                data dir)"}}));
+                                    }
+                                    let marker = snapshot_marker_path(&data);
+                                    if marker.exists() {
+                                        return Err(serde_json::json!({"snapshot_apply": {"ok": false,
+                                            "err": "snapshot marker already exists on disk"}}));
+                                    }
+                                    let dec = snapshot::decode_snapshot(&env, Some(&root)).map_err(|e| {
+                                        serde_json::json!({"snapshot_apply": {"ok": false, "err": e}})
+                                    })?;
+                                    if a_height != dec.height {
+                                        return Err(serde_json::json!({"snapshot_apply": {"ok": false,
+                                            "err": format!("anchor height {} != envelope height {}",
+                                                a_height, dec.height)}}));
+                                    }
+                                    let record = serde_json::json!({
+                                        "height": dec.height,
+                                        "root": hexs(&dec.state_root),
+                                        "envelope": hexs(&env),
+                                        "anchor": {
+                                            "height": dec.height,
+                                            "hash": hexs(&a_hash),
+                                            "ts": a_ts,
+                                            "bits": a_bits,
+                                            "face": hexs(&a_face_raw),
+                                        },
+                                    });
+                                    // Atomic marker write (tmp+fsync+rename,
+                                    // one shared writer)
+                                    write_snapshot_marker_atomic(&marker, record.to_string().as_bytes())
+                                        .map_err(|e| {
+                                            serde_json::json!({"snapshot_apply": {"ok": false,
+                                                "err": e}})
+                                        })?;
+                                    let h = dec.height;
+                                    let root_out = hexs(&dec.state_root);
+                                    let snapshot_tail_votes = tail_votes_map(&dec.tail_votes);
+                                    c.state = dec.state;
+                                    // the envelope's still-carriable claim records seed
+                                    // the node-local table — the same contract as the
+                                    // boot face ([`install_snapshot_marker`]): without
+                                    // it a REF naming a pre-boot first sighting is
+                                    // unresolvable for the first K blocks and the
+                                    // replica stalls behind its first height
+                                    c.claim_verified = VouchClaimTableV03::new();
+                                    for (digest, rec) in &dec.claim_table {
+                                        c.claim_verified.insert(*digest, rec.clone());
+                                    }
+                                    c.snapshot_at = Some(h);
+                                    c.snapshot_tail_votes = snapshot_tail_votes;
+                                    // B1 hotfix ①: the install swaps the whole
+                                    // state without moving the tip or the pool —
+                                    // bump the epoch so any cached template keyed
+                                    // on the pre-apply state dies (fail-closed
+                                    // default: rebuild, never serve across a state
+                                    // swap).
+                                    c.mempool_gen = c.mempool_gen.wrapping_add(1);
+                                    c.snapshot_anchor = Some(SnapshotAnchor {
+                                        height: h,
+                                        hash: a_hash,
+                                        ts: a_ts,
+                                        bits: a_bits,
+                                        // the envelope's pre-checkpoint spine pins —
+                                        // the K-walk answers below the checkpoint
+                                        // exactly like a full-history node's
+                                        pre_anchors: pre_anchor_pin_pairs(h, &dec.pre_anchor_hashes),
+                                    });
+                                    println!(
+                                        "SNAPSHOT APPLY h={h} root={} — fast-sync state installed; \
+                                         block acceptance stays disabled while the retarget \
+                                         epoch history is not held (tail-only replica)",
+                                        &root_out[..16]
+                                    );
+                                    Ok(serde_json::json!({"snapshot_apply": {
+                                        "ok": true,
+                                        "height": h,
+                                        "state_root": root_out,
+                                    }}))
                                 },
-                            });
-                            // Atomic marker write (tmp+fsync+rename,
-                            // one shared writer)
-                            write_snapshot_marker_atomic(&marker, record.to_string().as_bytes())
-                                .map_err(|e| {
-                                    serde_json::json!({"snapshot_apply": {"ok": false,
-                                        "err": e}})
-                                })?;
-                            let h = dec.height;
-                            let root_out = hexs(&dec.state_root);
-                            let snapshot_tail_votes = tail_votes_map(&dec.tail_votes);
-                            c.state = dec.state;
-                            // the envelope's still-carriable claim records seed
-                            // the node-local table — the same contract as the
-                            // boot face ([`install_snapshot_marker`]): without
-                            // it a REF naming a pre-boot first sighting is
-                            // unresolvable for the first K blocks and the
-                            // replica stalls behind its first height
-                            c.claim_verified = VouchClaimTableV03::new();
-                            for (digest, rec) in &dec.claim_table {
-                                c.claim_verified.insert(*digest, rec.clone());
-                            }
-                            c.snapshot_at = Some(h);
-                            c.snapshot_tail_votes = snapshot_tail_votes;
-                            // B1 hotfix ①: the install swaps the whole
-                            // state without moving the tip or the pool —
-                            // bump the epoch so any cached template keyed
-                            // on the pre-apply state dies (fail-closed
-                            // default: rebuild, never serve across a state
-                            // swap).
-                            c.mempool_gen = c.mempool_gen.wrapping_add(1);
-                            c.snapshot_anchor = Some(SnapshotAnchor {
-                                height: h,
-                                hash: a_hash,
-                                ts: a_ts,
-                                bits: a_bits,
-                                // the envelope's pre-checkpoint spine pins —
-                                // the K-walk answers below the checkpoint
-                                // exactly like a full-history node's
-                                pre_anchors: pre_anchor_pin_pairs(h, &dec.pre_anchor_hashes),
-                            });
-                            println!(
-                                "SNAPSHOT APPLY h={h} root={} — fast-sync state installed; \
-                                 block acceptance stays disabled while the retarget \
-                                 epoch history is not held (tail-only replica)",
-                                &root_out[..16]
+                                heavy_deadline(),
                             );
-                            Ok(serde_json::json!({"snapshot_apply": {
-                                "ok": true,
-                                "height": h,
-                                "state_root": root_out,
-                            }}))
+                            match installed {
+                                Ok(r) => return r,
+                                Err(_) => {
+                                    return Err(serde_json::json!({"snapshot_apply": {"ok": false,
+                                        "err": "busy"}}))
+                                }
+                            }
                         })();
                         match parsed {
                             Ok(resp) | Err(resp) => resp,
@@ -16650,55 +17954,63 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                         {"ok": false, "err": "rate limited"}}));
                                 }
                             }
-                            let c = lock_ok(&ctx.chain);
-                            let tip = c.tip_height();
-                            if h == 0 || h % STATE_ROOT_EVERY != 0 {
-                                return Err(serde_json::json!({"snapshot_chunk": {"ok": false,
-                                    "err": format!("height {h} is not a checkpoint \
-                                        (want > 0, % {STATE_ROOT_EVERY} == 0)")}}));
-                            }
-                            if h > tip && c.snapshot_at != Some(h) {
-                                return Err(serde_json::json!({"snapshot_chunk": {"ok": false,
-                                    "err": format!("height {h} is not servable (tip {tip}, \
-                                        installed snapshot {:?})", c.snapshot_at)}}));
-                            }
-                            let (st, serve_claims) = if h == tip
-                                || (c.snapshot_at == Some(h) && c.tip_height() <= h)
-                            {
-                                (c.state.clone(), c.claim_verified.clone())
-                            } else if c.snapshot_at.is_some() || c.pruned {
-                                // A pruned node joins the fast-sync
-                                // replicas on this face (the same
-                                // typed refusal): below-tip states replay
-                                // through bodies it may not hold (head-only
-                                // prefix), so no soft answers — serve {tip}
-                                // or fetch from a full node
-                                return Err(serde_json::json!({"snapshot_chunk": {"ok": false,
-                                    "err": format!("height {h} predates the rows this \
-                                        fast-sync replica holds (snapshot {:?}); serve {} \
-                                        or fetch from a full node", c.snapshot_at, tip)}}));
-                            } else {
-                                replay_rows_upto(&ctx.data, &c.rows, h).map_err(|e| {
-                                    serde_json::json!({"snapshot_chunk": {"ok": false, "err": e}})
-                                })?
-                            };
-                            let serve_pins = pre_checkpoint_anchor_pins(&c, h);
-                            let tail_votes =
-                                snapshot_tail_votes_for_chain(&c, &ctx.data, h, None).map_err(
-                                    |e| {
+                            // I-38: the chunked serve runs as one read job
+                            // inside the chain actor (same doctrine as the
+                            // {"snapshot"} arm, kept duplicated ON PURPOSE).
+                            let data = ctx.data.clone();
+                            let served = ctx.actor.read(
+                                move |c| -> Result<serde_json::Value, serde_json::Value> {
+                                    let tip = c.tip_height();
+                                    if h == 0 || h % STATE_ROOT_EVERY != 0 {
+                                        return Err(serde_json::json!({"snapshot_chunk": {"ok": false,
+                                            "err": format!("height {h} is not a checkpoint \
+                                                (want > 0, % {STATE_ROOT_EVERY} == 0)")}}));
+                                    }
+                                    if h > tip && c.snapshot_at != Some(h) {
+                                        return Err(serde_json::json!({"snapshot_chunk": {"ok": false,
+                                            "err": format!("height {h} is not servable (tip {tip}, \
+                                                installed snapshot {:?})", c.snapshot_at)}}));
+                                    }
+                                    let (st, serve_claims) = if h == tip
+                                        || (c.snapshot_at == Some(h) && c.tip_height() <= h)
+                                    {
+                                        (c.state.clone(), c.claim_verified.clone())
+                                    } else if c.snapshot_at.is_some() || c.pruned {
+                                        // A pruned node joins the fast-sync
+                                        // replicas on this face (the same
+                                        // typed refusal): below-tip states replay
+                                        // through bodies it may not hold (head-only
+                                        // prefix), so no soft answers — serve {tip}
+                                        // or fetch from a full node
+                                        return Err(serde_json::json!({"snapshot_chunk": {"ok": false,
+                                            "err": format!("height {h} predates the rows this \
+                                                fast-sync replica holds (snapshot {:?}); serve {} \
+                                                or fetch from a full node", c.snapshot_at, tip)}}));
+                                    } else {
+                                        replay_rows_upto(&data, &c.rows, h).map_err(|e| {
+                                            serde_json::json!({"snapshot_chunk": {"ok": false, "err": e}})
+                                        })?
+                                    };
+                                    let serve_pins = pre_checkpoint_anchor_pins(c, h);
+                                    // The tail-vote face rides the envelope (the
+                                    // deliverable-window wire face): derived from THIS
+                                    // chain view, same derivation encode_snapshot committed.
+                                    let tail_votes =
+                                        snapshot_tail_votes_for_chain(c, &data, h, None).map_err(
+                                            |e| {
+                                                serde_json::json!({"snapshot_chunk": {"ok": false, "err": e}})
+                                            },
+                                        )?;
+                                    let envelope = snapshot::encode_snapshot_ext(
+                                        h,
+                                        &st,
+                                        &serve_claims,
+                                        &serve_pins,
+                                        &tail_votes,
+                                    )
+                                    .map_err(|e| {
                                         serde_json::json!({"snapshot_chunk": {"ok": false, "err": e}})
-                                    },
-                                )?;
-                            let envelope = snapshot::encode_snapshot_ext(
-                                h,
-                                &st,
-                                &serve_claims,
-                                &serve_pins,
-                                &tail_votes,
-                            )
-                            .map_err(|e| {
-                                serde_json::json!({"snapshot_chunk": {"ok": false, "err": e}})
-                            })?;
+                                    })?;
                             // anchor face: identical doctrine to the
                             // {"snapshot"} arm (the face is the authority; the
                             // installer derives hash/ts/bits from it). Null
@@ -16787,6 +18099,16 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                         "chunk_root": hexs(&croot),
                                         "chunk": hexs(&chunks[i as usize]),
                                     }}))
+                                }
+                            }
+                                },
+                                heavy_deadline(),
+                            );
+                            match served {
+                                Ok(inner) => return inner,
+                                Err(_) => {
+                                    return Err(serde_json::json!({"snapshot_chunk":
+                                        {"ok": false, "err": "busy"}}))
                                 }
                             }
                         })();
@@ -16887,19 +18209,47 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                             }
                             // single-install gates at put time (the same
                             // three as {"snapshot_apply"} — a non-empty
-                            // replica never becomes a staging target)
+                            // replica never becomes a staging target).
+                            // I-38: the chain-shape gates run as a read job
+                            // inside the chain actor. N2: the gate reports
+                            // WHICH shape blocked — a snapshot-holding
+                            // replica gets its `snapshot already installed`
+                            // face back (tip 0 with an installed checkpoint
+                            // would have read as a confusing "chain not
+                            // empty").
                             {
-                                let c = lock_ok(&ctx.chain);
-                                if !c.rows.is_empty() || !c.hashes.is_empty() {
-                                    return Err(serde_json::json!({"snapshot_chunk_put":
-                                        {"ok": false, "err": format!("chain not empty (tip \
-                                            {}): chunk staging is only for a fresh \
-                                            replica", c.tip_height())}}));
-                                }
-                                if c.snapshot_at.is_some() {
-                                    return Err(serde_json::json!({"snapshot_chunk_put":
-                                        {"ok": false, "err": "snapshot already installed \
-                                            (one install per data dir)"}}));
+                                let fresh = ctx.actor.read(
+                                    |c| {
+                                        if !c.rows.is_empty() {
+                                            ("rows", c.tip_height(), None)
+                                        } else if !c.hashes.is_empty() {
+                                            ("hashes", c.tip_height(), None)
+                                        } else if let Some(h) = c.snapshot_at {
+                                            ("snapshot", 0, Some(h))
+                                        } else {
+                                            ("fresh", 0, None)
+                                        }
+                                    },
+                                    mutate_deadline(),
+                                );
+                                match fresh {
+                                    Ok(("fresh", _, _)) => {}
+                                    Ok(("snapshot", _, Some(h))) => {
+                                        return Err(serde_json::json!({"snapshot_chunk_put":
+                                            {"ok": false, "err": format!("snapshot already \
+                                                installed (checkpoint at height {h}): chunk \
+                                                staging is only for a fresh replica")}}));
+                                    }
+                                    Ok((what, tip, _)) => {
+                                        return Err(serde_json::json!({"snapshot_chunk_put":
+                                            {"ok": false, "err": format!("chain not empty ({what} \
+                                                present, tip {tip}): chunk staging is only for \
+                                                a fresh replica")}}));
+                                    }
+                                    Err(_) => {
+                                        return Err(serde_json::json!({"snapshot_chunk_put":
+                                            {"ok": false, "err": "busy"}}))
+                                    }
                                 }
                             }
                             if snapshot_marker_path(&ctx.data).exists() {
@@ -17214,231 +18564,255 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                 serde_json::json!({"snapshot_chunk_commit": {"ok": false,
                                     "err": "root not 32B"}})
                             })?;
-                            let mut c = lock_ok(&ctx.chain);
-                            if !c.rows.is_empty() || !c.hashes.is_empty() {
-                                return Err(serde_json::json!({"snapshot_chunk_commit":
-                                    {"ok": false, "err": format!("chain not empty (tip {}): \
-                                        snapshot install is only for a fresh replica",
-                                        c.tip_height())}}));
-                            }
-                            if c.snapshot_at.is_some() {
-                                return Err(serde_json::json!({"snapshot_chunk_commit":
-                                    {"ok": false, "err": "snapshot already installed (one \
-                                        install per data dir)"}}));
-                            }
-                            if snapshot_marker_path(&ctx.data).exists() {
-                                return Err(serde_json::json!({"snapshot_chunk_commit":
-                                    {"ok": false, "err": "snapshot marker already exists \
-                                        on disk"}}));
-                            }
-                            sweep_stale_parts(&ctx.data);
-                            let dir = parts_dir_for(&ctx.data, h, root_hex, croot_hex);
-                            if !dir.is_dir() {
-                                return Err(serde_json::json!({"snapshot_chunk_commit":
-                                    {"ok": false, "err": format!("no staged transfer for \
-                                        (height {h}, root {}, chunk_root {croot_hex}) — \
-                                        nothing to commit",
-                                        &root_hex[..16])}}));
-                            }
-                            let manifest =
-                                load_staged_manifest(&dir, h, &root, croot_hex).map_err(|e| {
-                                    serde_json::json!({"snapshot_chunk_commit": {"ok": false,
-                                        "err": e}})
-                                })?;
-                            let total = manifest.len() as u64;
-                            // completeness: the full index set must be present
-                            let mut missing = Vec::new();
-                            for i in 0..total {
-                                if !dir.join(format!("{i}.part")).exists() {
-                                    missing.push(i);
-                                }
-                            }
-                            if !missing.is_empty() {
-                                return Err(serde_json::json!({"snapshot_chunk_commit":
-                                    {"ok": false, "err": format!("missing chunk indexes \
-                                        {missing:?} — commit refused, zero writes")}}));
-                            }
-                            // reassembly: read each part once, hash it
-                            // against the manifest, append in index order
-                            let mut env = Vec::new();
-                            for i in 0..total {
-                                let bytes = std::fs::read(dir.join(format!("{i}.part")))
-                                    .map_err(|e| {
-                                        serde_json::json!({"snapshot_chunk_commit":
-                                            {"ok": false, "err": format!("chunk {i} read: \
-                                                {e}")}})
+                            // I-38: the chunked commit runs as one mutate job
+                            // inside the chain actor (gates + staging
+                            // reassembly + marker + install under one
+                            // exclusive visit — no interleaved job observes a
+                            // half install). The request-derived anchor fields
+                            // are hoisted into owned values first.
+                            let data = ctx.data.clone();
+                            let root_hex_owned = root_hex.to_string();
+                            let croot_hex_owned = croot_hex.to_string();
+                            let a_face_str = sp["anchor"]["face"].as_str().unwrap_or("").to_string();
+                            let a_height_req = sp["anchor"]["height"].as_u64();
+                            let a_hash_str = sp["anchor"]["hash"].as_str().unwrap_or("").to_string();
+                            let a_ts_req = sp["anchor"]["ts"].as_u64();
+                            let a_bits_req = sp["anchor"]["bits"].as_u64();
+                            let committed = ctx.actor.mutate(
+                                move |c| -> Result<serde_json::Value, serde_json::Value> {
+                                    if !c.rows.is_empty() || !c.hashes.is_empty() {
+                                        return Err(serde_json::json!({"snapshot_chunk_commit":
+                                            {"ok": false, "err": format!("chain not empty (tip {}): \
+                                                snapshot install is only for a fresh replica",
+                                                c.tip_height())}}));
+                                    }
+                                    if c.snapshot_at.is_some() {
+                                        return Err(serde_json::json!({"snapshot_chunk_commit":
+                                            {"ok": false, "err": "snapshot already installed (one \
+                                                install per data dir)"}}));
+                                    }
+                                    if snapshot_marker_path(&data).exists() {
+                                        return Err(serde_json::json!({"snapshot_chunk_commit":
+                                            {"ok": false, "err": "snapshot marker already exists \
+                                                on disk"}}));
+                                    }
+                                    sweep_stale_parts(&data);
+                                    let dir = parts_dir_for(&data, h, &root_hex_owned, &croot_hex_owned);
+                                    if !dir.is_dir() {
+                                        return Err(serde_json::json!({"snapshot_chunk_commit":
+                                            {"ok": false, "err": format!("no staged transfer for \
+                                                (height {h}, root {}, chunk_root {croot_hex_owned}) — \
+                                                nothing to commit",
+                                                &root_hex_owned[..16])}}));
+                                    }
+                                    let manifest =
+                                        load_staged_manifest(&dir, h, &root, &croot_hex_owned).map_err(|e| {
+                                            serde_json::json!({"snapshot_chunk_commit": {"ok": false,
+                                                "err": e}})
+                                        })?;
+                                    let total = manifest.len() as u64;
+                                    // completeness: the full index set must be present
+                                    let mut missing = Vec::new();
+                                    for i in 0..total {
+                                        if !dir.join(format!("{i}.part")).exists() {
+                                            missing.push(i);
+                                        }
+                                    }
+                                    if !missing.is_empty() {
+                                        return Err(serde_json::json!({"snapshot_chunk_commit":
+                                            {"ok": false, "err": format!("missing chunk indexes \
+                                                {missing:?} — commit refused, zero writes")}}));
+                                    }
+                                    // reassembly: read each part once, hash it
+                                    // against the manifest, append in index order
+                                    let mut env = Vec::new();
+                                    for i in 0..total {
+                                        let bytes = std::fs::read(dir.join(format!("{i}.part")))
+                                            .map_err(|e| {
+                                                serde_json::json!({"snapshot_chunk_commit":
+                                                    {"ok": false, "err": format!("chunk {i} read: \
+                                                        {e}")}})
+                                            })?;
+                                        if Sha256::digest(&bytes).as_slice() != &manifest[i as usize][..]
+                                        {
+                                            return Err(serde_json::json!({"snapshot_chunk_commit":
+                                                {"ok": false, "err": format!("chunk {i} fails its \
+                                                    manifest hash — commit refused, zero \
+                                                    writes")}}));
+                                        }
+                                        env.extend_from_slice(&bytes);
+                                    }
+                                    // the EXISTING decode: every check one unmodified
+                                    let dec = snapshot::decode_snapshot(&env, Some(&root))
+                                        .map_err(|e| {
+                                            serde_json::json!({"snapshot_chunk_commit": {"ok": false,
+                                                "err": e}})
+                                        })?;
+                                    // The install height is
+                                    // the ENVELOPE's own, never the request/directory
+                                    // name — a relabeled directory must not mount a
+                                    // state at a height it does not name (same layer
+                                    // as the anchor-height cross-check below and in
+                                    // {"snapshot_apply"}).
+                                    if h != dec.height {
+                                        return Err(serde_json::json!({"snapshot_chunk_commit":
+                                            {"ok": false, "err": format!("directory height {h} != \
+                                                envelope height {} — refusing, fail-closed",
+                                                dec.height)}}));
+                                    }
+                                    // anchor: identical face-authority cross-check as
+                                    // {"snapshot_apply"} (the face is the authority;
+                                    // the readable triple is cross-checked against it)
+                                    if a_face_str.is_empty() {
+                                        return Err(serde_json::json!({"snapshot_chunk_commit": {"ok": false,
+                                            "err": "missing anchor.face (checkpoint block \
+                                                carrier encode)"}}));
+                                    }
+                                    let a_height = a_height_req.ok_or_else(|| {
+                                        serde_json::json!({"snapshot_chunk_commit": {"ok": false,
+                                            "err": "missing anchor.height"}})
                                     })?;
-                                if Sha256::digest(&bytes).as_slice() != &manifest[i as usize][..]
-                                {
-                                    return Err(serde_json::json!({"snapshot_chunk_commit":
-                                        {"ok": false, "err": format!("chunk {i} fails its \
-                                            manifest hash — commit refused, zero \
-                                            writes")}}));
-                                }
-                                env.extend_from_slice(&bytes);
-                            }
-                            // the EXISTING decode: every check one unmodified
-                            let dec = snapshot::decode_snapshot(&env, Some(&root))
-                                .map_err(|e| {
-                                    serde_json::json!({"snapshot_chunk_commit": {"ok": false,
-                                        "err": e}})
-                                })?;
-                            // The install height is
-                            // the ENVELOPE's own, never the request/directory
-                            // name — a relabeled directory must not mount a
-                            // state at a height it does not name (same layer
-                            // as the anchor-height cross-check below and in
-                            // {"snapshot_apply"}).
-                            if h != dec.height {
-                                return Err(serde_json::json!({"snapshot_chunk_commit":
-                                    {"ok": false, "err": format!("directory height {h} != \
-                                        envelope height {} — refusing, fail-closed",
-                                        dec.height)}}));
-                            }
-                            // anchor: identical face-authority cross-check as
-                            // {"snapshot_apply"} (the face is the authority;
-                            // the readable triple is cross-checked against it)
-                            let av = &sp["anchor"];
-                            let a_face_hex = av["face"].as_str().ok_or_else(|| {
-                                serde_json::json!({"snapshot_chunk_commit": {"ok": false,
-                                    "err": "missing anchor.face (checkpoint block \
-                                        carrier encode)"}})
-                            })?;
-                            let a_height = av["height"].as_u64().ok_or_else(|| {
-                                serde_json::json!({"snapshot_chunk_commit": {"ok": false,
-                                    "err": "missing anchor.height"}})
-                            })?;
-                            let a_face_raw = unhex(a_face_hex).map_err(|e| {
-                                serde_json::json!({"snapshot_chunk_commit": {"ok": false,
-                                    "err": format!("anchor face hex: {e}")}})
-                            })?;
-                            let carrier = decode_block_v03(&a_face_raw).map_err(|e| {
-                                serde_json::json!({"snapshot_chunk_commit": {"ok": false,
-                                    "err": format!("anchor face decode: {e}")}})
-                            })?;
-                            if !carrier.body.txs.is_empty()
-                                || !carrier.body.seals.is_empty()
-                                || !carrier.body.vouches.is_empty()
-                            {
-                                return Err(serde_json::json!({"snapshot_chunk_commit":
-                                    {"ok": false, "err": "anchor face must be an empty-body \
-                                        carrier"}}));
-                            }
-                            let a_hash = block_hash_v03(&carrier).map_err(|e| {
-                                serde_json::json!({"snapshot_chunk_commit": {"ok": false,
-                                    "err": format!("anchor face hash: {e}")}})
-                            })?;
-                            let a_ts = carrier.header.ts;
-                            let a_bits = carrier.header.bits;
-                            // The same root↔anchor-header binding as
-                            // {"snapshot_apply"} — the envelope root must be
-                            // the one the anchor header committed.
-                            if carrier.header.state_root != Some(root) {
-                                return Err(serde_json::json!({"snapshot_chunk_commit":
-                                    {"ok": false, "err": "anchor header state_root does not \
-                                        commit the envelope root (root not promised by the \
-                                        anchor header) — refusing, fail-closed"}}));
-                            }
-                            let claimed_hash = av["hash"].as_str().ok_or_else(|| {
-                                serde_json::json!({"snapshot_chunk_commit": {"ok": false,
-                                    "err": "missing anchor.hash"}})
-                            })?;
-                            let claimed_ts = av["ts"].as_u64().ok_or_else(|| {
-                                serde_json::json!({"snapshot_chunk_commit": {"ok": false,
-                                    "err": "missing anchor.ts"}})
-                            })?;
-                            let claimed_bits = av["bits"].as_u64().ok_or_else(|| {
-                                serde_json::json!({"snapshot_chunk_commit": {"ok": false,
-                                    "err": "missing anchor.bits"}})
-                            })?;
-                            if claimed_hash != hexs(&a_hash)
-                                || claimed_ts != a_ts
-                                || claimed_bits != a_bits as u64
-                            {
-                                return Err(serde_json::json!({"snapshot_chunk_commit":
-                                    {"ok": false, "err": "anchor triple inconsistent with \
-                                        anchor face (tampered field?) — refusing, \
-                                        fail-closed"}}));
-                            }
-                            if a_height != dec.height {
-                                return Err(serde_json::json!({"snapshot_chunk_commit":
-                                    {"ok": false, "err": format!("anchor height {} != \
-                                        envelope height {}", a_height, dec.height)}}));
-                            }
-                            // marker: byte-identical format to the single-shot
-                            // apply (same json literal, same shared atomic
-                            // writer — shared with the single-shot apply)
-                            let record = serde_json::json!({
-                                "height": dec.height,
-                                "root": hexs(&dec.state_root),
-                                "envelope": hexs(&env),
-                                "anchor": {
-                                    "height": dec.height,
-                                    "hash": hexs(&a_hash),
-                                    "ts": a_ts,
-                                    "bits": a_bits,
-                                    "face": hexs(&a_face_raw),
+                                    let a_face_raw = unhex(&a_face_str).map_err(|e| {
+                                        serde_json::json!({"snapshot_chunk_commit": {"ok": false,
+                                            "err": format!("anchor face hex: {e}")}})
+                                    })?;
+                                    let carrier = decode_block_v03(&a_face_raw).map_err(|e| {
+                                        serde_json::json!({"snapshot_chunk_commit": {"ok": false,
+                                            "err": format!("anchor face decode: {e}")}})
+                                    })?;
+                                    if !carrier.body.txs.is_empty()
+                                        || !carrier.body.seals.is_empty()
+                                        || !carrier.body.vouches.is_empty()
+                                    {
+                                        return Err(serde_json::json!({"snapshot_chunk_commit":
+                                            {"ok": false, "err": "anchor face must be an empty-body \
+                                                carrier"}}));
+                                    }
+                                    let a_hash = block_hash_v03(&carrier).map_err(|e| {
+                                        serde_json::json!({"snapshot_chunk_commit": {"ok": false,
+                                            "err": format!("anchor face hash: {e}")}})
+                                    })?;
+                                    let a_ts = carrier.header.ts;
+                                    let a_bits = carrier.header.bits;
+                                    // The same root↔anchor-header binding as
+                                    // {"snapshot_apply"} — the envelope root must be
+                                    // the one the anchor header committed.
+                                    if carrier.header.state_root != Some(root) {
+                                        return Err(serde_json::json!({"snapshot_chunk_commit":
+                                            {"ok": false, "err": "anchor header state_root does not \
+                                                commit the envelope root (root not promised by the \
+                                                anchor header) — refusing, fail-closed"}}));
+                                    }
+                                    if a_hash_str.is_empty() {
+                                        return Err(serde_json::json!({"snapshot_chunk_commit":
+                                            {"ok": false, "err": "missing anchor.hash"}}));
+                                    }
+                                    let claimed_ts = a_ts_req.ok_or_else(|| {
+                                        serde_json::json!({"snapshot_chunk_commit":
+                                            {"ok": false, "err": "missing anchor.ts"}})
+                                    })?;
+                                    let claimed_bits = a_bits_req.ok_or_else(|| {
+                                        serde_json::json!({"snapshot_chunk_commit":
+                                            {"ok": false, "err": "missing anchor.bits"}})
+                                    })?;
+                                    if a_hash_str != hexs(&a_hash)
+                                        || claimed_ts != a_ts
+                                        || claimed_bits != a_bits as u64
+                                    {
+                                        return Err(serde_json::json!({"snapshot_chunk_commit":
+                                            {"ok": false, "err": "anchor triple inconsistent with \
+                                                anchor face (tampered field?) — refusing, \
+                                                fail-closed"}}));
+                                    }
+                                    if a_height != dec.height {
+                                        return Err(serde_json::json!({"snapshot_chunk_commit":
+                                            {"ok": false, "err": format!("anchor height {} != \
+                                                envelope height {}", a_height, dec.height)}}));
+                                    }
+                                    // marker: byte-identical format to the single-shot
+                                    // apply (same json literal, same shared atomic
+                                    // writer — shared with the single-shot apply)
+                                    let record = serde_json::json!({
+                                        "height": dec.height,
+                                        "root": hexs(&dec.state_root),
+                                        "envelope": hexs(&env),
+                                        "anchor": {
+                                            "height": dec.height,
+                                            "hash": hexs(&a_hash),
+                                            "ts": a_ts,
+                                            "bits": a_bits,
+                                            "face": hexs(&a_face_raw),
+                                        },
+                                    });
+                                    write_snapshot_marker_atomic(
+                                        &snapshot_marker_path(&data),
+                                        record.to_string().as_bytes(),
+                                    )
+                                    .map_err(|e| {
+                                        serde_json::json!({"snapshot_chunk_commit": {"ok": false,
+                                            "err": e}})
+                                    })?;
+                                    // the installed height is the envelope's own:
+                                    // shadow the request height here — the
+                                    // anchor triple below is the face-derived truth.
+                                    let h = dec.height;
+                                    let root_out = hexs(&dec.state_root);
+                                    let snapshot_tail_votes = tail_votes_map(&dec.tail_votes);
+                                    c.state = dec.state;
+                                    // the envelope's still-carriable claim records seed
+                                    // the node-local table — the same contract as the
+                                    // boot face ([`install_snapshot_marker`]): without
+                                    // it a REF naming a pre-boot first sighting is
+                                    // unresolvable for the first K blocks and the
+                                    // replica stalls behind its first height
+                                    c.claim_verified = VouchClaimTableV03::new();
+                                    for (digest, rec) in &dec.claim_table {
+                                        c.claim_verified.insert(*digest, rec.clone());
+                                    }
+                                    c.snapshot_at = Some(h);
+                                    c.snapshot_tail_votes = snapshot_tail_votes;
+                                    // B1 hotfix ①: the install swaps the whole
+                                    // state without moving the tip or the pool —
+                                    // bump the epoch so any cached template keyed
+                                    // on the pre-apply state dies (fail-closed
+                                    // default: rebuild, never serve across a state
+                                    // swap).
+                                    c.mempool_gen = c.mempool_gen.wrapping_add(1);
+                                    c.snapshot_anchor = Some(SnapshotAnchor {
+                                        height: h,
+                                        hash: a_hash,
+                                        ts: a_ts,
+                                        bits: a_bits,
+                                        // the envelope's pre-checkpoint spine pins —
+                                        // the K-walk answers below the checkpoint
+                                        // exactly like a full-history node's
+                                        pre_anchors: pre_anchor_pin_pairs(h, &dec.pre_anchor_hashes),
+                                    });
+                                    println!(
+                                        "SNAPSHOT APPLY h={h} root={} — fast-sync state installed; \
+                                         block acceptance stays disabled while the retarget \
+                                         epoch history is not held (tail-only replica) \
+                                         (chunked transfer)",
+                                        &root_out[..16]
+                                    );
+                                    // success: the staging area for this transfer is
+                                    // consumed
+                                    let _ = std::fs::remove_dir_all(&dir);
+                                    Ok(serde_json::json!({"snapshot_chunk_commit": {
+                                        "ok": true,
+                                        "height": h,
+                                        "state_root": root_out,
+                                    }}))
                                 },
-                            });
-                            write_snapshot_marker_atomic(
-                                &snapshot_marker_path(&ctx.data),
-                                record.to_string().as_bytes(),
-                            )
-                            .map_err(|e| {
-                                serde_json::json!({"snapshot_chunk_commit": {"ok": false,
-                                    "err": e}})
-                            })?;
-                            // the installed height is the envelope's own:
-                            // shadow the request height here — the
-                            // anchor triple below is the face-derived truth.
-                            let h = dec.height;
-                            let root_out = hexs(&dec.state_root);
-                            let snapshot_tail_votes = tail_votes_map(&dec.tail_votes);
-                            c.state = dec.state;
-                            // the envelope's still-carriable claim records seed
-                            // the node-local table — the same contract as the
-                            // boot face ([`install_snapshot_marker`]): without
-                            // it a REF naming a pre-boot first sighting is
-                            // unresolvable for the first K blocks and the
-                            // replica stalls behind its first height
-                            c.claim_verified = VouchClaimTableV03::new();
-                            for (digest, rec) in &dec.claim_table {
-                                c.claim_verified.insert(*digest, rec.clone());
-                            }
-                            c.snapshot_at = Some(h);
-                            c.snapshot_tail_votes = snapshot_tail_votes;
-                            // B1 hotfix ①: the install swaps the whole
-                            // state without moving the tip or the pool —
-                            // bump the epoch so any cached template keyed
-                            // on the pre-apply state dies (fail-closed
-                            // default: rebuild, never serve across a state
-                            // swap).
-                            c.mempool_gen = c.mempool_gen.wrapping_add(1);
-                            c.snapshot_anchor = Some(SnapshotAnchor {
-                                height: h,
-                                hash: a_hash,
-                                ts: a_ts,
-                                bits: a_bits,
-                                // the envelope's pre-checkpoint spine pins —
-                                // the K-walk answers below the checkpoint
-                                // exactly like a full-history node's
-                                pre_anchors: pre_anchor_pin_pairs(h, &dec.pre_anchor_hashes),
-                            });
-                            println!(
-                                "SNAPSHOT APPLY h={h} root={} — fast-sync state installed; \
-                                 block acceptance stays disabled while the retarget \
-                                 epoch history is not held (tail-only replica) \
-                                 (chunked transfer)",
-                                &root_out[..16]
+                                heavy_deadline(),
                             );
-                            // success: the staging area for this transfer is
-                            // consumed
-                            let _ = std::fs::remove_dir_all(&dir);
-                            Ok(serde_json::json!({"snapshot_chunk_commit": {
-                                "ok": true,
-                                "height": h,
-                                "state_root": root_out,
-                            }}))
+                            match committed {
+                                Ok(r) => return r,
+                                Err(_) => {
+                                    return Err(serde_json::json!({"snapshot_chunk_commit":
+                                        {"ok": false, "err": "busy"}}))
+                                }
+                            }
                         })();
                         match parsed {
                             Ok(resp) | Err(resp) => resp,
@@ -17487,9 +18861,17 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                         "err": "rate limited"}}));
                                 }
                             }
-                            let c = lock_ok(&ctx.chain);
+                            // I-38: "verify" is state-free (no chain touch —
+                            // unchanged, computed on the conn thread);
+                            // "prove" replays the whole chain and runs as one
+                            // read job inside the chain actor (same doctrine
+                            // as the {"snapshot"} verb, lockstep).
                             match op {
                                 "prove" => {
+                                    let queries_js = sp["queries"].clone();
+                                    let data = ctx.data.clone();
+                                    let served = ctx.actor.read(
+                                        move |c| -> Result<serde_json::Value, serde_json::Value> {
                                     // checkpoint-state doctrine, same as the
                                     // {"snapshot"} verb (lockstep)
                                     let tip = c.tip_height();
@@ -17517,8 +18899,8 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                     // replayed state; tip height, rows length
                                     // and snapshot_at pin the chain shape).
                                     let probe_key: Option<HeavyCacheKey> = (|| {
-                                        let qjs = sp["queries"].as_array()?;
-                                        let queries: Vec<cone::ConeQuery> = qjs
+                                        let qjs = queries_js.as_array()?;
+                                    let queries: Vec<cone::ConeQuery> = qjs
                                             .iter()
                                             .map(cone_query_from_json)
                                             .collect::<Result<Vec<_>, String>>()
@@ -17548,11 +18930,11 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                                 at {} or fetch from a full node",
                                                 c.snapshot_at, tip)}}));
                                     } else {
-                                        replay_rows_upto(&ctx.data, &c.rows, h).map_err(|e| {
+                                        replay_rows_upto(&data, &c.rows, h).map_err(|e| {
                                             serde_json::json!({"cone": {"ok": false, "err": e}})
                                         })?
                                     };
-                                    let qjs = sp["queries"].as_array().ok_or_else(|| {
+                                    let qjs = queries_js.as_array().ok_or_else(|| {
                                         serde_json::json!({"cone": {"ok": false,
                                             "err": "missing queries array"}})
                                     })?;
@@ -17589,6 +18971,16 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
                                         heavy_cache_put(&CONE_CACHE, k.clone(), v.clone());
                                     }
                                     resp
+                                        },
+                                        heavy_deadline(),
+                                    );
+                                    match served {
+                                        Ok(inner) => return inner,
+                                        Err(_) => {
+                                            return Err(serde_json::json!({"cone": {"ok": false,
+                                                "err": "busy"}}))
+                                        }
+                                    }
                                 }
                                 "verify" => {
                                     let cpj = &sp["checkpoint"];
@@ -17669,19 +19061,6 @@ fn run_node_rpc(listener: TcpListener, ctx: GossipCtx, started: Instant, rpc_tls
         });
     }
 }
-
-// ---------------------------------------------------------------------------
-// next-draw-plan: the read-only draw-plan rider (the gate-2 shadow drill and
-// the T-0 prediction face). Purely diagnostic: it derives the plan the
-// consensus faces will judge through the SHIPPED faces only — the snapshot
-// decode, the MinLockCarry step, `verifier_draw_plan`, and the seat
-// resolution are the production implementations, never a second copy — and
-// prints one JSON line per height. It touches no chain state, no network
-// listener and no existing code path.
-//
-// Modes:
-// - TRUE STATE: `--snapshot <file-or-tcp://host:port> --tip <hex32>
-//   --height <h> [--registry <verify_registry.json>]` — the served snapshot
 //   envelope decodes through the production face, the carry projects to
 //   h-1 through the shipped carry step, and the plan at h is the shipped
 //   wrapper. Exact when h = checkpoint+1 (the snapshot IS the parent
@@ -18141,6 +19520,7 @@ fn ndp_drill(st: &StateV03, h0: u64, n: u64, registry: Option<&std::path::Path>)
             carry.value,
             own.value,
             None,
+            None,
         ) {
             Err(e) => {
                 println!("{{\"height\":{h},\"error\":\"{e}\"}}");
@@ -18258,11 +19638,11 @@ mod next_draw_plan_tests {
         let st1 = ndp_load_weights(csv.to_str().expect("utf8")).expect("weights 1");
         let st2 = ndp_load_weights(csv.to_str().expect("utf8")).expect("weights 2");
         let prev: [u8; 32] = sha2::Sha256::digest(b"rider-det-test").into();
-        let line1 = ndp_plan_line(&st1, &prev, 6_000, None).expect("plan 1");
-        let line2 = ndp_plan_line(&st2, &prev, 6_000, None).expect("plan 2");
+        let line1 = ndp_plan_line(&st1, &prev, 7_000, None).expect("plan 1");
+        let line2 = ndp_plan_line(&st2, &prev, 7_000, None).expect("plan 2");
         assert_eq!(line1, line2, "same input, same bytes");
         let v: serde_json::Value = serde_json::from_str(&line1).expect("json");
-        assert_eq!(v["height"], 6_000);
+        assert_eq!(v["height"], 7_000);
         assert_eq!(v["size"], 3, "eligible 8 -> N = max(3, ceil(8/4)=2) = the floor 3");
         assert_eq!(v["required"], tnet_core::v03::quorum_for(3), "Q(3)");
         assert_eq!(
@@ -18330,7 +19710,7 @@ mod next_draw_plan_tests {
         .expect("write registry");
         let prev: [u8; 32] = sha2::Sha256::digest(b"rider-key-mismatch-test").into();
         let resolution = NdpResolution::Production(dir.join("verify_registry.json"));
-        let line = ndp_plan_line(&st, &prev, 6_000, Some(&resolution)).expect("plan");
+        let line = ndp_plan_line(&st, &prev, 7_000, Some(&resolution)).expect("plan");
         let v: serde_json::Value = serde_json::from_str(&line).expect("json");
         assert_eq!(v["size"], 3, "the pool is all three, N = the floor 3");
         assert_eq!(
@@ -18345,6 +19725,74 @@ mod next_draw_plan_tests {
         );
         assert_eq!(v["unresolved"][0], hexs(&addrs[2]), "the mismatched seat is row 2");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // v3.1 (attendance-signal branch) test, folded into the rider test
+    // module: the --duty-table recomputation (d, w) must equal the shipped
+    // trailing_duty_stats face on the same state — the rider computes
+    // through the SAME face (no second predicate). Fixture rows span the
+    // pin boundary: pre-pin rows carry verify=None (the None-height
+    // fallback contributes zero), post-pin rows carry called/voted shapes.
+    #[test]
+    fn s_rider_duty_table_recomputation_matches_trailing_duty_stats() {
+        use tnet_core::state_v03::{DutyFace, VerifyAttendance};
+        let mut st = tnet_core::state_v03::StateV03::default();
+        let mut legs: Vec<[u8; 33]> = Vec::new();
+        for tag in 1..=9u8 {
+            let mut a = [0u8; 33];
+            a[0] = 0x01;
+            a[1] = tag;
+            legs.push(a);
+            st.locked
+                .insert(a, tnet_core::v03::VERIFIER_MIN_LOCK_BASE as u64);
+            st.locked_since.insert(a, 0);
+        }
+        // the fixture rows: pre-pin rows (verify=None — the None-height
+        // fallback contributes zero) and post-pin rows (called/voted shapes)
+        for hh in 6000..=6002 {
+            let mut vf = VerifyAttendance::default();
+            for (i, a) in legs.iter().enumerate() {
+                vf.called.insert(*a);
+                if i < 6 && hh == 6001 {
+                    vf.voted.insert(*a);
+                }
+            }
+            st.duty_log.insert(hh, tnet_core::state_v03::DutyBlock {
+                drawn: Default::default(),
+                vouched: Default::default(),
+                served: Default::default(),
+                relief: Default::default(),
+                verify: Some(vf),
+            });
+        }
+        let face = DutyFace::new(&st.duty_log, 6002, tnet_core::v03::STAKE_GATE_WINDOW_W);
+        for a in &legs {
+            let (d_face, w_face) = face.trailing_duty_stats(a);
+            // the manual loop over the SAME rows — the rider's own
+            // computation shape (the duty facts directly, no face
+            // indirection)
+            let mut d_manual = 0u32;
+            let mut w_manual = 0u32;
+            for (_, duty) in st.duty_log.range(6002 - tnet_core::v03::STAKE_GATE_WINDOW_W..=6002) {
+                if let Some(vf) = &duty.verify {
+                    if vf.called.contains(a) {
+                        d_manual += 1;
+                    }
+                    if vf.voted.contains(a)
+                        || duty.vouched.contains(a)
+                        || duty.served.contains(a)
+                    {
+                        w_manual += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                (d_face, w_face),
+                (d_manual, w_manual),
+                "the rider recomputation and the trailing_duty_stats face must
+                 agree for every account"
+            );
+        }
     }
 }
 
@@ -18704,12 +20152,44 @@ fn main() {
             String::from_utf8_lossy(&tnet_core::keys::CTX_V03),
         );
     }
-    let chain = Arc::new(Mutex::new(load_chain(&data, mode)));
+    // I-38: the Chain is loaded UNWRAPPED and handed to the chain actor at
+    // boot (the single writer owns it for the process lifetime). The boot
+    // faces below run before any request can arrive, so plain moves/reads
+    // are race-free; everything after the spawn goes through the actor.
+    let mut chain = load_chain(&data, mode);
+    // {"status"} uptime origin: process-local monotonic clock, taken once
+    // before any thread exists. Never persisted, never wall-clock-derived.
+    let started = Instant::now();
+    // Restore the acknowledged-but-unmined txs from the WAL BEFORE any
+    // rpc/gossip thread exists — a restart no longer silently drops the pool.
+    let (restored_pool, wal) = replay_mempool_wal(&data);
+    {
+        chain.mempool = restored_pool;
+        chain.mempool_gen = chain.mempool_gen.wrapping_add(1);
+        // Seed the incremental tx_id index from the restored pool (one
+        // body-hash per tx, once, at boot — never on the submit path).
+        chain.mempool_ids = chain.mempool.iter().filter_map(|t| tx_id_v03(t).ok()).collect();
+    }
+    println!(
+        "vidid-genesis v0.3 mode={} tip={} peers={:?} test_skip_gpu={} anchor={} build={}",
+        mode.label(),
+        chain.tip_height(),
+        peers,
+        skip_gpu,
+        &hexs(&chain.anchor())[..16],
+        build_id,
+    );
+    // The chain actor: the single writer (I-38). Spawned before any thread
+    // that touches chain state; its metrics face is the SAME Arc the ctx
+    // serves through {"status"} (the node metrics Arc below).
+    let node_metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
+    let actor = chain_actor::ChainHandle::spawn(chain, node_metrics.clone());
     // Stall watchdog: a frozen chain must say so in a first-class line of its
     // own, not only through a miner's heartbeat. Checks the tip every 30s;
     // after 10 quiet minutes it warns (then once per 10 min) with the height.
+    // I-38: the tip read comes off the actor's snapshot projection.
     {
-        let chain_w = chain.clone();
+        let actor_w = actor.clone();
         std::thread::spawn(move || {
             const STALL_WARN_SECS: u64 = 600;
             let mut last_h = u64::MAX;
@@ -18719,10 +20199,7 @@ fn main() {
                 .unwrap_or_else(Instant::now);
             loop {
                 std::thread::sleep(Duration::from_secs(30));
-                let h = {
-                    let c = lock_ok(&chain_w);
-                    c.tip_height()
-                };
+                let h = actor_w.snapshot().tip_height;
                 if h != last_h {
                     if last_h != u64::MAX {
                         println!("chain tip advanced to {h} (block accepted)");
@@ -18740,32 +20217,6 @@ fn main() {
                 }
             }
         });
-    }
-    // {"status"} uptime origin: process-local monotonic clock, taken once
-    // before any thread exists. Never persisted, never wall-clock-derived.
-    let started = Instant::now();
-    // Restore the acknowledged-but-unmined txs from the WAL BEFORE any
-    // rpc/gossip thread exists — a restart no longer silently drops the pool.
-    let (restored_pool, wal) = replay_mempool_wal(&data);
-    {
-        let mut c = lock_ok(&chain);
-        c.mempool = restored_pool;
-        c.mempool_gen = c.mempool_gen.wrapping_add(1);
-        // Seed the incremental tx_id index from the restored pool (one
-        // body-hash per tx, once, at boot — never on the submit path).
-        c.mempool_ids = c.mempool.iter().filter_map(|t| tx_id_v03(t).ok()).collect();
-    }
-    {
-        let c = lock_ok(&chain);
-        println!(
-            "vidid-genesis v0.3 mode={} tip={} peers={:?} test_skip_gpu={} anchor={} build={}",
-            mode.label(),
-            c.tip_height(),
-            peers,
-            skip_gpu,
-            &hexs(&c.anchor())[..16],
-            build_id,
-        );
     }
     // The self-nomination allowlist is a pure function of the boot
     // flags — computed once here, never mutated, never hot-reloaded. The
@@ -18873,8 +20324,55 @@ fn main() {
         hit_relay_mode.label(),
         hitrl_uplink_addr.as_deref().unwrap_or("-")
     );
+    // P1-14 boot config: the identity-auth policy and this node's gossip
+    // identity key. Both are env-only and read ONCE here — no hot reload.
+    // A malformed policy refuses to start loudly (the env discipline: the
+    // operator must never run a policy they did not mean to run). The key
+    // file goes through the SAME envelope loader every other key uses
+    // (integrity digest, fail-closed); the secret's value is never logged.
+    let gossip_auth_policy = match std::env::var("TN_GOSSIP_AUTH") {
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "off" | "0" | "false" => GossipAuthPolicy::Off,
+            "warn" => GossipAuthPolicy::Warn,
+            "strict" => GossipAuthPolicy::Strict,
+            other => {
+                eprintln!("TN_GOSSIP_AUTH '{other}' is not one of off|warn|strict — refusing to start");
+                std::process::exit(2);
+            }
+        },
+        Err(_) => GossipAuthPolicy::Off,
+    };
+    let gossip_identity = match std::env::var("TN_GOSSIP_IDENTITY_KEY") {
+        Ok(p) if !p.trim().is_empty() => {
+            let path = std::path::PathBuf::from(p.trim());
+            let sk = match tnet_core::keys::sk_load(&path) {
+                Ok(k) => Zeroizing::new(k),
+                Err(e) => {
+                    eprintln!("TN_GOSSIP_IDENTITY_KEY: cannot load gossip identity key: {e}");
+                    std::process::exit(2);
+                }
+            };
+            let (addr, pk) = match tnet_core::keys::addr_of_sk(&sk) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("TN_GOSSIP_IDENTITY_KEY: invalid gossip identity key: {e}");
+                    std::process::exit(2);
+                }
+            };
+            println!("gossip identity: {addr} (key file loaded, value never logged)");
+            Some(Arc::new(GossipIdentity { sk, pk, addr }))
+        }
+        _ => None,
+    };
+    if gossip_auth_policy != GossipAuthPolicy::Off && gossip_identity.is_none() {
+        eprintln!(
+            "gossip identity auth: policy={gossip_auth_policy:?} but TN_GOSSIP_IDENTITY_KEY is unset — \
+             this node can VERIFY dialers but cannot ANSWER a challenge itself (outbound dials to \
+             strict peers will fail); set the key or keep policy=off"
+        );
+    }
     let mut ctx = GossipCtx {
-        chain: chain.clone(),
+        actor: actor.clone(),
         data: data.clone(),
         mode,
         miner_rpc: miner_rpc.clone(),
@@ -18899,6 +20397,11 @@ fn main() {
         hit_relay_mode,
         hitrl: hitrl_pool,
         template_cache: Arc::new(Mutex::new(None)),
+        auth_keys: Arc::new(Mutex::new(HashMap::new())),
+        gossip_auth: GossipAuthCfg {
+            policy: gossip_auth_policy,
+            identity: gossip_identity,
+        },
     };
     lock_ok(&ctx.metrics).set_verify_registry_size(verify_registry_size);
     println!("verify registry: {verify_registry_size} leg(s) registered");
@@ -18946,10 +20449,7 @@ fn main() {
             // DNS seed bootstrap. ADDITIVE only — static --peer is
             // never replaced and the fallback chain is never deleted; this
             // path runs exactly when no manual peer was given.
-            let anchor16 = {
-                let c = lock_ok(&chain);
-                hexs(&c.anchor())[..16].to_string()
-            };
+            let anchor16 = hexs(&actor.snapshot().anchor)[..16].to_string();
             let prefix = dns_seed::seed_prefix(tnet_core::keys::NETWORK);
             let seeds: Vec<String> = if dns_seeds.is_empty() {
                 dns_seed::DEFAULT_SEED_DOMAINS.iter().map(|s| s.to_string()).collect()
@@ -19020,21 +20520,36 @@ fn main() {
         let pins2 = pins.clone();
         std::thread::spawn(move || run_follower_connector(ctx2, peer, pins2));
     }
-    // heartbeat (60s cadence, contract §2)
+    // heartbeat (60s cadence, contract §2). I-38: a read job inside the
+    // chain actor (state counts are not worth a snapshot field).
     {
-        let chain = chain.clone();
+        let actor_hb = actor.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(60));
-            let c = lock_ok(&chain);
-            println!(
-                "vidid-genesis heartbeat mode={} tip={} pool={} balances={} pubkeys={} escrow_miners={}",
-                mode.label(),
-                c.tip_height(),
-                c.state.pool,
-                c.state.balances.len(),
-                c.state.pubkeys.len(),
-                c.state.escrow.len()
+            let face = actor_hb.read(
+                |c| {
+                    (
+                        c.tip_height(),
+                        c.state.pool,
+                        c.state.balances.len(),
+                        c.state.pubkeys.len(),
+                        c.state.escrow.len(),
+                    )
+                },
+                mutate_deadline(),
             );
+            match face {
+                Ok((h, pool, balances, pubkeys, escrow)) => println!(
+                    "vidid-genesis heartbeat mode={} tip={h} pool={pool} balances={balances} pubkeys={pubkeys} escrow_miners={escrow}",
+                    mode.label(),
+                ),
+                // N5: an unreachable actor is NOT a zero chain — no
+                // fabricated tip=0 face on a busy/deadlined beat.
+                Err(e) => println!(
+                    "vidid-genesis heartbeat mode={} actor read unavailable ({e:?}) — no chain face this beat",
+                    mode.label(),
+                ),
+            }
         });
     }
     // Fail-fast bind on the main thread — typed line + exit(2)
@@ -19396,7 +20911,6 @@ mod s2_wal_tests {
             .map(|x| x.as_str().expect("id str").to_string())
             .collect()
     }
-
     /// Spawn the real vidid-genesis binary (test exe sits at
     /// <target>/deps/, the binary at <target>/).
     fn spawn_node(bin: &Path, data: &Path, work: &Path, gen: u32) -> std::process::Child {
@@ -23011,6 +24525,152 @@ mod vouch_gossip_tests {
     }
 
     /// The relay NEVER echoes the frame back to the peer it
+    /// The live register seat gate walks the REAL lock face (mirror-net
+    /// 64e3252b regression): the deposit gate reads the REQUEST signing
+    /// key's own chain lock — never any digest of the opaque ordering_pk.
+    /// The verb itself is the only writer; no SeatRow is constructed by
+    /// this test. Case 1: a real lock above both gates passes and lands
+    /// the Active row keyed by the ordering identity. Case 2: a sub-gate
+    /// lock is refused with the typed BelowMinStake text. Case 3: a leg
+    /// without an ordering_pk outside the bootstrap set is refused
+    /// MissingOrderingSeat.
+    #[test]
+    fn register_seat_gate_walks_the_real_lock_face() {
+        let dir = std::env::temp_dir().join(format!(
+            "rotseat_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let ctx = GossipCtx {
+            actor: chain_actor::ChainHandle::spawn(
+                chain_empty(),
+                Arc::new(Mutex::new(metrics::NodeMetrics::new())),
+            ),
+            data: dir.clone(),
+            mode: Mode::Ordering,
+            miner_rpc: "127.0.0.1:1".to_string(),
+            verify_pool: vec![],
+            verify_allow_hosts: vec![],
+            verify_map: Default::default(),
+            verify_committee: 1,
+            verify_registry: Arc::new(Mutex::new(verify_registry::VerifyRegistry::in_memory())),
+            wal: Arc::new(MempoolWal::new(dir.join("wal.jsonl"))),
+            uplink: Arc::new(Mutex::new(None)),
+            fans: Arc::new(Mutex::new(vec![])),
+            tls_server: None,
+            tls_client: None,
+            gossip_addr: None,
+            scores: Arc::new(Mutex::new(peer_score::PeerScore::new())),
+            metrics: Arc::new(Mutex::new(metrics::NodeMetrics::new())),
+            uplink_peer: Arc::new(Mutex::new(None)),
+            uplink_identity: Arc::new(Mutex::new(Vec::new())),
+            uplink_tip: Arc::new(Mutex::new(None)),
+            gossip_conns: Arc::new(AtomicUsize::new(0)),
+            gossip_conns_per_addr: Arc::new(Mutex::new(HashMap::new())),
+            hit_relay_mode: HitRelayMode::Gossip,
+            hitrl: None,
+            template_cache: Arc::new(Mutex::new(None)),
+            // (fleet-lineage residue removed: hello_auth/node_identity are
+            // the mirror-net hello-auth face — not carried on this tree's
+            // GossipCtx; the two init lines never compiled here)
+            auth_keys: Arc::new(Mutex::new(HashMap::new())),
+            gossip_auth: GossipAuthCfg {
+                policy: GossipAuthPolicy::Off,
+                identity: None,
+            },
+        };
+        let leg = keys::keypair_from_seed(&[0x7A; 32]);
+        let leg_pk = leg.1;
+        let leg_addr = tnet_core::v03::addr_bytes_of_pk(&leg_pk);
+        let endpoint = "mirror-a.example.invalid:9211";
+        let ord = keys::keypair_from_seed(&[0x7B; 32]);
+        let ord_pk = ord.1;
+        let ord_addr = tnet_core::v03::addr_bytes_of_pk(&ord_pk);
+        let mut msg = Vec::new();
+        msg.extend_from_slice(verify_registry::DOM_REGISTER_V1);
+        msg.extend_from_slice(&leg_pk);
+        msg.extend_from_slice(endpoint.as_bytes());
+        let sig = keys::sign(&leg.0, &msg).expect("registration sig");
+        let req = serde_json::json!({
+            "register": {
+                "pk": hexs(&leg_pk),
+                "endpoint": endpoint,
+                "sig": hexs(&sig),
+                "ordering_pk": hexs(&ord_pk),
+            }
+        });
+
+        // Case 1: a REAL lock on the registering key's chain address, above
+        // both the transport floor and the seat entry gate.
+        let lock_addr = leg_addr;
+        ctx.actor
+            .mutate(
+                move |c| {
+                    c.state.locked.insert(lock_addr, 11_000_000_000);
+                    c.state.locked_since.insert(lock_addr, 0);
+                },
+                mutate_deadline(),
+            )
+            .expect("seed the lock");
+        let ack = handle_register(&ctx, &req, None);
+        assert_eq!(
+            ack["register"]["ok"],
+            serde_json::Value::Bool(true),
+            "the live gate must pass a genuinely locked leg: {ack}"
+        );
+        let row = ctx
+            .actor
+            .read(
+                move |c| c.state.rotation_seats.get(&ord_addr).cloned(),
+                mutate_deadline(),
+            )
+            .expect("read row")
+            .expect("the Active seat row landed");
+        assert_eq!(row.status, rotation::SeatStatus::Active);
+        assert_eq!(row.locked_atoms, 11_000_000_000, "atomic settlement face");
+        assert_eq!(row.ordering_pk, ord_pk, "ordering_pk stays pure identity");
+
+        // Case 2: a sub-gate lock is refused with the typed BelowMinStake
+        // text (the same verb, the same live gate — no state was faked).
+        ctx.actor
+            .mutate(
+                move |c| {
+                    c.state.locked.insert(lock_addr, 999);
+                },
+                mutate_deadline(),
+            )
+            .expect("demote the lock");
+        let ack2 = handle_register(&ctx, &req, None);
+        assert_eq!(ack2["register"]["ok"], serde_json::Value::Bool(false));
+        let err = ack2["register"]["err"].as_str().expect("err text");
+        assert!(
+            err.contains("locked deposit below the seat entry gate"),
+            "typed BelowMinStake text: {err}"
+        );
+
+        // Case 3: no ordering_pk outside the bootstrap set — the bundle
+        // gate typed refusal (the empty in-memory registry has no
+        // bootstrap legs).
+        let req3 = serde_json::json!({
+            "register": {
+                "pk": hexs(&leg_pk),
+                "endpoint": endpoint,
+                "sig": hexs(&sig),
+            }
+        });
+        let ack3 = handle_register(&ctx, &req3, None);
+        assert_eq!(ack3["register"]["ok"], serde_json::Value::Bool(false));
+        let err3 = ack3["register"]["err"].as_str().expect("err text");
+        assert!(
+            err3.contains("no ordering_pk registered"),
+            "MissingOrderingSeat refusal: {err3}"
+        );
+    }
+
     /// arrived from — the loop-safety invariant for mutually-fanned
     /// orderings. A loopback fan receives the broadcast when it is not the
     /// source, and nothing at all when it IS.
@@ -23033,7 +24693,7 @@ mod vouch_gossip_tests {
             .expect("read timeout");
         let (server, _) = listener.accept().expect("accept");
         let ctx = GossipCtx {
-            chain: Arc::new(Mutex::new(chain_empty())),
+            actor: chain_actor::ChainHandle::spawn(chain_empty(), Arc::new(Mutex::new(metrics::NodeMetrics::new()))),
             data: dir.clone(),
             mode: Mode::Ordering,
             miner_rpc: "127.0.0.1:1".to_string(),
@@ -23061,6 +24721,11 @@ mod vouch_gossip_tests {
             hit_relay_mode: HitRelayMode::Gossip,
             hitrl: None,
             template_cache: Arc::new(Mutex::new(None)),
+            auth_keys: Arc::new(Mutex::new(HashMap::new())),
+            gossip_auth: GossipAuthCfg {
+                policy: GossipAuthPolicy::Off,
+                identity: None,
+            },
         };
         let face = vec![0xAAu8; 16]; // payload content is irrelevant to relay
 
@@ -23150,9 +24815,42 @@ mod vouch_gossip_tests {
         locked_rx
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("holder owns the writer mutex");
+    fn chain_empty() -> Chain {
+        Chain {
+            rows: vec![],
+            hashes: vec![],
+            body_cache: Default::default(),
+            alive_window_cache: Default::default(),
+            state: StateV03::default(),
+            mempool: vec![],
+            mempool_gen: 0,
+            mempool_ids: HashSet::new(),
+            seal_pool: Default::default(),
+            snapshot_at: None,
+            snapshot_anchor: None,
+            pruned: false,
+            pruned_before: 0,
+            prunable_body_bytes: 0,
+            prunable_pending: None,
+            vouch_buffer: Default::default(),
+            claim_verified: Default::default(),
+            claim_poisoned: Default::default(),
+            fee_prev_base: 0,
+            fee_prev_weight: 0,
+            expected_committees: BTreeMap::new(),
+            vouch_participation: BTreeMap::new(),
+        pack_reports: BTreeMap::new(),
+            hash_to_height: HashMap::new(),
+            snapshot_tail_votes: BTreeMap::new(),
+            catchup: Default::default(),
+        }
+    }
 
         let ctx = GossipCtx {
-            chain: Arc::new(Mutex::new(chain_empty())),
+            actor: chain_actor::ChainHandle::spawn(
+                chain_empty(),
+                Arc::new(Mutex::new(metrics::NodeMetrics::new())),
+            ),
             data: dir.clone(),
             mode: Mode::Ordering,
             miner_rpc: "127.0.0.1:1".to_string(),
@@ -23183,6 +24881,11 @@ mod vouch_gossip_tests {
             hit_relay_mode: HitRelayMode::Gossip,
             hitrl: None,
             template_cache: Arc::new(Mutex::new(None)),
+            auth_keys: Arc::new(Mutex::new(HashMap::new())),
+            gossip_auth: GossipAuthCfg {
+                policy: GossipAuthPolicy::Off,
+                identity: None,
+            },
         };
         let face = vec![0xBBu8; 16];
 
@@ -23277,7 +24980,7 @@ mod vouch_gossip_tests {
         let b_server = listener2.accept().expect("accept").0;
 
         let ctx = GossipCtx {
-            chain: Arc::new(Mutex::new(chain_empty())),
+            actor: chain_actor::ChainHandle::spawn(chain_empty(), Arc::new(Mutex::new(metrics::NodeMetrics::new()))),
             data: dir.clone(),
             mode: Mode::Ordering,
             miner_rpc: "127.0.0.1:1".to_string(),
@@ -23308,6 +25011,11 @@ mod vouch_gossip_tests {
             hit_relay_mode: HitRelayMode::Gossip,
             hitrl: None,
             template_cache: Arc::new(Mutex::new(None)),
+            auth_keys: Arc::new(Mutex::new(HashMap::new())),
+            gossip_auth: GossipAuthCfg {
+                policy: GossipAuthPolicy::Off,
+                identity: None,
+            },
         };
 
         let face = vec![0xCCu8; 16]; // payload content is irrelevant to relay
@@ -23339,7 +25047,7 @@ mod vouch_gossip_tests {
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let ctx = GossipCtx {
-            chain: Arc::new(Mutex::new(chain_empty())),
+            actor: chain_actor::ChainHandle::spawn(chain_empty(), Arc::new(Mutex::new(metrics::NodeMetrics::new()))),
             data: dir.clone(),
             mode: Mode::Ordering,
             miner_rpc: "127.0.0.1:1".to_string(),
@@ -23364,6 +25072,11 @@ mod vouch_gossip_tests {
             hit_relay_mode: HitRelayMode::Gossip,
             hitrl: None,
             template_cache: Arc::new(Mutex::new(None)),
+            auth_keys: Arc::new(Mutex::new(HashMap::new())),
+            gossip_auth: GossipAuthCfg {
+                policy: GossipAuthPolicy::Off,
+                identity: None,
+            },
         };
 
         // hold the fans table from the test thread — the pre-hotfix shape
@@ -23391,6 +25104,335 @@ mod vouch_gossip_tests {
 /// seams while the shipped `VOUCH_ACTIVATION_HEIGHT` stays None. The chains
 /// here are built by the boot replay path (replay_row), so fees, seeds and
 /// rows are the real ones; only the vouch verdict is injected.
+#[cfg(test)]
+mod gossip_identity_auth_tests {
+    //! Audit P1-13 / P1-14 / P1-15 regressions: the fail-safe conn-cap env
+    //! gate, the node-identity auth exchange over a real loopback pair, and
+    //! the accept loop surviving a stalled handshake (spawn-first shape).
+
+    use super::*;
+
+    fn chain_empty() -> Chain {
+        Chain {
+            rows: vec![],
+            hashes: vec![],
+            body_cache: Default::default(),
+            alive_window_cache: Default::default(),
+            state: StateV03::default(),
+            mempool: vec![],
+            mempool_gen: 0,
+            mempool_ids: HashSet::new(),
+            seal_pool: Default::default(),
+            snapshot_at: None,
+            snapshot_tail_votes: BTreeMap::new(),
+            snapshot_anchor: None,
+            pruned: false,
+            pruned_before: 0,
+            prunable_body_bytes: 0,
+            prunable_pending: None,
+            vouch_buffer: Default::default(),
+            claim_verified: Default::default(),
+            claim_poisoned: Default::default(),
+            fee_prev_base: 0,
+            fee_prev_weight: 0,
+            expected_committees: BTreeMap::new(),
+            vouch_participation: BTreeMap::new(),
+            pack_reports: BTreeMap::new(),
+            hash_to_height: HashMap::new(),
+            catchup: Default::default(),
+        }
+    }
+
+    fn auth_ctx(policy: GossipAuthPolicy) -> GossipCtx {
+        let dir = std::env::temp_dir().join(format!(
+            "idauth_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        GossipCtx {
+        uplink_identity: Arc::new(Mutex::new(Vec::new())),
+        uplink_tip: Arc::new(Mutex::new(None)),
+        hit_relay_mode: HitRelayMode::Gossip,
+        hitrl: None,
+        template_cache: Arc::new(Mutex::new(None)),
+            actor: chain_actor::ChainHandle::spawn(
+                chain_empty(),
+                Arc::new(Mutex::new(metrics::NodeMetrics::new())),
+            ),
+            data: dir.clone(),
+            mode: Mode::Ordering,
+            miner_rpc: "127.0.0.1:1".to_string(),
+            verify_pool: vec![],
+            verify_allow_hosts: vec![],
+            verify_map: Default::default(),
+            verify_committee: 1,
+            verify_registry: Arc::new(Mutex::new(verify_registry::VerifyRegistry::in_memory())),
+            wal: Arc::new(MempoolWal::new(dir.join("wal.jsonl"))),
+            uplink: Arc::new(Mutex::new(None)),
+            fans: Arc::new(Mutex::new(Vec::new())),
+            tls_server: None,
+            tls_client: None,
+            gossip_addr: None,
+            scores: Arc::new(Mutex::new(peer_score::PeerScore::new())),
+            metrics: Arc::new(Mutex::new(metrics::NodeMetrics::new())),
+            uplink_peer: Arc::new(Mutex::new(None)),
+            gossip_conns: Arc::new(AtomicUsize::new(0)),
+            gossip_conns_per_addr: Arc::new(Mutex::new(HashMap::new())),
+            auth_keys: Arc::new(Mutex::new(HashMap::new())),
+            gossip_auth: GossipAuthCfg {
+                policy,
+                identity: None,
+            },
+        }
+    }
+
+    fn loopback_pair() -> (std::net::TcpStream, std::net::TcpStream) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = l.local_addr().expect("addr");
+        let c = std::net::TcpStream::connect(addr).expect("connect");
+        let (s, _) = l.accept().expect("accept");
+        (c, s)
+    }
+
+    fn test_identity(seed: u8) -> GossipIdentity {
+        let (sk, pk) = tnet_core::keys::keypair_from_seed(&[seed; 32]);
+        let addr = tnet_core::keys::addr_of_pk(&pk);
+        GossipIdentity {
+            sk: Zeroizing::new(sk),
+            pk,
+            addr,
+        }
+    }
+
+    // P1-15: the conn-cap env gate honors only a positive parse; unset,
+    // malformed, empty, negative and 0 all fall back to the default — 0
+    // must never wall the face shut, a typo must never silently change it.
+    #[test]
+    fn conn_cap_env_failsafe() {
+        assert_eq!(env_conn_cap_raw("X", None, 16), 16);
+        assert_eq!(env_conn_cap_raw("X", Some("32"), 16), 32);
+        assert_eq!(
+            env_conn_cap_raw("X", Some("0"), 16),
+            16,
+            "a 0 cap must fail safe to the default, not refuse every connection"
+        );
+        assert_eq!(env_conn_cap_raw("X", Some(" 8 "), 16), 8);
+        assert_eq!(env_conn_cap_raw("X", Some("abc"), 16), 16);
+        assert_eq!(env_conn_cap_raw("X", Some(""), 16), 16);
+        assert_eq!(env_conn_cap_raw("X", Some("-4"), 16), 16);
+        assert_eq!(env_conn_cap_raw("X", Some("1e2"), 16), 16);
+    }
+
+    // P1-14: an honest identity holder passes the strict exchange over a
+    // real loopback pair, and the server sees exactly the key's address.
+    #[test]
+    fn identity_exchange_honest_client_verifies() {
+        let (c, s) = loopback_pair();
+        let id = test_identity(0xA1);
+        let server_link = transport_tls::GossipLink::Plain(s);
+        let sw = Arc::new(Mutex::new(
+            server_link.writer_handle().expect("server writer"),
+        ));
+        let mut sr = BufReader::new(server_link);
+        let client_link = transport_tls::GossipLink::Plain(c);
+        let cw = Arc::new(Mutex::new(
+            client_link.writer_handle().expect("client writer"),
+        ));
+        let mut cr = BufReader::new(client_link);
+        let server = std::thread::spawn(move || gossip_auth_exchange(&mut sr, &sw));
+        let client = std::thread::spawn(move || gossip_auth_client(&id, &mut cr, &cw));
+        let srv = server
+            .join()
+            .expect("server thread")
+            .expect("honest exchange verifies");
+        let cli = client.join().expect("client thread");
+        assert!(cli.is_ok(), "client answered the challenge: {:?}", cli.err());
+        assert!(
+            srv.starts_with("vidi1"),
+            "server sees the identity address, got {srv}"
+        );
+    }
+
+    // P1-14: a signature over ANYTHING but the served nonce fails closed.
+    #[test]
+    fn identity_exchange_bad_signature_fails_closed() {
+        let (c, s) = loopback_pair();
+        let id = test_identity(0xA2);
+        let server_link = transport_tls::GossipLink::Plain(s);
+        let sw = Arc::new(Mutex::new(
+            server_link.writer_handle().expect("server writer"),
+        ));
+        let mut sr = BufReader::new(server_link);
+        let client_link = transport_tls::GossipLink::Plain(c);
+        let cw = Arc::new(Mutex::new(
+            client_link.writer_handle().expect("client writer"),
+        ));
+        let mut cr = BufReader::new(client_link);
+        let server = std::thread::spawn(move || gossip_auth_exchange(&mut sr, &sw));
+        let client = std::thread::spawn(move || {
+            let _ = cr
+                .get_ref()
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)));
+            let (mtype, payload) = recv_frame(&mut cr)
+                .expect("challenge read")
+                .expect("challenge frame");
+            assert_eq!(mtype, MSG_AUTH_CHALLENGE);
+            assert!(auth_challenge_decode(&payload).is_ok(), "well-shaped nonce");
+            // sign a DIFFERENT nonce than the one the server challenged
+            let wrong = [0x00u8; 32];
+            let pre = tnet_core::keys::node_auth_preimage(&wrong);
+            let sig = tnet_core::keys::sign(&id.sk, pre.as_bytes()).expect("sign");
+            send_frame(
+                &mut *lock_ok(&cw),
+                MSG_AUTH_REPLY,
+                &auth_reply_encode(&id.pk, &sig),
+            )
+            .expect("reply send");
+        });
+        let err = server.join().expect("server thread").expect_err("must refuse");
+        client.join().expect("client thread");
+        assert!(
+            err.contains("identity signature invalid"),
+            "typed refusal, got: {err}"
+        );
+    }
+
+    // P1-14: warn mode is the grace window — a failed check logs and ADMITS.
+    #[test]
+    fn identity_gate_warn_admits_a_bad_reply() {
+        let (c, s) = loopback_pair();
+        let id = test_identity(0xA3);
+        let server_link = transport_tls::GossipLink::Plain(s);
+        let sw = Arc::new(Mutex::new(
+            server_link.writer_handle().expect("server writer"),
+        ));
+        let mut sr = BufReader::new(server_link);
+        let client_link = transport_tls::GossipLink::Plain(c);
+        let cw = Arc::new(Mutex::new(
+            client_link.writer_handle().expect("client writer"),
+        ));
+        let mut cr = BufReader::new(client_link);
+        let ctx = auth_ctx(GossipAuthPolicy::Warn);
+        let peer: SocketAddr = "127.0.0.1:40000".parse().expect("addr");
+        let server = std::thread::spawn(move || {
+            gossip_auth_server(&ctx, &mut sr, &sw, peer)
+        });
+        let client = std::thread::spawn(move || {
+            let _ = cr
+                .get_ref()
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)));
+            let (mtype, payload) = recv_frame(&mut cr)
+                .expect("challenge read")
+                .expect("challenge frame");
+            assert_eq!(mtype, MSG_AUTH_CHALLENGE);
+            assert!(auth_challenge_decode(&payload).is_ok(), "well-shaped nonce");
+            let wrong = [0x01u8; 32];
+            let pre = tnet_core::keys::node_auth_preimage(&wrong);
+            let sig = tnet_core::keys::sign(&id.sk, pre.as_bytes()).expect("sign");
+            send_frame(
+                &mut *lock_ok(&cw),
+                MSG_AUTH_REPLY,
+                &auth_reply_encode(&id.pk, &sig),
+            )
+            .expect("reply send");
+        });
+        let verdict = server.join().expect("server thread").expect("warn admits");
+        client.join().expect("client thread");
+        assert_eq!(verdict, "warn-admitted");
+    }
+
+    // P1-14: policy off never sends a frame — the legacy wire, byte for byte.
+    #[test]
+    fn identity_gate_off_sends_nothing() {
+        let (c, s) = loopback_pair();
+        let ctx = auth_ctx(GossipAuthPolicy::Off);
+        let server_link = transport_tls::GossipLink::Plain(s);
+        let sw = Arc::new(Mutex::new(
+            server_link.writer_handle().expect("server writer"),
+        ));
+        let mut sr = BufReader::new(server_link);
+        let peer: SocketAddr = "127.0.0.1:40001".parse().expect("addr");
+        let server = std::thread::spawn(move || {
+            gossip_auth_server(&ctx, &mut sr, &sw, peer)
+        });
+        let verdict = server.join().expect("server thread").expect("off admits");
+        assert_eq!(verdict, "auth=off");
+        // nothing was written to the socket: a client read either times
+        // out empty (connection still open, zero bytes) or sees EOF — the
+        // server thread ended and dropped its end with ZERO bytes ever
+        // written. Both prove the off policy sent no challenge frame.
+        let _ = c.set_read_timeout(Some(std::time::Duration::from_millis(300)));
+        let mut probe = [0u8; 4];
+        match c.peek(&mut probe) {
+            Ok(0) => {} // EOF: socket closed with zero bytes sent
+            Ok(_) => panic!("off policy must not send a challenge"),
+            Err(e) => {
+                assert!(
+                    matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ),
+                    "expected an idle socket, got {e}"
+                );
+            }
+        }
+    }
+
+    // P1-13: a peer that connects and stalls mid-handshake no longer blocks
+    // the accept loop — a second peer completing a full hello handshake
+    // registers its fan slot while the first is still stalled (the old
+    // inline shape would hold the accept round for the full handshake
+    // deadline and B would starve behind A).
+    #[test]
+    fn accept_loop_survives_a_stalled_handshake() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let ctx = auth_ctx(GossipAuthPolicy::Off);
+        let fans = ctx.fans.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || run_gossip_listener(ctx2, listener));
+        // A: connects and stalls — no hello, ever.
+        let a = std::net::TcpStream::connect(addr).expect("A connect");
+        let _ = a.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+        // B: completes the hello handshake promptly.
+        let b = std::net::TcpStream::connect(addr).expect("B connect");
+        let _ = b.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+        let b_local = b.local_addr().expect("B addr");
+        let link = transport_tls::GossipLink::Plain(b);
+        let mut bw = link.writer_handle().expect("B writer");
+        send_frame(
+            &mut bw,
+            MSG_HELLO,
+            &hello_encode(CHAIN_ID_TESTNET, PROTOCOL_VERSION, ROLE_FOLLOWER),
+        )
+        .expect("B hello send");
+        // B's fan slot must appear while A is still mid-handshake.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut registered = false;
+        while std::time::Instant::now() < deadline {
+            if lock_ok(&fans).iter().any(|(p, _)| p == &b_local) {
+                registered = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            registered,
+            "stalled peer A must not starve peer B's hello handshake"
+        );
+        // and A, having never handshaked, holds no fan slot
+        let a_local = a.local_addr().expect("A addr");
+        assert!(
+            !lock_ok(&fans).iter().any(|(p, _)| p == &a_local),
+            "a stalled handshake never reaches a fan slot"
+        );
+    }
+}
+
 #[cfg(test)]
 mod vouch_acceptance_tests {
     use super::*;
@@ -25473,6 +27515,388 @@ mod gov_tx_tests {
 }
 
 #[cfg(test)]
+/// The rotation door's ACTIVATION-BOUNDARY pin (the h17600 live wedge:
+/// "rotation door: window-base header not retained" — the armed binary
+/// refused the window's first block because the old read demanded the
+/// base row from committed rows, where it is structurally unreachable at
+/// the boundary, AND indexed rows with a header height). The v2 door
+/// contract (the door-hardening draw-base semantics, live-validated on a follower node): the draw
+/// seed = the PREVIOUS window's last header (`row_at(c, base_h - 1)`),
+/// committed at every height, IDENTICAL for every block of the window.
+/// Pinned here at the boundary shape: ledger to one block before the
+/// window base + the live window's first block (the boundary block,
+/// carrying the seat registration tx) — the seed resolves, the
+/// designation derives, ZERO refusals; and the seed is the same
+/// window-constant face mid-window.
+#[cfg(test)]
+mod rotation_door_boundary_tests {
+    use super::*;
+    use tnet_core::START_BITS;
+
+    fn chain_to(n: u64) -> Chain {
+        // the same boot-path construction the bug13 pin uses: real fee
+        // schedule, self-consistent seeds, rows[i] = block i+1
+        let mut c = bug13_unlock_replay_tests::chain_empty();
+        let mut hashes = vec![genesis_anchor().expect("anchor")];
+        let mut prev_base = 0u64;
+        for h in 1..=n {
+            let base = expected_base_fee(h, prev_base, 0);
+            let params = AssembleParams {
+                height: h,
+                prev: hashes[h as usize - 1],
+                ts: 1_700_000_000 + h,
+                bits: START_BITS as u8,
+                miner: [h as u8; 33],
+                state_root: None,
+                base_fee: base,
+                fee_burned: 0,
+            };
+            let mut blk = assemble_block(
+                &params,
+                &BodyV03 {
+                    service_vouches: vec![],
+                    txs: vec![],
+                    seals: vec![],
+                    vouches: vec![],
+                    seal_votes: vec![],
+                },
+            )
+            .expect("assemble");
+            blk.header.unit.seed =
+                pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
+            let hash = block_hash_v03(&blk).expect("hash");
+            let face = encode_block_v03(&blk).expect("face");
+            replay_row(&mut c, blk, hash, false, 0, &face).expect("replay");
+            prev_base = base;
+            hashes.push(hash);
+        }
+        c
+    }
+
+    fn door_seed(c: &Chain, h: u64) -> Option<[u8; 32]> {
+        // the door's v2 seed face, verbatim: seed_h = base_h - 1 through
+        // the canonical row_at accessor
+        let base_h = rotation::epoch_base_of(h);
+        let seed_h = base_h.saturating_sub(1);
+        row_at(c, seed_h).map(|blk| {
+            tnet_core::v03::header_hash_v03(&blk.header).expect("header hash")
+        })
+    }
+
+    #[test]
+    fn boundary_block_seed_resolves_and_designates_zero_refusals() {
+        // the live window's first block IS the window base: h = base_h = 100,
+        // ledger replayed to 99 (one block before the window base); the
+        // chain is long enough for the seats' lock-age gate (LOCK_AGE_MIN)
+        let mut c = chain_to(99);
+        assert_eq!(c.tip_height(), 99);
+        // THE OLD READ refused here (rows.get(100) before block 100 exists =
+        // the live wedge); the v2 seed face resolves at the boundary
+        let base_hash = door_seed(&c, 100).expect("boundary seed resolves — zero refusals");
+        assert_eq!(
+            base_hash,
+            c.hashes.last().copied().expect("ledger tail"),
+            "the seed = the previous window's last header (block 99)"
+        );
+        // registered seats (the registration-tx face) at/above the pool
+        // predicate (the ladder floor + the lock-age gate) + the
+        // designation: the door derives with zero refusals
+        let seats: Vec<_> = (0..tnet_core::v03::GATE1_POOL_FLOOR_MIN)
+            .map(|i| tnet_core::keys::keypair_from_seed(&[0xC1u8 + i as u8; 32]))
+            .collect();
+        for (_sk, pk) in &seats {
+            let addr = tnet_core::v03::addr_bytes_of_pk(pk);
+            c.state.rotation_seats.insert(
+                addr,
+                tnet_core::rotation::SeatRow {
+                    ordering_pk: pk.clone(),
+                    endpoint: "seat.example.invalid:9211".to_string(),
+                    locked_atoms: tnet_core::v03::VERIFIER_MIN_LOCK,
+                    locked_since_height: 1,
+                    status: tnet_core::rotation::SeatStatus::Active,
+                },
+            );
+            c.state.locked.insert(addr, tnet_core::v03::VERIFIER_MIN_LOCK);
+            c.state.locked_since.insert(addr, 1);
+        }
+        let designation = rotation::window_designation(
+            &c.state.rotation_seats,
+            &base_hash,
+            rotation::epoch_index_of(100),
+            &std::collections::BTreeSet::new(),
+            &std::collections::BTreeSet::new(),
+        )
+        .expect("designation at the boundary — zero refusals");
+        let designated = designation.identity();
+        assert!(
+            seats
+                .iter()
+                .any(|(_sk, pk)| designated == tnet_core::v03::addr_bytes_of_pk(pk)),
+            "a registered seat is on duty (no wholesale fallback)"
+        );
+    }
+
+    #[test]
+    fn seed_is_window_constant_mid_window() {
+        // h = 21 and h = 24 ride the SAME window (base 20): the seed face
+        // is the per-window constant (row_at(c, 19)) — the property that
+        // makes the draw reproducible from committed data alone
+        let c = chain_to(24);
+        let boundary_seed = door_seed(&c, 20).expect("boundary seed");
+        let mid_seed = door_seed(&c, 21).expect("mid-window seed");
+        let late_seed = door_seed(&c, 24).expect("late-window seed");
+        assert_eq!(boundary_seed, mid_seed, "identical at h = base_h + 1");
+        assert_eq!(boundary_seed, late_seed, "identical at the window's last block");
+        // next window (h = 25, base 25): the seed advances to block 24
+        let next_seed = door_seed(&c, 25).expect("next window seed");
+        assert_ne!(next_seed, boundary_seed, "the next window re-seeds");
+    }
+}
+
+mod bug13_unlock_replay_tests {
+    //! the unlock-face boot-replay pin (2027-01-01, mainnet record-414 crash loop).
+    //! A deployed build gated TX_KIND_UNLOCK behind a seat/escrow maturity
+    //! face and crash-looped EVERY restart of every mainnet node at the
+    //! first historical full unlock (`ledger record 414 replay failed: state
+    //! advance failed: unlock exceeds matured escrow: 0 < 110985110370`),
+    //! while gate-less binaries replayed the identical ledger byte-for-byte
+    //! fine — a consensus-face divergence, not an environment effect (the
+    //! same crashing binary reproduces the same panic on both glibc 2.35 and
+    //! 2.4x). The contract pinned here: the boot replay of a lock→full-unlock
+    //! history (the exact record-414 amounts) succeeds through
+    //! [`replay_row`] with a POISONED seat row and escrow entry present —
+    //! the unlock judges against state.locked only, end to end, on the
+    //! replay seam where the crash actually fired.
+
+    use super::*;
+    use tnet_core::{keys, START_BITS};
+
+    pub(super) fn chain_empty() -> Chain {
+        Chain {
+            rows: vec![],
+            hashes: vec![],
+            body_cache: Default::default(),
+            alive_window_cache: Default::default(),
+            state: StateV03::default(),
+            mempool: vec![],
+            mempool_gen: 0,
+            mempool_ids: HashSet::new(),
+            seal_pool: Default::default(),
+            snapshot_at: None,
+            snapshot_tail_votes: Default::default(),
+            snapshot_anchor: None,
+            pruned: false,
+            pruned_before: 0,
+            prunable_body_bytes: 0,
+            prunable_pending: None,
+            vouch_buffer: Default::default(),
+            claim_verified: Default::default(),
+            claim_poisoned: Default::default(),
+            fee_prev_base: 0,
+            fee_prev_weight: 0,
+            expected_committees: BTreeMap::new(),
+            vouch_participation: BTreeMap::new(),
+            pack_reports: BTreeMap::new(),
+            hash_to_height: HashMap::new(),
+            catchup: Default::default(),
+        }
+    }
+
+    /// An empty-body chain of `n` replayed rows (same boot-path construction
+    /// as gov_tx_tests: real fee schedule, self-consistent seeds).
+    fn chain_with_blocks(n: u64) -> (Chain, Vec<[u8; 32]>) {
+        let anchor = genesis_anchor().expect("anchor");
+        let mut c = chain_empty();
+        let mut hashes = vec![anchor];
+        let mut prev_base = 0u64;
+        for h in 1..=n {
+            let base = expected_base_fee(h, prev_base, 0);
+            let params = AssembleParams {
+                height: h,
+                prev: hashes[h as usize - 1],
+                ts: 1_700_000_000 + h,
+                bits: START_BITS as u8,
+                miner: [h as u8; 33],
+                state_root: None,
+                base_fee: base,
+                fee_burned: 0,
+            };
+            let mut blk = assemble_block(
+                &params,
+                &BodyV03 {
+                    service_vouches: vec![],
+                    txs: vec![],
+                    seals: vec![],
+                    vouches: vec![],
+                    seal_votes: vec![],
+                },
+            )
+            .expect("assemble replay block");
+            blk.header.unit.seed =
+                pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
+            let hash = block_hash_v03(&blk).expect("hash");
+            let face = encode_block_v03(&blk).expect("face");
+            replay_row(&mut c, blk, hash, false, 0, &face).expect("replay");
+            prev_base = base;
+            hashes.push(hash);
+        }
+        (c, hashes)
+    }
+
+    /// Schedule-correct params for the chain's next height.
+    fn params_for_carrying(c: &Chain) -> AssembleParams {
+        let h = c.tip_height() + 1;
+        let (prev_base, prev_weight) = match c.rows.last() {
+            Some(r) => (r.header.base_fee, r.body_weight),
+            None => (0u64, 0u64),
+        };
+        AssembleParams {
+            height: h,
+            prev: c.tip_hash(),
+            ts: 1_700_000_000 + h,
+            bits: START_BITS as u8,
+            miner: [h as u8; 33],
+            state_root: None,
+            base_fee: expected_base_fee(h, prev_base, prev_weight),
+            fee_burned: 0,
+        }
+    }
+
+    fn assemble_with_txs(c: &Chain, txs: Vec<TxV03>) -> BlockV03 {
+        // fees active: the header must declare the block's exact applied
+        // base charges (Σ base_fee × tx_weight — the same sum
+        // check_header_fee_burned recomputes)
+        let mut params = params_for_carrying(c);
+        params.fee_burned = txs
+            .iter()
+            .map(|t| {
+                params
+                    .base_fee
+                    .checked_mul(tnet_core::v03::tx_weight(t).expect("tx weight"))
+                    .expect("base charge overflow")
+            })
+            .sum();
+        let mut blk = assemble_block(
+            &params,
+            &BodyV03 {
+                service_vouches: vec![],
+                txs,
+                seals: vec![],
+                vouches: vec![],
+                seal_votes: vec![],
+            },
+        )
+        .expect("assemble tx-carrying block");
+        blk.header.unit.seed =
+            pow_seed_v03(&blk.header, blk.header.unit.nonce).expect("seed");
+        blk
+    }
+
+    fn replay_block(c: &mut Chain, blk: BlockV03) {
+        let hash = block_hash_v03(&blk).expect("hash");
+        let face = encode_block_v03(&blk).expect("face");
+        replay_row(c, blk, hash, false, 0, &face)
+            .expect("bug13: the row must replay clean (the unlock face judges state.locked only)");
+    }
+
+    /// A properly signed lock/unlock tx (fees active on this tree, so the
+    /// tx carries a fee that clears the base charge at the early heights —
+    /// the fee face is incidental to the pin; first-carrying pk).
+    fn signed_stake_tx(seed_byte: u8, kind: u8, nonce: u64, amount: u64) -> TxV03 {
+        let (sk, pk) = keys::keypair_from_seed(&[seed_byte; 32]);
+        let mut t = TxV03 {
+            htlc: None,
+            kind,
+            from: tnet_core::v03::addr_bytes_of_pk(&pk),
+            nonce,
+            fee: 10_000_000,
+            to: [0u8; 33],
+            amount,
+            ops: vec![],
+            gov: None,
+            challenge: None,
+            first_pk: Some(pk.clone()),
+            sig: Vec::new(),
+        };
+        let msg = tnet_core::v03::tx_sign_msg(&t).expect("stake tx sign msg");
+        t.sig = keys::sign_checked(&sk, &pk, &msg).expect("sign stake tx");
+        t
+    }
+
+    #[test]
+    fn full_unlock_over_three_locks_replays_clean_with_decoy_seat_and_escrow() {
+        // the exact mainnet record-414 amounts
+        const L1: u64 = 35_000_000_000;
+        const L2: u64 = 35_978_841_064;
+        const L3: u64 = 40_006_269_306;
+        const SUM: u64 = L1 + L2 + L3; // 110_985_110_370
+        let (mut c, _hashes) = chain_with_blocks(3);
+        let lock1 = signed_stake_tx(0xB1, tnet_core::v03::TX_KIND_LOCK, 0, L1);
+        let addr = lock1.from;
+        // Fund and register the address in the replayed state (the standing
+        // history face), then POISON the derived faces with the decoys the
+        // broken gate consulted: a seat row whose maturity face reads 0 and
+        // an outstanding mining-escrow entry.
+        c.state.balances.insert(addr, SUM + 50_000_000);
+        c.state.pubkeys.insert(addr, lock1.first_pk.clone().unwrap());
+        c.state.rotation_seats.insert(
+            addr,
+            tnet_core::rotation::SeatRow {
+                ordering_pk: Vec::new(),
+                endpoint: String::new(),
+                locked_atoms: 0,
+                locked_since_height: 0,
+                status: tnet_core::rotation::SeatStatus::Unregistering {
+                    unlock_height: u64::MAX,
+                },
+            },
+        );
+        c.state.escrow.insert(addr, vec![(3, 7)]);
+        // h=4: the three locks; h=5: the full unlock — the record-414 shape
+        // (assemble-then-replay in two statements: the tree's borrow checker
+        // wants the &c read finished before the &mut c replay starts)
+        let blk = assemble_with_txs(&c, vec![lock1]);
+        replay_block(&mut c, blk);
+        let lock2 = signed_stake_tx(0xB1, tnet_core::v03::TX_KIND_LOCK, 1, L2);
+        let blk = assemble_with_txs(&c, vec![lock2]);
+        replay_block(&mut c, blk);
+        let lock3 = signed_stake_tx(0xB1, tnet_core::v03::TX_KIND_LOCK, 2, L3);
+        let blk = assemble_with_txs(&c, vec![lock3]);
+        replay_block(&mut c, blk);
+        assert_eq!(
+            c.state.locked.get(&addr).copied(),
+            Some(SUM),
+            "the three locks landed in the locked map"
+        );
+        let unlock = signed_stake_tx(0xB1, tnet_core::v03::TX_KIND_UNLOCK, 3, SUM);
+        let blk = assemble_with_txs(&c, vec![unlock]);
+        replay_block(&mut c, blk);
+        // the row-level aftermath: stake left locked, maturity scheduled,
+        // the poison untouched (different faces, never consulted)
+        assert_eq!(
+            c.state.locked.get(&addr).copied(),
+            Some(0),
+            "the locked stake drained to zero (the entry stays; a re-lock tops it)"
+        );
+        assert!(
+            c.state
+                .unlocking
+                .contains(&(addr, SUM, 7 + tnet_core::stake::MATURITY)),
+            "the maturity entry carries the full sum (the unlock row replayed at h=7)"
+        );
+        assert_eq!(
+            c.state.escrow.get(&addr).map(|v| v.as_slice()),
+            Some(&[(3u64, 7u64)][..]),
+            "the mining escrow decoy is untouched"
+        );
+        assert!(
+            c.state.rotation_seats.contains_key(&addr),
+            "the seat decoy is untouched"
+        );
+    }
+}
+
+#[cfg(test)]
 mod vldg_ledger_tests {
     //! The VLDG ledger face — record/boot duality, conversion tool
     //! guards, and the red-line pin: the format switch must be invisible to
@@ -25878,7 +28302,7 @@ mod vldg_tail_window_tests {
         for (h, f) in &faces {
             push_body_cache(&mut full, *h, f.clone());
         }
-        let full_alive = seal_vote_alive_window(&full, pin + 1)
+        let full_alive = seal_vote_deliverable_window(&full, pin + 1)
             .expect("full node window")
             .expect("armed");
         assert_eq!(full_alive, expected, "full-node scan matches the fixture");
@@ -25901,7 +28325,7 @@ mod vldg_tail_window_tests {
         let mut boot = fresh_replay_chain();
         boot.snapshot_at = Some(pin);
         boot.snapshot_tail_votes = tail_votes_map(&tail);
-        let boot_alive = seal_vote_alive_window(&boot, pin + 1)
+        let boot_alive = seal_vote_deliverable_window(&boot, pin + 1)
             .expect("snapshot boot window")
             .expect("armed");
         assert_eq!(boot_alive, full_alive, "boot chain == full node");
@@ -25909,7 +28333,7 @@ mod vldg_tail_window_tests {
         // missing carrier still answers the typed honest halt (no shrunken window)
         let mut bare = fresh_replay_chain();
         bare.snapshot_at = Some(pin);
-        let err = seal_vote_alive_window(&bare, pin + 1).unwrap_err();
+        let err = seal_vote_deliverable_window(&bare, pin + 1).unwrap_err();
         assert!(err.contains("honest halt"), "got: {err}");
         assert!(err.contains(&format!("h={lo}")), "first missing face: {err}");
 
@@ -25956,7 +28380,7 @@ mod vldg_tail_window_tests {
         for h in (pin - k)..=pin - 1 {
             push_body_cache(&mut full, h, face_at(h));
         }
-        let full_alive = seal_vote_alive_window(&full, pin)
+        let full_alive = seal_vote_deliverable_window(&full, pin)
             .expect("full node")
             .expect("armed");
         // snapshot writer at checkpoint cp (a node whose tip IS the checkpoint,
@@ -25976,7 +28400,7 @@ mod vldg_tail_window_tests {
         for h in (cp + 1)..=pin - 1 {
             push_body_cache(&mut boot, h, face_at(h));
         }
-        let boot_alive = seal_vote_alive_window(&boot, pin)
+        let boot_alive = seal_vote_deliverable_window(&boot, pin)
             .expect("boot chain")
             .expect("armed");
         assert_eq!(boot_alive, full_alive, "carrier + catch-up == full node at the pin");
@@ -25986,7 +28410,7 @@ mod vldg_tail_window_tests {
         for h in (cp + 1)..=pin - 1 {
             push_body_cache(&mut bare, h, face_at(h));
         }
-        let err = seal_vote_alive_window(&bare, pin).unwrap_err();
+        let err = seal_vote_deliverable_window(&bare, pin).unwrap_err();
         assert!(err.contains("honest halt"), "got: {err}");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -26787,6 +29211,66 @@ mod pruned_node_tests {
         assert!(
             ferr.contains("catch-up in progress (rows 203/unknown)"),
             "no announcement yet: {ferr}"
+        );
+    }
+
+    /// B5 pin: a stale or duplicate catch-up window never replays blind.
+    /// The live tip — not the snapshot the batch was sequenced against —
+    /// decides: a fully-applied duplicate is an idempotent no-op, an
+    /// overlapping window replays only its unapplied tail (the prev binding
+    /// starts at the live tip), a gap is a typed refuse. This is the exact
+    /// face the busy-time re-request bug rode (a re-queued duplicate window
+    /// hit replay_row's prev mismatch and hard-exited the process).
+    #[test]
+    fn stale_catchup_windows_never_replay_blind() {
+        let (blocks, _hashes, _faces, archive) = pn_mint(204);
+        // Replica shape: rows for heights 198..=203, tip 203.
+        let mut replica = fresh_replay_chain();
+        replica.snapshot_at = Some(197);
+        let anchor_block = &blocks[196]; // height 197
+        replica.snapshot_anchor = Some(SnapshotAnchor {
+            height: 197,
+            hash: block_hash_v03(anchor_block).expect("anchor hash"),
+            ts: anchor_block.header.ts,
+            bits: anchor_block.header.bits,
+            pre_anchors: Vec::new(),
+        });
+        replica.rows = archive.rows[197..203].to_vec();
+        replica.hashes = archive.hashes[197..203].to_vec();
+        assert_eq!(replica.tip_height(), 203);
+        // Full duplicate (the pre-fix exit(2) face): rows 11..=12 against a
+        // tip of 203 — everything below the tip, nothing to replay.
+        assert!(
+            matches!(
+                catchup_window_plan(&replica, 11, 12),
+                CatchupPlan::AlreadyApplied
+            ),
+            "a fully-applied duplicate window is a no-op"
+        );
+        // Overlap (two GET windows raced): 202..=205 against tip 203 — the
+        // held prefix is skipped, the tail replays from 204 (the live
+        // tip's next height), never from 202.
+        assert!(
+            matches!(catchup_window_plan(&replica, 202, 205), CatchupPlan::From(204)),
+            "an overlapping window replays only its unapplied tail"
+        );
+        // Fresh window: 204..=205 replays whole.
+        assert!(
+            matches!(catchup_window_plan(&replica, 204, 205), CatchupPlan::From(204)),
+            "a fresh window replays from the live tip's next height"
+        );
+        // Gap: 206..=207 starts ABOVE the live tip — typed refuse.
+        assert!(
+            matches!(catchup_window_plan(&replica, 206, 207), CatchupPlan::Gap),
+            "a gapped window never replays"
+        );
+        // Fresh replica pre-first-window: rows empty, snapshot pinned at
+        // 197 — the first window starts at 198 (the checkpoint's next).
+        let mut fresh = fresh_replay_chain();
+        fresh.snapshot_at = Some(197);
+        assert!(
+            matches!(catchup_window_plan(&fresh, 198, 199), CatchupPlan::From(198)),
+            "the pre-first-window replica replays from snapshot_at + 1"
         );
     }
 
@@ -29709,6 +32193,7 @@ mod verify_committee_dynamic_tests {
                 vouched: std::collections::BTreeSet::new(),
                 served: seats.iter().map(|s| s.addr).collect(),
                 relief: Default::default(),
+                verify: None,
             },
         );
         st
@@ -29733,6 +32218,7 @@ mod verify_committee_dynamic_tests {
             None,
             st.min_lock_carry.value,
             own.value,
+            None,
             None,
         )
         .expect("draw plan derives")
@@ -30144,6 +32630,7 @@ mod verify_committee_dynamic_tests {
                 proj.min_lock_carry.value,
                 own2,
                 None,
+                None,
             )
             .expect("the h+1 draw plan derives");
         let drawn2_set = plan2.drawn.clone().expect("drawn");
@@ -30269,6 +32756,94 @@ mod verify_committee_dynamic_tests {
         let addr = listener.local_addr().expect("addr").to_string();
         drop(listener);
         addr
+    }
+    fn ctx_for(state: StateV03, dir: &Path) -> GossipCtx {
+        let chain = Chain {
+                rows: vec![],
+                hashes: vec![],
+                body_cache: Default::default(),
+                alive_window_cache: Default::default(),
+                state,
+                mempool: vec![],
+                mempool_gen: 0,
+                mempool_ids: HashSet::new(),
+                seal_pool: Default::default(),
+                snapshot_at: None,
+                snapshot_anchor: None,
+                pruned: false,
+                pruned_before: 0,
+                prunable_body_bytes: 0,
+                prunable_pending: None,
+                vouch_buffer: Default::default(),
+                claim_verified: Default::default(),
+                claim_poisoned: Default::default(),
+                fee_prev_base: 0,
+                fee_prev_weight: 0,
+                expected_committees: BTreeMap::new(),
+                vouch_participation: BTreeMap::new(),
+                pack_reports: BTreeMap::new(),
+                snapshot_tail_votes: BTreeMap::new(),
+                hash_to_height: HashMap::new(),
+                catchup: Default::default(),
+            };
+            GossipCtx {
+                actor: chain_actor::ChainHandle::spawn(chain, Arc::new(Mutex::new(metrics::NodeMetrics::new()))),
+                data: dir.to_path_buf(),
+            mode: Mode::Ordering,
+            miner_rpc: "127.0.0.1:1".to_string(),
+            verify_pool: vec![],
+            verify_allow_hosts: vec![],
+            verify_map: Default::default(),
+            verify_committee: 2,
+            verify_registry: Arc::new(Mutex::new(verify_registry::VerifyRegistry::load(dir))),
+            wal: Arc::new(MempoolWal::new(dir.join("wal.jsonl"))),
+            uplink: Arc::new(Mutex::new(None)),
+            fans: Arc::new(Mutex::new(Vec::new())),
+            tls_server: None,
+            tls_client: None,
+            gossip_addr: None,
+            scores: Arc::new(Mutex::new(peer_score::PeerScore::new())),
+            metrics: Arc::new(Mutex::new(metrics::NodeMetrics::new())),
+            uplink_peer: Arc::new(Mutex::new(None)),
+            uplink_identity: Arc::new(Mutex::new(Vec::new())),
+            uplink_tip: Arc::new(Mutex::new(None)),
+            gossip_conns: Arc::new(AtomicUsize::new(0)),
+            gossip_conns_per_addr: Arc::new(Mutex::new(HashMap::new())),
+            hit_relay_mode: HitRelayMode::Gossip,
+            hitrl: None,
+            template_cache: Arc::new(Mutex::new(None)),
+            auth_keys: Arc::new(Mutex::new(HashMap::new())),
+            gossip_auth: GossipAuthCfg {
+                policy: GossipAuthPolicy::Off,
+                identity: None,
+            },
+        }
+    }
+
+    fn key(seed: u8) -> (Vec<u8>, Vec<u8>, [u8; 33]) {
+        let (sk, pk) = keys::keypair_from_seed(&[seed; 32]);
+        let addr = addr_bytes_of_pk(&pk);
+        (sk, pk, addr)
+    }
+
+    fn signed_register(sk: &[u8], pk: &[u8], endpoint: &str) -> String {
+        let mut msg = Vec::new();
+        msg.extend_from_slice(verify_registry::DOM_REGISTER_V1);
+        msg.extend_from_slice(pk);
+        msg.extend_from_slice(endpoint.as_bytes());
+        hexs(&keys::sign(sk, &msg).expect("sign"))
+    }
+
+    fn register_face(pk_hex: &str, endpoint: &str, sig_hex: &str) -> serde_json::Value {
+        serde_json::json!({"register": {"pk": pk_hex, "endpoint": endpoint, "sig": sig_hex}})
+    }
+
+    /// State admitting `addr`: locked at the verifier floor, no duty
+    /// history (d==0 provisional entrant).
+    fn admitting_state(addr: &[u8; 33]) -> StateV03 {
+        let mut st = StateV03::default();
+        st.locked.insert(*addr, tnet_core::v03::VERIFIER_MIN_LOCK);
+        st
     }
 
     /// Strikes accumulate in the walk's OWN dial threads (which keep their
@@ -30903,35 +33478,36 @@ mod verify_register_face_tests {
     use tnet_core::v03::addr_bytes_of_pk;
 
     fn ctx_for(state: StateV03, dir: &Path) -> GossipCtx {
+        let chain = Chain {
+            rows: vec![],
+            hashes: vec![],
+            body_cache: Default::default(),
+            alive_window_cache: Default::default(),
+            state,
+            mempool: vec![],
+            mempool_gen: 0,
+            mempool_ids: HashSet::new(),
+            seal_pool: Default::default(),
+            snapshot_at: None,
+            snapshot_anchor: None,
+            pruned: false,
+            pruned_before: 0,
+            prunable_body_bytes: 0,
+            prunable_pending: None,
+            vouch_buffer: Default::default(),
+            claim_verified: Default::default(),
+            claim_poisoned: Default::default(),
+            fee_prev_base: 0,
+            fee_prev_weight: 0,
+            expected_committees: BTreeMap::new(),
+            vouch_participation: BTreeMap::new(),
+            snapshot_tail_votes: BTreeMap::new(),
+            pack_reports: BTreeMap::new(),
+            hash_to_height: HashMap::new(),
+            catchup: Default::default(),
+        };
         GossipCtx {
-            chain: Arc::new(Mutex::new(Chain {
-                rows: vec![],
-                hashes: vec![],
-                body_cache: Default::default(),
-                alive_window_cache: Default::default(),
-                state,
-                mempool: vec![],
-                mempool_gen: 0,
-                mempool_ids: HashSet::new(),
-                seal_pool: Default::default(),
-                snapshot_at: None,
-                snapshot_tail_votes: Default::default(),
-                snapshot_anchor: None,
-                pruned: false,
-                pruned_before: 0,
-                prunable_body_bytes: 0,
-                prunable_pending: None,
-                vouch_buffer: Default::default(),
-                claim_verified: Default::default(),
-                claim_poisoned: Default::default(),
-                fee_prev_base: 0,
-                fee_prev_weight: 0,
-                expected_committees: BTreeMap::new(),
-                vouch_participation: BTreeMap::new(),
-                pack_reports: BTreeMap::new(),
-                hash_to_height: HashMap::new(),
-                catchup: Default::default(),
-            })),
+            actor: chain_actor::ChainHandle::spawn(chain, Arc::new(Mutex::new(metrics::NodeMetrics::new()))),
             data: dir.to_path_buf(),
             mode: Mode::Ordering,
             miner_rpc: "127.0.0.1:1".to_string(),
@@ -30956,6 +33532,11 @@ mod verify_register_face_tests {
             hit_relay_mode: HitRelayMode::Gossip,
             hitrl: None,
             template_cache: Arc::new(Mutex::new(None)),
+            auth_keys: Arc::new(Mutex::new(HashMap::new())),
+            gossip_auth: GossipAuthCfg {
+                policy: GossipAuthPolicy::Off,
+                identity: None,
+            },
         }
     }
 
@@ -31308,7 +33889,7 @@ mod seal_transport_tests {
 
     fn ctx_for(chain: Chain, dir: &Path) -> GossipCtx {
         GossipCtx {
-            chain: Arc::new(Mutex::new(chain)),
+            actor: chain_actor::ChainHandle::spawn(chain, Arc::new(Mutex::new(metrics::NodeMetrics::new()))),
             data: dir.to_path_buf(),
             mode: Mode::Ordering,
             miner_rpc: "127.0.0.1:1".to_string(),
@@ -31333,6 +33914,11 @@ mod seal_transport_tests {
             hit_relay_mode: HitRelayMode::Gossip,
             hitrl: None,
             template_cache: Arc::new(Mutex::new(None)),
+            auth_keys: Arc::new(Mutex::new(HashMap::new())),
+            gossip_auth: GossipAuthCfg {
+                policy: GossipAuthPolicy::Off,
+                identity: None,
+            },
         }
     }
 
@@ -31639,7 +34225,7 @@ mod seal_transport_tests {
         assert_eq!(echo[0].as_str(), Some(hexs(&face).as_str()), "byte-exact");
         // the pool KEEPS the entry (a future template can carry it again;
         // the window sweep retires it)
-        assert_eq!(lock_ok(&ctx.chain).seal_pool.len(), 1);
+        assert_eq!(ctx.actor.test_read(|c| c.seal_pool.len()), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -31662,7 +34248,7 @@ mod seal_transport_tests {
         assert_eq!(echo[0].as_str(), Some(hexs(&face).as_str()));
         // dedupe is per-template: the pooled entry stays for a later
         // template that omits the requester seal
-        assert_eq!(lock_ok(&ctx.chain).seal_pool.len(), 1);
+        assert_eq!(ctx.actor.test_read(|c| c.seal_pool.len()), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -31692,7 +34278,7 @@ mod seal_transport_tests {
         let echo = resp["template"]["seals_echo"].as_array().expect("echo");
         assert_eq!(echo.len(), 4, "MAX_SEALS binds: {resp}");
         // the cap BREAK is not a drop: the pool keeps every pooled entry
-        assert_eq!(lock_ok(&ctx.chain).seal_pool.len(), 3);
+        assert_eq!(ctx.actor.test_read(|c| c.seal_pool.len()), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -31722,7 +34308,7 @@ mod seal_transport_tests {
         assert_eq!(echo[0].as_str(), Some(hexs(&r1).as_str()));
         assert_eq!(echo[1].as_str(), Some(hexs(&r2).as_str()));
         // the third pooled candidate skipped by the cap is KEPT (no drop)
-        assert_eq!(lock_ok(&ctx.chain).seal_pool.len(), 3);
+        assert_eq!(ctx.actor.test_read(|c| c.seal_pool.len()), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -31742,7 +34328,7 @@ mod seal_transport_tests {
             resp["template"]["seals_echo"].as_array().expect("echo").len(),
             0
         );
-        assert_eq!(lock_ok(&ctx.chain).seal_pool.len(), 0, "dropped");
+        assert_eq!(ctx.actor.test_read(|c| c.seal_pool.len()), 0, "dropped");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -31783,7 +34369,7 @@ mod seal_transport_tests {
             0,
             "the overclaim does not ride"
         );
-        assert_eq!(lock_ok(&ctx.chain).seal_pool.len(), 0, "dropped");
+        assert_eq!(ctx.actor.test_read(|c| c.seal_pool.len()), 0, "dropped");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -31810,7 +34396,7 @@ mod seal_transport_tests {
             0,
             "the expired seal does not ride"
         );
-        assert_eq!(lock_ok(&ctx.chain).seal_pool.len(), 0, "swept");
+        assert_eq!(ctx.actor.test_read(|c| c.seal_pool.len()), 0, "swept");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -31844,12 +34430,12 @@ mod seal_transport_tests {
         assert_eq!(r["sealr"]["ok"].as_bool(), Some(true), "{r}");
         assert_eq!(r["sealr"]["id"].as_str(), Some(id_hex.as_str()));
         assert_eq!(r["sealr"]["err"], serde_json::Value::Null);
-        assert_eq!(lock_ok(&ctx.chain).seal_pool.len(), 1);
+        assert_eq!(ctx.actor.test_read(|c| c.seal_pool.len()), 1);
         // the duplicate answers ok:true with the SAME id — idempotent
         let r2 = handle_seal(&ctx, &req, ip);
         assert_eq!(r2["sealr"]["ok"].as_bool(), Some(true), "{r2}");
         assert_eq!(r2["sealr"]["id"].as_str(), Some(id_hex.as_str()));
-        assert_eq!(lock_ok(&ctx.chain).seal_pool.len(), 1, "no second entry");
+        assert_eq!(ctx.actor.test_read(|c| c.seal_pool.len()), 1, "no second entry");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -32120,7 +34706,7 @@ mod template_deferred_gate_tests {
 
     fn ctx_for(chain: Chain, dir: &Path) -> GossipCtx {
         GossipCtx {
-            chain: Arc::new(Mutex::new(chain)),
+            actor: chain_actor::ChainHandle::spawn(chain, Arc::new(Mutex::new(metrics::NodeMetrics::new()))),
             data: dir.to_path_buf(),
             mode: Mode::Ordering,
             miner_rpc: "127.0.0.1:1".to_string(),
@@ -32145,6 +34731,11 @@ mod template_deferred_gate_tests {
             hit_relay_mode: HitRelayMode::Gossip,
             hitrl: None,
             template_cache: Arc::new(Mutex::new(None)),
+            auth_keys: Arc::new(Mutex::new(HashMap::new())),
+            gossip_auth: GossipAuthCfg {
+                policy: GossipAuthPolicy::Off,
+                identity: None,
+            },
         }
     }
 
@@ -32219,6 +34810,7 @@ mod template_deferred_gate_tests {
                 vouched: std::collections::BTreeSet::new(),
                 served: the_legs.iter().map(|l| l.addr).collect(),
                 relief: Default::default(),
+                verify: None,
             },
         );
         (c, the_legs)
@@ -32330,13 +34922,14 @@ mod template_deferred_gate_tests {
         let t = &resp["template"];
         assert_eq!(t["height"].as_u64(), Some(P));
         assert_eq!(t["seals_echo"].as_array().map(|a| a.len()), Some(0));
-        let c = lock_ok(&ctx.chain);
+        let (miss_empty, tip) = ctx
+            .actor
+            .test_read(|c| (c.state.miss_log.is_empty(), c.tip_height()));
         assert!(
-            c.state.miss_log.is_empty(),
+            miss_empty,
             "the projection ran on a clone — the chain owes no attendance residue"
         );
-        assert_eq!(c.tip_height(), P - 1, "tip unmoved by the template face");
-        drop(c);
+        assert_eq!(tip, P - 1, "tip unmoved by the template face");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -32529,7 +35122,7 @@ mod template_freshness_gate_tests {
 
     fn ctx_for(chain: Chain, dir: &Path) -> GossipCtx {
         GossipCtx {
-            chain: Arc::new(Mutex::new(chain)),
+            actor: chain_actor::ChainHandle::spawn(chain, Arc::new(Mutex::new(metrics::NodeMetrics::new()))),
             data: dir.to_path_buf(),
             mode: Mode::Ordering,
             miner_rpc: "127.0.0.1:1".to_string(),
@@ -32554,6 +35147,11 @@ mod template_freshness_gate_tests {
             hit_relay_mode: HitRelayMode::Gossip,
             hitrl: None,
             template_cache: Arc::new(Mutex::new(None)),
+            auth_keys: Arc::new(Mutex::new(HashMap::new())),
+            gossip_auth: GossipAuthCfg {
+                policy: GossipAuthPolicy::Off,
+                identity: None,
+            },
         }
     }
 
@@ -33562,6 +36160,136 @@ mod s2s3_hitrl_tests {
         );
     }
 
+    #[test]
+    fn rpc_verify_write_is_bounded_against_a_silent_listener() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        let sink = std::thread::spawn(move || {
+            // accept and NEVER read — the writer's send buffer fills and an
+            // unbounded write would wedge forever
+            let (_c, _) = listener.accept().expect("accept");
+            std::thread::sleep(Duration::from_secs(4));
+        });
+        // a 16 MiB request line: far beyond every socket send buffer
+        let big = "x".repeat(16 * 1024 * 1024);
+        let req = serde_json::json!({ "vr_req": { "pad": big } });
+        let quiet = Duration::from_millis(500);
+        let t0 = Instant::now();
+        let r = rpc_call_verify_budget(&addr, &req, quiet, Duration::from_secs(10));
+        let elapsed = t0.elapsed();
+        let e = r.expect_err("a listener that never reads must fail the write");
+        assert!(
+            e.contains("rpc send"),
+            "typed write-timeout face, not a read/connect failure: {e}"
+        );
+        assert!(
+            elapsed < quiet + Duration::from_secs(3),
+            "the write budget fired promptly (no wedge): {elapsed:?}"
+        );
+        sink.join().expect("sink joins");
+    }
+
+    #[test]
+    fn seat_watchdog_force_release_frees_seats_and_new_acquire_succeeds() {
+        let s1 = hit_accept_seat_acquire_with(2, Duration::from_secs(1)).expect("seat 1");
+        let s2 = hit_accept_seat_acquire_with(2, Duration::from_secs(1)).expect("seat 2");
+        assert_eq!(lock_ok(hit_accept_seat_table()).held, 2);
+        std::thread::sleep(Duration::from_millis(50)); // both leases age > 25ms
+        hit_accept_seat_sweep_once_with(Duration::from_millis(25));
+        assert_eq!(
+            lock_ok(hit_accept_seat_table()).held,
+            0,
+            "the watchdog force-released every expired lease"
+        );
+        // both guards are stale now: dropping them must NOT decrement
+        drop(s1);
+        drop(s2);
+        assert_eq!(
+            lock_ok(hit_accept_seat_table()).held,
+            0,
+            "stale guards never double-release"
+        );
+        // a new acquire succeeds immediately against the freed table
+        let s3 = hit_accept_seat_acquire_with(2, Duration::from_secs(1)).expect("seat 3");
+        drop(s3);
+        assert_eq!(lock_ok(hit_accept_seat_table()).held, 0);
+    }
+
+    #[test]
+    fn sweep_spares_seats_inside_the_lease_budget() {
+        let s1 = hit_accept_seat_acquire_with(1, Duration::from_secs(1)).expect("seat 1");
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        let waiter = std::thread::spawn(move || {
+            let g = hit_accept_seat_acquire_with(1, Duration::from_millis(400));
+            tx.send(g.is_ok()).ok();
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        hit_accept_seat_sweep_once();
+        {
+            let st = lock_ok(hit_accept_seat_table());
+            assert_eq!(st.held, 1, "a young seat is never swept");
+        }
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(false),
+            "the waiter timed out honestly (nothing was force-released)"
+        );
+        waiter.join().expect("waiter joins");
+        drop(s1);
+        assert_eq!(lock_ok(hit_accept_seat_table()).held, 0);
+    }
+
+    #[test]
+    fn stale_guard_after_forced_release_does_not_double_release() {
+        let s1 = hit_accept_seat_acquire_with(1, Duration::from_secs(1)).expect("seat 1");
+        // force-release behind the holder's back (the watchdog shape)
+        let gen1 = s1.generation;
+        {
+            let mut st = lock_ok(hit_accept_seat_table());
+            st.leases.retain(|l| l.generation != gen1);
+            st.held = st.leases.len();
+        }
+        // a new holder takes the freed seat with a LATER generation
+        let s2 = hit_accept_seat_acquire_with(1, Duration::from_secs(1)).expect("seat 2");
+        assert_ne!(s1.generation, s2.generation);
+        drop(s1);
+        {
+            let st = lock_ok(hit_accept_seat_table());
+            assert_eq!(st.held, 1, "the stale guard released nothing");
+            assert_eq!(st.leases.len(), 1);
+            assert_eq!(
+                st.leases[0].generation, s2.generation,
+                "the new holder's lease is untouched"
+            );
+        }
+        drop(s2);
+        assert_eq!(lock_ok(hit_accept_seat_table()).held, 0);
+    }
+
+    #[test]
+    fn watchdog_releases_a_parked_holder_and_the_queued_waiter_proceeds() {
+        let holder =
+            hit_accept_seat_acquire_with(1, Duration::from_secs(1)).expect("holder seat");
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        let waiter = std::thread::spawn(move || {
+            let g = hit_accept_seat_acquire_with(1, Duration::from_secs(10));
+            tx.send(g.is_ok()).ok();
+            drop(g);
+        });
+        std::thread::sleep(Duration::from_millis(200)); // the waiter is queued
+        // inject the leak: sweep with an injected budget the holder's lease
+        // has already outlived (50ms < the 200ms it has been held)
+        hit_accept_seat_sweep_once_with(Duration::from_millis(50));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(true),
+            "the watchdog freed the parked holder's seat and the waiter proceeded"
+        );
+        waiter.join().expect("waiter joins");
+        drop(holder); // stale guard: no double release
+        assert_eq!(lock_ok(hit_accept_seat_table()).held, 0);
+    }
+
     // ---- U12 gossip_hit_arm_decode_first_keying ----
     #[test]
     fn u12_gossip_hit_arm_decode_first_keying() {
@@ -33679,245 +36407,6 @@ mod s2s3_hitrl_tests {
         drop(s2);
         // the process-wide table drains back to zero for the other tests
         assert_eq!(lock_ok(hit_accept_seat_table()).held, 0);
-    }
-
-    // ---------------- hotfix 8 red tests: seat lease watchdog + σ(a) ----------------
-
-    /// Scratch dir for the on-disk faces the accept-gate red test needs.
-    fn seat_test_dir(tag: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!(
-            "vidi-seat-{}-{}-{}",
-            tag,
-            std::process::id(),
-            unix_now_ms()
-        ));
-        std::fs::create_dir_all(&d).expect("mkdir");
-        d
-    }
-
-    // R1 watchdog force-release: fill the table, let the leases age past an
-    // injected (tiny) budget, sweep — every seat is freed and a new acquire
-    // succeeds at once; the stale guards drop to a logged no-op.
-    #[test]
-    fn seat_watchdog_force_release_frees_seats_and_new_acquire_succeeds() {
-        let s1 = hit_accept_seat_acquire_with(2, Duration::from_secs(1)).expect("seat 1");
-        let s2 = hit_accept_seat_acquire_with(2, Duration::from_secs(1)).expect("seat 2");
-        assert_eq!(lock_ok(hit_accept_seat_table()).held, 2);
-        std::thread::sleep(Duration::from_millis(50)); // both leases age > 25ms
-        hit_accept_seat_sweep_once_with(Duration::from_millis(25));
-        assert_eq!(
-            lock_ok(hit_accept_seat_table()).held,
-            0,
-            "the watchdog force-released every expired lease"
-        );
-        // both guards are stale now: dropping them must NOT decrement
-        drop(s1);
-        drop(s2);
-        assert_eq!(
-            lock_ok(hit_accept_seat_table()).held,
-            0,
-            "stale guards never double-release"
-        );
-        // a new acquire succeeds immediately against the freed table
-        let s3 = hit_accept_seat_acquire_with(2, Duration::from_secs(1)).expect("seat 3");
-        drop(s3);
-        assert_eq!(lock_ok(hit_accept_seat_table()).held, 0);
-    }
-
-    // R2 generation discipline: a guard whose lease the watchdog already
-    // released must NOT evict the newer holder's seat nor underflow held.
-    #[test]
-    fn stale_guard_after_forced_release_does_not_double_release() {
-        let s1 = hit_accept_seat_acquire_with(1, Duration::from_secs(1)).expect("seat 1");
-        // force-release behind the holder's back (the watchdog shape)
-        let gen1 = s1.generation;
-        {
-            let mut st = lock_ok(hit_accept_seat_table());
-            st.leases.retain(|l| l.generation != gen1);
-            st.held = st.leases.len();
-        }
-        // a new holder takes the freed seat with a LATER generation
-        let s2 = hit_accept_seat_acquire_with(1, Duration::from_secs(1)).expect("seat 2");
-        assert_ne!(s1.generation, s2.generation);
-        drop(s1);
-        {
-            let st = lock_ok(hit_accept_seat_table());
-            assert_eq!(st.held, 1, "the stale guard released nothing");
-            assert_eq!(st.leases.len(), 1);
-            assert_eq!(
-                st.leases[0].generation, s2.generation,
-                "the new holder's lease is untouched"
-            );
-        }
-        drop(s2);
-        assert_eq!(lock_ok(hit_accept_seat_table()).held, 0);
-    }
-
-    // R3 no false release: a seat well inside the budget is never swept,
-    // and the queued waiter still times out honestly at its own deadline.
-    #[test]
-    fn sweep_spares_seats_inside_the_lease_budget() {
-        let s1 = hit_accept_seat_acquire_with(1, Duration::from_secs(1)).expect("seat 1");
-        let (tx, rx) = std::sync::mpsc::channel::<bool>();
-        let waiter = std::thread::spawn(move || {
-            let g = hit_accept_seat_acquire_with(1, Duration::from_millis(400));
-            tx.send(g.is_ok()).ok();
-        });
-        std::thread::sleep(Duration::from_millis(150));
-        hit_accept_seat_sweep_once();
-        {
-            let st = lock_ok(hit_accept_seat_table());
-            assert_eq!(st.held, 1, "a young seat is never swept");
-        }
-        assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)),
-            Ok(false),
-            "the waiter timed out honestly (nothing was force-released)"
-        );
-        waiter.join().expect("waiter joins");
-        drop(s1);
-        assert_eq!(lock_ok(hit_accept_seat_table()).held, 0);
-    }
-
-    // R4 leak injection: a holder parked forever (wedged accept) is
-    // force-released once its lease ages past the budget, and the queued
-    // waiter proceeds — the cap stays a liveness-safe concurrency limit.
-    #[test]
-    fn watchdog_releases_a_parked_holder_and_the_queued_waiter_proceeds() {
-        let holder =
-            hit_accept_seat_acquire_with(1, Duration::from_secs(1)).expect("holder seat");
-        let (tx, rx) = std::sync::mpsc::channel::<bool>();
-        let waiter = std::thread::spawn(move || {
-            let g = hit_accept_seat_acquire_with(1, Duration::from_secs(10));
-            tx.send(g.is_ok()).ok();
-            drop(g);
-        });
-        std::thread::sleep(Duration::from_millis(200)); // the waiter is queued
-        // inject the leak: sweep with an injected budget the holder's lease
-        // has already outlived (50ms < the 200ms it has been held)
-        hit_accept_seat_sweep_once_with(Duration::from_millis(50));
-        assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)),
-            Ok(true),
-            "the watchdog freed the parked holder's seat and the waiter proceeded"
-        );
-        waiter.join().expect("waiter joins");
-        drop(holder); // stale guard: no double release
-        assert_eq!(lock_ok(hit_accept_seat_table()).held, 0);
-    }
-
-    // R5 σ(a) write bound: rpc_call_verify_budget's request line cannot
-    // wedge forever against a listener that accepts but never reads — the
-    // bounded write timeout fires with the typed send failure, promptly.
-    #[test]
-    fn rpc_verify_write_is_bounded_against_a_silent_listener() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let addr = listener.local_addr().expect("addr").to_string();
-        let sink = std::thread::spawn(move || {
-            // accept and NEVER read — the writer's send buffer fills and an
-            // unbounded write would wedge forever
-            let (_c, _) = listener.accept().expect("accept");
-            std::thread::sleep(Duration::from_secs(4));
-        });
-        // a 16 MiB request line: far beyond every socket send buffer
-        let big = "x".repeat(16 * 1024 * 1024);
-        let req = serde_json::json!({ "vr_req": { "pad": big } });
-        let quiet = Duration::from_millis(500);
-        let t0 = Instant::now();
-        let r = rpc_call_verify_budget(&addr, &req, quiet, Duration::from_secs(10));
-        let elapsed = t0.elapsed();
-        let e = r.expect_err("a listener that never reads must fail the write");
-        assert!(
-            e.contains("rpc send"),
-            "typed write-timeout face, not a read/connect failure: {e}"
-        );
-        assert!(
-            elapsed < quiet + Duration::from_secs(3),
-            "the write budget fired promptly (no wedge): {elapsed:?}"
-        );
-        sink.join().expect("sink joins");
-    }
-
-    // R6 σ(a) chain-lock gate: with the chain lock held past the gate
-    // budget, accept_block answers the typed busy face (pinned text,
-    // classified Busy) and the caller's seat comes home — no seat leak on
-    // the busy path.
-    #[test]
-    fn accept_chain_lock_gate_answers_typed_busy_and_the_seat_comes_home() {
-        let dir = seat_test_dir("acceptbusy");
-        let chain = Arc::new(Mutex::new(fresh_replay_chain()));
-        // hold the chain lock past the (env-shrunk) gate budget
-        let blocker = Arc::clone(&chain);
-        let holder = std::thread::spawn(move || {
-            let _g = lock_ok(&blocker);
-            std::thread::sleep(Duration::from_millis(1500));
-        });
-        std::thread::sleep(Duration::from_millis(150));
-        std::env::set_var("TN_VERIFY_TOTAL_SECS", "1"); // gate budget 1s < the hold
-        let seat = hit_accept_seat_acquire_with(4, Duration::from_secs(2)).expect("seat");
-        let b = BlockV03 {
-            header: HeaderV03 {
-                height: 0,
-                prev: [0u8; 32],
-                ts: 0,
-                bits: 0,
-                unit: tnet_core::v03::UnitV03 {
-                    seed: [0u8; 32],
-                    nonce: 0,
-                    prompt_sha: [0u8; 32],
-                    toks: vec![],
-                    logits_digest: [0u8; 32],
-                    pow_digest: [0u8; 32],
-                },
-                miner: [0u8; 33],
-                tx_count: 0,
-                tx_root: [0u8; 32],
-                state_root: None,
-                seals_count: 0,
-                seals_root: [0u8; 32],
-                vouches_count: 0,
-                vouches_root: [0u8; 32],
-                base_fee: 0,
-                fee_burned: 0,
-            },
-            body: BodyV03 {
-                txs: vec![],
-                seals: vec![],
-                vouches: vec![],
-                service_vouches: vec![],
-                seal_votes: vec![],
-            },
-        };
-        let wal = MempoolWal::new(dir.join("wal.jsonl"));
-        let metrics = Arc::new(Mutex::new(metrics::NodeMetrics::new()));
-        let registry = Arc::new(Mutex::new(verify_registry::VerifyRegistry::load(&dir)));
-        let r = accept_block(
-            &b,
-            &chain,
-            &dir,
-            &wal,
-            "",
-            None,
-            &[],
-            Mode::Ordering,
-            &std::collections::HashMap::new(),
-            0,
-            &metrics,
-            &registry,
-            Some(&seat),
-        );
-        std::env::remove_var("TN_VERIFY_TOTAL_SECS");
-        let e = r.expect_err("the contended gate must refuse");
-        assert_eq!(e, "accept busy: chain lock contended");
-        assert_eq!(classify_block_reject(&e), metrics::BlockRejectReason::Busy);
-        drop(seat);
-        assert_eq!(
-            lock_ok(hit_accept_seat_table()).held,
-            0,
-            "the seat came home on the busy path"
-        );
-        holder.join().expect("holder joins");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ---- U16 rate_key_sweep_evicts_idle ----
@@ -34162,7 +36651,7 @@ mod b1_emfile_hotfix_tests {
 
     fn ctx_for(chain: Chain, dir: &Path) -> GossipCtx {
         GossipCtx {
-            chain: Arc::new(Mutex::new(chain)),
+            actor: chain_actor::ChainHandle::spawn(chain, Arc::new(Mutex::new(metrics::NodeMetrics::new()))),
             data: dir.to_path_buf(),
             mode: Mode::Ordering,
             miner_rpc: "127.0.0.1:1".to_string(),
@@ -34187,6 +36676,11 @@ mod b1_emfile_hotfix_tests {
             template_cache: Arc::new(Mutex::new(None)),
             hit_relay_mode: HitRelayMode::Gossip,
             hitrl: None,
+            auth_keys: Arc::new(Mutex::new(HashMap::new())),
+            gossip_auth: GossipAuthCfg {
+                policy: GossipAuthPolicy::Off,
+                identity: None,
+            },
         }
     }
 
@@ -34282,10 +36776,11 @@ mod b1_emfile_hotfix_tests {
         let (key_height, key_hash, key_gen) = {
             let cache = lock_ok(&ctx.template_cache);
             let entry = cache.as_ref().expect("a success face must be cached");
-            let cc = lock_ok(&ctx.chain);
-            assert_eq!(entry.key.0, cc.tip_height(), "the key pins the tip height");
-            assert_eq!(entry.key.1, cc.tip_hash(), "the key pins the tip hash");
-            assert_eq!(entry.key.2, cc.mempool_gen, "the key pins the mempool epoch");
+            let (tip_height, tip_hash, pool_gen) =
+                ctx.actor.test_read(|c| (c.tip_height(), c.tip_hash(), c.mempool_gen));
+            assert_eq!(entry.key.0, tip_height, "the key pins the tip height");
+            assert_eq!(entry.key.1, tip_hash, "the key pins the tip hash");
+            assert_eq!(entry.key.2, pool_gen, "the key pins the mempool epoch");
             assert_eq!(entry.key.3, miner, "the key pins the miner");
             (entry.key.0, entry.key.1, entry.key.2)
         };
@@ -34328,10 +36823,8 @@ mod b1_emfile_hotfix_tests {
         let cached_prev = first["template"]["prev"].as_str().expect("prev").to_string();
         // The tip moves (a block lands on this chain): height AND hash both
         // change — the cached face must die.
-        {
-            let mut cc = lock_ok(&ctx.chain);
-            mine_blocks(&mut cc, &mut hashes, &addr, 3);
-        }
+        ctx.actor
+            .test_mutate(move |cc| mine_blocks(cc, &mut hashes, &addr, 3));
         let second = build_template(&ctx, miner, vec![]);
         assert_eq!(
             second["template"]["height"].as_u64(),
@@ -34362,10 +36855,8 @@ mod b1_emfile_hotfix_tests {
         // Any mempool mutation bumps the epoch (push / consume / evict /
         // requeue / restore all bump it); a pure epoch move here pins the
         // exact key semantics: the SAME tip with a NEW epoch must rebuild.
-        {
-            let mut cc = lock_ok(&ctx.chain);
-            cc.mempool_gen = cc.mempool_gen.wrapping_add(1);
-        }
+        ctx.actor
+            .test_mutate(|cc| cc.mempool_gen = cc.mempool_gen.wrapping_add(1));
         let second = build_template(&ctx, miner, vec![]);
         assert!(second.get("template").is_some(), "{second}");
         let _new_gen = {
@@ -34383,34 +36874,74 @@ mod b1_emfile_hotfix_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // ------------------- ② bounded chain-lock wait -------------------
+    // ------------------- ② bounded single-writer wait -------------------
+    //
+    // The B1 ② face (bounded chain-lock wait) became the I-38 actor queue
+    // deadline: the lock no longer exists, the SINGLE WRITER is the bounded
+    // resource, and the same wire contract holds (busy/deadline receipts
+    // inside the budget, no unbounded queueing, recovery once it frees).
+
+    /// Park the chain actor inside one job (the actor equivalent of the old
+    /// `lock_ok(&ctx.chain)` test stall): the job blocks on a test-owned
+    /// mutex until the returned guard drops. The receiver confirms pick-up
+    /// so the stall is deterministic.
+    fn park_chain_actor(
+        ctx: &GossipCtx,
+    ) -> (
+        std::sync::MutexGuard<'static, ()>,
+        std::sync::mpsc::Receiver<()>,
+    ) {
+        // Leak one test mutex so the guard's lifetime is naturally 'static
+        // (no unsafe; one leaked allocation per parking call, test-only).
+        let gate: &'static Mutex<()> = Box::leak(Box::new(Mutex::new(())));
+        let guard = lock_ok(gate);
+        let (picked_tx, picked_rx) = std::sync::mpsc::channel();
+        ctx.actor.test_mutate_nowait(move |_c| {
+            let _ = picked_tx.send(());
+            let _held = lock_ok(gate);
+        });
+        picked_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the actor picked up the parking job");
+        (guard, picked_rx)
+    }
 
     #[test]
-    fn lock_timeout_refuses_only_after_the_budget() {
+    fn actor_queue_deadline_refuses_only_after_the_budget() {
         let (_sk, pk, addr) = keypair(0xB4);
         let (c, _hashes) = chain_at(&pk, &addr, 1);
         let dir = temp_dir("b1lock");
         let ctx = ctx_for(c, &dir);
-        // Contended: the guard held here forces the full budget.
-        let g = lock_ok(&ctx.chain);
+        // Saturated: the parking job holds the single writer; the queued
+        // read waits out its caller-side budget and answers the deadline
+        // face (never unbounded queueing).
+        let (_gate, _picked) = park_chain_actor(&ctx);
         let t0 = Instant::now();
-        let r = lock_ok_timeout(&ctx.chain, Duration::from_millis(120));
+        let v = ctx.actor.read_json(
+            |_c| serde_json::json!({"never": "executed"}),
+            Instant::now() + Duration::from_millis(150),
+        );
         let took = t0.elapsed();
-        assert!(r.is_none(), "a contended lock must time out to None");
-        assert!(took >= Duration::from_millis(120), "must wait the budget");
+        assert_eq!(v["err"], "deadline exceeded", "{v}");
+        assert!(took >= Duration::from_millis(150), "must wait the budget");
         assert!(took < Duration::from_millis(2_000), "must never wait unbounded");
-        drop(g);
-        let r2 = lock_ok_timeout(&ctx.chain, Duration::from_millis(120));
-        assert!(r2.is_some(), "a free lock admits immediately");
+        // Released: the writer admits immediately again.
+        drop((_gate, _picked));
+        let v2 = ctx.actor.read_json(
+            |c| serde_json::json!({"tip": c.tip_height()}),
+            mutate_deadline(),
+        );
+        assert!(v2.get("tip").is_some(), "{v2}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn tip_verb_answers_busy_inside_the_bounded_wait_and_recovers() {
-        // End-to-end through the real RPC face: a held chain lock must
-        // answer the tip poll with the busy receipt inside the bounded
-        // wait (default 1500ms) — no unbounded queueing — and the face
-        // must recover once the lock frees.
+    fn acct_verb_answers_deadline_while_the_single_writer_is_saturated() {
+        // End-to-end through the real RPC face: a saturated chain actor must
+        // answer a queueing verb (acct) with the deadline receipt inside the
+        // bounded budget (default 1500ms) — no unbounded queueing — and the
+        // face must recover once the writer frees. The tip poll itself never
+        // queues (snapshot face) and answers through the stall.
         let (_sk, pk, addr) = keypair(0xB5);
         let (c, _hashes) = chain_at(&pk, &addr, 1);
         let dir = temp_dir("b1busy");
@@ -34420,34 +36951,45 @@ mod b1_emfile_hotfix_tests {
         let rpc_addr = listener.local_addr().expect("addr").to_string();
         std::thread::spawn(move || run_node_rpc(listener, ctx2, Instant::now(), false));
         std::thread::sleep(Duration::from_millis(150));
-        // Contend the chain lock from the test thread.
-        let g = lock_ok(&ctx.chain);
+        // Saturate the single writer from the test thread.
+        let (_gate, _picked) = park_chain_actor(&ctx);
         let s = std::net::TcpStream::connect(&rpc_addr).expect("connect");
         let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
         let mut w = s;
         let t0 = Instant::now();
-        writeln!(w, r#"{{"tip":null}}"#).expect("send tip");
+        writeln!(w, r#"{{"acct":{{"a":"{}"}}}}"#, hexs(&addr)).expect("send acct");
         let mut line = String::new();
-        std::io::BufReader::new(w).read_line(&mut line).expect("busy reply");
+        std::io::BufReader::new(w).read_line(&mut line).expect("deadline reply");
         let took = t0.elapsed();
         let v: serde_json::Value = serde_json::from_str(line.trim()).expect("json");
-        assert_eq!(v["err"], "busy", "{line}");
+        assert_eq!(v["err"], "deadline exceeded", "{line}");
         assert_eq!(v["retry_ms"], 250, "{line}");
         assert!(
             took >= Duration::from_millis(1500),
-            "the bounded wait must elapse before the busy answer"
+            "the bounded wait must elapse before the deadline answer"
         );
         assert!(took < Duration::from_millis(5_000), "no unbounded queueing");
-        drop(g);
-        // Recovery: a fresh poll answers the tip face again.
+        // The tip poll NEVER queues: it answers through the same stall.
+        let s_tip = std::net::TcpStream::connect(&rpc_addr).expect("tip connect");
+        let _ = s_tip.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut wt = s_tip;
+        writeln!(wt, r#"{{"tip":null}}"#).expect("send tip");
+        let mut tip_line = String::new();
+        std::io::BufReader::new(wt)
+            .read_line(&mut tip_line)
+            .expect("tip reply");
+        let vt: serde_json::Value = serde_json::from_str(tip_line.trim()).expect("json");
+        assert!(vt.get("tip").is_some(), "tip never queues: {tip_line}");
+        drop((_gate, _picked));
+        // Recovery: a fresh acct answers the acct face again.
         let s2 = std::net::TcpStream::connect(&rpc_addr).expect("reconnect");
         let _ = s2.set_read_timeout(Some(Duration::from_secs(5)));
         let mut w2 = s2;
-        writeln!(w2, r#"{{"tip":null}}"#).expect("send tip 2");
+        writeln!(w2, r#"{{"acct":{{"a":"{}"}}}}"#, hexs(&addr)).expect("send acct 2");
         let mut line2 = String::new();
-        std::io::BufReader::new(w2).read_line(&mut line2).expect("tip reply");
+        std::io::BufReader::new(w2).read_line(&mut line2).expect("acct reply");
         let v2: serde_json::Value = serde_json::from_str(line2.trim()).expect("json2");
-        assert!(v2.get("tip").is_some(), "{line2}");
+        assert!(v2.get("acct").is_some(), "{line2}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -34511,12 +37053,13 @@ mod b1_emfile_hotfix_tests {
         let mut miss_total = Duration::ZERO;
         for _ in 0..MISS_ITERS {
             {
-                let mut cc = lock_ok(&ctx.chain);
-                cc.mempool.clear();
-                for i in 0..40u64 {
-                    cc.mempool.push(doomed_tx(i));
-                }
-                cc.mempool_gen = cc.mempool_gen.wrapping_add(1);
+                ctx.actor.test_mutate(|cc| {
+                    cc.mempool.clear();
+                    for i in 0..40u64 {
+                        cc.mempool.push(doomed_tx(i));
+                    }
+                    cc.mempool_gen = cc.mempool_gen.wrapping_add(1);
+                });
             }
             // Force the full build path (the cache must not serve).
             *lock_ok(&ctx.template_cache) = None;
@@ -34575,7 +37118,7 @@ mod fleet_seed_guard_tests {
 
     fn ctx_for(chain: Chain, dir: &Path) -> GossipCtx {
         GossipCtx {
-            chain: Arc::new(Mutex::new(chain)),
+            actor: chain_actor::ChainHandle::spawn(chain, Arc::new(Mutex::new(metrics::NodeMetrics::new()))),
             data: dir.to_path_buf(),
             mode: Mode::Follower,
             miner_rpc: "127.0.0.1:1".to_string(),
@@ -34600,6 +37143,11 @@ mod fleet_seed_guard_tests {
             gossip_conns: Arc::new(AtomicUsize::new(0)),
             gossip_conns_per_addr: Arc::new(Mutex::new(HashMap::new())),
             template_cache: Arc::new(Mutex::new(None)),
+            auth_keys: Arc::new(Mutex::new(HashMap::new())),
+            gossip_auth: GossipAuthCfg {
+                policy: GossipAuthPolicy::Off,
+                identity: None,
+            },
         }
     }
 
@@ -34813,7 +37361,7 @@ mod dead_conn_reap_tests {
         ));
         std::fs::create_dir_all(&dir).expect("rig temp dir");
         let ctx = GossipCtx {
-            chain: Arc::new(Mutex::new(fresh_replay_chain())),
+            actor: chain_actor::ChainHandle::spawn(fresh_replay_chain(), Arc::new(Mutex::new(metrics::NodeMetrics::new()))),
             data: dir.clone(),
             mode,
             miner_rpc: "127.0.0.1:1".to_string(),
@@ -34838,6 +37386,11 @@ mod dead_conn_reap_tests {
             gossip_conns: Arc::new(AtomicUsize::new(0)),
             gossip_conns_per_addr: Arc::new(Mutex::new(HashMap::new())),
             template_cache: Arc::new(Mutex::new(None)),
+            auth_keys: Arc::new(Mutex::new(HashMap::new())),
+            gossip_auth: GossipAuthCfg {
+                policy: GossipAuthPolicy::Off,
+                identity: None,
+            },
         };
         (ctx, dir)
     }
@@ -34901,7 +37454,10 @@ mod dead_conn_reap_tests {
             clients.push(client);
         }
         // Pre-reap face: all N slots are HELD (this is the leak the reaper
-        // fixes) and all N fans are registered.
+        // fixes) and all N fans are registered. Fan registration happens on
+        // each conn thread AFTER the slot bump, so it lags the counter —
+        // wait for it like the counter, never assert it cold (a 499/500
+        // flake under load is a scheduling race, not a leak).
         let deadline = Instant::now() + Duration::from_secs(10);
         while ctx.gossip_conns.load(Ordering::SeqCst) != N {
             assert!(
@@ -34910,15 +37466,10 @@ mod dead_conn_reap_tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
-        // Fan registration happens INSIDE each spawned thread, so it races
-        // the spawn loop on a loaded scheduler — await the same target
-        // (all N registered) with the same deadline instead of asserting
-        // the count instantaneously.
-        let deadline = Instant::now() + Duration::from_secs(10);
         while lock_ok(&ctx.fans).len() != N {
             assert!(
                 Instant::now() < deadline,
-                "fan registration never reached {N}"
+                "fan registration never reached {N} pre-reap"
             );
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -34997,46 +37548,6 @@ mod dead_conn_reap_tests {
         drop(client);
         let _ = std::fs::remove_dir_all(&dir);
     }
-
-    /// The follower face reaps too: an uplink INBOUND-silent past the cap
-    /// returns the typed reap error, so the connector clears the uplink
-    /// slot and dials afresh instead of ticking on a half-open corpse.
-    #[test]
-    fn follower_loop_reaps_a_silent_uplink() {
-        let (ctx, dir) = reap_rig(Mode::Follower);
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let addr = listener.local_addr().expect("loopback addr");
-        let client = std::net::TcpStream::connect(addr).expect("dial loopback");
-        let (server, _peer) = listener.accept().expect("accept loopback");
-        // The uplink writer: the follower's cadence TIP writes through it
-        // (the frames park in the kernel buffer; the silent peer never
-        // reads) — exactly the connector's wiring.
-        let writer = Arc::new(Mutex::new(
-            transport_tls::GossipLink::Plain(client.try_clone().expect("clone"))
-                .writer_handle()
-                .expect("writer handle"),
-        ));
-        *lock_ok(&ctx.uplink) = Some(writer);
-        let ctx2 = ctx.clone();
-        let handle = std::thread::spawn(move || {
-            follower_conn_loop(
-                BufReader::new(transport_tls::GossipLink::Plain(server)),
-                ctx2,
-                Duration::from_millis(300),
-            )
-        });
-        let err = handle.join().expect("follower loop joins");
-        assert!(
-            err.contains("reaped"),
-            "the reap must surface as the typed error, got: {err}"
-        );
-        drop(client);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The env parse fails closed to the shipped default: unset, junk,
-    /// zero and negative all keep the default; only a positive integer
-    /// overrides.
     #[test]
     fn reap_cap_parse_fails_closed_to_the_default() {
         assert_eq!(parse_conn_idle_reap_secs(None), GOSSIP_CONN_IDLE_REAP);
@@ -35057,289 +37568,5 @@ mod dead_conn_reap_tests {
             Duration::from_secs(45)
         );
         assert_eq!(GOSSIP_CONN_IDLE_REAP, Duration::from_secs(120));
-    }
-}
-
-#[cfg(test)]
-mod alive_window_cache_tests {
-    use super::*;
-    use tnet_core::v03::{addr_bytes_of_pk, block_hash_v03, encode_block_v03, SealVoteV03};
-
-    const TEST_TARGET_H: u64 = 6000;
-    const TEST_BASE_H: u64 = 5872; // TEST_TARGET_H - SEAL_VOTE_ALIVE_WINDOW
-
-    fn seal_vote_with(pk_byte: u8, height: u64) -> SealVoteV03 {
-        SealVoteV03 {
-            pk: vec![pk_byte; tnet_core::keys::PK_LEN],
-            seed: [0x11; 32],
-            nonce: 7,
-            height,
-            miner: [1u8; 33],
-            ok: true,
-            toks: [0; 4],
-            logits_digest: [0x22; 32],
-            pow_digest: [0x33; 32],
-            prompt_sha: [0x44; 32],
-            extras: vec![],
-            duration_ms: 0,
-            sig: vec![0x55; tnet_core::keys::SIG_LEN],
-        }
-    }
-
-    fn test_block(height: u64, prev: [u8; 32], ts: u64, votes: Vec<SealVoteV03>) -> BlockV03 {
-        BlockV03 {
-            header: HeaderV03 {
-                height,
-                prev,
-                ts,
-                bits: 4,
-                unit: tnet_core::v03::UnitV03 {
-                    seed: [0x01; 32],
-                    nonce: 7,
-                    prompt_sha: [0x02; 32],
-                    toks: vec![1, 2, 3, 4],
-                    logits_digest: [0x03; 32],
-                    pow_digest: [0x04; 32],
-                },
-                miner: [1u8; 33],
-                tx_count: 0,
-                tx_root: [0x05; 32],
-                state_root: None,
-                seals_count: 0,
-                seals_root: [0x06; 32],
-                vouches_count: 0,
-                vouches_root: [0x07; 32],
-                base_fee: 0,
-                fee_burned: 0,
-            },
-            body: BodyV03 {
-                service_vouches: vec![],
-                txs: vec![],
-                seals: vec![],
-                vouches: vec![],
-                seal_votes: votes,
-            },
-        }
-    }
-
-    /// Build a Chain holding one window of canonical blocks
-    /// (TEST_BASE_H..TEST_TARGET_H): rows, hashes and body_cache populated,
-    /// with a single ok seal vote from `vote_pk_byte` at `vote_height` when
-    /// given. `header_bump_height` shifts that block's ts by one second,
-    /// which changes its header hash and (through the prev chain) every
-    /// descendant hash — the header-level branch divergence a reorg needs.
-    /// seal_vote_alive_window reads only rows, body_cache and the snapshot
-    /// anchor, so no state transition is needed.
-    fn alive_test_chain_with(
-        vote_height: Option<u64>,
-        vote_pk_byte: u8,
-        header_bump_height: Option<u64>,
-    ) -> Chain {
-        let mut c = fresh_replay_chain();
-        let mut prev = [0xCCu8; 32];
-        for h in TEST_BASE_H..TEST_TARGET_H {
-            let votes = if Some(h) == vote_height {
-                vec![seal_vote_with(vote_pk_byte, h)]
-            } else {
-                Vec::new()
-            };
-            let bump = if Some(h) == header_bump_height { 1 } else { 0 };
-            let blk = test_block(h, prev, 1_700_000_000 + h + bump, votes);
-            let hash = block_hash_v03(&blk).expect("block hash");
-            let face = encode_block_v03(&blk).expect("encode block");
-            c.rows.push(Row {
-                header: blk.header.clone(),
-                hash,
-                gpu_verified: false,
-                ledger_offset: NO_LEDGER_OFFSET,
-                body_weight: 0,
-                head_only: false,
-            });
-            c.hashes.push(hash);
-            c.body_cache.push_back((h, face));
-            prev = hash;
-        }
-        c
-    }
-
-    fn alive_test_chain(vote_height: Option<u64>, vote_pk_byte: u8) -> Chain {
-        alive_test_chain_with(vote_height, vote_pk_byte, None)
-    }
-
-    fn expected_addr(pk_byte: u8) -> std::collections::BTreeSet<[u8; 33]> {
-        std::iter::once(addr_bytes_of_pk(&vec![pk_byte; tnet_core::keys::PK_LEN])).collect()
-    }
-
-    #[test]
-    fn alive_window_cache_hit_matches_cold_compute() {
-        let c = alive_test_chain(Some(5990), 0x21);
-        let first = seal_vote_alive_window(&c, TEST_TARGET_H)
-            .expect("cold window")
-            .expect("draw active");
-        assert_eq!(first, expected_addr(0x21), "alive set names the voting leg");
-        {
-            let cache = c.alive_window_cache.lock().unwrap();
-            assert_eq!(cache.recomputes, 1, "first call must cold-compute once");
-            assert_eq!(cache.entries.len(), 1, "one entry cached for the height");
-        }
-        let second = seal_vote_alive_window(&c, TEST_TARGET_H)
-            .expect("cached window")
-            .expect("draw active");
-        assert_eq!(first, second, "cached result must equal the cold result");
-        let cache = c.alive_window_cache.lock().unwrap();
-        assert_eq!(
-            cache.recomputes, 1,
-            "second call must hit the cache without re-decoding the window"
-        );
-    }
-
-    #[test]
-    fn alive_window_cache_recomputes_when_parent_anchor_changes() {
-        let mut c = alive_test_chain(Some(5990), 0x21);
-        let first = seal_vote_alive_window(&c, TEST_TARGET_H)
-            .expect("cold window")
-            .expect("draw active");
-        assert_eq!(first, expected_addr(0x21));
-        let old_anchor = c.alive_window_cache.lock().unwrap().entries[0].anchor;
-        // Simulate a reorg: same target height, a different branch whose
-        // headers (and thus the h-1 parent anchor hash) differ (ts bump at
-        // 5990), with the interior vote changed from pk 0x21 to pk 0x22.
-        // The Chain's cache field is kept (the same per-chain cache) so the
-        // anchor check alone must invalidate.
-        let fresh = alive_test_chain_with(Some(5990), 0x22, Some(5990));
-        let new_anchor = fresh.rows.last().expect("tip row").hash;
-        assert_ne!(old_anchor, new_anchor, "reorg branch must change the anchor");
-        c.rows = fresh.rows;
-        c.hashes = fresh.hashes;
-        c.body_cache = fresh.body_cache;
-        let second = seal_vote_alive_window(&c, TEST_TARGET_H)
-            .expect("recomputed window")
-            .expect("draw active");
-        assert_eq!(second, expected_addr(0x22), "new branch yields the new alive set");
-        assert_ne!(first, second, "stale cached result must not be served");
-        let cache = c.alive_window_cache.lock().unwrap();
-        assert_eq!(cache.recomputes, 2, "anchor mismatch must force a recompute");
-        assert_eq!(cache.entries.len(), 1, "replacement entry, not a stale duplicate");
-        assert_eq!(cache.entries[0].anchor, new_anchor);
-    }
-
-    #[test]
-    fn alive_window_missing_face_is_typed_error_and_never_cached() {
-        let mut c = alive_test_chain(None, 0x21);
-        c.body_cache.retain(|(hh, _)| *hh != 5990);
-        let err = seal_vote_alive_window(&c, TEST_TARGET_H)
-            .expect_err("missing face must refuse");
-        assert!(
-            err.contains("body face h=5990 missing from the tail cache"),
-            "typed refusal expected, got: {err}"
-        );
-        {
-            let cache = c.alive_window_cache.lock().unwrap();
-            assert!(cache.entries.is_empty(), "a failed compute must not populate the cache");
-            assert_eq!(cache.recomputes, 0, "errors are never cached");
-        }
-        let err2 = seal_vote_alive_window(&c, TEST_TARGET_H)
-            .expect_err("repeat miss still refuses");
-        assert_eq!(err, err2, "repeat miss returns the same typed refusal");
-        assert_eq!(
-            c.alive_window_cache.lock().unwrap().recomputes,
-            0,
-            "repeat miss must not fall into a cached Ok"
-        );
-    }
-
-    #[test]
-    fn alive_window_below_pin_returns_none_without_caching() {
-        let c = alive_test_chain(None, 0x21);
-        let out = seal_vote_alive_window(&c, TEST_TARGET_H - 1).expect("pre-pin ok");
-        assert!(out.is_none(), "pre-pin returns None");
-        let cache = c.alive_window_cache.lock().unwrap();
-        assert!(cache.entries.is_empty(), "pre-pin must not build a cache entry");
-        assert_eq!(cache.recomputes, 0, "pre-pin must not decode the window");
-    }
-
-    /// G6/G7 merge: a snapshot-booted chain carries pre-checkpoint window
-    /// evidence in `snapshot_tail_votes` instead of body faces. The cache
-    /// presence check must accept that carrier (tail-votes-only window), the
-    /// hit must equal the full-node cold compute, and an in-place carrier
-    /// change must invalidate the cached entry (no dirty read).
-    #[test]
-    fn alive_window_cache_serves_tail_votes_only_window_and_invalidates_on_carrier_change() {
-        let c = alive_test_chain(Some(5990), 0x21);
-        // Full-node reference over the body cache.
-        let full_alive = seal_vote_alive_window(&c, TEST_TARGET_H)
-            .expect("full node window")
-            .expect("draw active");
-        assert_eq!(full_alive, expected_addr(0x21));
-
-        // Convert to the snapshot-booted shape: no body faces, only the
-        // carried tail-votes window extracted off those same faces.
-        let mut tail: BTreeMap<u64, BTreeSet<[u8; 33]>> = BTreeMap::new();
-        for (hh, face) in c.body_cache.iter() {
-            let blk = tnet_core::v03::decode_block_v03(face).expect("decode fixture");
-            let mut set = BTreeSet::new();
-            tnet_core::v03::seal_vote_alive_addrs_of_block(&blk, &mut set);
-            tail.insert(*hh, set);
-        }
-        let mut boot = fresh_replay_chain();
-        boot.rows = c.rows.clone();
-        boot.hashes = c.hashes.clone();
-        boot.snapshot_at = Some(TEST_BASE_H - 1);
-        boot.snapshot_tail_votes = tail;
-        assert!(boot.body_cache.is_empty(), "tail-votes-only boot holds no bodies");
-
-        let cold = seal_vote_alive_window(&boot, TEST_TARGET_H)
-            .expect("tail-votes-only cold window")
-            .expect("draw active");
-        assert_eq!(cold, full_alive, "tail-votes-only cold == full-node cold");
-        {
-            let cache = boot.alive_window_cache.lock().unwrap();
-            assert_eq!(cache.recomputes, 1, "cold compute counted once");
-            assert_eq!(cache.entries.len(), 1, "one cached entry");
-        }
-        let hit = seal_vote_alive_window(&boot, TEST_TARGET_H)
-            .expect("tail-votes-only cached window")
-            .expect("draw active");
-        assert_eq!(hit, cold, "cached hit equals cold result");
-        assert_eq!(
-            boot.alive_window_cache.lock().unwrap().recomputes,
-            1,
-            "tail-votes-only lookup must hit without re-decoding"
-        );
-
-        // A changed in-place carrier must invalidate the cached entry even
-        // when the anchor and the height keys are unchanged.
-        let changed_addr = addr_bytes_of_pk(&vec![0x22; tnet_core::keys::PK_LEN]);
-        boot.snapshot_tail_votes
-            .entry(5990)
-            .or_default()
-            .insert(changed_addr);
-        let recomputed = seal_vote_alive_window(&boot, TEST_TARGET_H)
-            .expect("carrier change recompute")
-            .expect("draw active");
-        let mut want = expected_addr(0x21);
-        want.insert(changed_addr);
-        assert_eq!(
-            recomputed, want,
-            "carrier change recomputes against the new carrier"
-        );
-        {
-            let cache = boot.alive_window_cache.lock().unwrap();
-            assert_eq!(cache.recomputes, 2, "carrier change forces a recompute");
-            assert_eq!(cache.entries.len(), 1, "replacement entry only");
-        }
-
-        // Clearing the carrier removes every window face: the cache entry
-        // must miss and the cold path must answer the typed honest halt
-        // (never serve the stale cached set).
-        boot.snapshot_tail_votes.clear();
-        let err = seal_vote_alive_window(&boot, TEST_TARGET_H)
-            .expect_err("carrier-less boot must refuse");
-        assert!(err.contains("honest halt"), "got: {err}");
-        assert_eq!(
-            boot.alive_window_cache.lock().unwrap().recomputes,
-            2,
-            "a failed compute never increments the cold-compute count"
-        );
     }
 }

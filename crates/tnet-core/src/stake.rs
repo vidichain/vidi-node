@@ -196,34 +196,13 @@ pub fn tx_root(ids: &[String]) -> String {
     hex(&h.finalize())
 }
 
-pub fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-pub fn hex_to_bytes(s: &str) -> Result<Vec<u8>, String> {
-    // Same hardening as tx::hex_to_bytes: even-BYTE multibyte input
-    // panicked at the byte slice below. ASCII precheck, then per-digit
-    // validation over raw bytes; acceptance of valid hex is unchanged.
-    if !s.is_ascii() {
-        return Err("hex must be ASCII".into());
-    }
-    if !s.len().is_multiple_of(2) {
-        return Err("odd hex length".into());
-    }
-    fn half(b: u8) -> Result<u8, String> {
-        match b {
-            b'0'..=b'9' => Ok(b - b'0'),
-            b'a'..=b'f' => Ok(b - b'a' + 10),
-            b'A'..=b'F' => Ok(b - b'A' + 10),
-            _ => Err(format!("invalid hex digit {:?}", b as char)),
-        }
-    }
-    let mut out = Vec::with_capacity(s.len() / 2);
-    for pair in s.as_bytes().as_chunks::<2>().0 {
-        out.push(half(pair[0])? << 4 | half(pair[1])?);
-    }
-    Ok(out)
-}
+// Unified hex faces (2026-12-24): the former stake::hex /
+// stake::hex_to_bytes bodies moved to the single fleet implementations
+// crate::hex_encode / crate::hex_to_bytes; these pub-use aliases keep every
+// `stake::hex(...)` call site — internal and external — compiling unchanged
+// against the one body.
+pub use crate::hex_encode as hex;
+pub use crate::hex_to_bytes;
 
 #[cfg(test)]
 mod tests {

@@ -478,6 +478,51 @@ pub fn hello_decode(payload: &[u8]) -> R<(u64, u8, u8)> {
     Ok((chain_id, wire_version, role))
 }
 
+// ---------------- gossip node-identity auth (audit P1-14) ----------------
+//
+// ONLY-ADD wire face: these two message types and codecs extend the gossip
+// protocol without touching Hello or any existing codec. The exchange runs
+// AFTER the hello handshake, server-first: the listener sends
+// MSG_AUTH_CHALLENGE (32B fresh nonce), the dialer answers MSG_AUTH_REPLY =
+// pk(2592B) || sig(4627B), the signature being the deterministic ML-DSA-87
+// sign of [`crate::keys::node_auth_preimage`](&nonce) — the 0x57 scheme
+// binding rides the preimage (red line 7). A node that fails the gate never
+// reaches a fan slot.
+
+/// Node-identity auth challenge: payload is exactly 32B (the server nonce).
+pub const MSG_AUTH_CHALLENGE: u8 = 10;
+/// Node-identity auth reply: payload is exactly pk || sig, fixed lengths.
+pub const MSG_AUTH_REPLY: u8 = 11;
+
+pub fn auth_challenge_encode(nonce: &[u8; 32]) -> Vec<u8> {
+    nonce.to_vec()
+}
+
+pub fn auth_challenge_decode(payload: &[u8]) -> R<[u8; 32]> {
+    let mut r = Reader::new(payload);
+    let mut nonce = [0u8; 32];
+    nonce.copy_from_slice(r.take(32, "auth challenge nonce")?);
+    r.done()?;
+    Ok(nonce)
+}
+
+pub fn auth_reply_encode(pk: &[u8], sig: &[u8]) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.bytes(pk);
+    w.bytes(sig);
+    w.out
+}
+
+pub fn auth_reply_decode(payload: &[u8]) -> R<([u8; PK_LEN], [u8; SIG_LEN])> {
+    let mut r = Reader::new(payload);
+    let mut pk = [0u8; PK_LEN];
+    pk.copy_from_slice(r.take(PK_LEN, "auth reply pk")?);
+    let mut sig = [0u8; SIG_LEN];
+    sig.copy_from_slice(r.take(SIG_LEN, "auth reply sig")?);
+    r.done()?;
+    Ok((pk, sig))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -692,6 +737,39 @@ mod tests {
     }
 
     #[test]
+    fn auth_challenge_roundtrip_and_failclosed() {
+        let nonce = [0x5au8; 32];
+        assert_eq!(auth_challenge_encode(&nonce).len(), 32);
+        assert_eq!(
+            auth_challenge_decode(&auth_challenge_encode(&nonce)).unwrap(),
+            nonce
+        );
+        // wrong length refuses (short and long)
+        assert!(auth_challenge_decode(&nonce[..31]).is_err());
+        let mut long = auth_challenge_encode(&nonce);
+        long.push(0);
+        assert!(auth_challenge_decode(&long).is_err());
+    }
+
+    #[test]
+    fn auth_reply_roundtrip_and_failclosed() {
+        let pk = [0x11u8; PK_LEN];
+        let sig = [0x22u8; SIG_LEN];
+        let payload = auth_reply_encode(&pk, &sig);
+        assert_eq!(payload.len(), PK_LEN + SIG_LEN);
+        let (pk2, sig2) = auth_reply_decode(&payload).unwrap();
+        assert_eq!(pk2, pk);
+        assert_eq!(sig2, sig);
+        assert!(auth_reply_decode(&payload[..payload.len() - 1]).is_err());
+        assert!(auth_reply_decode(&[]).is_err());
+        // the auth reply rides a normal frame with its own mtype
+        let f = frame(MSG_AUTH_REPLY, &payload);
+        let (_ver, mtype, payload2) = unframe(&f).unwrap();
+        assert_eq!(mtype, MSG_AUTH_REPLY);
+        assert!(auth_reply_decode(payload2).is_ok());
+    }
+
+    #[test]
     fn protocol_version_steps_only_at_the_draw_pin() {
         // armed faces: the shipped wire version IS the draw vintage (the
         // compile-time guard refuses any drift between the two), and the
@@ -714,4 +792,5 @@ mod tests {
         assert_eq!(PROTOCOL_VERSION_DRAW, 3);
         assert_eq!(PROTOCOL_VERSION_PRE_DRAW, 2);
     }
+
 }

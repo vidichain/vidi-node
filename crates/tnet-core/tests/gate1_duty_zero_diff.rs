@@ -45,9 +45,9 @@ fn fx_addr(tag: u8) -> [u8; 33] {
 
 const ACTORS: usize = 5;
 const FLOOR: u128 = VERIFIER_MIN_LOCK as u128;
-/// Well above the shipped pins (all three = Some(6000) on this line) so
-/// both pin faces are exercisable.
-const H_LATE: u64 = 6_100;
+/// Well above the shipped pins (all three = Some(6000), owner "follow the
+/// actual" ruling 2027-01-01 19:48) so both pin faces are exercisable.
+const H_LATE: u64 = 7_100;
 /// Strictly below the shipped pins (6000): wholesale pre-pin regime.
 const H_EARLY: u64 = match VERIFY_DISPUTE_HEIGHT {
     Some(v) => v.saturating_sub(1),
@@ -206,9 +206,9 @@ fn carry_and_fallback_faces_ignore_duty_facts() {
 /// legs drop from BOTH the count and the table — one closure, no drift.
 #[test]
 fn count_and_table_walk_one_closure_when_the_status_arm_is_armed() {
-    let h = H_LATE; // at/above the shipped pins (6000)
+    let h = H_LATE; // at/above the shipped pins (7000)
     let mut st = locked_state();
-    st.suspended_until.insert(fx_addr(1), 7_000); // still serving: excluded
+    st.suspended_until.insert(fx_addr(1), 8_000); // still serving: excluded
     st.blacklist.insert(fx_addr(2)); // banned: excluded
     let n = eligible_count_at_lock_from(VERIFY_DISPUTE_HEIGHT, &st, FLOOR, h, true, None);
     let table = eligible_table_at_lock_from(&st, FLOOR, h, VERIFY_DISPUTE_HEIGHT, true, None);

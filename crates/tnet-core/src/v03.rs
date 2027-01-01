@@ -737,7 +737,7 @@ pub fn stake_gate_roster_pool_at_floor(
     // arm; a gate-1-culled leg stays sampleable (its `d` evidence keeps
     // accumulating through the roster draw).
     let age_gate = verify_draw_active_from(draw_activation, h);
-    crate::state_v03::eligible_table_at_lock_maps(
+    let mut pool = crate::state_v03::eligible_table_at_lock_maps(
         &st.locked,
         min_lock,
         h,
@@ -747,7 +747,18 @@ pub fn stake_gate_roster_pool_at_floor(
         &st.blacklist,
         &st.locked_since,
         None,
-    )
+    );
+    // Obligation-bundle gate (owner 2026-12-31): the LIVE duty draw joins
+    // only seat-holding legs plus the bootstrap-exempt set — fail-closed
+    // behind the rotation activation pin, inert (byte-identical) below it.
+    if crate::rotation::rotation_face_armed_at(h, crate::rotation::ROTATION_ACTIVATION_HEIGHT) {
+        crate::rotation::referee_bundle_filter(
+            &mut pool,
+            &st.rotation_seats,
+            &st.rotation_bootstrap,
+        );
+    }
+    pool
 }
 
 /// VERIFY COMMITTEE activation (owner parameter-locked ruling; GOV/HTLC
@@ -800,15 +811,67 @@ pub fn verify_committee_active_from(activation: Option<u64>, height: u64) -> boo
 /// version 2 -> 3 — the h300 one-commit convention (commit 691ea80c
 /// stepped PROTOCOL_VERSION 1 -> 2 together with the batch gates);
 /// wire_bin carries a const assertion that refuses to compile if the two
-/// ever drift apart. Armed at h6000 by owner ruling (2026-12-21); it
+/// ever drift apart. Armed at h6000 by owner ruling (2026-12-21), moved
+/// forward to h7000 by the 2026-12-23 owner ruling (forward activation),
+/// and re-unified to h6000 by the owner "follow the actual" ruling
+/// (2027-01-01 19:48): the fleet's certified lineage carries 6000 and is
+/// the only constant the live mainnet ledger was ever replayed against
+/// bit-exactly — the 7000 copy was audit-archive residue. It
 /// ships in the SAME commit that steps the gossip protocol version, after
 /// the fleet fully rolls the release that carries it, with the owner
 /// sign-off and a sha256 fingerprint of the constants section recorded in
 /// the pin commit (same convention as
 /// [`VERIFY_COMMITTEE_ACTIVATION_HEIGHT`]). The exact height is now
 /// fixed — changing the constant after launch is a hard fork.
-/// Changing the constant after launch is a hard fork.
 pub const VERIFY_DRAW_HEIGHT: Option<u64> = Some(6000);
+/// DRAW-REGIME VINTAGE gate (the replay-compatibility door, owner ruling
+/// 2026-12-25 09:29: the vintage activation height is pinned at 10000). WHY it exists: between the draw
+/// pin and the fleet's CURRENT production generation the verifier-draw
+/// faces evolved WITHOUT a height gate (the B-prune alive-window valve and
+/// its seat-math descendants landed straight on the armed segment), so a
+/// build carrying them re-derives a DIFFERENT drawn roster and quorum
+/// floor over the on-chain history and fails closed on blocks the
+/// producing fleet accepted (three shapes, one gate: the 5000 window
+/// re-derived 9/6, the 6000 window 4/3, the 7056 window 3/2 — every one
+/// harder than the two-vote shape the chain actually carries). The canon
+/// for the pre-vintage window is the CHAIN'S OWN RECORDS, not the git
+/// tree: every produced block in the armed window carries exactly
+/// VERIFY_SEAL_QUORUM valid votes, so the production-generation semantics
+/// IS the shipped constant-2 face.
+///
+/// Semantics (the STAKE_GATE_PARTICIPANT_ONLY Variant A doctrine, applied
+/// verbatim): the branch is chosen by the rule effective AT the settled
+/// height. Below [`VERIFY_DRAW_VINTAGE_HEIGHT`] the drawn-regime block
+/// validity keeps the production-generation face — the draw plan answers
+/// the legacy shape (`drawn: None`, quorum floor
+/// [`VERIFY_SEAL_QUORUM`], the unfiltered carried-votes admission slice —
+/// the exact faces the fleet's live binaries run) and replay stays
+/// deterministic against the whole armed history. From the vintage height
+/// on the post-hotfix semantics take over (alive-window seat math,
+/// `quorum_for(N)` floors, the drawn-roster admission slice).
+///
+/// DEPLOYMENT COVENANT (owner ruling, fail-closed at the switch): the
+/// vintage height is the moment the NEW semantics bind — a pre-hotfix
+/// binary still validating at h >= 10000 diverges from a vintage-fixed
+/// one (the old binary keeps the production-generation face forever). The
+/// ENTIRE fleet must roll the vintage-fixed release BEFORE h=10000 (~38 h
+/// from the 2026-12-25 ruling at ~70 s/block); a mixed fleet at the
+/// switch height is a hard stop exactly like every activation window
+/// before it (h2150/2400/6000/7000 lineage).
+pub const VERIFY_DRAW_VINTAGE_HEIGHT: Option<u64> = Some(10000);
+/// Height-gated vintage-gate read: `true` while the settled height still
+/// runs the production-generation face (strictly below the vintage
+/// height; `None` never runs the new semantics at all).
+pub fn draw_vintage_active_from(activation: Option<u64>, height: u64) -> bool {
+    match activation {
+        Some(a) => height < a,
+        None => false,
+    }
+}
+/// The shipped-constant wrapper of [`draw_vintage_active_from`].
+pub fn draw_vintage_active_at(height: u64) -> bool {
+    draw_vintage_active_from(VERIFY_DRAW_VINTAGE_HEIGHT, height)
+}
 /// Height-gated draw activation: `false` at every height while
 /// [`VERIFY_DRAW_HEIGHT`] is `None`; from `Some(a)` on, `height >= a`.
 pub fn verify_draw_active_at(height: u64) -> bool {
@@ -944,9 +1007,12 @@ pub const MAX_SEAL_CHALLENGE_WITNESSES: usize = 8;
 /// [`VERIFIER_MIN_LOCK`]; from `Some(a)` on, every height >= a derives its
 /// floor from [`min_lock_at`]'s stepped ladder. The regime switches
 /// WHOLESALE per block — a block never mixes the static and the dynamic
-/// face. Armed at h6000 in the same commit as the sibling pins (the
-/// one-window discipline). Changing the constant after launch is a hard
-/// fork.
+/// face. Armed at h7000 in the same commit as the sibling pins (the
+/// one-window discipline), re-unified to h6000 by the owner "follow the
+/// actual" ruling (2027-01-01 19:48) — the fleet's certified lineage
+/// carries 6000 (mainnet ledger replays bit-exactly against it); the
+/// 7000 copy was audit-archive residue. Changing the constant after
+/// launch is a hard fork.
 pub const VERIFIER_MIN_LOCK_HEIGHT: Option<u64> = Some(6000);
 /// Height-gated dynamic-ladder activation: `false` at every height while
 /// [`VERIFIER_MIN_LOCK_HEIGHT`] is `None`; from `Some(a)` on, `height >= a`.
@@ -970,8 +1036,10 @@ pub fn min_lock_ladder_active_from(activation: Option<u64>, height: u64) -> bool
 /// expanded-adjudication draw and verdicts, the graded penalties); from
 /// `Some(a)` on the status leaves join the eligible predicate (the leaves
 /// exist structurally from tonight, empty) and the machinery arms.
-/// Armed at h6000 in the same commit as the sibling pins. Changing the
-/// constant after launch is a hard fork.
+/// Armed at h7000 in the same commit as the sibling pins, re-unified to
+/// h6000 by the owner "follow the actual" ruling (2027-01-01 19:48) —
+/// the fleet's certified lineage carries 6000. Changing the constant
+/// after launch is a hard fork.
 pub const VERIFY_DISPUTE_HEIGHT: Option<u64> = Some(6000);
 /// Height-gated dispute-face activation: `false` at every height while
 /// [`VERIFY_DISPUTE_HEIGHT`] is `None`; from `Some(a)` on, `height >= a`.
@@ -1431,13 +1499,21 @@ pub const VERIFIER_FALLBACK_MIN_ELIGIBLE: usize = 3;
 /// NO env knob: the rollback semantics is a binary rollback, per the
 /// hotfix dispatch (owner ruling 2026-12-23).
 ///
-/// PERMANENT NEW-LEG LOCKOUT (known and accepted for tonight's
-/// emergency): an address with no seal vote inside the window is never
-/// drawn, so it can never cast a vote — a leg that goes offline for more
-/// than K blocks is culled with NO automatic path back tonight, and a
-/// brand-new validator can never join the draw at all. The revival /
-/// admission design is a tracked follow-up design item, not
-/// part of this hotfix.
+/// NEW-LEG / REVIVAL PATH (the G1 challenger seat, owner-approved option
+/// C — this note supersedes the earlier "PERMANENT NEW-LEG LOCKOUT"
+/// wording, which described the pre-G1 emergency face and contradicted
+/// the shipped challenger seat): an address with no ok vote inside the
+/// window never takes an alive seat, but it is NOT locked out — every
+/// draw-regime height draws exactly ONE challenger seat from the
+/// complement (candidates minus the alive set), so a brand-new validator
+/// and a leg offline longer than K blocks both hold a deterministic,
+/// lock-weighted path back into the roster. The stale-alive stall
+/// (h=7015, 2026-12-24) is closed on the SEAT side: seats draw only
+/// from the DELIVERABLE face below — an address whose LATEST ok vote
+/// sits inside [`SEAL_VOTE_DELIVERABLE_WINDOW`] — never from a leg gone
+/// silent mid-window; a deliverable pool below the floor takes the
+/// wholesale fallback (honest degradation), never a draw the seats
+/// cannot deliver.
 pub const SEAL_VOTE_ALIVE_WINDOW: u64 = 128;
 
 /// The `[h - K, h)` window lower bound of the cold-start seal-vote alive
@@ -1452,6 +1528,104 @@ pub fn seal_vote_alive_window_lo(h: u64) -> u64 {
 /// sits inside the window).
 pub fn in_seal_vote_alive_window(h: u64, bh: u64) -> bool {
     bh < h && bh >= seal_vote_alive_window_lo(h)
+}
+
+// --- the DELIVERABLE seat face (hotfix 2026-12-24, the h=7015 stall) ---
+//
+// The 128-block alive window above answers "voted recently enough to
+// stay warm"; drawing SEATS from it still seats legs whose last ok vote
+// is up to 127 blocks old — at h=7015 the committee drew its seats onto
+// legs that had gone silent mid-window and required=2 drawn votes
+// delivered zero answering keys. The seat face therefore consumes the
+// DELIVERABLE set: addresses whose LATEST ok vote sits inside the near
+// window W = 20. One layer tighter, nothing else moves: the wire face
+// (the snapshot tail window stays K = 128 and its bytes are unchanged),
+// the quorum arithmetic (quorum_for(n_alive), the quota-neutral
+// challenger) and the pool-floor fallback (deliverable < 2 -> the
+// wholesale legacy arm) are all untouched — the presence gate only
+// decides WHO may occupy a seat. Fail-safe both sides of the draw-pin
+// boundary: below the pin no caller wires the set (byte-identical
+// pre-pin face); above the pin a deliverable pool under the floor takes
+// the existing wholesale fallback — honest degradation, no new dead
+// face. The composite edge the adversarial read flagged (presence gate
+// x all-pool UNRESOLVED x n_total/required arithmetic) stays closed
+// because the quota face never reads the gate: required is
+// quorum_for(n_alive) regardless of how the gate split the tables.
+pub const SEAL_VOTE_DELIVERABLE_WINDOW: u64 = 20;
+
+/// The `[h - W, h)` near-window lower bound of the deliverable seat scan
+/// (ONE predicate: the node's tail-cache scan and the auditor's replay
+/// mirror both read the same bounds).
+pub fn seal_vote_deliverable_window_lo(h: u64) -> u64 {
+    h.saturating_sub(SEAL_VOTE_DELIVERABLE_WINDOW)
+}
+
+/// The deliverable seat-window membership predicate (the ONE face of the
+/// `[h - W, h)` rule: a block height contributes an address's LATEST ok
+/// vote to the deliverable set of `h` iff it sits inside the near
+/// window; the address is deliverable iff its latest ok vote is).
+pub fn in_seal_vote_deliverable_window(h: u64, bh: u64) -> bool {
+    bh < h && bh >= seal_vote_deliverable_window_lo(h)
+}
+
+/// One block's contribution to the latest-ok-vote-height map (the
+/// deliverable scan's per-address face): the LATEST window height each
+/// signer cast an ok vote at, kept as a running max (a rejection
+/// verdict contributes nothing, the signer identity is the pure
+/// [`addr_bytes_of_pk`] rule). The ONE writer shared by
+/// [`seal_vote_deliverable_set`] and the node's tail-cache scan.
+pub fn seal_vote_latest_ok_heights_of_block(
+    b: &BlockV03,
+    out: &mut std::collections::BTreeMap<[u8; 33], u64>,
+) {
+    let bh = b.header.height;
+    for v in &b.body.seal_votes {
+        if v.ok {
+            let e = out.entry(addr_bytes_of_pk(&v.pk)).or_insert(bh);
+            if bh > *e {
+                *e = bh;
+            }
+        }
+    }
+}
+
+/// The deliverable filter over a latest-height map (the ONE split the
+/// node's incremental scan applies): keep the addresses whose latest ok
+/// vote sits inside the near window [`in_seal_vote_deliverable_window`].
+pub fn seal_vote_deliverable_from_latest(
+    latest: &std::collections::BTreeMap<[u8; 33], u64>,
+    h: u64,
+) -> std::collections::BTreeSet<[u8; 33]> {
+    latest
+        .iter()
+        .filter(|(_, &bh)| in_seal_vote_deliverable_window(h, bh))
+        .map(|(&a, _)| a)
+        .collect()
+}
+
+/// The cold-start DELIVERABLE seat set over the raw block window (ONE
+/// implementation, consumed by the auditor's replay mirror; the node's
+/// tail-cache scan walks the same predicate incrementally through
+/// [`seal_vote_latest_ok_heights_of_block`] +
+/// [`seal_vote_deliverable_from_latest`]). `blocks` are the candidate
+/// window faces; the function re-checks each block's height against the
+/// K-window `[h - K, h)` (the data-source bound, exactly
+/// [`seal_vote_alive_set`]'s) so a mis-sliced caller cannot silently
+/// widen the source, and membership is the near-window
+/// [`in_seal_vote_deliverable_window`] rule. Integer-only, height-pure,
+/// deterministic.
+pub fn seal_vote_deliverable_set<'a>(
+    blocks: impl IntoIterator<Item = &'a BlockV03>,
+    h: u64,
+) -> std::collections::BTreeSet<[u8; 33]> {
+    let mut latest = std::collections::BTreeMap::new();
+    for b in blocks {
+        if !in_seal_vote_alive_window(h, b.header.height) {
+            continue;
+        }
+        seal_vote_latest_ok_heights_of_block(b, &mut latest);
+    }
+    seal_vote_deliverable_from_latest(&latest, h)
 }
 
 /// One block's contribution to the cold-start alive set: every carried
@@ -1528,6 +1702,14 @@ pub fn gate1_duty_face_at(
     age_gate: bool,
     read_h: u64,
 ) -> Option<crate::state_v03::DutyFace<'_>> {
+    // TEST-ONLY serialization: every consumer of the valve dedup
+    // statics (any test driving this face) holds the test lock for the
+    // call, so the parallel test threads cannot race the edge/heartbeat
+    // asserts. cfg(test) only — production builds take no lock.
+    #[cfg(test)]
+    gate1_test_lock_acquire();
+    #[cfg(test)]
+    let _test_lock_guard = Gate1TestLockGuard;
     if !age_gate {
         return None;
     }
@@ -1542,6 +1724,11 @@ pub fn gate1_duty_face_at(
         Some(&face),
     );
     if gate1_pool_floor_ok(armed) {
+        // UP edge (doc 137 §4-③'s rate discipline): an armed height
+        // clears the valve's DOWN latch so a fresh stand-down re-alerts
+        // on its DOWN edge instead of waiting out the 100-height
+        // heartbeat.
+        gate1_valve_recovered();
         return Some(face);
     }
     gate1_valve_alert(regime_h, armed);
@@ -1553,12 +1740,114 @@ pub fn gate1_duty_face_at(
 /// prefix, greppable). Emitted only when the valve actually stands the
 /// duty arm down. The cfg(test) counter lets the unit suite pin the
 /// fire discipline without touching production builds.
+/// TEST-ONLY: serializes the tests that consume the valve dedup
+/// statics (they are process-global; the parallel test threads would
+/// race the edge/heartbeat asserts). Never taken in production code.
+#[cfg(test)]
+pub(crate) static GATE1_TEST_LOCK_FREE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+#[cfg(test)]
+thread_local! {
+    static GATE1_TEST_LOCK_HELD: std::cell::Cell<u32> = const { std::cell::Cell::new(0u32) };
+}
+/// TEST-ONLY reentrant spin lock: the same thread reenters freely (a
+/// depth counter — nested drive/face calls and an outer test-body guard
+/// coexist; the lock frees only when the OUTERMOST holder releases),
+/// different threads serialize (the parallel test threads cannot race
+/// the valve dedup statics). Never taken in production code.
+#[cfg(test)]
+pub(crate) fn gate1_test_lock_acquire() {
+    GATE1_TEST_LOCK_HELD.with(|held| {
+        if held.get() > 0 {
+            held.set(held.get() + 1);
+            return;
+        }
+        let mut spins = 0u32;
+        while GATE1_TEST_LOCK_FREE
+            .compare_exchange(
+                true,
+                false,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            spins += 1;
+            if spins >= 100_000 {
+                std::thread::yield_now();
+                spins = 0;
+            }
+        }
+        held.set(1);
+    });
+}
+#[cfg(test)]
+pub(crate) fn gate1_test_lock_release() {
+    GATE1_TEST_LOCK_HELD.with(|held| {
+        let depth = held.get();
+        if depth > 0 {
+            if depth == 1 {
+                GATE1_TEST_LOCK_FREE.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            held.set(depth - 1);
+        }
+    });
+}
+#[cfg(test)]
+pub(crate) struct Gate1TestLockGuard;
+#[cfg(test)]
+impl Drop for Gate1TestLockGuard {
+    fn drop(&mut self) {
+        gate1_test_lock_release();
+    }
+}
+
 fn gate1_valve_alert(h: u64, armed: usize) {
+    // Hotfix 2026-12-24 (WARN flood 11,959 lines / 14 min): every
+    // draw-surface re-derivation re-ran the valve at the same height, so
+    // the "one greppable alert" intent was punched through by the
+    // consumer count. Rate discipline: emit on the DOWN edge (first
+    // standing-down height), then at most once per 100-height heartbeat
+    // while the valve stays down; the UP edge (an armed height) resets
+    // the state so a fresh incident re-alerts immediately. Per-height
+    // re-derivations below the last emitted height are silent.
+    let was_down = GATE1_VALVE_DOWN.load(std::sync::atomic::Ordering::Relaxed);
+    let last_h = GATE1_VALVE_LAST_EMIT_H.load(std::sync::atomic::Ordering::Relaxed);
+    if was_down && h <= last_h {
+        return; // same-height re-derivation (or a stale read point)
+    }
+    let heartbeat_due = h.saturating_sub(last_h) >= 100;
+    if was_down && !heartbeat_due {
+        return;
+    }
+    GATE1_VALVE_LAST_EMIT_H.store(h, std::sync::atomic::Ordering::Relaxed);
+    GATE1_VALVE_DOWN.store(true, std::sync::atomic::Ordering::Relaxed);
+    // The cfg(test) counter counts EMITTED lines (the dedup gate above
+    // runs first), so the suite's edge/heartbeat asserts read "+1 per
+    // emitted line" — the one contract both the S6/S7 and the UP-edge
+    // pins state.
     #[cfg(test)]
     GATE1_VALVE_ALERTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     eprintln!(
         "WARN: gate1 duty arm stands down - armed eligible below the committee floor (h={h}, armed={armed})"
     );
+}
+
+/// The valve rate-limit state, module-level shared so the DOWN edge
+/// ([`gate1_valve_alert`]) and the UP edge ([`gate1_valve_recovered`])
+/// touch the SAME statics. The pre-fix form kept a function-local
+/// `VALVE_DOWN` inside each — two unrelated statics — so the recovery
+/// could never reach the alert's latch (dead code with a dead effect).
+static GATE1_VALVE_DOWN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static GATE1_VALVE_LAST_EMIT_H: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// The valve's UP edge: an armed height clears the rate-limit state so the
+/// next incident re-alerts on its DOWN edge instead of waiting out a
+/// heartbeat. Called by [`gate1_duty_face_at`] when the floor clears.
+fn gate1_valve_recovered() {
+    GATE1_VALVE_DOWN.store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -1579,6 +1868,17 @@ static GATE1_VALVE_ALERTS: std::sync::atomic::AtomicUsize =
 /// form that derives the floor from the O(h) walk is
 /// [`verifier_fallback_active_from`] (cfg(test)); the predicate logic
 /// (floor -> count -> compare) lives ONCE, here.
+/// Hotfix metric (2026-12-24): heights whose verdict took the wholesale
+/// legacy arm through the valve-down branch (the honest fallback — never
+/// the misjudged empty-pool stall). Monotonic per process; a status/log
+/// face can read it to distinguish the honest arm from a halt.
+pub fn verifier_fallback_activations() -> u64 {
+    VERIFIER_FALLBACK_ACTIVATIONS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static VERIFIER_FALLBACK_ACTIVATIONS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 pub fn verifier_fallback_active_at_floor(
     dispute_activation: Option<u64>,
     draw_activation: Option<u64>,
@@ -1597,6 +1897,24 @@ pub fn verifier_fallback_active_at_floor(
     // §4-② — fallback verdict read point).
     let age_gate = verify_draw_active_from(draw_activation, h);
     let duty_face = gate1_duty_face_at(dispute_activation, st, min_lock, h, age_gate, h);
+    // Hotfix 2026-12-24 (6000 stand-down incident): the valve standing the
+    // arm down IS the fallback trigger. Before this fix the empty armed
+    // set only erased the duty FILTER (face None) and the unfiltered count
+    // re-entered here — a pool of >= MIN_ELIGIBLE unfiltered addresses
+    // judged the fallback FALSE and the block slid into the draw path with
+    // an unreachable quorum (challenger seat + dead legs: the honest stall
+    // that halted h=6000). Valve-down now means the height takes the
+    // wholesale legacy arm outright — the chain always makes progress,
+    // never a draw the resolved seats cannot seat.
+    if age_gate && duty_face.is_none() {
+        // Hotfix metric (2026-12-24): the honest wholesale-arm fallback is
+        // a countable chain event — one increment per valve-down height
+        // verdict (the branch is rare by construction, so the counter
+        // needs no rate discipline; the loud log is the valve alert's
+        // rate-limited DOWN-edge/heartbeat line above).
+        VERIFIER_FALLBACK_ACTIVATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return true;
+    }
     eligible_count_at_lock_from(
         dispute_activation,
         st,
@@ -1724,6 +2042,11 @@ pub fn verifier_fallback_alert_at_floor(
         min_lock,
         h,
     ) {
+        // UP edge (hotfix 2026-12-24): a governed-again height clears the
+        // rate-gate state so a fresh incident re-alerts on its DOWN edge
+        // immediately instead of waiting out a heartbeat — the same
+        // discipline gate1_valve_alert runs on its valve face.
+        FALLBACK_ALERT_DOWN.store(false, std::sync::atomic::Ordering::Relaxed);
         return;
     }
     // The reported eligible is the SAME aged count the verdict judged
@@ -1740,12 +2063,42 @@ pub fn verifier_fallback_alert_at_floor(
         age_gate,
         duty_face.as_ref(),
     );
+    // Hotfix 2026-12-24 (WARN flood: 446 lines / 452 blocks tonight —
+    // every fallback block re-emitted the identical warning): rate
+    // discipline identical to gate1_valve_alert — emit on the DOWN edge
+    // (first governed height), then at most once per 100-height
+    // heartbeat while the fallback stays governed; the UP edge above
+    // resets the state so a fresh incident re-alerts immediately.
+    // Same-height re-derivations and sub-heartbeat governed heights are
+    // silent; the consult counter above still counts EVERY call (the
+    // once-per-block discipline is unchanged — only the eprintln is
+    // rate-limited).
+    let was_down = FALLBACK_ALERT_DOWN.load(std::sync::atomic::Ordering::Relaxed);
+    let last_h = FALLBACK_ALERT_LAST_EMIT_H.load(std::sync::atomic::Ordering::Relaxed);
+    if was_down && h <= last_h {
+        return; // same-height re-derivation (or a stale read point)
+    }
+    if was_down && h.saturating_sub(last_h) < 100 {
+        return; // inside the heartbeat window
+    }
+    FALLBACK_ALERT_LAST_EMIT_H.store(h, std::sync::atomic::Ordering::Relaxed);
+    FALLBACK_ALERT_DOWN.store(true, std::sync::atomic::Ordering::Relaxed);
     #[cfg(test)]
     FALLBACK_ALERT_EMISSIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     eprintln!(
         "WARN: verifier eligible set below 3 - wholesale fallback to pre-pin admission (h={h}, eligible={eligible})"
     );
 }
+
+/// The fallback alert's rate-gate state (hotfix 2026-12-24, the WARN
+/// flood): DOWN while the fallback stays governed, with the height of
+/// the last emitted line for the 100-block heartbeat. Process-global,
+/// Relaxed-ordered — the gate only shapes the log stream, never
+/// consensus.
+static FALLBACK_ALERT_DOWN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static FALLBACK_ALERT_LAST_EMIT_H: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// The walk-derived form of [`verifier_fallback_alert_at_floor`] —
 /// TEST-ONLY (the G1 ruling: production consumers take the
@@ -6351,6 +6704,102 @@ pub fn genesis_anchor() -> Result<[u8; 32], String> {
 
 #[cfg(test)]
 mod tests {
+    /// S6/S7 (doc 145 §4 P0③): the WARN dedup — the down-edge emits
+    /// exactly one line (GATE1_VALVE_ALERTS +1 per edge), the same-height
+    /// re-derivation does not re-emit, and the UP transition resets the
+    /// down-state so the NEXT stand-down is a fresh edge. The per-boot
+    /// statics restart means at most one re-emit after a restart
+    /// (declared, log-only).
+    #[test]
+    fn s6_s7_valve_alert_edge_and_heartbeat_dedup() {
+        // Outer test lock: this test reads and resets the dedup statics
+        // directly around its face calls — hold the lock across the whole
+        // body so parallel statics consumers (e.g. the UP-edge pin) cannot
+        // interleave. The face's internal acquisitions reenter freely
+        // (depth counter).
+        gate1_test_lock_acquire();
+        let _test_lock_guard = Gate1TestLockGuard;
+        use super::{GATE1_VALVE_ALERTS, GATE1_VALVE_DOWN, GATE1_VALVE_LAST_EMIT_H};
+        use crate::state_v03::{DutyBlock, DutyFace, VerifyAttendance, StateV03};
+        // the clean-room face: the dedup statics persist across tests in
+        // this binary — reset them so the edge/heartbeat asserts are
+        // order-independent
+        GATE1_VALVE_DOWN.store(false, std::sync::atomic::Ordering::SeqCst);
+        GATE1_VALVE_LAST_EMIT_H.store(0, std::sync::atomic::Ordering::SeqCst);
+        let mut st = StateV03::default();
+        let mut legs: Vec<[u8; 33]> = Vec::new();
+        for tag in 1..=36u8 {
+            let mut a = [0u8; 33];
+            a[0] = 0x01;
+            a[1] = tag;
+            legs.push(a);
+            st.locked.insert(a, crate::v03::VERIFIER_MIN_LOCK_BASE as u64);
+            st.locked_since.insert(a, 0);
+        }
+        let mut dead: std::collections::BTreeSet<[u8; 33]> = std::collections::BTreeSet::new();
+        for a in legs.iter().take(35) {
+            dead.insert(*a);
+        }
+        // the down-state rows: all 36 legs called 3x; 35 never vote
+        for hh in 6000..=6002 {
+            let mut vf = VerifyAttendance::default();
+            for a in &legs {
+                vf.called.insert(*a);
+                if !dead.contains(a) {
+                    vf.voted.insert(*a);
+                }
+            }
+            st.duty_log.insert(
+                hh,
+                DutyBlock {
+                    drawn: Default::default(),
+                    vouched: Default::default(),
+                    served: Default::default(),
+                    relief: Default::default(),
+                    verify: Some(vf),
+                },
+            );
+        }
+        let floor = crate::v03::VERIFIER_MIN_LOCK_BASE;
+        let before = GATE1_VALVE_ALERTS.load(std::sync::atomic::Ordering::SeqCst);
+        // the read point: the one live leg stays, the 35 dead legs (d=3,
+        // w=0) are culled -> the armed count = 1 < 2 (the shipped
+        // GATE1_POOL_FLOOR_MIN) -> the valve stands
+        // down (the edge). The read rides the SAME window the rows sit in
+        // (6000..=6002 inside (read_h-19, read_h]).
+        let face = gate1_duty_face_at(None, &st, floor, 6003, true, 6002);
+        assert!(
+            face.is_none(),
+            "the armed count is below the floor: the valve stands down"
+        );
+        let after_edge = GATE1_VALVE_ALERTS.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            after_edge >= before + 1,
+            "the down-edge emits one alert line"
+        );
+        // the same read again: dedup — no second emission
+        let face_again = gate1_duty_face_at(None, &st, floor, 6003, true, 6002);
+        assert!(face_again.is_none());
+        assert_eq!(
+            GATE1_VALVE_ALERTS.load(std::sync::atomic::Ordering::SeqCst),
+            after_edge,
+            "the same-height re-derivation does not re-emit"
+        );
+        // the UP transition: the dead rows leave the state entirely (the
+        // compaction/prune face) -> the armed count recovers -> the valve
+        // stands up (the edge reset); the read rides a fresh window
+        for hh in 6000..=6002 {
+            st.duty_log.remove(&hh);
+        }
+        let face_up = gate1_duty_face_at(None, &st, floor, 6129, true, 6128);
+        assert!(face_up.is_some(), "the window slid: the valve stands up");
+        assert!(
+            !GATE1_VALVE_DOWN.load(std::sync::atomic::Ordering::SeqCst),
+            "the UP transition reset the down-state"
+        );
+        let _ = GATE1_VALVE_LAST_EMIT_H.load(std::sync::atomic::Ordering::SeqCst);
+    }
+
     use super::*;
 
     fn fake_hash(i: u64) -> [u8; 32] {
@@ -6391,6 +6840,54 @@ mod tests {
             &sample_body(),
         )
         .unwrap()
+    }
+
+    /// Valve UP-edge reachability (hotfix 2026-12-24 rate discipline): the
+    /// DOWN edge latches the shared rate-limit state and alerts once; the
+    /// UP edge (`gate1_valve_recovered`, wired by [`gate1_duty_face_at`]
+    /// when the floor clears) must reach THE SAME latch, so a fresh
+    /// stand-down inside the 100-height heartbeat window re-alerts
+    /// immediately. Pre-fix red: the recovery owned a private function-
+    /// local `VALVE_DOWN` — two unrelated statics — so the latch stayed
+    /// DOWN and the heartbeat suppressed the second alert.
+    #[test]
+    fn gate1_valve_up_edge_re_arms_the_alert() {
+        // Outer test lock: this pin drives gate1_valve_alert directly (no
+        // face call holds the lock for it) and asserts exact counter
+        // arithmetic — hold the lock across the body so parallel
+        // statics consumers cannot interleave emissions into the window.
+        gate1_test_lock_acquire();
+        let _test_lock_guard = Gate1TestLockGuard;
+        // the clean-room face: the dedup statics persist across tests in
+        // this binary — reset them so the exact counter arithmetic is
+        // order-independent (the UP edge the pin exercises must run from
+        // the idle arm, not from a latch a parallel pin left behind)
+        GATE1_VALVE_DOWN.store(false, std::sync::atomic::Ordering::SeqCst);
+        GATE1_VALVE_LAST_EMIT_H.store(0, std::sync::atomic::Ordering::SeqCst);
+        const DOWN_EDGE_H: u64 = 8000;
+        const FRESH_H: u64 = 8050; // inside the 100-height heartbeat
+        let before =
+            GATE1_VALVE_ALERTS.load(std::sync::atomic::Ordering::SeqCst) as u64;
+        // DOWN edge: first stand-down alerts and latches the valve DOWN.
+        gate1_valve_alert(DOWN_EDGE_H, 1);
+        assert_eq!(
+            GATE1_VALVE_ALERTS.load(std::sync::atomic::Ordering::SeqCst) as u64,
+            before + 1,
+            "DOWN edge fires the one greppable alert"
+        );
+        // UP edge: the duty face's armed arm runs the recovery — the SAME
+        // shared latch must clear.
+        gate1_valve_recovered();
+        // A fresh stand-down inside the heartbeat window re-alerts on its
+        // DOWN edge (no 100-height wait-out).
+        gate1_valve_alert(FRESH_H, 1);
+        assert_eq!(
+            GATE1_VALVE_ALERTS.load(std::sync::atomic::Ordering::SeqCst) as u64,
+            before + 2,
+            "UP edge reached: fresh DOWN edge re-alerts inside the heartbeat"
+        );
+        // leave the shared state UP so other faces start from the idle arm
+        gate1_valve_recovered();
     }
 
     /// SPEC-1 + SPEC-14: codec roundtrip is bit-exact; empty and full faces measured.
@@ -12658,43 +13155,85 @@ mod verifier_fallback_tests {
         }
     }
 
-    /// The alert emits exactly once per governed block evaluation and
-    /// never otherwise: consult counted every call, emission only when the
-    /// fallback governs (eligible below 3 behind an active phase-1 pin).
-    /// The counters are process-global, so the observing tests serialize
-    /// on the module lock.
+    /// The alert's emission discipline (hotfix 2026-12-24 rate gate):
+    /// DOWN edge emits once, same-height re-derivations and sub-heartbeat
+    /// governed heights stay silent, a governed height 100+ past the last
+    /// emission emits the heartbeat line, and the UP edge (a non-governed
+    /// height) resets the gate so the next incident re-alerts immediately.
+    /// Consults are counted on EVERY call regardless — the once-per-block
+    /// consult discipline is unchanged, only the eprintln is rate-limited.
+    /// The counters and the gate are process-global, so the observing
+    /// tests serialize on the module lock.
     #[test]
-    fn fallback_alert_emits_exactly_once_per_governed_block() {
+    fn fallback_alert_rate_limited_down_edge_heartbeat_up_reset() {
         let _guard = FALLBACK_ALERT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // The counters are process-global and OTHER tests advance blocks
+        // without this lock, so every assertion reads DELTAS around the
+        // call it pins — the per-call discipline stays exact (one consult
+        // per call; emission only on the faces named below).
+        let mut consults = FALLBACK_ALERT_CONSULTS.load(SeqCst);
+        let mut emissions = FALLBACK_ALERT_EMISSIONS.load(SeqCst);
         // 2 x 10G + 5 x 1G: governs at the pin (floor 16G, eligible 0).
         let st = parent(VERIFIER_MIN_LOCK, 2, 5);
-        FALLBACK_ALERT_CONSULTS.store(0, SeqCst);
-        FALLBACK_ALERT_EMISSIONS.store(0, SeqCst);
         verifier_fallback_alert_from(Some(PIN), None, None, &st, PIN);
-        assert_eq!(FALLBACK_ALERT_CONSULTS.load(SeqCst), 1);
+        consults += 1;
+        emissions += 1;
+        assert_eq!(FALLBACK_ALERT_CONSULTS.load(SeqCst), consults);
         assert_eq!(
-            FALLBACK_ALERT_EMISSIONS.load(SeqCst), 1,
-            "one governed block evaluation: exactly one alert emission"
+            FALLBACK_ALERT_EMISSIONS.load(SeqCst), emissions,
+            "DOWN edge: the first governed height emits"
         );
-        // A second call is a second evaluation: the once-per-block
-        // discipline lives in the transition's single call site, the
-        // helper emits once per governed call.
+        // Same-height re-derivation: consulted, silent (the flood fix).
         verifier_fallback_alert_from(Some(PIN), None, None, &st, PIN);
-        assert_eq!(FALLBACK_ALERT_EMISSIONS.load(SeqCst), 2);
-        // Non-governed (3 x 20G clears the dynamic 16G floor three times):
-        // consulted, silent.
-        let st3 = parent(20_000_000_000, 3, 5);
-        assert!(!verifier_fallback_governs_from(Some(PIN), None, None, &st3, PIN));
-        verifier_fallback_alert_from(Some(PIN), None, None, &st3, PIN);
-        assert_eq!(FALLBACK_ALERT_CONSULTS.load(SeqCst), 3);
+        consults += 1;
+        assert_eq!(FALLBACK_ALERT_CONSULTS.load(SeqCst), consults);
         assert_eq!(
-            FALLBACK_ALERT_EMISSIONS.load(SeqCst), 2,
+            FALLBACK_ALERT_EMISSIONS.load(SeqCst), emissions,
+            "same-height re-derivation must not re-emit"
+        );
+        // Sub-heartbeat governed height: still silent.
+        verifier_fallback_alert_from(Some(PIN), None, None, &st, PIN + 1);
+        consults += 1;
+        assert_eq!(FALLBACK_ALERT_CONSULTS.load(SeqCst), consults);
+        assert_eq!(
+            FALLBACK_ALERT_EMISSIONS.load(SeqCst), emissions,
+            "inside the 100-height heartbeat window: silent"
+        );
+        // Heartbeat: a governed height 100 past the last emission emits.
+        verifier_fallback_alert_from(Some(PIN), None, None, &st, PIN + 100);
+        consults += 1;
+        emissions += 1;
+        assert_eq!(FALLBACK_ALERT_CONSULTS.load(SeqCst), consults);
+        assert_eq!(
+            FALLBACK_ALERT_EMISSIONS.load(SeqCst), emissions,
+            "heartbeat due: exactly one emission per 100 governed heights"
+        );
+        // UP edge: a non-governed height (3 x 20G clears the dynamic 16G
+        // floor three times) is consulted, silent, and RESETS the gate.
+        let st3 = parent(20_000_000_000, 3, 5);
+        assert!(!verifier_fallback_governs_from(Some(PIN), None, None, &st3, PIN + 101));
+        verifier_fallback_alert_from(Some(PIN), None, None, &st3, PIN + 101);
+        consults += 1;
+        assert_eq!(FALLBACK_ALERT_CONSULTS.load(SeqCst), consults);
+        assert_eq!(
+            FALLBACK_ALERT_EMISSIONS.load(SeqCst), emissions,
             "no emission without the trigger"
         );
+        // Fresh incident after recovery: the DOWN edge re-alerts
+        // immediately (no wait-out on the old heartbeat).
+        verifier_fallback_alert_from(Some(PIN), None, None, &st, PIN + 102);
+        consults += 1;
+        emissions += 1;
+        assert_eq!(FALLBACK_ALERT_CONSULTS.load(SeqCst), consults);
+        assert_eq!(
+            FALLBACK_ALERT_EMISSIONS.load(SeqCst), emissions,
+            "UP reset: a fresh incident re-alerts on its DOWN edge"
+        );
         // Dormant pins: consulted, silent (pre-pin unaffected).
-        verifier_fallback_alert_from(None, None, None, &st3, PIN);
-        assert_eq!(FALLBACK_ALERT_CONSULTS.load(SeqCst), 4);
-        assert_eq!(FALLBACK_ALERT_EMISSIONS.load(SeqCst), 2);
+        verifier_fallback_alert_from(None, None, None, &st3, PIN + 103);
+        consults += 1;
+        assert_eq!(FALLBACK_ALERT_CONSULTS.load(SeqCst), consults);
+        assert_eq!(FALLBACK_ALERT_EMISSIONS.load(SeqCst), emissions);
         FALLBACK_ALERT_CONSULTS.store(0, SeqCst);
         FALLBACK_ALERT_EMISSIONS.store(0, SeqCst);
     }
@@ -13366,7 +13905,9 @@ mod verifier_mirror_capability_tests {
     }
 
     /// The shipped dials (doc 61 + the owner-ruled height): the three
-    /// pins armed at h6000, the ladder constants, the seat ceiling, the
+    /// pins armed at h6000 (owner "follow the actual" ruling 2027-01-01
+    /// 19:48: the fleet certified lineage carries 6000), the ladder
+    /// constants, the seat ceiling, the
     /// graded bps faces and the lock-age floor pinned at their exact
     /// values.
     #[test]

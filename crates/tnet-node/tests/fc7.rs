@@ -51,9 +51,7 @@ mod common;
 // ---------------- small helpers ----------------
 
 /// Lowercase hex (wire form used by every RPC string field).
-fn to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|x| format!("{x:02x}")).collect()
-}
+use tnet_core::hex_encode as to_hex;
 
 /// A syntactically valid address v2 (ver byte 0x01 + filler identity); no keys.
 fn synth_addr(tag: u8) -> [u8; 33] {

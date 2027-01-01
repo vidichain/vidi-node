@@ -613,6 +613,24 @@ pub fn verify_with_ctx(pk: &[u8], msg: &[u8], sig: &[u8], ctx: &[u8]) -> bool {
     pk.verify(msg, &sig_arr, ctx)
 }
 
+// ---------------------------------------------------------------------------
+// Gossip node-identity auth (audit P1-14) — ONLY-ADD face
+// ---------------------------------------------------------------------------
+
+/// Canonical ASCII preimage for the gossip node-identity auth challenge.
+/// The `scheme 57` line keeps the ML-DSA-87 (0x57 = 'W' = 87) binding
+/// machine-checkable through [`scheme_of`], same as every other signature
+/// face (red line 7: single parameter set, preimage-bound). The nonce is
+/// the fresh 32B challenge the verifying side generated; signing goes
+/// through [`sign`] / [`verify`] (deterministic rnd=0, v0.3 context).
+pub fn node_auth_preimage(nonce: &[u8; 32]) -> String {
+    let mut hex = String::with_capacity(64);
+    for b in nonce {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    format!("scheme {SCHEME_HEX}\nkind node-auth\nnonce {hex}\n")
+}
+
 /// Verify under the FROZEN v0.2 context — frozen-chain replay only.
 pub fn verify_v02(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     let Ok(pk_arr) = <[u8; PK_LEN]>::try_from(pk) else {
@@ -2051,5 +2069,25 @@ mod vr_sig_v2_tests {
         let sig2 = vr_sig_sign_v2(&sk, &f, 9_000).unwrap();
         assert!(!vr_sig_verify_v2(&pk, &f, 3_000, &sig2));
         assert!(vr_sig_verify_v2(&pk, &f, 9_000, &sig2));
+    }
+
+    #[test]
+    fn node_auth_preimage_binds_scheme_and_nonce() {
+        let (sk, pk) = keypair_from_seed(&[0x91; 32]);
+        let nonce = [0x3du8; 32];
+        let pre = node_auth_preimage(&nonce);
+        // the 0x57 scheme binding is machine-checkable through scheme_of
+        assert_eq!(scheme_of(&pre).unwrap(), SCHEME_HEX);
+        assert!(pre.contains("kind node-auth"));
+        // the nonce rides the preimage as hex
+        let nonce_hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        assert!(pre.contains(&format!("nonce {nonce_hex}")));
+        // a different nonce is a different preimage: the challenge is bound
+        let other = [0x3eu8; 32];
+        assert_ne!(node_auth_preimage(&other), pre);
+        // the full face signs and verifies through the standard sign/verify
+        let sig = sign(&sk, pre.as_bytes()).unwrap();
+        assert!(verify(&pk, pre.as_bytes(), &sig));
+        assert!(!verify(&pk, node_auth_preimage(&other).as_bytes(), &sig));
     }
 }

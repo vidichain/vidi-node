@@ -40,6 +40,7 @@ mod first_spend;
 
 use first_spend::verify_block_tx_signatures;
 
+use tnet_core::hex_encode;
 use tnet_core::keys;
 use tnet_core::state_v03::{state_root_v03, state_root_v03_at, StateV03};
 use tnet_core::validate::{check_target_v2, pow_digest_of};
@@ -175,10 +176,6 @@ fn hash_from_counter(i: u64) -> [u8; 32] {
     h[16..24].copy_from_slice(&i.rotate_left(33).to_le_bytes());
     h[24..32].copy_from_slice(&i.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes());
     h
-}
-
-fn hex_encode(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 fn hex_decode_32(s: &str) -> [u8; 32] {

@@ -364,9 +364,7 @@ fn fresh_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
+use tnet_core::hex_encode as to_hex;
 
 fn hex32(s: &str) -> [u8; 32] {
     let b = hex_to_bytes(s).unwrap_or_else(|e| panic!("bad hex32 {s}: {e}"));

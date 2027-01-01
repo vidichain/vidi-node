@@ -13,7 +13,9 @@
 //! script; the pins here exercise the predicate and its consumer faces
 //! at exact equality.
 
-use tnet_core::state_v03::{eligible_table_at_lock_from, DutyBlock, DutyFace, StateV03};
+use tnet_core::state_v03::{
+    eligible_table_at_lock_from, DutyBlock, DutyFace, StateV03, VerifyAttendance,
+};
 use tnet_core::v03::{
     eligible_count_at_lock_from, gate1_duty_face_at, STAKE_GATE_WINDOW_W, VERIFIER_MIN_LOCK,
     VERIFY_DRAW_HEIGHT,
@@ -45,7 +47,7 @@ fn locked_state(actors: usize) -> StateV03 {
     st
 }
 
-/// Append `draws` duty entries just below `h`, vouching the first
+/// Append `draws` duty entries just below `h`, attending the first
 /// `vouches` of them. `draws` must fit the trailing window.
 fn mark_duty(st: &mut StateV03, addr: [u8; 33], h: u64, draws: u32, vouches: u32) {
     assert!((draws as u64) <= STAKE_GATE_WINDOW_W);
@@ -56,6 +58,17 @@ fn mark_duty(st: &mut StateV03, addr: [u8; 33], h: u64, draws: u32, vouches: u32
         blk.drawn.insert(addr);
         if i < vouches {
             blk.vouched.insert(addr);
+        }
+        // v3.1 committee basis (merged): the (d, w) faces read the settled
+        // verify attendance rows — `draws` arms the called face, `vouches`
+        // arms the voted face (the drawn/vouched marks ride the
+        // duty-roster and claim faces only). The sets accumulate: rows are
+        // shared across addrs (entry-or-default), so arm the faces
+        // additively, never wholesale-replace.
+        let vf = blk.verify.get_or_insert_with(Default::default);
+        vf.called.insert(addr);
+        if i < vouches {
+            vf.voted.insert(addr);
         }
     }
 }
@@ -144,10 +157,16 @@ fn g5_3_single_miss_then_attendance_self_heals() {
         assert_eq!(armed_count(&st, H_ARMED, &before), 3);
         assert!(!armed_table(&st, H_ARMED, &before).contains_key(&leg));
     }
-    // Next block: the leg's claim self-heals (w >= 1 at H_ARMED).
+    // Next block: the leg's attendance self-heals (w >= 1 at H_ARMED).
     let heal = st.duty_log.entry(H_ARMED).or_default();
     heal.drawn.insert(leg);
     heal.vouched.insert(leg);
+    // v3.1: the (d, w) faces read the settled verify row — the heal arms
+    // called+voted so the row counts on both faces.
+    heal.verify = Some(VerifyAttendance {
+        called: std::iter::once(leg).collect(),
+        voted: std::iter::once(leg).collect(),
+    });
     let after = face_of(&st, H_ARMED + 1);
     assert_eq!(after.trailing_duty_stats(&leg), (2, 1));
     assert!(after.pool_attendance_ok(&leg), "w >= 1 self-heals");
@@ -185,6 +204,12 @@ fn g5_4_pre_pin_inertness_and_window_boundary() {
     let mut inside = locked_state(2);
     let mut blk = DutyBlock::default();
     blk.drawn.insert(leg);
+    // v3.1: "sampled" is the verify.called face — arm it so the in-window
+    // row counts on the owe face.
+    blk.verify = Some(VerifyAttendance {
+        called: std::iter::once(leg).collect(),
+        voted: Default::default(),
+    });
     inside
         .duty_log
         .insert(read_h - STAKE_GATE_WINDOW_W + 1, blk);

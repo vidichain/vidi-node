@@ -151,6 +151,7 @@ fn plan_at(st: &StateV03, h: u64, alive: Option<&BTreeSet<[u8; 33]>>) -> Verifie
         FLOOR,
         FLOOR,
         alive,
+        None,
     )
     .expect("draw plan")
 }
@@ -198,8 +199,8 @@ fn mixed_pool_prunes_to_the_alive_three_deterministically() {
     let drawn = p1.drawn.as_ref().expect("drawn roster");
     assert_eq!(p1.size, 4, "n_total = n_alive(3) + 1 challenger seat");
     assert_eq!(drawn.len(), 4);
-    assert_eq!(p1.required, quorum_for(4), "q = quorum_for(n_total)");
-    assert_eq!(quorum_for(4), 3, "three of four seats required");
+    assert_eq!(p1.required, quorum_for(3), "q = quorum_for(n_alive) (quota-neutral)");
+    assert_eq!(quorum_for(3), 2, "two of the three alive seats required");
     for a in &alive {
         assert!(drawn.contains(a), "every alive leg is drawn");
     }
@@ -332,7 +333,7 @@ fn g1_challenger_seat_admits_a_never_voted_eligible_address() {
     let p2 = plan_at(&st, H_ARMED, Some(&alive));
     assert!(!p1.fallback);
     assert_eq!(p1.size, 4, "three alive seats plus one challenger seat");
-    assert_eq!(p1.required, quorum_for(4), "q = 3");
+    assert_eq!(p1.required, quorum_for(3), "q = 2 (quota-neutral challenger)");
     let drawn = p1.drawn.as_ref().expect("drawn roster");
     assert_eq!(drawn.len(), 4);
     for a in &alive {
@@ -375,7 +376,7 @@ fn g1_offline_leg_beyond_the_window_returns_through_the_challenger_seat() {
     let drawn = p.drawn.as_ref().expect("drawn roster");
     assert_eq!(p.size, 4, "three alive seats plus one challenger seat");
     assert!(drawn.contains(&leg_addr(5)), "the offline leg rides the challenger seat");
-    assert_eq!(p.required, quorum_for(4), "the alive seats alone still meet q = 3");
+    assert_eq!(p.required, quorum_for(3), "the alive seats alone still meet q = 2");
     // its ok vote at H_ARMED re-enters the alive window for H_ARMED + 1
     // (the three alive seats voted too, so the window is complete)
     let next_alive = seal_vote_alive_set(
@@ -431,7 +432,11 @@ fn g1_challenger_seat_never_raises_quorum_above_alive_seats() {
             "n_alive={n_alive}: alive seats ({alive_in_drawn}) must meet q ({}) so a dead challenger cannot block",
             p.required
         );
-        assert_eq!(p.required, quorum_for(p.size));
+        assert_eq!(
+            p.required,
+            quorum_for(p.size - 1),
+            "the challenger seat is quota-neutral"
+        );
         let n = committee_size_for(n_alive + 1).min(n_alive);
         let expect_size = if n < VERIFY_COMMITTEE_N_MAX {
             n + 1

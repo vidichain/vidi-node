@@ -45,7 +45,8 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tnet_core::state_v03::{state_root_v03_at, DutyBlock, StateV03};
+use tnet_core::hex_encode;
+use tnet_core::state_v03::{state_root_v03_at, DutyBlock, StateV03, VerifyAttendance};
 #[cfg(test)]
 use tnet_core::state_v03::state_root_v03;
 use tnet_core::v03::{
@@ -61,13 +62,15 @@ pub const SNAPSHOT_MAGIC: [u8; 6] = *b"VSNAP1";
 
 // ---------------- canonical state wire format ----------------
 
-fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 fn hex_decode_fixed(s: &str, want: usize, what: &str) -> Result<Vec<u8>, String> {
     if s.len() != want * 2 {
         return Err(format!("{what}: hex length {} != {}", s.len(), want * 2));
+    }
+    // Fail-closed ASCII guard: the byte-indexed slicing below can split a
+    // multi-byte UTF-8 char (panic on a non-char boundary) or mis-parse —
+    // a non-ASCII hex field must be a decode error, never a panic.
+    if !s.is_ascii() {
+        return Err(format!("{what}: hex is not ASCII"));
     }
     let raw = (0..s.len())
         .step_by(2)
@@ -164,6 +167,20 @@ struct StateWire {
     /// reader otherwise.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     duty_log_relief: Vec<(u64, Vec<String>)>,
+    /// The per-height verify-committee attendance pairs the duty_log
+    /// tuples above do not carry (ATTENDANCE-SIGNAL-DESIGN v3.1 — the
+    /// gate-1 owe/earn faces): `(height, called addresses, voted
+    /// addresses)` ascending, each set in address byte order.
+    /// PRESENCE-GATED side map, the same convention: skipped while every
+    /// entry's verify face is None (byte-identical to the pre-extension
+    /// format), an unknown field to every pre-extension reader otherwise.
+    /// Subset rule: voted ⊆ called ALWAYS holds (admission is a
+    /// draw-filtered face), but called ⊄ duty.drawn (the 9-seat committee
+    /// and the 17-seat duty roster are two independent draws) — the
+    /// `vouched ⊆ drawn` check on the tuples above must NOT be copied
+    /// here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    duty_log_verify: Vec<(u64, Vec<String>, Vec<String>)>,
     /// The node-local verified-claim records still carriable at this
     /// checkpoint — `(claim_digest, signer, anchor_hash, anchor_height,
     /// first_seen_height)`, ascending digest byte order. PRESENCE-GATED
@@ -546,6 +563,23 @@ fn state_to_wire(
             .filter(|(_, d)| !d.relief.is_empty())
             .map(|(h, d)| (*h, d.relief.iter().map(|a| hex_encode(a)).collect::<Vec<_>>()))
             .collect(),
+        // the verify-committee attendance pairs the duty tuples above do
+        // not carry (ATTENDANCE-SIGNAL-DESIGN v3.1 — the gate-1 faces);
+        // only heights with a Some verify face are written (empty-
+        // omission: a None row is byte-absent, the pre-extension format)
+        duty_log_verify: st
+            .duty_log
+            .iter()
+            .filter(|(_, d)| d.verify.is_some())
+            .map(|(h, d)| {
+                let vf = d.verify.as_ref().expect("filtered to Some above");
+                (
+                    *h,
+                    vf.called.iter().map(|a| hex_encode(a)).collect::<Vec<_>>(),
+                    vf.voted.iter().map(|a| hex_encode(a)).collect::<Vec<_>>(),
+                )
+            })
+            .collect(),
         // Still-carriable verified claims, digest-ascending (canonical:
         // independent of the table's internal map order). The filter is the
         // same window predicate the table's own trim uses — a claim whose
@@ -766,6 +800,7 @@ fn wire_to_state(w: StateWire) -> Result<StateV03, String> {
                 drawn,
                 vouched,
                 relief: Default::default(),
+                verify: None,
             },
         );
     }
@@ -790,6 +825,35 @@ fn wire_to_state(w: StateWire) -> Result<StateV03, String> {
         for a in &relief_hex {
             entry.relief.insert(addr_of_hex(a)?);
         }
+    }
+    // the verify side map merges into the duty entries decoded above
+    // (fail-closed: a verify height with no duty entry names a face the
+    // write path can never produce). voted ⊆ called always (admission is
+    // a draw-filtered face); called ⊄ duty.drawn by design (two
+    // independent draws) — deliberately NO vouched⊆drawn-style cross
+    // check here (ATTENDANCE-SIGNAL-DESIGN v3.1 §7#9).
+    for (h, called_hex, voted_hex) in w.duty_log_verify {
+        let entry = st.duty_log.get_mut(&h).ok_or_else(|| {
+            format!("duty_log_verify height {h}: no duty entry to merge into")
+        })?;
+        if entry.verify.is_some() {
+            return Err(format!("duty_log_verify duplicate height {h}"));
+        }
+        let mut called = std::collections::BTreeSet::new();
+        for a in &called_hex {
+            called.insert(addr_of_hex(a)?);
+        }
+        let mut voted = std::collections::BTreeSet::new();
+        for a in &voted_hex {
+            let a = addr_of_hex(a)?;
+            if !called.contains(&a) {
+                return Err(format!(
+                    "duty_log_verify height {h}: voted address not called"
+                ));
+            }
+            voted.insert(a);
+        }
+        entry.verify = Some(VerifyAttendance { called, voted });
     }
     // --- the arming-batch families: strict hex faces on the way in, the
     // BTree rebuild sorts itself (the canonical re-encode check pins the
@@ -1266,7 +1330,7 @@ fn validate_tail_votes_decoded(
 /// - below or at the pin horizon (`height <= pin - K`: the boot replay from
 ///   this checkpoint never needs pre-checkpoint faces before the draw pin)
 ///   the carrier MUST be absent — presence-gated byte identity;
-/// - inside the hazard band (`height > pin - K`, i.e. 5900+ for pin 6000)
+/// - inside the hazard band (`height > pin - K`, i.e. 6900+ for pin 7000)
 ///   the carrier MUST hold the full contiguous window
 ///   `[height - (K - 1) ..= height]` — an old/pre-extension snapshot (no
 ///   or short carrier) is refused typed, never silently booted into a
@@ -1890,7 +1954,7 @@ mod tests {
             pk: vec![7u8; 2592],
             seed: [0x11u8; 32],
             nonce: 4242,
-            height: 6000,
+            height: 7000,
             miner: addr(1),
             ok: true,
             toks: [7, 100, 200, 151_935],
@@ -1904,7 +1968,7 @@ mod tests {
         st.pending_verifier_pay.insert(addr(3), 4);
         st.dispute_carry = Some(tnet_core::state_v03::DisputeCarry {
             prev_hash: [0x55u8; 32],
-            disputed_height: 5999,
+            disputed_height: 6999,
             standing_drawn: {
                 let mut s = std::collections::BTreeSet::new();
                 s.insert(addr(1));
@@ -1913,8 +1977,8 @@ mod tests {
             votes: vec![],
             min_lock: 16_000_000_000,
         });
-        let fixture = tail_fixture(6000);
-        let enc = encode_snapshot_ext(6000, &st, &Default::default(), &[], &fixture)
+        let fixture = tail_fixture(7000);
+        let enc = encode_snapshot_ext(7000, &st, &Default::default(), &[], &fixture)
             .expect("encode");
         let dec = decode_snapshot(&enc, None).expect("decode (the carries fold nowhere)");
         assert_eq!(dec.state, st, "the carries survive the boot verbatim");
@@ -1923,6 +1987,68 @@ mod tests {
 
     /// The governance state rides the envelope and the decoded
     /// proposals re-commit under the ids they were stored with.
+    /// S-RT (ATTENDANCE-SIGNAL-DESIGN v3.1 §6): the verify-committee
+    /// attendance face round-trips through the envelope — called/voted
+    /// sets survive encode→decode bit-identically (the presence-gated
+    /// duty_log_verify side map), and the re-encode equality check holds
+    /// with the verify rows present. None and Some(empty) fold to the
+    /// same bytes — the non-folding consumers (snapshot encode/decode,
+    /// rider, auditor) name the distinction explicitly.
+    #[test]
+    fn verify_attendance_round_trip_through_the_snapshot() {
+        let mut st = rich_state();
+        let vf = VerifyAttendance {
+            called: {
+                let mut s = std::collections::BTreeSet::new();
+                s.insert(addr(1));
+                s.insert(addr(7));
+                s
+            },
+            voted: {
+                let mut s = std::collections::BTreeSet::new();
+                s.insert(addr(1));
+                s
+            },
+        };
+        st.duty_log.insert(
+            7000,
+            DutyBlock {
+                drawn: Default::default(),
+                vouched: Default::default(),
+                served: Default::default(),
+                relief: Default::default(),
+                verify: Some(vf.clone()),
+            },
+        );
+        // Post-pin checkpoints sit in the alive-window hazard band and must
+        // carry the full contiguous tail-votes window: ride the same
+        // fixture face the carrier tests use (empty address sets are
+        // honest — no ok votes). Heights rebased 6000→7000/6050→7050 with
+        // the shipped draw pin (the tail-vote horizon checks the window
+        // against the pin, so a pre-pin checkpoint carrying tail votes
+        // refuses fail-closed).
+        let enc = encode_snapshot_ext(7050, &st, &Default::default(), &[], &tail_fixture(7050))
+            .expect("encode");
+        let dec = decode_snapshot(&enc, None)
+            .expect("the envelope decodes with the verify side map");
+        assert_eq!(
+            dec.state.duty_log[&7000], st.duty_log[&7000],
+            "the verify face survives the envelope bit-identically"
+        );
+        assert_eq!(dec.state, st, "leaf-for-leaf equality with the verify face");
+        // the subset rule: voted ⊆ called always (admission is a
+        // draw-filtered face); called ⊄ duty.drawn by design — no
+        // vouched⊆drawn-style cross check is applied to the verify map.
+        for (h, d) in &st.duty_log {
+            if let Some(vf) = &d.verify {
+                assert!(
+                    vf.voted.is_subset(&vf.called),
+                    "height {h}: voted subset of called"
+                );
+            }
+        }
+    }
+
     #[test]
     fn gov_state_roundtrips_exactly() {
         let st = rich_state();
@@ -2568,7 +2694,7 @@ mod tests {
         let signer = tnet_core::v03::addr_bytes_of_pk(&pk(7));
         let signer_hex = hex_encode(&signer);
         // roster over the committee cap
-        let raw = envelope_with_wire(6000, |w| {
+        let raw = envelope_with_wire(7000, |w| {
             w.drawn_carry = (0..tnet_core::v03::VERIFY_COMMITTEE_N_MAX + 1)
                 .map(|i| {
                     let mut a = [0u8; 33];
@@ -2581,23 +2707,23 @@ mod tests {
         let err = decode_snapshot(&raw, None).unwrap_err();
         assert!(err.contains("drawn_carry"), "got: {err}");
         // admitted slice over the post-draw vote cap
-        let raw = envelope_with_wire(6000, |w| {
+        let raw = envelope_with_wire(7000, |w| {
             w.drawn_carry = vec![signer_hex.clone()];
             w.seal_carry = (0..tnet_core::v03::MAX_SEAL_VOTES_DRAW + 1)
-                .map(|_| seal_vote_wire(&carried_vote(7, 6000)))
+                .map(|_| seal_vote_wire(&carried_vote(7, 7000)))
                 .collect();
         });
         let err = decode_snapshot(&raw, None).unwrap_err();
         assert!(err.contains("seal_carry"), "got: {err}");
         // dispute round over the same vote cap
-        let raw = envelope_with_wire(6000, |w| {
+        let raw = envelope_with_wire(7000, |w| {
             w.drawn_carry = vec![signer_hex.clone()];
             w.dispute_carry = Some(DisputeCarryWire {
                 prev_hash: hex_encode(&[0x55u8; 32]),
-                disputed_height: 5999,
+                disputed_height: 6999,
                 standing_drawn: vec![signer_hex.clone()],
                 votes: (0..tnet_core::v03::MAX_SEAL_VOTES_DRAW + 1)
-                    .map(|_| seal_vote_wire(&carried_vote(7, 6000)))
+                    .map(|_| seal_vote_wire(&carried_vote(7, 7000)))
                     .collect(),
                 min_lock: "16000000000".to_string(),
             });
@@ -2628,33 +2754,33 @@ mod tests {
         let signer = tnet_core::v03::addr_bytes_of_pk(&pk(7));
         let other = tnet_core::v03::addr_bytes_of_pk(&pk(8));
         // a vote at a foreign height inside the carry
-        let raw = envelope_with_wire(6000, |w| {
+        let raw = envelope_with_wire(7000, |w| {
             w.drawn_carry = vec![hex_encode(&signer)];
-            w.seal_carry = vec![seal_vote_wire(&carried_vote(7, 5999))];
+            w.seal_carry = vec![seal_vote_wire(&carried_vote(7, 6999))];
         });
         let err = decode_snapshot(&raw, None).unwrap_err();
         assert!(err.contains("height"), "got: {err}");
         // a signer the carried roster never drew
-        let raw = envelope_with_wire(6000, |w| {
+        let raw = envelope_with_wire(7000, |w| {
             w.drawn_carry = vec![hex_encode(&other)];
-            w.seal_carry = vec![seal_vote_wire(&carried_vote(7, 6000))];
+            w.seal_carry = vec![seal_vote_wire(&carried_vote(7, 7000))];
         });
         let err = decode_snapshot(&raw, None).unwrap_err();
         assert!(err.contains("drawn_carry"), "got: {err}");
         // admitted votes without any roster: unwritable at any height
-        let raw = envelope_with_wire(6000, |w| {
-            w.seal_carry = vec![seal_vote_wire(&carried_vote(7, 6000))];
+        let raw = envelope_with_wire(7000, |w| {
+            w.seal_carry = vec![seal_vote_wire(&carried_vote(7, 7000))];
         });
         let err = decode_snapshot(&raw, None).unwrap_err();
         assert!(err.contains("drawn_carry"), "got: {err}");
         // the round's disputed height is the checkpoint's parent
-        let raw = envelope_with_wire(6000, |w| {
+        let raw = envelope_with_wire(7000, |w| {
             w.drawn_carry = vec![hex_encode(&signer)];
             w.dispute_carry = Some(DisputeCarryWire {
                 prev_hash: hex_encode(&[0x55u8; 32]),
                 disputed_height: 4000,
                 standing_drawn: vec![hex_encode(&signer)],
-                votes: vec![seal_vote_wire(&carried_vote(7, 6000))],
+                votes: vec![seal_vote_wire(&carried_vote(7, 7000))],
                 min_lock: "16000000000".to_string(),
             });
         });
@@ -2668,13 +2794,13 @@ mod tests {
     /// transition stepped to.
     #[test]
     fn snapshot_hardening_min_lock_carry_only_rides_ladder_rungs() {
-        let raw = envelope_with_wire(6000, |w| {
+        let raw = envelope_with_wire(7000, |w| {
             w.min_lock_carry = "999000000000".to_string();
         });
         let err = decode_snapshot(&raw, None).unwrap_err();
         assert!(err.contains("min_lock_carry"), "got: {err}");
         // the top rung (BASE << MIN_LOCK_STEP_MAX) rides clean
-        let raw = envelope_with_wire(6000, |w| {
+        let raw = envelope_with_wire(7000, |w| {
             w.min_lock_carry = "512000000000".to_string();
         });
         assert!(decode_snapshot(&raw, None).is_ok());
@@ -2686,11 +2812,11 @@ mod tests {
     #[test]
     fn snapshot_hardening_carried_vote_extras_are_capped() {
         let signer = tnet_core::v03::addr_bytes_of_pk(&pk(7));
-        let mut vote = carried_vote(7, 6000);
+        let mut vote = carried_vote(7, 7000);
         vote.extras = (0..=tnet_core::v03::SERVICE_VOUCH_MAX_EXTRAS)
             .map(|i| ([i as u8; 32], [i as u8; 32]))
             .collect();
-        let raw = envelope_with_wire(6000, |w| {
+        let raw = envelope_with_wire(7000, |w| {
             w.drawn_carry = vec![hex_encode(&signer)];
             w.seal_carry = vec![seal_vote_wire(&vote)];
         });
@@ -2717,29 +2843,29 @@ mod tests {
         // hazard band: full contiguous window required and round-tripped
         let a1 = addr(1);
         let a2 = addr(2);
-        let lo = 6000 - (tnet_core::v03::SEAL_VOTE_ALIVE_WINDOW - 1);
-        let mut tail: Vec<(u64, Vec<[u8; 33]>)> = (lo..=6000)
+        let lo = 7000 - (tnet_core::v03::SEAL_VOTE_ALIVE_WINDOW - 1);
+        let mut tail: Vec<(u64, Vec<[u8; 33]>)> = (lo..=7000)
             .map(|h| (h, Vec::new()))
             .collect();
         tail[0].1.push(a1);
         tail[10].1.push(a1);
         tail[10].1.push(a2);
         tail[127].1.push(a2);
-        let enc = encode_snapshot_ext(6000, &st, &Default::default(), &[], &tail)
+        let enc = encode_snapshot_ext(7000, &st, &Default::default(), &[], &tail)
             .expect("encode hazard band");
         let text = String::from_utf8(enc[54..enc.len() - 32].to_vec()).expect("payload utf8");
         assert!(text.contains("\"tail_votes\""), "hazard band carries the key");
         let dec = decode_snapshot(&enc, None).expect("decode hazard band");
         assert_eq!(dec.tail_votes, tail, "tail window round-trips verbatim");
         // deterministic: a second encode is byte-identical
-        let enc2 = encode_snapshot_ext(6000, &st, &Default::default(), &[], &tail)
+        let enc2 = encode_snapshot_ext(7000, &st, &Default::default(), &[], &tail)
             .expect("encode 2");
         assert_eq!(enc, enc2);
-        // the first hazard-band checkpoint (5900) is required too
-        let t5900 = tail_fixture(5900);
-        assert!(encode_snapshot_ext(5900, &st, &Default::default(), &[], &t5900).is_ok());
+        // the first hazard-band checkpoint (6900) is required too
+        let t6900 = tail_fixture(6900);
+        assert!(encode_snapshot_ext(6900, &st, &Default::default(), &[], &t6900).is_ok());
         assert!(decode_snapshot(
-            &encode_snapshot_ext(5900, &st, &Default::default(), &[], &t5900).unwrap(),
+            &encode_snapshot_ext(6900, &st, &Default::default(), &[], &t6900).unwrap(),
             None
         )
         .is_ok());
@@ -2752,14 +2878,14 @@ mod tests {
     fn post_pin_snapshot_without_tail_votes_is_refused() {
         let st = rich_state();
         // writer face refuses to emit a hazard-band envelope without the carrier
-        let err = encode_snapshot(6000, &st, &Default::default(), &[]).unwrap_err();
+        let err = encode_snapshot(7000, &st, &Default::default(), &[]).unwrap_err();
         assert!(err.contains("tail_votes"), "encode refusal: {err}");
         // reader face: a hand-built old-shape envelope (valid root, no key)
-        let mut wire = state_to_wire(&st, 6000, &Default::default(), &[], &[]);
+        let mut wire = state_to_wire(&st, 7000, &Default::default(), &[], &[]);
         wire.tail_votes.clear();
         let raw = assemble_envelope(
-            6000,
-            state_root_v03_at(&st, 6000),
+            7000,
+            state_root_v03_at(&st, 7000),
             &serde_json::to_vec(&wire).expect("wire"),
         );
         let err = decode_snapshot(&raw, None).unwrap_err();
@@ -2775,53 +2901,53 @@ mod tests {
     #[test]
     fn tail_votes_decode_fails_closed_on_impossible_faces() {
         // missing carrier at a hazard-band height
-        let raw = envelope_with_wire(6000, |w| w.tail_votes.clear());
+        let raw = envelope_with_wire(7000, |w| w.tail_votes.clear());
         let err = decode_snapshot(&raw, None).unwrap_err();
         assert!(err.contains("tail_votes"), "missing: {err}");
         // dropped last entry (short window)
-        let raw = envelope_with_wire(6000, |w| {
+        let raw = envelope_with_wire(7000, |w| {
             w.tail_votes.pop();
         });
         let err = decode_snapshot(&raw, None).unwrap_err();
         assert!(err.contains("tail_votes"), "short window: {err}");
         // shifted start (wrong lower bound)
-        let raw = envelope_with_wire(6000, |w| {
+        let raw = envelope_with_wire(7000, |w| {
             w.tail_votes[0].0 += 1;
         });
         let err = decode_snapshot(&raw, None).unwrap_err();
         assert!(err.contains("tail_votes"), "wrong start: {err}");
         // gap in the heap
-        let raw = envelope_with_wire(6000, |w| {
+        let raw = envelope_with_wire(7000, |w| {
             w.tail_votes.remove(50);
         });
         let err = decode_snapshot(&raw, None).unwrap_err();
         assert!(err.contains("tail_votes"), "gap: {err}");
         // unsorted heights
-        let raw = envelope_with_wire(6000, |w| {
+        let raw = envelope_with_wire(7000, |w| {
             w.tail_votes.swap(0, 1);
         });
         let err = decode_snapshot(&raw, None).unwrap_err();
         assert!(err.contains("strictly ascending"), "unsorted heights: {err}");
         // height above the envelope (same arity: relabel the last entry)
-        let raw = envelope_with_wire(6000, |w| {
+        let raw = envelope_with_wire(7000, |w| {
             let last = w.tail_votes.len() - 1;
-            w.tail_votes[last].0 = 6001;
+            w.tail_votes[last].0 = 7001;
         });
         let err = decode_snapshot(&raw, None).unwrap_err();
         assert!(err.contains("above the envelope"), "future height: {err}");
         // malformed hex address
-        let raw = envelope_with_wire(6000, |w| {
+        let raw = envelope_with_wire(7000, |w| {
             w.tail_votes[0].1 = vec!["00".to_string()];
         });
         let err = decode_snapshot(&raw, None).unwrap_err();
         assert!(err.contains("hex length"), "short hex: {err}");
         // addresses not strictly ascending (duplicate / out of order)
-        let raw = envelope_with_wire(6000, |w| {
+        let raw = envelope_with_wire(7000, |w| {
             w.tail_votes[0].1 = vec![hex_encode(&addr(2)), hex_encode(&addr(1))];
         });
         let err = decode_snapshot(&raw, None).unwrap_err();
         assert!(err.contains("strictly ascending"), "addr order: {err}");
-        let raw = envelope_with_wire(6000, |w| {
+        let raw = envelope_with_wire(7000, |w| {
             w.tail_votes[0].1 = vec![hex_encode(&addr(1)), hex_encode(&addr(1))];
         });
         let err = decode_snapshot(&raw, None).unwrap_err();
@@ -2835,7 +2961,7 @@ mod tests {
                 hex_encode(&a)
             })
             .collect();
-        let raw = envelope_with_wire(6000, |w| {
+        let raw = envelope_with_wire(7000, |w| {
             w.tail_votes[0].1 = many;
         });
         let err = decode_snapshot(&raw, None).unwrap_err();
@@ -2848,7 +2974,7 @@ mod tests {
         assert!(err.contains("pin horizon"), "below-horizon carrier: {err}");
         // writer face refuses a malformed carrier too
         let bad = vec![(5873, vec![addr(1), addr(1)])];
-        let err = encode_snapshot_ext(6000, &rich_state(), &Default::default(), &[], &bad)
+        let err = encode_snapshot_ext(7000, &rich_state(), &Default::default(), &[], &bad)
             .unwrap_err();
         assert!(err.contains("strictly ascending"), "encode shape: {err}");
     }

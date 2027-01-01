@@ -216,9 +216,7 @@ fn acct_field(addr: &str, hex66: &str, field: &str) -> u64 {
         .unwrap_or_else(|| panic!("acct/{field} missing for {hex66}"))
 }
 
-fn to_hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
+use tnet_core::hex_encode as to_hex;
 
 fn hex32(s: &str) -> [u8; 32] {
     let b = tx::hex_to_bytes(s).expect("hex");

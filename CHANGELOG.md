@@ -4,6 +4,52 @@ Notable milestones of the vidi node lineage. Releases carry full
 notes on the releases page; this file records the line's activation
 history and durable behavior changes in one place.
 
+## 2027-01-01 — v0.5.0: the ordering-seat rotation line lands
+
+bbd33406 v0.5.0: ordering-seat rotation with duty bundling, the penalty ladder and the fleet-certified wire face
+
+- Ordering-seat rotation lands on main: five-block epoch cadence,
+  designated/effective designation with the skip ladder, takeover
+  within 150 seconds, and the registration gate with exactly four
+  typed refusals (static faces only). Certified on the fleet lineage:
+  the A-track dual replay of the certified prefix ran bit-exact
+  against the fleet ELF (stateproof root equality, 2026-12-31).
+- The rotation door attests the delegate and the seat deposit gate is
+  atomic; a seat holder carries ordering duty and referee eligibility
+  as one bundle (the obligation-bundle gate, owner ruling 2026-12-31).
+- Penalty ladder: a missed epoch skips the next epoch and a deeper
+  miss settles into the existing slashed map; the referee pool
+  converges onto attendees emergently.
+- Wire-sync unification: the blind-replay and wire-apply paths ride
+  the same replay mirror-face semantics, closing the draw-generation
+  four-derivation exclusivity (bug#11).
+- The draw-regime vintage door is wired into the audit lane: vidi-verify
+  admits the pre-vintage armed history under the production-generation
+  face (unfiltered carried votes, the shipped constant-2 quorum floor),
+  byte-identical with the node's replay door — an armed-history audit no
+  longer false-fails on blocks the producing fleet accepted (the h6000
+  window). Rides the ONE reader v03::draw_vintage_active_from.
+- Activation-boundary gate-face fix: the window-base header retention
+  face at the activation boundary (the mainnet sticking point) is
+  hardened, and replay past the vintage height follows the settled-face
+  branch selection (both confirmed by the tree-batch receipt).
+- Seat-boot fix (bug#12): a seat boots past the certified depth and
+  blind-replays to the tip with zero crashes (live-verified on the
+  fleet).
+- Gate-link fix (bug#13): the unlock-gate face that crashed GPU boxes
+  on one host line is fixed; both build host lines verify green.
+- NAK backoff fix (bug#10): node GET retries back off instead of
+  hammering. DoubleSeal and unlock-face hardening ride the same tree
+  batch.
+- Batch-v4 audit-lane hardening, the chain-faces actor-loop fold,
+  signed gossip hellos, and vidi-verify joining the node workspace.
+- Build-face pins this release carries: committee 750, draw 6000,
+  vintage 10000, rotation none in the shipped tree (fail-closed; the
+  fleet arms it at deploy time via the one-line pin variant — the
+  process is documented in the release notes). Miner and node builds
+  MUST carry the same pin schedule — the miner startup banner prints
+  the face; a mismatch truncates hit wires at post-pin heights.
+
 ## 2026-12-23 — v0.4.7: verifier seat revival, relief claims and the snapshot tail window
 
 fe91533 v0.4.7: revive verifier seats, relief claims and the snapshot tail window

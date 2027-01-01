@@ -273,9 +273,7 @@ fn template_call(addr: &str) -> (Value, u128) {
     (r, t0.elapsed().as_millis())
 }
 
-fn to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{:02x}", b)).collect()
-}
+use tnet_core::hex_encode as to_hex;
 
 // ---------------- junk generation (deterministic) ----------------
 

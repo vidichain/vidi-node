@@ -1,4 +1,3 @@
-
 # vidi-node — the node and consensus library of the VIDI chain
 
 This repository holds the two programs that make VIDI a chain: **`tnet-core`**,
@@ -70,6 +69,7 @@ unjudged (the miner retries; nothing is struck in error).
 | `crates/f1-diff/` | **The shadow.** An independent differential-test ledger (broader shadow of the state folds + a global conservation identity that goes negative loudly if value is ever minted); test-only, never linked into the node |
 | `crates/tnet-second-impl/` | **The second implementation.** A deliberately naive per-account re-derivation of the state folds, built standalone (not a workspace member) and cross-checked against `tnet-core` by differential testing — the full-ledger shadow lives in `f1-diff` |
 | `crates/bench-cpu/` | CPU measurement harness (synthetic data, no chain, no network) |
+| `crates/vidi-verify/` | **The auditor.** Independent replay of a ledger export through the node's own validation code plus the fair-launch red-line audit (70/30/0, zero premine, supply conservation) — don't trust, recompute |
 
 `tnet-core` depends on `pow2-pcg64` from the sibling
 [`vidi-kernels`](https://github.com/vidichain/vidi-kernels) workspace — a
@@ -139,7 +139,11 @@ Environment variables (all optional; unset = defaults):
 | `TN_VERIFY_TOKEN` | shared verify-face token: every consult attaches it as the request's top-level `auth` field, and a face configured with the same token refuses anything else. At least 32 hex chars (16 bytes); an invalid or too-short value refuses to start. Unset = the open face, which only stays safe on loopback binds |
 | `TN_RPC_MAX_CONNS` | node RPC concurrent connection cap (default 64; gossip has its own limits) |
 | `TN_RPC_MAX_CONNS_PER_IP` | node RPC per-source-IP cap (default 16 — a NAT household with in-flight hit connections plus tip polls needs the headroom) |
-| `TN_RPC_CHAIN_LOCK_WAIT_MS` | how long an RPC verb waits for the chain lock before answering `{"err":"busy","retry_ms":250}` (default `1500`) — a contended verb fast-fails instead of queueing another thread |
+| `TN_RPC_CHAIN_LOCK_WAIT_MS` | the single-writer chain actor's mutate/read queue deadline (default `1500`) — the B1 lock-wait budget inherited: a verb the actor cannot serve inside it answers `{"err":"deadline exceeded","retry_ms":250}` instead of queueing another thread |
+| `TN_RPC_TEMPLATE_DEADLINE_MS` | template request deadline (queue wait + actor execution, default `2000`) — the 55ms-class holders sit ~30x under it, inside the miner's retry patience |
+| `TN_RPC_HIT_DEADLINE_MS` | hit-path submission deadline, applied PER SUBMISSION (default `30000`) — phase1, the pre-verdict folds and the commit each get their own window measured from that submission; a VERIFIED commit is never dropped for time already spent verifying |
+| `TN_RPC_HEAVY_DEADLINE_MS` | heavy internal chain-job deadline (default `30000`) — snapshot serve/apply, chunk commit, the catch-up window replay, the reorg plan/exec; the seconds-class holders, dialed independently of the hit path |
+| `TN_RPC_ACTOR_QUEUE_DEPTH` | chain-actor in-flight request cap (queued + executing, default `128`) — a saturated gate fast-fails with the busy face, nothing queues on the gate |
 | `TN_RPC_WRITE_TIMEOUT_MS` | how long one reply write may block before the connection is abandoned and closed (default `10000`) — a dead or zero-window client can no longer weld the connection thread |
 | `TN_GOSSIP_VOUCH_RATE_PER_MIN` | gossip MSG_VOUCH wire cap per peer, per minute (default `1000`) — wire backpressure only; the excess is never scored against the follower's only ordering link |
 | `TN_SEED_WHITELIST` | extra fleet seed whitelist entries, comma-separated cert pins (16 hex) or IPs — whitelisted peers are never peer-scored (events logged, verdicts never Ban/Throttle); the three built-in seed pins are always whitelisted |
@@ -156,9 +160,11 @@ check line: the service's live `LimitNOFILE` (read from
 `/proc/<pid>/limits`) must equal the drop-in value — a live-vs-persisted
 drift is a finding.
 
-The RPC answers one line per request; a verb that cannot take the chain
-lock inside `TN_RPC_CHAIN_LOCK_WAIT_MS` answers `{"err":"busy","retry_ms":250}`
-instead of queueing — clients poll again.
+The RPC answers one line per request. The chain is owned by a single-writer
+actor: a verb the actor cannot serve inside its deadline answers
+`{"err":"deadline exceeded","retry_ms":250}`, and a verb refused by the
+saturated in-flight gate answers `{"err":"busy","retry_ms":250}` — nothing
+queues on the gate, clients poll again.
 
 Datadir layout (relative to `--data`):
 
@@ -212,14 +218,6 @@ standalone: `cargo test -p f1-diff` and, from its own directory,
 
 Testnet tokens have no value.
 
-## Built in the open
-
-Development of VIDI is heavily AI-assisted and human-directed. Every commit is
-authored, reviewed and owned by the vidichain team; every design decision is
-written down; and every block the chain produces can be replayed bit-exactly
-by anyone, anywhere. We mine with AI, we build with AI — and a human signs
-every release. Mine on the level.
-
 ## License
 
 Apache-2.0 — see [`LICENSE`](LICENSE).
@@ -232,3 +230,11 @@ source files, keep the `NOTICE` contents, and mark files you changed. You do
 not have to credit VIDI in your product UI or marketing; the obligation
 attaches to the distributed code. You may not use the VIDI name or logo as if
 your product were official.
+
+## Built in the open
+
+Development of VIDI is heavily AI-assisted and human-directed. Every commit is
+authored, reviewed and owned by the vidichain team; every design decision is
+written down; and every block the chain produces can be replayed bit-exactly
+by anyone, anywhere. We mine with AI, we build with AI — and a human signs
+every release. Mine on the level.

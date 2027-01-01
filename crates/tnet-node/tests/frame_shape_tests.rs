@@ -323,9 +323,7 @@ fn assert_tip(addr: &str, want_h: u64, want_hash_hex: &str, what: &str) {
 
 // ---------------- small utilities ----------------
 
-fn to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
+use tnet_core::hex_encode as to_hex;
 
 fn now_unix() -> u64 {
     SystemTime::now()

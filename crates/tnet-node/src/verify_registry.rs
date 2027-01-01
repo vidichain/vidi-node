@@ -21,6 +21,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use tnet_core::hex_encode;
 use tnet_core::state_v03::{DutyBlock, StateV03};
 
 /// Domain-separation string for the registration face. A registration
@@ -244,6 +245,21 @@ impl VerifyRegistry {
         self.persist();
     }
 
+    /// The obligation-bundle bootstrap-exempt set (owner 2026-12-31): the
+    /// [`BOOTSTRAP_ATTENDANCE_EXEMPT_LEGS`] earliest-registered legs — the
+    /// SAME rank-stable source [`Self::admitted_legs`] reads, exposed so
+    /// the rotation seat-admission face marks the same three without a
+    /// second list.
+    pub fn bootstrap_exempt_set(&self) -> std::collections::HashSet<[u8; 33]> {
+        let mut by_age: Vec<&RegistryLeg> = self.legs.values().collect();
+        by_age.sort_by_key(|l| l.registered_at);
+        by_age
+            .iter()
+            .take(BOOTSTRAP_ATTENDANCE_EXEMPT_LEGS)
+            .map(|l| l.addr)
+            .collect()
+    }
+
     /// The admitted, latency-ordered candidate list at SELECTION time:
     /// every entry's live admission is re-checked against the state the
     /// block builds on (a lapsed entry stays in the file but is skipped
@@ -349,15 +365,6 @@ fn unix_now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
-}
-
-/// Lowercase hex for the file face (same encoding the wire uses).
-fn hex_encode(b: &[u8]) -> String {
-    let mut s = String::with_capacity(b.len() * 2);
-    for byte in b {
-        s.push_str(&format!("{byte:02x}"));
-    }
-    s
 }
 
 /// The registration face's fail-closed checks over the DECODED wire

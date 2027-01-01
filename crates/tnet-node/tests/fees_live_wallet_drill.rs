@@ -134,9 +134,7 @@ fn acct(addr: &str, hex66: &str) -> serde_json::Value {
         .expect("acct object")
 }
 
-fn to_hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
+use tnet_core::hex_encode as to_hex;
 
 fn hex32(s: &str) -> [u8; 32] {
     let b = tx::hex_to_bytes(s).expect("hex32");

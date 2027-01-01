@@ -202,9 +202,7 @@ fn pregen_ordering_tls(dir_ord: &Path) -> String {
     format!("vidi-peer={}", format!("{:x}", Sha256::digest(&cert_der))[..16].to_string())
 }
 
-fn to_hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
+use tnet_core::hex_encode as to_hex;
 
 fn hex32(s: &str) -> [u8; 32] {
     let b = tx::hex_to_bytes(s).expect("hex");
